@@ -1,6 +1,11 @@
 package subsonic
 
-import "net/http"
+import (
+	"fmt"
+	"net/http"
+
+	"github.com/ctag07/Lyra/internal/types"
+)
 
 type Params struct {
 	Username string
@@ -13,40 +18,28 @@ type Params struct {
 	Format   string
 }
 
-func ParseParams(r *http.Request) (*Params, *Error) {
+func ParseParams(r *http.Request) (*Params, *types.Error) {
 	q := r.URL.Query()
 
 	hasApiKey := q.Has("apiKey")
 	hasPassword := q.Has("u") && (q.Has("p") || (q.Has("t") && q.Has("s")))
 
 	if hasApiKey && hasPassword {
-		return nil, &Error{
-			Code:    ErrConflictingAuth,
-			Message: "Cannot authenticate with user/pass and api key at the same time.",
-		}
+		return nil, NewError(ErrConflictingAuth)
 	}
 
 	if !hasApiKey && !hasPassword {
-		return nil, &Error{
-			Code:    ErrMissingParameter,
-			Message: "Missing authentication parameters",
-		}
+		return nil, NewError(ErrMissingParameter)
 	}
 
 	// Check required params
 	version := q.Get("v")
 	client := q.Get("c")
 	if version == "" {
-		return nil, &Error{
-			Code:    ErrMissingParameter,
-			Message: "Required parameter 'v' is missing",
-		}
+		return nil, NewError(ErrMissingParameter)
 	}
 	if client == "" {
-		return nil, &Error{
-			Code:    ErrMissingParameter,
-			Message: "Required parameter 'c' is missing",
-		}
+		return nil, NewError(ErrMissingParameter)
 	}
 
 	format := q.Get("f")
@@ -54,10 +47,9 @@ func ParseParams(r *http.Request) (*Params, *Error) {
 		format = "xml" // default
 	}
 	if format != "json" && format != "xml" && format != "jsonp" {
-		return nil, &Error{
-			Code:    ErrGeneric,
-			Message: "Unsupported format, use 'json' or 'xml'",
-		}
+		err := NewError(ErrGeneric)
+		err.Message = fmt.Sprintf("Invalid format: %s, must be 'json', 'xml', or 'jsonp'.", format)
+		return nil, err
 	}
 
 	params := &Params{

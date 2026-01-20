@@ -26,3 +26,7 @@ go.work.sum
 
 # goland
 .idea
+
+# testing stuff here
+bin
+docs

@@ -1,48 +1,15 @@
 package subsonic
 
+import "github.com/ctag07/Lyra/internal/types"
+
 var (
 	ServerName = "LyraDev"
 	Version    = "dev"
 	ApiVersion = "1.16.1"
 	GitCommit  = "unknown"
 	BuildDate  = "unknown"
+	HelpURL    = "https://github.com/ctag07/Lyra"
 )
-
-type Response struct {
-	Status        string `json:"status" xml:"status,attr"`
-	Version       string `json:"version" xml:"version,attr"`
-	Type          string `json:"type" xml:"type,attr"`
-	ServerVersion string `json:"serverVersion" xml:"serverVersion,attr"`
-	OpenSubsonic  bool   `json:"openSubsonic" xml:"openSubsonic,attr"`
-	Error         Error  `json:"error,omitempty" xml:"error,attr,omitempty"`
-}
-
-func NewResponse(err *Error) *Response {
-	if err != nil {
-		return &Response{
-			Status:        "failed",
-			Version:       ApiVersion,
-			Type:          ServerName,
-			ServerVersion: Version,
-			OpenSubsonic:  true,
-			Error:         *err,
-		}
-	} else {
-		return &Response{
-			Status:        "ok",
-			Version:       ApiVersion,
-			Type:          ServerName,
-			ServerVersion: Version,
-			OpenSubsonic:  true,
-		}
-	}
-}
-
-type Error struct {
-	Code    int    `json:"code" xml:"code,attr"`
-	Message string `json:"message,omitempty" xml:"message,attr,omitempty"`
-	HelpUrl string `json:"helpUrl,omitempty" xml:"helpUrl,attr,omitempty"`
-}
 
 const (
 	ErrGeneric                = 0
@@ -58,3 +25,107 @@ const (
 	ErrTrialOver              = 60
 	ErrDataNotFound           = 70
 )
+
+func NewResponse(err *types.Error) *types.SubsonicResponse {
+	if err != nil {
+		return &types.SubsonicResponse{
+			Status:        "failed",
+			Version:       ApiVersion,
+			Type:          ServerName,
+			ServerVersion: Version,
+			OpenSubsonic:  true,
+			Error:         err,
+		}
+	} else {
+		return &types.SubsonicResponse{
+			Status:        "ok",
+			Version:       ApiVersion,
+			Type:          ServerName,
+			ServerVersion: Version,
+			OpenSubsonic:  true,
+		}
+	}
+}
+
+func NewError(errCode int) *types.Error {
+	switch errCode {
+	case ErrGeneric:
+		return &types.Error{
+			Code:    ErrGeneric,
+			Message: "Generic error",
+			HelpURL: HelpURL,
+		}
+	case ErrMissingParameter:
+		return &types.Error{
+			Code:    ErrMissingParameter,
+			Message: "Missing parameter",
+			HelpURL: HelpURL,
+		}
+	case ErrClientOutdated:
+		return &types.Error{
+			Code:    ErrClientOutdated,
+			Message: "Client outdated",
+			HelpURL: HelpURL,
+		}
+	case ErrServerOutdated:
+		return &types.Error{
+			Code:    ErrServerOutdated,
+			Message: "Server outdated",
+			HelpURL: HelpURL,
+		}
+	case ErrWrongCredentials:
+		return &types.Error{
+			Code:    ErrWrongCredentials,
+			Message: "Invalid credentials",
+			HelpURL: HelpURL,
+		}
+	case ErrTokenNotSupported:
+		return &types.Error{
+			Code:    ErrTokenNotSupported,
+			Message: "Token authentication not supported",
+			HelpURL: HelpURL,
+		}
+	case ErrAuthMethodNotSupported:
+		return &types.Error{
+			Code:    ErrAuthMethodNotSupported,
+			Message: "Auth method not supported",
+			HelpURL: HelpURL,
+		}
+	case ErrConflictingAuth:
+		return &types.Error{
+			Code:    ErrConflictingAuth,
+			Message: "Conflicting authentication methods",
+			HelpURL: HelpURL,
+		}
+	case ErrInvalidApiKey:
+		return &types.Error{
+			Code:    ErrInvalidApiKey,
+			Message: "Invalid api key",
+			HelpURL: HelpURL,
+		}
+	case ErrUnauthorized:
+		return &types.Error{
+			Code:    ErrUnauthorized,
+			Message: "Unauthorized",
+			HelpURL: HelpURL,
+		}
+	case ErrTrialOver:
+		return &types.Error{
+			Code:    ErrTrialOver,
+			Message: "Trial over",
+			HelpURL: HelpURL,
+		}
+	case ErrDataNotFound:
+		return &types.Error{
+			Code:    ErrDataNotFound,
+			Message: "Data not found",
+			HelpURL: HelpURL,
+		}
+	default:
+		return &types.Error{
+			Code:    errCode,
+			Message: "Unknown error",
+			HelpURL: HelpURL,
+		}
+	}
+}
