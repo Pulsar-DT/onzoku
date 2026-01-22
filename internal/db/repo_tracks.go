@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"time"
 )
@@ -140,7 +141,7 @@ func (r *TrackRepo) GetTrack(ctx context.Context, id string) (*TrackModel, error
 	stmt := ResolveStmt(r.db, r.stmtGetTrack)
 	t, err := r.scanTrack(stmt.QueryRowContext(ctx, id))
 	if err != nil {
-		if err == sql.ErrNoRows {
+		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
 		}
 		return nil, err
@@ -154,7 +155,9 @@ func (r *TrackRepo) GetAllTracks(ctx context.Context) ([]*TrackModel, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func(rows *sql.Rows) {
+		_ = rows.Close()
+	}(rows)
 
 	var tracks []*TrackModel
 	for rows.Next() {
@@ -237,7 +240,9 @@ func (r *TrackRepo) GetTrackArtists(ctx context.Context, trackID string) ([]Trac
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func(rows *sql.Rows) {
+		_ = rows.Close()
+	}(rows)
 
 	var links []TrackArtistLink
 	for rows.Next() {
@@ -248,4 +253,17 @@ func (r *TrackRepo) GetTrackArtists(ctx context.Context, trackID string) ([]Trac
 		links = append(links, l)
 	}
 	return links, nil
+}
+
+func (r *TrackRepo) IsTrackID(ctx context.Context, id string) (bool, error) {
+	stmt := ResolveStmt(r.db, r.stmtGetTrack)
+	var dummyID string
+	err := stmt.QueryRowContext(ctx, id).Scan(&dummyID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
 }

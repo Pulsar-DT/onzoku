@@ -39,9 +39,6 @@ CREATE TABLE user (
     avatar_last_changed datetime
 );
 
--- Indexes
-CREATE INDEX idx_user_auth ON user(user_name collate NOCASE, password);
-
 -- Settings for users
 CREATE TABLE user_props(
     user_id varchar not null references user(id) on update cascade on delete cascade,
@@ -49,6 +46,19 @@ CREATE TABLE user_props(
     value varchar,
     constraint user_props_pk primary key(user_id, key)
 );
+
+-- API Keys for authentication
+CREATE TABLE user_api_key (
+    id varchar(255) not null primary key,
+    user_id varchar(255) not null references user(id) on delete cascade,
+    name varchar(255) default '' not null,
+    api_key_hash varchar(255) not null,
+    created_at datetime not null,
+    expires_at datetime,
+
+    unique(api_key_hash)
+);
+
 
 -- Scoped user access to libraries
 CREATE TABLE user_library_access(
@@ -60,3 +70,8 @@ CREATE TABLE user_library_access(
     foreign key (user_id) references user(id) on delete cascade,
     foreign key (library_id) references library(id) on delete cascade
 );
+
+-- Indexes
+CREATE INDEX idx_user_auth ON user(user_name collate NOCASE, password);
+CREATE INDEX idx_user_api_key_user ON user_api_key(user_id);
+CREATE INDEX idx_user_api_key_hash ON user_api_key(api_key_hash);

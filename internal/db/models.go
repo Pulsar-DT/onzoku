@@ -384,3 +384,12 @@ func (m *ArtistModel) ToAPI() *types.ArtistID3 {
 	}
 	return a
 }
+
+type APIKeyModel struct {
+	ID         string     `json:"id"`
+	UserID     string     `json:"userId"`
+	Name       string     `json:"name"`
+	APIKeyHash string     `json:"apiKeyHash"`
+	CreatedAt  time.Time  `json:"createdAt"`
+	ExpiresAt  *time.Time `json:"expiresAt"`
+}

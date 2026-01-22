@@ -24,11 +24,27 @@ CREATE TABLE album_stats(
     album_id varchar(255) not null references album(id) on delete cascade,
 
     -- Stats
+    rating integer default 0,
     starred bool default false not null,
     starred_at datetime,
 
     -- Key
     primary key (user_id, album_id)
+);
+
+-- Stats for an artist
+CREATE TABLE artist_stats(
+    -- id's
+    user_id varchar(255) not null references user(id) on delete cascade,
+    artist_id varchar(255) not null references artist(id) on delete cascade,
+
+    -- Stats
+    rating integer default 0,
+    starred bool default false not null,
+    starred_at datetime,
+
+    -- Key
+    primary key (user_id, artist_id)
 );
 
 -- Table for scrobbles

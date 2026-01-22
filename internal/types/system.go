@@ -20,6 +20,10 @@ type OpenSubsonicExtension struct {
 	Versions []int  `json:"versions" xml:"versions>version"` // Assumption: <versions><version>1</version>...</versions>
 }
 
+type OpenSubsonicExtensions struct {
+	Extensions []OpenSubsonicExtension `json:"openSubsonicExtensions" xml:"openSubsonicExtensions"`
+}
+
 // MusicFolder represents a configured music folder.
 type MusicFolder struct {
 	ID   int    `json:"id" xml:"id,attr"`

@@ -21,38 +21,49 @@ func (s *Server) authenticated(requiredRole subsonic.Permission, next http.Handl
 			return
 		}
 
-		userModel, dbErr := s.store.Users.GetUserByUsername(ctx, params.Username)
-		if dbErr != nil || userModel == nil {
-			s.respondError(w, r, subsonic.NewError(subsonic.ErrWrongCredentials))
-			return
+		var userModel *types.User
+		var userID string
+
+		// Check if using API key authentication
+		if params.ApiKey != "" {
+			hashedAPIKey := subsonic.HashAPIKey(params.ApiKey)
+			apiKey, dbErr := s.store.Users.GetAPIKeyByHash(ctx, hashedAPIKey)
+			if dbErr != nil || apiKey == nil {
+				s.respondError(w, r, subsonic.NewError(subsonic.ErrWrongCredentials))
+				return
+			}
+
+			if apiKey.ExpiresAt != nil && time.Now().After(*apiKey.ExpiresAt) {
+				s.respondError(w, r, subsonic.NewError(subsonic.ErrWrongCredentials))
+				return
+			}
+
+			user, dbErr := s.store.Users.GetUser(ctx, apiKey.UserID)
+			if dbErr != nil || user == nil {
+				s.respondError(w, r, subsonic.NewError(subsonic.ErrWrongCredentials))
+				return
+			}
+
+			userModel = user.ToAPI()
+			userID = user.ID
+		} else {
+			// Traditional username/password/token authentication
+			user, dbErr := s.store.Users.GetUserByUsername(ctx, params.Username)
+			if dbErr != nil || user == nil {
+				s.respondError(w, r, subsonic.NewError(subsonic.ErrWrongCredentials))
+				return
+			}
+
+			if !subsonic.ValidateCredentials(user.Password, params) {
+				s.respondError(w, r, subsonic.NewError(subsonic.ErrWrongCredentials))
+				return
+			}
+
+			userModel = user.ToAPI()
+			userID = user.ID
 		}
 
-		if !subsonic.ValidateCredentials(userModel.Password, params) {
-			s.respondError(w, r, subsonic.NewError(subsonic.ErrWrongCredentials))
-			return
-		}
-
-		apiUser := &types.User{
-			ID:                  userModel.ID,
-			Username:            userModel.UserName,
-			Email:               userModel.Email,
-			LDAPAuthenticated:   userModel.LdapAuthenticated,
-			AdminRole:           userModel.RoleAdmin,
-			SettingsRole:        userModel.RoleSettings,
-			StreamRole:          userModel.RoleStream,
-			JukeboxRole:         userModel.RoleJukebox,
-			DownloadRole:        userModel.RoleDownload,
-			UploadRole:          userModel.RoleUpload,
-			PlaylistRole:        userModel.RolePlaylist,
-			CoverArtRole:        userModel.RoleCoverArt,
-			CommentRole:         userModel.RoleComment,
-			PodcastRole:         userModel.RolePodcast,
-			ShareRole:           userModel.RoleShare,
-			VideoConversionRole: userModel.RoleVideoConversion,
-			CreatedAt:           userModel.CreatedAt.Format(time.RFC3339),
-		}
-
-		if !subsonic.HasPermission(apiUser, requiredRole) {
+		if !subsonic.HasPermission(userModel, requiredRole) {
 			s.respondError(w, r, subsonic.NewError(subsonic.ErrUnauthorized))
 			return
 		}
@@ -61,9 +72,9 @@ func (s *Server) authenticated(requiredRole subsonic.Permission, next http.Handl
 			bgCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
 			_ = s.store.Users.UpdateUserLastLogin(bgCtx, uid)
-		}(userModel.ID)
+		}(userID)
 
-		ctx = subsonic.NewContext(ctx, apiUser, params)
+		ctx = subsonic.NewContext(ctx, userModel, params)
 
 		next(w, r.WithContext(ctx))
 	}

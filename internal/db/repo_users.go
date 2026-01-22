@@ -46,6 +46,15 @@ const (
 	queryGrantLibraryAccess   = `INSERT OR IGNORE INTO user_library_access (user_id, library_id) VALUES (?, ?)`
 	queryRevokeLibraryAccess  = `DELETE FROM user_library_access WHERE user_id = ? AND library_id = ?`
 	queryGetUserLibraryAccess = `SELECT library_id FROM user_library_access WHERE user_id = ?`
+
+	// API Key Queries
+	apiKeyCols               = `id, user_id, name, api_key_hash, created_at, expires_at`
+	queryCreateAPIKey        = `INSERT INTO user_api_key (id, user_id, name, api_key_hash, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)`
+	queryGetAPIKeyByHash     = `SELECT ` + apiKeyCols + ` FROM user_api_key WHERE api_key_hash = ?`
+	queryGetAPIKeysByUserID  = `SELECT ` + apiKeyCols + ` FROM user_api_key WHERE user_id = ?`
+	queryGetAPIKeyByID       = `SELECT ` + apiKeyCols + ` FROM user_api_key WHERE id = ?`
+	queryDeleteAPIKey        = `DELETE FROM user_api_key WHERE id = ?`
+	queryDeleteAPIKeysByUser = `DELETE FROM user_api_key WHERE user_id = ?`
 )
 
 type UserRepo struct {
@@ -67,6 +76,13 @@ type UserRepo struct {
 	stmtGrantLibraryAccess   *sql.Stmt
 	stmtRevokeLibraryAccess  *sql.Stmt
 	stmtGetUserLibraryAccess *sql.Stmt
+
+	stmtCreateAPIKey        *sql.Stmt
+	stmtGetAPIKeyByHash     *sql.Stmt
+	stmtGetAPIKeysByUserID  *sql.Stmt
+	stmtGetAPIKeyByID       *sql.Stmt
+	stmtDeleteAPIKey        *sql.Stmt
+	stmtDeleteAPIKeysByUser *sql.Stmt
 }
 
 func NewUserRepo(db DBExecutor) (*UserRepo, error) {
@@ -118,6 +134,25 @@ func NewUserRepo(db DBExecutor) (*UserRepo, error) {
 		return nil, fmt.Errorf("prepare get user library access: %w", err)
 	}
 
+	if r.stmtCreateAPIKey, err = db.PrepareContext(context.Background(), queryCreateAPIKey); err != nil {
+		return nil, fmt.Errorf("prepare create api key: %w", err)
+	}
+	if r.stmtGetAPIKeyByHash, err = db.PrepareContext(context.Background(), queryGetAPIKeyByHash); err != nil {
+		return nil, fmt.Errorf("prepare get api key by hash: %w", err)
+	}
+	if r.stmtGetAPIKeysByUserID, err = db.PrepareContext(context.Background(), queryGetAPIKeysByUserID); err != nil {
+		return nil, fmt.Errorf("prepare get api keys by user id: %w", err)
+	}
+	if r.stmtGetAPIKeyByID, err = db.PrepareContext(context.Background(), queryGetAPIKeyByID); err != nil {
+		return nil, fmt.Errorf("prepare get api key by id: %w", err)
+	}
+	if r.stmtDeleteAPIKey, err = db.PrepareContext(context.Background(), queryDeleteAPIKey); err != nil {
+		return nil, fmt.Errorf("prepare delete api key: %w", err)
+	}
+	if r.stmtDeleteAPIKeysByUser, err = db.PrepareContext(context.Background(), queryDeleteAPIKeysByUser); err != nil {
+		return nil, fmt.Errorf("prepare delete api keys by user: %w", err)
+	}
+
 	return r, nil
 }
 
@@ -138,6 +173,13 @@ func (r *UserRepo) Copy(db DBExecutor) *UserRepo {
 		stmtGrantLibraryAccess:   r.stmtGrantLibraryAccess,
 		stmtRevokeLibraryAccess:  r.stmtRevokeLibraryAccess,
 		stmtGetUserLibraryAccess: r.stmtGetUserLibraryAccess,
+
+		stmtCreateAPIKey:        r.stmtCreateAPIKey,
+		stmtGetAPIKeyByHash:     r.stmtGetAPIKeyByHash,
+		stmtGetAPIKeysByUserID:  r.stmtGetAPIKeysByUserID,
+		stmtGetAPIKeyByID:       r.stmtGetAPIKeyByID,
+		stmtDeleteAPIKey:        r.stmtDeleteAPIKey,
+		stmtDeleteAPIKeysByUser: r.stmtDeleteAPIKeysByUser,
 	}
 }
 
@@ -316,4 +358,91 @@ func (r *UserRepo) GetUserLibraryAccess(ctx context.Context, userID string) ([]i
 		ids = append(ids, id)
 	}
 	return ids, nil
+}
+
+func (r *UserRepo) scanAPIKey(row Scannable) (*APIKeyModel, error) {
+	k := &APIKeyModel{}
+	var expiresAt sql.NullTime
+	err := row.Scan(
+		&k.ID, &k.UserID, &k.Name, &k.APIKeyHash, &k.CreatedAt, &expiresAt,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	if expiresAt.Valid {
+		k.ExpiresAt = &expiresAt.Time
+	}
+
+	return k, nil
+}
+
+func (r *UserRepo) CreateAPIKey(ctx context.Context, key *APIKeyModel) error {
+	stmt := ResolveStmt(r.db, r.stmtCreateAPIKey)
+	var expiresAt sql.NullTime
+	if key.ExpiresAt != nil {
+		expiresAt.Valid = true
+		expiresAt.Time = *key.ExpiresAt
+	} else {
+		expiresAt.Valid = false
+	}
+	_, err := stmt.ExecContext(ctx,
+		key.ID, key.UserID, key.Name, key.APIKeyHash, key.CreatedAt, expiresAt,
+	)
+	return err
+}
+
+func (r *UserRepo) GetAPIKeyByHash(ctx context.Context, hash string) (*APIKeyModel, error) {
+	stmt := ResolveStmt(r.db, r.stmtGetAPIKeyByHash)
+	k, err := r.scanAPIKey(stmt.QueryRowContext(ctx, hash))
+	if err != nil {
+		if err == sql.ErrNoRows {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return k, nil
+}
+
+func (r *UserRepo) GetAPIKeyByID(ctx context.Context, id string) (*APIKeyModel, error) {
+	stmt := ResolveStmt(r.db, r.stmtGetAPIKeyByID)
+	k, err := r.scanAPIKey(stmt.QueryRowContext(ctx, id))
+	if err != nil {
+		if err == sql.ErrNoRows {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return k, nil
+}
+
+func (r *UserRepo) GetAPIKeysByUserID(ctx context.Context, userID string) ([]*APIKeyModel, error) {
+	stmt := ResolveStmt(r.db, r.stmtGetAPIKeysByUserID)
+	rows, err := stmt.QueryContext(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var keys []*APIKeyModel
+	for rows.Next() {
+		k, err := r.scanAPIKey(rows)
+		if err != nil {
+			return nil, err
+		}
+		keys = append(keys, k)
+	}
+	return keys, nil
+}
+
+func (r *UserRepo) DeleteAPIKey(ctx context.Context, id string) error {
+	stmt := ResolveStmt(r.db, r.stmtDeleteAPIKey)
+	_, err := stmt.ExecContext(ctx, id)
+	return err
+}
+
+func (r *UserRepo) DeleteAPIKeysByUser(ctx context.Context, userID string) error {
+	stmt := ResolveStmt(r.db, r.stmtDeleteAPIKeysByUser)
+	_, err := stmt.ExecContext(ctx, userID)
+	return err
 }

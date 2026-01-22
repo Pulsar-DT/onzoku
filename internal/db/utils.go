@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"database/sql"
+	"time"
 )
 
 // DBExecutor captures the common methods of *sql.DB and *sql.Tx
@@ -23,4 +24,9 @@ func ResolveStmt(ex DBExecutor, stmt *sql.Stmt) *sql.Stmt {
 		return tx.Stmt(stmt)
 	}
 	return stmt
+}
+
+// NullTimePtr creates a pointer to sql.NullTime
+func NullTimePtr(t time.Time) sql.NullTime {
+	return sql.NullTime{Time: t, Valid: true}
 }

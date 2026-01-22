@@ -218,3 +218,17 @@ func (r *ArtistRepo) GetArtistLibraries(ctx context.Context, artistID string) ([
 	}
 	return links, nil
 }
+
+// IsArtistID checks if a given ID corresponds to an artist in the database
+func (r *ArtistRepo) IsArtistID(ctx context.Context, id string) (bool, error) {
+	stmt := ResolveStmt(r.db, r.stmtGetArtist)
+	var dummyID string
+	err := stmt.QueryRowContext(ctx, id).Scan(&dummyID)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}

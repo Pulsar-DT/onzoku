@@ -258,3 +258,17 @@ func (r *AlbumRepo) GetAlbumArtists(ctx context.Context, albumID string) ([]Albu
 type Scannable interface {
 	Scan(dest ...interface{}) error
 }
+
+// IsAlbumID checks if a given ID corresponds to an album in the database
+func (r *AlbumRepo) IsAlbumID(ctx context.Context, id string) (bool, error) {
+	stmt := ResolveStmt(r.db, r.stmtGetAlbum)
+	var dummyID string
+	err := stmt.QueryRowContext(ctx, id).Scan(&dummyID)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}

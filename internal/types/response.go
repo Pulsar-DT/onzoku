@@ -16,11 +16,12 @@ type SubsonicResponse struct {
 	Error *Error `json:"error,omitempty" xml:"error,omitempty"`
 
 	// System
-	MusicFolders          *MusicFolders          `json:"musicFolders,omitempty" xml:"musicFolders,omitempty"`
-	InternetRadioStations *InternetRadioStations `json:"internetRadioStations,omitempty" xml:"internetRadioStations,omitempty"`
-	License               *License               `json:"license,omitempty" xml:"license,omitempty"`
-	ScanStatus            *ScanStatus            `json:"scanStatus,omitempty" xml:"scanStatus,omitempty"`
-	TokenInfo             *TokenInfo             `json:"tokenInfo,omitempty" xml:"tokenInfo,omitempty"`
+	MusicFolders          *MusicFolders           `json:"musicFolders,omitempty" xml:"musicFolders,omitempty"`
+	InternetRadioStations *InternetRadioStations  `json:"internetRadioStations,omitempty" xml:"internetRadioStations,omitempty"`
+	License               *License                `json:"license,omitempty" xml:"license,omitempty"`
+	Extensions            *OpenSubsonicExtensions `json:"openSubsonicExtensions,omitempty" xml:"openSubsonicExtensions,omitempty"`
+	ScanStatus            *ScanStatus             `json:"scanStatus,omitempty" xml:"scanStatus,omitempty"`
+	TokenInfo             *TokenInfo              `json:"tokenInfo,omitempty" xml:"tokenInfo,omitempty"`
 
 	// Lists / Indexes
 	Indexes     *Indexes    `json:"indexes,omitempty" xml:"indexes,omitempty"`

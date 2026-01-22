@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"fmt"
 	"time"
+
+	"github.com/ctag07/Lyra/internal/types"
 )
 
 const (
@@ -21,14 +23,25 @@ const (
 
 	// Album Stats Queries
 	queryGetAlbumStats = `
-		SELECT starred, starred_at
+		SELECT rating, starred, starred_at
 		FROM album_stats WHERE user_id = ? AND album_id = ?
 	`
 	querySetAlbumStats = `
-		INSERT OR REPLACE INTO album_stats (user_id, album_id, starred, starred_at)
-		VALUES (?, ?, ?, ?)
+		INSERT OR REPLACE INTO album_stats (user_id, album_id, rating, starred, starred_at)
+		VALUES (?, ?, ?, ?, ?)
 	`
 	queryDeleteAlbumStats = `DELETE FROM album_stats WHERE user_id = ? AND album_id = ?`
+
+	// Artist Stats Queries
+	queryGetArtistStats = `
+		SELECT rating, starred, starred_at
+		FROM artist_stats WHERE user_id = ? AND artist_id = ?
+	`
+	querySetArtistStats = `
+		INSERT OR REPLACE INTO artist_stats (user_id, artist_id, rating, starred, starred_at)
+		VALUES (?, ?, ?, ?, ?)
+	`
+	queryDeleteArtistStats = `DELETE FROM artist_stats WHERE user_id = ? AND artist_id = ?`
 
 	// Scrobbles Queries
 	queryAddScrobble  = `INSERT INTO scrobbles (user_id, media_file_id, submission_time) VALUES (?, ?, ?)`
@@ -65,6 +78,11 @@ type InteractionRepo struct {
 	stmtGetAlbumStats    *sql.Stmt
 	stmtSetAlbumStats    *sql.Stmt
 	stmtDeleteAlbumStats *sql.Stmt
+
+	// Artist Stats
+	stmtGetArtistStats    *sql.Stmt
+	stmtSetArtistStats    *sql.Stmt
+	stmtDeleteArtistStats *sql.Stmt
 
 	// Scrobbles
 	stmtAddScrobble  *sql.Stmt
@@ -113,6 +131,17 @@ func NewInteractionRepo(db DBExecutor) (*InteractionRepo, error) {
 	}
 	if r.stmtDeleteAlbumStats, err = db.PrepareContext(context.Background(), queryDeleteAlbumStats); err != nil {
 		return nil, fmt.Errorf("prepare delete album stats: %w", err)
+	}
+
+	// Artist Stats
+	if r.stmtGetArtistStats, err = db.PrepareContext(context.Background(), queryGetArtistStats); err != nil {
+		return nil, fmt.Errorf("prepare get artist stats: %w", err)
+	}
+	if r.stmtSetArtistStats, err = db.PrepareContext(context.Background(), querySetArtistStats); err != nil {
+		return nil, fmt.Errorf("prepare set artist stats: %w", err)
+	}
+	if r.stmtDeleteArtistStats, err = db.PrepareContext(context.Background(), queryDeleteArtistStats); err != nil {
+		return nil, fmt.Errorf("prepare delete artist stats: %w", err)
 	}
 
 	// Scrobbles
@@ -170,27 +199,30 @@ func NewInteractionRepo(db DBExecutor) (*InteractionRepo, error) {
 
 func (r *InteractionRepo) Copy(db DBExecutor) *InteractionRepo {
 	return &InteractionRepo{
-		db:                   db,
-		stmtGetTrackStats:    r.stmtGetTrackStats,
-		stmtSetTrackStats:    r.stmtSetTrackStats,
-		stmtDeleteTrackStats: r.stmtDeleteTrackStats,
-		stmtGetAlbumStats:    r.stmtGetAlbumStats,
-		stmtSetAlbumStats:    r.stmtSetAlbumStats,
-		stmtDeleteAlbumStats: r.stmtDeleteAlbumStats,
-		stmtAddScrobble:      r.stmtAddScrobble,
-		stmtGetScrobbles:     r.stmtGetScrobbles,
-		stmtGetBookmarks:     r.stmtGetBookmarks,
-		stmtSetBookmark:      r.stmtSetBookmark,
-		stmtDeleteBookmark:   r.stmtDeleteBookmark,
-		stmtAddChatMessage:   r.stmtAddChatMessage,
-		stmtGetChatMessages:  r.stmtGetChatMessages,
-		stmtGetShares:        r.stmtGetShares,
-		stmtGetShare:         r.stmtGetShare,
-		stmtCreateShare:      r.stmtCreateShare,
-		stmtUpdateShare:      r.stmtUpdateShare,
-		stmtDeleteShare:      r.stmtDeleteShare,
-		stmtAddShareFile:     r.stmtAddShareFile,
-		stmtGetShareFiles:    r.stmtGetShareFiles,
+		db:                    db,
+		stmtGetTrackStats:     r.stmtGetTrackStats,
+		stmtSetTrackStats:     r.stmtSetTrackStats,
+		stmtDeleteTrackStats:  r.stmtDeleteTrackStats,
+		stmtGetAlbumStats:     r.stmtGetAlbumStats,
+		stmtSetAlbumStats:     r.stmtSetAlbumStats,
+		stmtDeleteAlbumStats:  r.stmtDeleteAlbumStats,
+		stmtGetArtistStats:    r.stmtGetArtistStats,
+		stmtSetArtistStats:    r.stmtSetArtistStats,
+		stmtDeleteArtistStats: r.stmtDeleteArtistStats,
+		stmtAddScrobble:       r.stmtAddScrobble,
+		stmtGetScrobbles:      r.stmtGetScrobbles,
+		stmtGetBookmarks:      r.stmtGetBookmarks,
+		stmtSetBookmark:       r.stmtSetBookmark,
+		stmtDeleteBookmark:    r.stmtDeleteBookmark,
+		stmtAddChatMessage:    r.stmtAddChatMessage,
+		stmtGetChatMessages:   r.stmtGetChatMessages,
+		stmtGetShares:         r.stmtGetShares,
+		stmtGetShare:          r.stmtGetShare,
+		stmtCreateShare:       r.stmtCreateShare,
+		stmtUpdateShare:       r.stmtUpdateShare,
+		stmtDeleteShare:       r.stmtDeleteShare,
+		stmtAddShareFile:      r.stmtAddShareFile,
+		stmtGetShareFiles:     r.stmtGetShareFiles,
 	}
 }
 
@@ -230,6 +262,7 @@ func (r *InteractionRepo) DeleteTrackStats(ctx context.Context, userID, mediaFil
 }
 
 type AlbumStats struct {
+	Rating    int          `json:"rating"`
 	Starred   bool         `json:"starred"`
 	StarredAt sql.NullTime `json:"starredAt"`
 }
@@ -238,7 +271,7 @@ func (r *InteractionRepo) GetAlbumStats(ctx context.Context, userID, albumID str
 	stmt := ResolveStmt(r.db, r.stmtGetAlbumStats)
 	s := &AlbumStats{}
 	err := stmt.QueryRowContext(ctx, userID, albumID).Scan(
-		&s.Starred, &s.StarredAt,
+		&s.Rating, &s.Starred, &s.StarredAt,
 	)
 	if err != nil {
 		if err == sql.ErrNoRows {
@@ -251,13 +284,46 @@ func (r *InteractionRepo) GetAlbumStats(ctx context.Context, userID, albumID str
 
 func (r *InteractionRepo) SetAlbumStats(ctx context.Context, userID, albumID string, stats *AlbumStats) error {
 	stmt := ResolveStmt(r.db, r.stmtSetAlbumStats)
-	_, err := stmt.ExecContext(ctx, userID, albumID, stats.Starred, stats.StarredAt)
+	_, err := stmt.ExecContext(ctx, userID, albumID, stats.Rating, stats.Starred, stats.StarredAt)
 	return err
 }
 
 func (r *InteractionRepo) DeleteAlbumStats(ctx context.Context, userID, albumID string) error {
 	stmt := ResolveStmt(r.db, r.stmtDeleteAlbumStats)
 	_, err := stmt.ExecContext(ctx, userID, albumID)
+	return err
+}
+
+type ArtistStats struct {
+	Rating    int          `json:"rating"`
+	Starred   bool         `json:"starred"`
+	StarredAt sql.NullTime `json:"starredAt"`
+}
+
+func (r *InteractionRepo) GetArtistStats(ctx context.Context, userID, artistID string) (*ArtistStats, error) {
+	stmt := ResolveStmt(r.db, r.stmtGetArtistStats)
+	s := &ArtistStats{}
+	err := stmt.QueryRowContext(ctx, userID, artistID).Scan(
+		&s.Rating, &s.Starred, &s.StarredAt,
+	)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return s, nil
+}
+
+func (r *InteractionRepo) SetArtistStats(ctx context.Context, userID, artistID string, stats *ArtistStats) error {
+	stmt := ResolveStmt(r.db, r.stmtSetArtistStats)
+	_, err := stmt.ExecContext(ctx, userID, artistID, stats.Rating, stats.Starred, stats.StarredAt)
+	return err
+}
+
+func (r *InteractionRepo) DeleteArtistStats(ctx context.Context, userID, artistID string) error {
+	stmt := ResolveStmt(r.db, r.stmtDeleteArtistStats)
+	_, err := stmt.ExecContext(ctx, userID, artistID)
 	return err
 }
 
@@ -336,35 +402,31 @@ func (r *InteractionRepo) DeleteBookmark(ctx context.Context, userID, mediaFileI
 	return err
 }
 
-type ChatMessageModel struct {
-	UserID  string
-	Time    int64
-	Message string
-}
-
 func (r *InteractionRepo) AddChatMessage(ctx context.Context, userID, message string) error {
 	stmt := ResolveStmt(r.db, r.stmtAddChatMessage)
 	_, err := stmt.ExecContext(ctx, userID, time.Now().UnixMilli(), message)
 	return err
 }
 
-func (r *InteractionRepo) GetChatMessages(ctx context.Context, since int64) ([]ChatMessageModel, error) {
+func (r *InteractionRepo) GetChatMessages(ctx context.Context, since int64) (*types.ChatMessages, error) {
 	stmt := ResolveStmt(r.db, r.stmtGetChatMessages)
 	rows, err := stmt.QueryContext(ctx, since)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func(rows *sql.Rows) {
+		_ = rows.Close()
+	}(rows)
 
-	var msgs []ChatMessageModel
+	var msgs types.ChatMessages
 	for rows.Next() {
-		var m ChatMessageModel
-		if err := rows.Scan(&m.UserID, &m.Time, &m.Message); err != nil {
+		var m types.ChatMessage
+		if err = rows.Scan(&m.Username, &m.Time, &m.Message); err != nil {
 			return nil, err
 		}
-		msgs = append(msgs, m)
+		msgs.ChatMessage = append(msgs.ChatMessage, m)
 	}
-	return msgs, nil
+	return &msgs, nil
 }
 
 type ShareModel struct {

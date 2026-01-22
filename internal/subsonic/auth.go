@@ -5,6 +5,7 @@ import (
 	"crypto/cipher"
 	"crypto/md5"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
@@ -108,4 +109,11 @@ func ValidateCredentials(storedEncryptedPassword string, params *Params) bool {
 	}
 
 	return inputPass == plaintext
+}
+
+// HashAPIKey generates a hash for an API key using SHA-256.
+func HashAPIKey(apiKey string) string {
+	hasher := sha256.New()
+	hasher.Write([]byte(apiKey))
+	return hex.EncodeToString(hasher.Sum(nil))
 }
