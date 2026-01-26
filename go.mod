@@ -4,11 +4,14 @@ go 1.25.5
 
 require (
 	github.com/mattn/go-sqlite3 v1.14.33
+	github.com/maypok86/otter v1.2.4
 	modernc.org/sqlite v1.44.2
 )
 
 require (
+	github.com/dolthub/maphash v0.1.0 // indirect
 	github.com/dustin/go-humanize v1.0.1 // indirect
+	github.com/gammazero/deque v0.2.1 // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/mattn/go-isatty v0.0.20 // indirect
 	github.com/ncruces/go-strftime v1.0.0 // indirect
