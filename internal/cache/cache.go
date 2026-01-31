@@ -9,19 +9,15 @@ import (
 
 type Manager struct {
 	// API keys and User objects.
-	// Key: "token_hash" or "username" -> Value: *types.User
 	Auth otter.Cache[string, any]
 
 	// Database query results (e.g. "GetAlbum").
-	// Key: "album:123" -> Value: *types.AlbumID3
 	Metadata otter.Cache[string, any]
 
 	// Binary image data (Cover Art).
-	// Key: "art:album_id:size" -> Value: []byte
 	Images otter.Cache[string, []byte]
 
 	// Paths to temporary files on disk.
-	// Key: "stream:file_id:bitrate" -> Value: "/path/to/temp/file.mp3"
 	Transcodes otter.Cache[string, string]
 }
 

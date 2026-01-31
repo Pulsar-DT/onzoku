@@ -3,56 +3,56 @@ package types
 // Child represents a media file (song, video, etc.) or directory.
 type Child struct {
 	ID                    string        `json:"id" xml:"id,attr"`
-	Parent                string        `json:"parent,omitempty" xml:"parent,attr,omitempty"`
+	Parent                string        `json:"parent" xml:"parent,attr"`
 	IsDir                 bool          `json:"isDir" xml:"isDir,attr"`
 	Title                 string        `json:"title" xml:"title,attr"`
-	Album                 string        `json:"album,omitempty" xml:"album,attr,omitempty"`
-	Artist                string        `json:"artist,omitempty" xml:"artist,attr,omitempty"`
-	Track                 int           `json:"track,omitempty" xml:"track,attr,omitempty"`
-	Year                  int           `json:"year,omitempty" xml:"year,attr,omitempty"`
-	Genre                 string        `json:"genre,omitempty" xml:"genre,attr,omitempty"`
-	CoverArt              string        `json:"coverArt,omitempty" xml:"coverArt,attr,omitempty"`
-	Size                  int64         `json:"size,omitempty" xml:"size,attr,omitempty"`
-	ContentType           string        `json:"contentType,omitempty" xml:"contentType,attr,omitempty"`
-	Suffix                string        `json:"suffix,omitempty" xml:"suffix,attr,omitempty"`
+	Album                 string        `json:"album" xml:"album,attr"`
+	Artist                string        `json:"artist" xml:"artist,attr"`
+	Track                 int           `json:"track" xml:"track,attr"`
+	Year                  int           `json:"year" xml:"year,attr"`
+	Genre                 string        `json:"genre" xml:"genre,attr"`
+	CoverArt              string        `json:"coverArt" xml:"coverArt,attr"`
+	Size                  int64         `json:"size" xml:"size,attr"`
+	ContentType           string        `json:"contentType" xml:"contentType,attr"`
+	Suffix                string        `json:"suffix" xml:"suffix,attr"`
 	TranscodedContentType string        `json:"transcodedContentType,omitempty" xml:"transcodedContentType,attr,omitempty"`
 	TranscodedSuffix      string        `json:"transcodedSuffix,omitempty" xml:"transcodedSuffix,attr,omitempty"`
-	Duration              int           `json:"duration,omitempty" xml:"duration,attr,omitempty"`
-	BitRate               int           `json:"bitRate,omitempty" xml:"bitRate,attr,omitempty"`
-	BitDepth              int           `json:"bitDepth,omitempty" xml:"bitDepth,attr,omitempty"`
-	SamplingRate          int           `json:"samplingRate,omitempty" xml:"samplingRate,attr,omitempty"`
-	ChannelCount          int           `json:"channelCount,omitempty" xml:"channelCount,attr,omitempty"`
-	Path                  string        `json:"path,omitempty" xml:"path,attr,omitempty"`
-	IsVideo               bool          `json:"isVideo,omitempty" xml:"isVideo,attr,omitempty"`
-	UserRating            int           `json:"userRating,omitempty" xml:"userRating,attr,omitempty"`
-	AverageRating         float64       `json:"averageRating,omitempty" xml:"averageRating,attr,omitempty"`
-	PlayCount             int64         `json:"playCount,omitempty" xml:"playCount,attr,omitempty"`
-	DiscNumber            int           `json:"discNumber,omitempty" xml:"discNumber,attr,omitempty"`
-	Created               string        `json:"created,omitempty" xml:"created,attr,omitempty"`
+	Duration              int           `json:"duration" xml:"duration,attr"`
+	BitRate               int           `json:"bitRate" xml:"bitRate,attr"`
+	BitDepth              int           `json:"bitDepth" xml:"bitDepth,attr"`
+	SamplingRate          int           `json:"samplingRate" xml:"samplingRate,attr"`
+	ChannelCount          int           `json:"channelCount" xml:"channelCount,attr"`
+	Path                  string        `json:"path" xml:"path,attr"`
+	IsVideo               bool          `json:"isVideo" xml:"isVideo,attr"`
+	UserRating            int           `json:"userRating" xml:"userRating,attr"`
+	AverageRating         float64       `json:"averageRating" xml:"averageRating,attr"`
+	PlayCount             int64         `json:"playCount" xml:"playCount,attr"`
+	DiscNumber            int           `json:"discNumber" xml:"discNumber,attr"`
+	Created               string        `json:"created" xml:"created,attr"`
 	Starred               string        `json:"starred,omitempty" xml:"starred,attr,omitempty"`
-	AlbumID               string        `json:"albumId,omitempty" xml:"albumId,attr,omitempty"`
-	ArtistID              string        `json:"artistId,omitempty" xml:"artistId,attr,omitempty"`
-	Type                  string        `json:"type,omitempty" xml:"type,attr,omitempty"`
-	MediaType             string        `json:"mediaType,omitempty" xml:"mediaType,attr,omitempty"`
+	AlbumID               string        `json:"albumId" xml:"albumId,attr"`
+	ArtistID              string        `json:"artistId" xml:"artistId,attr"`
+	Type                  string        `json:"type" xml:"type,attr"`
+	MediaType             string        `json:"mediaType" xml:"mediaType,attr"`
 	BookmarkPosition      int64         `json:"bookmarkPosition,omitempty" xml:"bookmarkPosition,attr,omitempty"`
 	OriginalWidth         int           `json:"originalWidth,omitempty" xml:"originalWidth,attr,omitempty"`
 	OriginalHeight        int           `json:"originalHeight,omitempty" xml:"originalHeight,attr,omitempty"`
-	Played                string        `json:"played,omitempty" xml:"played,attr,omitempty"`
-	BPM                   int           `json:"bpm,omitempty" xml:"bpm,attr,omitempty"`
-	Comment               string        `json:"comment,omitempty" xml:"comment,attr,omitempty"`
-	SortName              string        `json:"sortName,omitempty" xml:"sortName,attr,omitempty"`
-	MusicBrainzID         string        `json:"musicBrainzId,omitempty" xml:"musicBrainzId,attr,omitempty"`
-	ISRC                  []string      `json:"isrc,omitempty" xml:"isrc>isrc,omitempty"` // Assuming wrapper
-	Genres                []ItemGenre   `json:"genres,omitempty" xml:"genres>itemGenre,omitempty"`
-	Artists               []ArtistID3   `json:"artists,omitempty" xml:"artists>artist,omitempty"`
-	DisplayArtist         string        `json:"displayArtist,omitempty" xml:"displayArtist,attr,omitempty"`
-	AlbumArtists          []ArtistID3   `json:"albumArtists,omitempty" xml:"albumArtists>artist,omitempty"`
-	DisplayAlbumArtist    string        `json:"displayAlbumArtist,omitempty" xml:"displayAlbumArtist,attr,omitempty"`
-	Contributors          []Contributor `json:"contributors,omitempty" xml:"contributors>contributor,omitempty"`
-	DisplayComposer       string        `json:"displayComposer,omitempty" xml:"displayComposer,attr,omitempty"`
-	Moods                 []string      `json:"moods,omitempty" xml:"moods>mood,omitempty"`
-	ReplayGain            *ReplayGain   `json:"replayGain,omitempty" xml:"replayGain,omitempty"`
-	ExplicitStatus        string        `json:"explicitStatus,omitempty" xml:"explicitStatus,attr,omitempty"`
+	Played                string        `json:"played" xml:"played,attr"`
+	BPM                   int           `json:"bpm" xml:"bpm,attr"`
+	Comment               string        `json:"comment" xml:"comment,attr"`
+	SortName              string        `json:"sortName" xml:"sortName,attr"`
+	MusicBrainzID         string        `json:"musicBrainzId" xml:"musicBrainzId,attr"`
+	ISRC                  []string      `json:"isrc" xml:"isrc>isrc"`
+	Genres                []ItemGenre   `json:"genres" xml:"genres>itemGenre"`
+	Artists               []ArtistID3   `json:"artists" xml:"artists>artist"`
+	DisplayArtist         string        `json:"displayArtist" xml:"displayArtist,attr"`
+	AlbumArtists          []ArtistID3   `json:"albumArtists" xml:"albumArtists>artist"`
+	DisplayAlbumArtist    string        `json:"displayAlbumArtist" xml:"displayAlbumArtist,attr"`
+	Contributors          []Contributor `json:"contributors" xml:"contributors>contributor"`
+	DisplayComposer       string        `json:"displayComposer" xml:"displayComposer,attr"`
+	Moods                 []string      `json:"moods" xml:"moods>mood"`
+	ReplayGain            *ReplayGain   `json:"replayGain" xml:"replayGain"`
+	ExplicitStatus        string        `json:"explicitStatus" xml:"explicitStatus,attr"`
 }
 
 // Contributor represents a contributor artist for a song or an album.

@@ -9,6 +9,7 @@ CREATE TABLE media_file (
 
     -- Actual file info
     path varchar(255) default '' not null,
+    embed_art_path varchar(255) default '' not null,
     size integer default 0 not null,
     suffix varchar(255) default '' not null,
     birth_time datetime default current_timestamp,

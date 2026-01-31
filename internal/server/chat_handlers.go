@@ -5,10 +5,11 @@ import (
 	"strconv"
 
 	"github.com/ctag07/Lyra/internal/subsonic"
+	"github.com/ctag07/Lyra/internal/types"
 )
 
 func (s *Server) getChatMessagesHandler(w http.ResponseWriter, r *http.Request) {
-	since := r.URL.Query().Get("since")
+	since := r.Form.Get("since")
 
 	var sinceMs int64
 
@@ -30,13 +31,16 @@ func (s *Server) getChatMessagesHandler(w http.ResponseWriter, r *http.Request) 
 	}
 
 	response := subsonic.NewResponse(nil)
-	response.ChatMessages = chatMessages
+	var messages types.ChatMessages
+	for _, chatMessage := range chatMessages {
+		messages.ChatMessage = append(messages.ChatMessage, chatMessage.ToAPI())
+	}
 
 	s.respond(w, r, response)
 }
 
 func (s *Server) addChatMessageHandler(w http.ResponseWriter, r *http.Request) {
-	message := r.URL.Query().Get("message")
+	message := r.Form.Get("message")
 	if message == "" {
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrMissingParameter))
 	}

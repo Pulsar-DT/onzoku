@@ -6,6 +6,11 @@ import (
 	"time"
 )
 
+// Scannable allows us to use the same scan logic for *sql.Row and *sql.Rows
+type Scannable interface {
+	Scan(dest ...interface{}) error
+}
+
 // DBExecutor captures the common methods of *sql.DB and *sql.Tx
 type DBExecutor interface {
 	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)

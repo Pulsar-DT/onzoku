@@ -2,6 +2,7 @@ package server
 
 import (
 	"database/sql"
+	"fmt"
 	"net/http"
 	"strconv"
 	"time"
@@ -14,7 +15,7 @@ func (s *Server) starHandler(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	user := subsonic.UserFromContext(ctx)
 
-	q := r.URL.Query()
+	q := r.Form
 
 	ids := q["id"]
 	for _, id := range ids {
@@ -24,7 +25,7 @@ func (s *Server) starHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if isTrack {
-			var stats *db.TrackStats
+			var stats *db.TrackStatsModel
 			stats, err = s.store.Interactions.GetTrackStats(ctx, user.ID, id)
 			if err != nil {
 				s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
@@ -32,7 +33,7 @@ func (s *Server) starHandler(w http.ResponseWriter, r *http.Request) {
 			}
 
 			if stats == nil {
-				stats = &db.TrackStats{
+				stats = &db.TrackStatsModel{
 					PlayCount: 0,
 					Rating:    0,
 					Starred:   true,
@@ -47,6 +48,7 @@ func (s *Server) starHandler(w http.ResponseWriter, r *http.Request) {
 				s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 				return
 			}
+			s.cache.Metadata.Delete(fmt.Sprintf("track:%s:%s", user.ID, id))
 		} else {
 			var isAlbum bool
 			isAlbum, err = s.store.Albums.IsAlbumID(ctx, id)
@@ -55,7 +57,7 @@ func (s *Server) starHandler(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if isAlbum {
-				var stats *db.AlbumStats
+				var stats *db.AlbumStatsModel
 				stats, err = s.store.Interactions.GetAlbumStats(ctx, user.ID, id)
 				if err != nil {
 					s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
@@ -63,7 +65,7 @@ func (s *Server) starHandler(w http.ResponseWriter, r *http.Request) {
 				}
 
 				if stats == nil {
-					stats = &db.AlbumStats{
+					stats = &db.AlbumStatsModel{
 						Starred:   true,
 						StarredAt: db.NullTimePtr(time.Now()),
 					}
@@ -76,6 +78,7 @@ func (s *Server) starHandler(w http.ResponseWriter, r *http.Request) {
 					s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 					return
 				}
+				s.cache.Metadata.Delete(fmt.Sprintf("album:%s:%s", user.ID, id))
 			} else {
 				var isArtist bool
 				isArtist, err = s.store.Artists.IsArtistID(ctx, id)
@@ -84,7 +87,7 @@ func (s *Server) starHandler(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 				if isArtist {
-					var stats *db.ArtistStats
+					var stats *db.ArtistStatsModel
 					stats, err = s.store.Interactions.GetArtistStats(ctx, user.ID, id)
 					if err != nil {
 						s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
@@ -92,7 +95,7 @@ func (s *Server) starHandler(w http.ResponseWriter, r *http.Request) {
 					}
 
 					if stats == nil {
-						stats = &db.ArtistStats{
+						stats = &db.ArtistStatsModel{
 							Starred:   true,
 							StarredAt: db.NullTimePtr(time.Now()),
 						}
@@ -105,6 +108,7 @@ func (s *Server) starHandler(w http.ResponseWriter, r *http.Request) {
 						s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 						return
 					}
+					s.cache.Metadata.Delete(fmt.Sprintf("artist:%s:%s", user.ID, id))
 				} else {
 					// ID doesn't correspond to track, album, or artist.
 					s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
@@ -122,7 +126,7 @@ func (s *Server) starHandler(w http.ResponseWriter, r *http.Request) {
 		}
 
 		if stats == nil {
-			stats = &db.AlbumStats{
+			stats = &db.AlbumStatsModel{
 				Rating:    0,
 				Starred:   true,
 				StarredAt: db.NullTimePtr(time.Now()),
@@ -136,6 +140,7 @@ func (s *Server) starHandler(w http.ResponseWriter, r *http.Request) {
 			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 			return
 		}
+		s.cache.Metadata.Delete(fmt.Sprintf("album:%s:%s", user.ID, albumId))
 	}
 
 	artistIds := q["artistId"]
@@ -147,7 +152,7 @@ func (s *Server) starHandler(w http.ResponseWriter, r *http.Request) {
 		}
 
 		if stats == nil {
-			stats = &db.ArtistStats{
+			stats = &db.ArtistStatsModel{
 				Rating:    0,
 				Starred:   true,
 				StarredAt: db.NullTimePtr(time.Now()),
@@ -161,6 +166,7 @@ func (s *Server) starHandler(w http.ResponseWriter, r *http.Request) {
 			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 			return
 		}
+		s.cache.Metadata.Delete(fmt.Sprintf("artist:%s:%s", user.ID, artistId))
 	}
 
 	s.respondOK(w, r)
@@ -170,7 +176,7 @@ func (s *Server) unstarHandler(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	user := subsonic.UserFromContext(ctx)
 
-	q := r.URL.Query()
+	q := r.Form
 
 	ids := q["id"]
 	for _, id := range ids {
@@ -180,7 +186,7 @@ func (s *Server) unstarHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if isTrack {
-			var stats *db.TrackStats
+			var stats *db.TrackStatsModel
 			stats, err = s.store.Interactions.GetTrackStats(ctx, user.ID, id)
 			if err != nil {
 				s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
@@ -195,6 +201,7 @@ func (s *Server) unstarHandler(w http.ResponseWriter, r *http.Request) {
 					s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 					return
 				}
+				s.cache.Metadata.Delete(fmt.Sprintf("track:%s:%s", user.ID, id))
 			}
 		} else {
 			var isAlbum bool
@@ -204,7 +211,7 @@ func (s *Server) unstarHandler(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if isAlbum {
-				var stats *db.AlbumStats
+				var stats *db.AlbumStatsModel
 				stats, err = s.store.Interactions.GetAlbumStats(ctx, user.ID, id)
 				if err != nil {
 					s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
@@ -219,6 +226,7 @@ func (s *Server) unstarHandler(w http.ResponseWriter, r *http.Request) {
 						s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 						return
 					}
+					s.cache.Metadata.Delete(fmt.Sprintf("album:%s:%s", user.ID, id))
 				}
 			} else {
 				var isArtist bool
@@ -228,7 +236,7 @@ func (s *Server) unstarHandler(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 				if isArtist {
-					var stats *db.ArtistStats
+					var stats *db.ArtistStatsModel
 					stats, err = s.store.Interactions.GetArtistStats(ctx, user.ID, id)
 					if err != nil {
 						s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
@@ -242,6 +250,7 @@ func (s *Server) unstarHandler(w http.ResponseWriter, r *http.Request) {
 							s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 							return
 						}
+						s.cache.Metadata.Delete(fmt.Sprintf("artist:%s:%s", user.ID, id))
 					}
 				} else {
 					// ID doesn't correspond to track, album, or artist.
@@ -269,6 +278,7 @@ func (s *Server) unstarHandler(w http.ResponseWriter, r *http.Request) {
 				s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 				return
 			}
+			s.cache.Metadata.Delete(fmt.Sprintf("album:%s:%s", user.ID, albumId))
 		}
 	}
 
@@ -289,6 +299,7 @@ func (s *Server) unstarHandler(w http.ResponseWriter, r *http.Request) {
 				s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 				return
 			}
+			s.cache.Metadata.Delete(fmt.Sprintf("artist:%s:%s", user.ID, artistId))
 		}
 	}
 
@@ -299,7 +310,7 @@ func (s *Server) setRatingHandler(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	user := subsonic.UserFromContext(ctx)
 
-	q := r.URL.Query()
+	q := r.Form
 	id := q.Get("id")
 	ratingStr := q.Get("rating")
 
@@ -322,7 +333,7 @@ func (s *Server) setRatingHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if isTrack {
-		var stats *db.TrackStats
+		var stats *db.TrackStatsModel
 		stats, err = s.store.Interactions.GetTrackStats(ctx, user.ID, id)
 		if err != nil {
 			s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
@@ -330,7 +341,7 @@ func (s *Server) setRatingHandler(w http.ResponseWriter, r *http.Request) {
 		}
 
 		if stats == nil {
-			stats = &db.TrackStats{
+			stats = &db.TrackStatsModel{
 				PlayCount: 0,
 				Rating:    rating,
 				Starred:   false,
@@ -343,6 +354,7 @@ func (s *Server) setRatingHandler(w http.ResponseWriter, r *http.Request) {
 			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 			return
 		}
+		s.cache.Metadata.Delete(fmt.Sprintf("track:%s:%s", user.ID, id))
 	} else {
 		var isAlbum bool
 		isAlbum, err = s.store.Albums.IsAlbumID(ctx, id)
@@ -352,7 +364,7 @@ func (s *Server) setRatingHandler(w http.ResponseWriter, r *http.Request) {
 		}
 
 		if isAlbum {
-			var stats *db.AlbumStats
+			var stats *db.AlbumStatsModel
 			stats, err = s.store.Interactions.GetAlbumStats(ctx, user.ID, id)
 			if err != nil {
 				s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
@@ -360,7 +372,7 @@ func (s *Server) setRatingHandler(w http.ResponseWriter, r *http.Request) {
 			}
 
 			if stats == nil {
-				stats = &db.AlbumStats{
+				stats = &db.AlbumStatsModel{
 					Rating:  rating,
 					Starred: false,
 				}
@@ -372,6 +384,7 @@ func (s *Server) setRatingHandler(w http.ResponseWriter, r *http.Request) {
 				s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 				return
 			}
+			s.cache.Metadata.Delete(fmt.Sprintf("album:%s:%s", user.ID, id))
 		} else {
 			var isArtist bool
 			isArtist, err = s.store.Artists.IsArtistID(ctx, id)
@@ -381,7 +394,7 @@ func (s *Server) setRatingHandler(w http.ResponseWriter, r *http.Request) {
 			}
 
 			if isArtist {
-				var stats *db.ArtistStats
+				var stats *db.ArtistStatsModel
 				stats, err = s.store.Interactions.GetArtistStats(ctx, user.ID, id)
 				if err != nil {
 					s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
@@ -389,7 +402,7 @@ func (s *Server) setRatingHandler(w http.ResponseWriter, r *http.Request) {
 				}
 
 				if stats == nil {
-					stats = &db.ArtistStats{
+					stats = &db.ArtistStatsModel{
 						Rating:  rating,
 						Starred: false,
 					}
@@ -401,6 +414,7 @@ func (s *Server) setRatingHandler(w http.ResponseWriter, r *http.Request) {
 					s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 					return
 				}
+				s.cache.Metadata.Delete(fmt.Sprintf("artist:%s:%s", user.ID, id))
 			} else {
 				// ID doesn't correspond to track, album, or artist
 				s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
@@ -416,7 +430,7 @@ func (s *Server) scrobbleHandler(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	user := subsonic.UserFromContext(ctx)
 
-	q := r.URL.Query()
+	q := r.Form
 	ids := q["id"]
 	times := q["time"]
 	submissionStr := q.Get("submission")
@@ -447,7 +461,7 @@ func (s *Server) scrobbleHandler(w http.ResponseWriter, r *http.Request) {
 			submissionTime = time.Now().UnixMilli()
 		}
 
-		if err := s.store.Interactions.AddScrobble(ctx, user.ID, id, submissionTime); err != nil {
+		if err := s.store.Interactions.AddScrobble(ctx, user.ID, id); err != nil {
 			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 			return
 		}
@@ -458,7 +472,7 @@ func (s *Server) scrobbleHandler(w http.ResponseWriter, r *http.Request) {
 		}
 
 		if stats == nil {
-			stats = &db.TrackStats{
+			stats = &db.TrackStatsModel{
 				PlayCount: 1,
 				PlayDate:  db.NullTimePtr(time.UnixMilli(submissionTime)),
 				Rating:    0,
@@ -472,6 +486,7 @@ func (s *Server) scrobbleHandler(w http.ResponseWriter, r *http.Request) {
 		if err = s.store.Interactions.SetTrackStats(ctx, user.ID, id, stats); err != nil {
 			continue
 		}
+		s.cache.Metadata.Delete(fmt.Sprintf("track:%s:%s", user.ID, id))
 	}
 
 	s.respondOK(w, r)

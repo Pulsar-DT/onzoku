@@ -5,12 +5,10 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/ctag07/Lyra/internal/db"
 	"github.com/ctag07/Lyra/internal/subsonic"
-	"github.com/ctag07/Lyra/internal/types"
 )
 
-// authenticated returns a middleware that checks for Subsonic params,
-// validates credentials, and enforces the specific permission.
 func (s *Server) authenticated(requiredRole subsonic.Permission, next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
@@ -21,49 +19,53 @@ func (s *Server) authenticated(requiredRole subsonic.Permission, next http.Handl
 			return
 		}
 
-		var userModel *types.User
-		var userID string
+		var user *db.UserModel
+		var cacheKey string
 
-		// Check if using API key authentication
 		if params.ApiKey != "" {
-			hashedAPIKey := subsonic.HashAPIKey(params.ApiKey)
-			apiKey, dbErr := s.store.Users.GetAPIKeyByHash(ctx, hashedAPIKey)
-			if dbErr != nil || apiKey == nil {
-				s.respondError(w, r, subsonic.NewError(subsonic.ErrWrongCredentials))
-				return
-			}
-
-			if apiKey.ExpiresAt != nil && time.Now().After(*apiKey.ExpiresAt) {
-				s.respondError(w, r, subsonic.NewError(subsonic.ErrWrongCredentials))
-				return
-			}
-
-			user, dbErr := s.store.Users.GetUser(ctx, apiKey.UserID)
-			if dbErr != nil || user == nil {
-				s.respondError(w, r, subsonic.NewError(subsonic.ErrWrongCredentials))
-				return
-			}
-
-			userModel = user.ToAPI()
-			userID = user.ID
+			cacheKey = "auth:key:" + subsonic.HashAPIKey(params.ApiKey)
 		} else {
-			// Traditional username/password/token authentication
-			user, dbErr := s.store.Users.GetUserByUsername(ctx, params.Username)
-			if dbErr != nil || user == nil {
-				s.respondError(w, r, subsonic.NewError(subsonic.ErrWrongCredentials))
-				return
-			}
-
-			if !subsonic.ValidateCredentials(user.Password, params) {
-				s.respondError(w, r, subsonic.NewError(subsonic.ErrWrongCredentials))
-				return
-			}
-
-			userModel = user.ToAPI()
-			userID = user.ID
+			cacheKey = "auth:user:" + params.Username
 		}
 
-		if !subsonic.HasPermission(userModel, requiredRole) {
+		if val, ok := s.cache.Auth.Get(cacheKey); ok {
+			user = val.(*db.UserModel)
+		} else {
+			if params.ApiKey != "" {
+				hashed := subsonic.HashAPIKey(params.ApiKey)
+				apiKey, dbErr := s.store.Users.GetAPIKeyByHash(ctx, hashed)
+				if dbErr != nil || apiKey == nil {
+					s.respondError(w, r, subsonic.NewError(subsonic.ErrInvalidApiKey))
+					return
+				}
+				if apiKey.ExpiresAt.Valid && time.Now().After(apiKey.ExpiresAt.Time) {
+					s.respondError(w, r, subsonic.NewError(subsonic.ErrInvalidApiKey))
+					return
+				}
+				user, _ = s.store.Users.GetUser(ctx, apiKey.UserID)
+			} else {
+				var dbErr error
+				user, dbErr = s.store.Users.GetUserByUsername(ctx, params.Username)
+				if dbErr != nil || user == nil {
+					s.respondError(w, r, subsonic.NewError(subsonic.ErrWrongCredentials))
+					return
+				}
+			}
+
+			if user != nil {
+				s.cache.Auth.Set(cacheKey, user)
+			}
+		}
+
+		if params.ApiKey == "" && !subsonic.ValidateCredentials(user.Password, params) {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrWrongCredentials))
+			return
+		}
+
+		folderIDs, _ := s.store.Users.GetUserLibraryAccess(ctx, user.ID)
+		userAPI := user.ToAPI(folderIDs, true)
+
+		if !subsonic.HasPermission(&userAPI, requiredRole) {
 			s.respondError(w, r, subsonic.NewError(subsonic.ErrUnauthorized))
 			return
 		}
@@ -72,10 +74,9 @@ func (s *Server) authenticated(requiredRole subsonic.Permission, next http.Handl
 			bgCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
 			_ = s.store.Users.UpdateUserLastLogin(bgCtx, uid)
-		}(userID)
+		}(user.ID)
 
-		ctx = subsonic.NewContext(ctx, userModel, params)
-
+		ctx = subsonic.NewContext(ctx, &userAPI, params)
 		next(w, r.WithContext(ctx))
 	}
 }

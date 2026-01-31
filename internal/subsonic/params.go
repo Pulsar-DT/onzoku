@@ -3,6 +3,8 @@ package subsonic
 import (
 	"fmt"
 	"net/http"
+	"strconv"
+	"strings"
 
 	"github.com/ctag07/Lyra/internal/types"
 )
@@ -19,7 +21,16 @@ type Params struct {
 }
 
 func ParseParams(r *http.Request) (*Params, *types.Error) {
-	q := r.URL.Query()
+
+	if err := r.ParseForm(); err != nil {
+		return nil, NewError(ErrGeneric)
+	}
+	q := r.Form
+
+	// Can't have an API key and username
+	if q.Has("apiKey") && q.Has("u") {
+		return nil, NewError(ErrConflictingAuth)
+	}
 
 	hasApiKey := q.Has("apiKey")
 	hasPassword := q.Has("u") && (q.Has("p") || (q.Has("t") && q.Has("s")))
@@ -34,10 +45,14 @@ func ParseParams(r *http.Request) (*Params, *types.Error) {
 
 	// Check required params
 	version := q.Get("v")
-	client := q.Get("c")
 	if version == "" {
 		return nil, NewError(ErrMissingParameter)
 	}
+	if !isVersionCompatible(version, ApiVersion) {
+		return nil, NewError(ErrClientOutdated)
+	}
+
+	client := q.Get("c")
 	if client == "" {
 		return nil, NewError(ErrMissingParameter)
 	}
@@ -64,4 +79,21 @@ func ParseParams(r *http.Request) (*Params, *types.Error) {
 	}
 
 	return params, nil
+}
+
+func isVersionCompatible(clientVer, serverVer string) bool {
+	cV := strings.Split(clientVer, ".")
+	sV := strings.Split(serverVer, ".")
+
+	// Compare Major
+	if cV[0] != sV[0] {
+		return false
+	}
+	// Compare Minor
+	if len(cV) > 1 && len(sV) > 1 {
+		cMin, _ := strconv.Atoi(cV[1])
+		sMin, _ := strconv.Atoi(sV[1])
+		return cMin <= sMin
+	}
+	return true
 }

@@ -3,104 +3,67 @@ package db
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
-	"time"
+	"strings"
+)
+
+var (
+	ErrInvalidListType = errors.New("invalid album list type")
+
+	// albumListSortMap translates API 'type' to SQL 'ORDER BY'
+	albumListSortMap = map[string]string{
+		"random":               "RANDOM()",
+		"newest":               "al.created_at DESC",
+		"highest":              "al.user_rating DESC",
+		"frequent":             "al.play_count DESC",
+		"recent":               "al.played_at DESC",
+		"alphabeticalbyname":   "al.sort_album_name ASC",
+		"alphabeticalbyartist": "al.sort_album_artist_name ASC, al.sort_album_name ASC",
+		"starred":              "s.starred_at DESC",
+	}
 )
 
 const (
-	// Album Queries
 	albumCols = `
-		id, library_id, name, version, mbz_album_id, mbz_release_group_id, 
-		album_artist, album_artist_id, artists_json, display_artist,
-		min_year, max_year, original_release_date, release_date, 
-		created_at, updated_at, played_at,
-		embed_art_path, compilation, genre, genres_json, moods_json, record_labels_json, release_types_json, 
-		description, small_image_url, medium_image_url, large_image_url,
-		song_count, duration, size, play_count, user_rating,
-		order_album_name, order_album_artist_name, sort_album_name, sort_album_artist_name,
-		explicit_status, disc_titles_json
-	`
+		al.id, al.library_id, al.name, al.version, al.mbz_album_id, al.mbz_release_group_id, 
+		al.album_artist, al.album_artist_id, al.artists_json, al.display_artist,
+		al.min_year, al.max_year, al.original_release_date, al.release_date, 
+		al.created_at, al.updated_at, al.played_at,
+		al.embed_art_path, al.compilation, al.genre, al.genres_json, al.moods_json, al.record_labels_json, al.release_types_json, 
+		al.description, al.small_image_url, al.medium_image_url, al.large_image_url,
+		al.song_count, al.duration, al.size, al.play_count, IFNULL(s.rating, 0),
+		al.order_album_name, al.order_album_artist_name, al.sort_album_name, al.sort_album_artist_name,
+		al.explicit_status, al.disc_titles_json`
 
-	queryGetAlbum  = "SELECT " + albumCols + " FROM album WHERE id = ?"
-	queryGetAlbums = "SELECT " + albumCols + " FROM album"
+	queryGetAlbumBase = `
+		SELECT ` + albumCols + `, s.starred_at
+		FROM album al
+		LEFT JOIN album_stats s ON s.album_id = al.id AND s.user_id = ?`
 
-	queryCreateAlbum = `
-		INSERT INTO album (
-			id, library_id, name, version, mbz_album_id, mbz_release_group_id, 
-			album_artist, album_artist_id, artists_json, display_artist,
-			min_year, max_year, original_release_date, release_date, 
-			created_at, updated_at, played_at,
-			embed_art_path, compilation, genre, genres_json, moods_json, record_labels_json, release_types_json, 
-			description, small_image_url, medium_image_url, large_image_url,
-			song_count, duration, size, play_count, user_rating,
-			order_album_name, order_album_artist_name, sort_album_name, sort_album_artist_name,
-			explicit_status, disc_titles_json
-		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-	`
+	queryGetAlbumByID = queryGetAlbumBase + ` WHERE al.id = ?`
 
-	queryUpdateAlbum = `
-		UPDATE album SET
-			library_id=?, name=?, version=?, mbz_album_id=?, mbz_release_group_id=?, 
-			album_artist=?, album_artist_id=?, artists_json=?, display_artist=?,
-			min_year=?, max_year=?, original_release_date=?, release_date=?, 
-			updated_at=?, played_at=?,
-			embed_art_path=?, compilation=?, genre=?, genres_json=?, moods_json=?, record_labels_json=?, release_types_json=?, 
-			description=?, small_image_url=?, medium_image_url=?, large_image_url=?,
-			song_count=?, duration=?, size=?, play_count=?, user_rating=?,
-			order_album_name=?, order_album_artist_name=?, sort_album_name=?, sort_album_artist_name=?,
-			explicit_status=?, disc_titles_json=?
-		WHERE id = ?
-	`
-	queryDeleteAlbum = `DELETE FROM album WHERE id = ?`
-
-	// AlbumArtists Queries
-	queryAddAlbumArtist    = `INSERT OR IGNORE INTO album_artists (album_id, artist_id, role) VALUES (?, ?, ?)`
-	queryRemoveAlbumArtist = `DELETE FROM album_artists WHERE album_id = ? AND artist_id = ? AND role = ?`
-	queryGetAlbumArtists   = `SELECT artist_id, role FROM album_artists WHERE album_id = ?`
+	queryGetAlbumsByArtist = queryGetAlbumBase + ` 
+		WHERE al.album_artist_id = ? 
+		ORDER BY al.max_year DESC, al.sort_album_name ASC`
 )
 
 type AlbumRepo struct {
 	db DBExecutor
 
-	stmtGetAlbum    *sql.Stmt
-	stmtGetAlbums   *sql.Stmt
-	stmtCreateAlbum *sql.Stmt
-	stmtUpdateAlbum *sql.Stmt
-	stmtDeleteAlbum *sql.Stmt
-
-	stmtAddAlbumArtist    *sql.Stmt
-	stmtRemoveAlbumArtist *sql.Stmt
-	stmtGetAlbumArtists   *sql.Stmt
+	stmtGetAlbumByID      *sql.Stmt
+	stmtGetAlbumsByArtist *sql.Stmt
 }
 
 func NewAlbumRepo(db DBExecutor) (*AlbumRepo, error) {
 	r := &AlbumRepo{db: db}
 	var err error
 
-	if r.stmtGetAlbum, err = db.PrepareContext(context.Background(), queryGetAlbum); err != nil {
-		return nil, fmt.Errorf("prepare get album: %w", err)
+	if r.stmtGetAlbumByID, err = db.PrepareContext(context.Background(), queryGetAlbumByID); err != nil {
+		return nil, fmt.Errorf("prepare get album by id: %w", err)
 	}
-	if r.stmtGetAlbums, err = db.PrepareContext(context.Background(), queryGetAlbums); err != nil {
-		return nil, fmt.Errorf("prepare get albums: %w", err)
-	}
-	if r.stmtCreateAlbum, err = db.PrepareContext(context.Background(), queryCreateAlbum); err != nil {
-		return nil, fmt.Errorf("prepare create album: %w", err)
-	}
-	if r.stmtUpdateAlbum, err = db.PrepareContext(context.Background(), queryUpdateAlbum); err != nil {
-		return nil, fmt.Errorf("prepare update album: %w", err)
-	}
-	if r.stmtDeleteAlbum, err = db.PrepareContext(context.Background(), queryDeleteAlbum); err != nil {
-		return nil, fmt.Errorf("prepare delete album: %w", err)
-	}
-
-	if r.stmtAddAlbumArtist, err = db.PrepareContext(context.Background(), queryAddAlbumArtist); err != nil {
-		return nil, fmt.Errorf("prepare add album artist: %w", err)
-	}
-	if r.stmtRemoveAlbumArtist, err = db.PrepareContext(context.Background(), queryRemoveAlbumArtist); err != nil {
-		return nil, fmt.Errorf("prepare remove album artist: %w", err)
-	}
-	if r.stmtGetAlbumArtists, err = db.PrepareContext(context.Background(), queryGetAlbumArtists); err != nil {
-		return nil, fmt.Errorf("prepare get album artists: %w", err)
+	if r.stmtGetAlbumsByArtist, err = db.PrepareContext(context.Background(), queryGetAlbumsByArtist); err != nil {
+		return nil, fmt.Errorf("prepare get albums by artist: %w", err)
 	}
 
 	return r, nil
@@ -109,166 +72,130 @@ func NewAlbumRepo(db DBExecutor) (*AlbumRepo, error) {
 func (r *AlbumRepo) Copy(db DBExecutor) *AlbumRepo {
 	return &AlbumRepo{
 		db:                    db,
-		stmtGetAlbum:          r.stmtGetAlbum,
-		stmtGetAlbums:         r.stmtGetAlbums,
-		stmtCreateAlbum:       r.stmtCreateAlbum,
-		stmtUpdateAlbum:       r.stmtUpdateAlbum,
-		stmtDeleteAlbum:       r.stmtDeleteAlbum,
-		stmtAddAlbumArtist:    r.stmtAddAlbumArtist,
-		stmtRemoveAlbumArtist: r.stmtRemoveAlbumArtist,
-		stmtGetAlbumArtists:   r.stmtGetAlbumArtists,
+		stmtGetAlbumByID:      r.stmtGetAlbumByID,
+		stmtGetAlbumsByArtist: r.stmtGetAlbumsByArtist,
 	}
 }
 
-// scanAlbum maps sql rows to AlbumModel.
-// Note: order must match albumCols exactly.
 func (r *AlbumRepo) scanAlbum(row Scannable) (*AlbumModel, error) {
-	a := &AlbumModel{}
+	al := &AlbumModel{}
 	err := row.Scan(
-		&a.ID, &a.LibraryID, &a.Name, &a.Version, &a.MusicBrainzAlbumID, &a.MusicBrainzReleaseGroupID,
-		&a.AlbumArtist, &a.AlbumArtistID, &a.ArtistsJSON, &a.DisplayArtist,
-		&a.MinYear, &a.MaxYear, &a.OriginalReleaseDate, &a.ReleaseDate,
-		&a.CreatedAt, &a.UpdatedAt, &a.PlayedAt,
-		&a.EmbedArtPath, &a.Compilation, &a.Genre, &a.GenresJSON, &a.MoodsJSON, &a.RecordLabelsJSON, &a.ReleaseTypesJSON,
-		&a.Description, &a.SmallImageURL, &a.MediumImageURL, &a.LargeImageURL,
-		&a.SongCount, &a.Duration, &a.Size, &a.PlayCount, &a.UserRating,
-		&a.OrderAlbumName, &a.OrderAlbumArtistName, &a.SortAlbumName, &a.SortAlbumArtistName,
-		&a.ExplicitStatus, &a.DiscTitlesJSON,
+		&al.ID, &al.LibraryID, &al.Name, &al.Version, &al.MusicBrainzAlbumID, &al.MusicBrainzReleaseGroupID,
+		&al.AlbumArtist, &al.AlbumArtistID, &al.ArtistsJSON, &al.DisplayArtist,
+		&al.MinYear, &al.MaxYear, &al.OriginalReleaseDate, &al.ReleaseDate,
+		&al.CreatedAt, &al.UpdatedAt, &al.PlayedAt,
+		&al.EmbedArtPath, &al.Compilation, &al.Genre, &al.GenresJSON, &al.MoodsJSON, &al.RecordLabelsJSON, &al.ReleaseTypesJSON,
+		&al.Description, &al.SmallImageURL, &al.MediumImageURL, &al.LargeImageURL,
+		&al.SongCount, &al.Duration, &al.Size, &al.PlayCount, &al.UserRating,
+		&al.OrderAlbumName, &al.OrderAlbumArtistName, &al.SortAlbumName, &al.SortAlbumArtistName,
+		&al.ExplicitStatus, &al.DiscTitlesJSON, &al.StarredAt,
 	)
-	return a, err
+	return al, err
 }
 
-func (r *AlbumRepo) GetAlbum(ctx context.Context, id string) (*AlbumModel, error) {
-	stmt := ResolveStmt(r.db, r.stmtGetAlbum)
-	a, err := r.scanAlbum(stmt.QueryRowContext(ctx, id))
-	if err != nil {
-		if err == sql.ErrNoRows {
-			return nil, nil
-		}
-		return nil, err
+func (r *AlbumRepo) GetAlbum(ctx context.Context, userID, id string) (*AlbumModel, error) {
+	stmt := ResolveStmt(r.db, r.stmtGetAlbumByID)
+	al, err := r.scanAlbum(stmt.QueryRowContext(ctx, userID, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
 	}
-	return a, nil
+	return al, err
 }
 
-func (r *AlbumRepo) GetAllAlbums(ctx context.Context) ([]*AlbumModel, error) {
-	stmt := ResolveStmt(r.db, r.stmtGetAlbums)
-	rows, err := stmt.QueryContext(ctx)
+func (r *AlbumRepo) GetAlbumsByArtist(ctx context.Context, userID, artistID string) ([]*AlbumModel, error) {
+	stmt := ResolveStmt(r.db, r.stmtGetAlbumsByArtist)
+	rows, err := stmt.QueryContext(ctx, userID, artistID)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func(rows *sql.Rows) {
+		_ = rows.Close()
+	}(rows)
 
 	var albums []*AlbumModel
 	for rows.Next() {
-		a, err := r.scanAlbum(rows)
+		al, err := r.scanAlbum(rows)
 		if err != nil {
 			return nil, err
 		}
-		albums = append(albums, a)
+		albums = append(albums, al)
 	}
 	return albums, nil
 }
 
-func (r *AlbumRepo) CreateAlbum(ctx context.Context, album *AlbumModel) error {
-	stmt := ResolveStmt(r.db, r.stmtCreateAlbum)
-	now := time.Now()
-	if !album.CreatedAt.Valid {
-		album.CreatedAt = sql.NullTime{Time: now, Valid: true}
-	}
-	if !album.UpdatedAt.Valid {
-		album.UpdatedAt = sql.NullTime{Time: now, Valid: true}
+// GetAlbumList implements the logic for getAlbumList/getAlbumList2 with filters and pagination.
+func (r *AlbumRepo) GetAlbumList(ctx context.Context, userID string, listType string, size, offset int, fromYear, toYear int, genre string, libraryID int) ([]*AlbumModel, error) {
+	// 1. Validate OrderBy
+	orderBy, ok := albumListSortMap[strings.ToLower(listType)]
+	if !ok {
+		return nil, ErrInvalidListType
 	}
 
-	// Value() call on JSONSlice types happens automatically via sql/driver
-	_, err := stmt.ExecContext(ctx,
-		album.ID, album.LibraryID, album.Name, album.Version, album.MusicBrainzAlbumID, album.MusicBrainzReleaseGroupID,
-		album.AlbumArtist, album.AlbumArtistID, album.ArtistsJSON, album.DisplayArtist,
-		album.MinYear, album.MaxYear, album.OriginalReleaseDate, album.ReleaseDate,
-		album.CreatedAt, album.UpdatedAt, album.PlayedAt,
-		album.EmbedArtPath, album.Compilation, album.Genre, album.GenresJSON, album.MoodsJSON, album.RecordLabelsJSON, album.ReleaseTypesJSON,
-		album.Description, album.SmallImageURL, album.MediumImageURL, album.LargeImageURL,
-		album.SongCount, album.Duration, album.Size, album.PlayCount, album.UserRating,
-		album.OrderAlbumName, album.OrderAlbumArtistName, album.SortAlbumName, album.SortAlbumArtistName,
-		album.ExplicitStatus, album.DiscTitlesJSON,
-	)
-	return err
-}
+	// 2. Build Dynamic Query Parts
+	query := queryGetAlbumBase
+	var whereClauses []string
+	var args []any
+	args = append(args, userID) // For queryGetAlbumBase statistics join
 
-func (r *AlbumRepo) UpdateAlbum(ctx context.Context, album *AlbumModel) error {
-	stmt := ResolveStmt(r.db, r.stmtUpdateAlbum)
-	album.UpdatedAt = sql.NullTime{Time: time.Now(), Valid: true}
-	_, err := stmt.ExecContext(ctx,
-		album.LibraryID, album.Name, album.Version, album.MusicBrainzAlbumID, album.MusicBrainzReleaseGroupID,
-		album.AlbumArtist, album.AlbumArtistID, album.ArtistsJSON, album.DisplayArtist,
-		album.MinYear, album.MaxYear, album.OriginalReleaseDate, album.ReleaseDate,
-		album.UpdatedAt, album.PlayedAt,
-		album.EmbedArtPath, album.Compilation, album.Genre, album.GenresJSON, album.MoodsJSON, album.RecordLabelsJSON, album.ReleaseTypesJSON,
-		album.Description, album.SmallImageURL, album.MediumImageURL, album.LargeImageURL,
-		album.SongCount, album.Duration, album.Size, album.PlayCount, album.UserRating,
-		album.OrderAlbumName, album.OrderAlbumArtistName, album.SortAlbumName, album.SortAlbumArtistName,
-		album.ExplicitStatus, album.DiscTitlesJSON,
-		album.ID,
-	)
-	return err
-}
+	if listType == "starred" {
+		whereClauses = append(whereClauses, "s.starred = 1")
+	}
 
-func (r *AlbumRepo) DeleteAlbum(ctx context.Context, id string) error {
-	stmt := ResolveStmt(r.db, r.stmtDeleteAlbum)
-	_, err := stmt.ExecContext(ctx, id)
-	return err
-}
+	if genre != "" {
+		whereClauses = append(whereClauses, "al.genre = ?")
+		args = append(args, genre)
+	}
 
-func (r *AlbumRepo) AddAlbumArtist(ctx context.Context, albumID, artistID, role string) error {
-	stmt := ResolveStmt(r.db, r.stmtAddAlbumArtist)
-	_, err := stmt.ExecContext(ctx, albumID, artistID, role)
-	return err
-}
+	if fromYear > 0 {
+		whereClauses = append(whereClauses, "al.max_year >= ?")
+		args = append(args, fromYear)
+	}
 
-func (r *AlbumRepo) RemoveAlbumArtist(ctx context.Context, albumID, artistID, role string) error {
-	stmt := ResolveStmt(r.db, r.stmtRemoveAlbumArtist)
-	_, err := stmt.ExecContext(ctx, albumID, artistID, role)
-	return err
-}
+	if toYear > 0 {
+		whereClauses = append(whereClauses, "al.max_year <= ?")
+		args = append(args, toYear)
+	}
 
-type AlbumArtistLink struct {
-	ArtistID string
-	Role     string
-}
+	if libraryID > 0 {
+		whereClauses = append(whereClauses, "al.library_id = ?")
+		args = append(args, libraryID)
+	}
 
-func (r *AlbumRepo) GetAlbumArtists(ctx context.Context, albumID string) ([]AlbumArtistLink, error) {
-	stmt := ResolveStmt(r.db, r.stmtGetAlbumArtists)
-	rows, err := stmt.QueryContext(ctx, albumID)
+	// Assemble WHERE
+	if len(whereClauses) > 0 {
+		query += " WHERE " + strings.Join(whereClauses, " AND ")
+	}
+
+	// Add ORDER, LIMIT, OFFSET
+	query += fmt.Sprintf(" ORDER BY %s LIMIT ? OFFSET ?", orderBy)
+	args = append(args, size, offset)
+
+	// 3. Execute
+	rows, err := r.db.QueryContext(ctx, query, args...)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("query album list (%s): %w", listType, err)
 	}
-	defer rows.Close()
+	defer func(rows *sql.Rows) {
+		_ = rows.Close()
+	}(rows)
 
-	var links []AlbumArtistLink
+	var albums []*AlbumModel
 	for rows.Next() {
-		var l AlbumArtistLink
-		if err := rows.Scan(&l.ArtistID, &l.Role); err != nil {
+		al, err := r.scanAlbum(rows)
+		if err != nil {
 			return nil, err
 		}
-		links = append(links, l)
+		albums = append(albums, al)
 	}
-	return links, nil
+	return albums, nil
 }
 
-// Scannable is an interface to allow scanning from both Rows and Row
-type Scannable interface {
-	Scan(dest ...interface{}) error
-}
-
-// IsAlbumID checks if a given ID corresponds to an album in the database
+// IsAlbumID is a fast check for ID existence.
 func (r *AlbumRepo) IsAlbumID(ctx context.Context, id string) (bool, error) {
-	stmt := ResolveStmt(r.db, r.stmtGetAlbum)
-	var dummyID string
-	err := stmt.QueryRowContext(ctx, id).Scan(&dummyID)
-	if err != nil {
-		if err == sql.ErrNoRows {
-			return false, nil
-		}
-		return false, err
+	var dummy int
+	err := r.db.QueryRowContext(ctx, "SELECT 1 FROM album WHERE id = ?", id).Scan(&dummy)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
 	}
-	return true, nil
+	return err == nil, err
 }

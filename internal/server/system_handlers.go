@@ -25,7 +25,13 @@ func (s *Server) getLicenseHandler(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) getOpenSubsonicExtensionsHandler(w http.ResponseWriter, r *http.Request) {
 	response := subsonic.NewResponse(nil)
-	response.Extensions = &types.OpenSubsonicExtensions{}
+	response.Extensions = &types.OpenSubsonicExtensions{
+		Extensions: []types.OpenSubsonicExtension{
+			{Name: "apiKeyAuthentication", Versions: []int{1}},
+			{Name: "formPost", Versions: []int{1}},
+			{Name: "indexBasedQueue", Versions: []int{1}},
+		},
+	}
 	s.respond(w, r, response)
 }
 
@@ -47,7 +53,7 @@ func (s *Server) tokenInfoHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if apiKey.ExpiresAt != nil && time.Now().After(*apiKey.ExpiresAt) {
+	if apiKey.ExpiresAt.Valid && time.Now().After(apiKey.ExpiresAt.Time) {
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrInvalidApiKey))
 		return
 	}

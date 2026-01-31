@@ -15,14 +15,14 @@ type Artist struct {
 type ArtistID3 struct {
 	ID             string   `json:"id" xml:"id,attr"`
 	Name           string   `json:"name" xml:"name,attr"`
-	CoverArt       string   `json:"coverArt,omitempty" xml:"coverArt,attr,omitempty"`
-	ArtistImageURL string   `json:"artistImageUrl,omitempty" xml:"artistImageUrl,attr,omitempty"`
+	CoverArt       string   `json:"coverArt" xml:"coverArt,attr"`
+	ArtistImageURL string   `json:"artistImageUrl" xml:"artistImageUrl,attr"`
 	AlbumCount     int      `json:"albumCount" xml:"albumCount,attr"`
 	Starred        string   `json:"starred,omitempty" xml:"starred,attr,omitempty"`
-	UserRating     int      `json:"userRating,omitempty" xml:"userRating,attr,omitempty"`
-	MusicBrainzID  string   `json:"musicBrainzId,omitempty" xml:"musicBrainzId,attr,omitempty"`
-	SortName       string   `json:"sortName,omitempty" xml:"sortName,attr,omitempty"`
-	Roles          []string `json:"roles,omitempty" xml:"roles>role,omitempty"`
+	UserRating     int      `json:"userRating" xml:"userRating,attr"`
+	MusicBrainzID  string   `json:"musicBrainzId" xml:"musicBrainzId,attr"`
+	SortName       string   `json:"sortName" xml:"sortName,attr"`
+	Roles          []string `json:"roles" xml:"roles>role"`
 }
 
 // ArtistWithAlbumsID3 extends ArtistID3 with AlbumID3 entries.

@@ -18,6 +18,7 @@ type ServerConfig struct {
 	Host       string `json:"host"`
 	Port       int    `json:"port"`
 	FFmpegPath string `json:"ffmpegPath"`
+	DBPath     string `json:"dbPath"`
 }
 
 type PathConfig struct {
@@ -43,8 +44,9 @@ func Load(configPath string) (*Config, error) {
 	cfg := &Config{
 		Server: ServerConfig{
 			Host:       "0.0.0.0",
-			Port:       4040,
+			Port:       5972,
 			FFmpegPath: "ffmpeg",
+			DBPath:     "./lyra.db",
 		},
 		Paths: PathConfig{
 			Data:      "./data",
