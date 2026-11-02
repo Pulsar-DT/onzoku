@@ -3,6 +3,9 @@ package scanner
 import (
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/ctag07/Lyra/internal/db"
@@ -234,6 +237,69 @@ func TestFixturesArtists(t *testing.T) {
 		if pf.Artists[i].Role != w.role {
 			t.Errorf("artists[%d].role = %q, want %q", i, pf.Artists[i].Role, w.role)
 		}
+	}
+}
+
+// TestParseFileConcurrent runs the full fixture set through the worker-pool
+// shape the scanner uses (goroutines over a jobs channel) and checks the
+// results against a sequential baseline. Under `go test -race` this proves
+// the TagLib path is safe for concurrent per-file handles — the property
+// the multi-threaded scan relies on (spec §5.1.3).
+func TestParseFileConcurrent(t *testing.T) {
+	dir := fixturesDir(t)
+	var paths []string
+	err := filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+		if err == nil && !d.IsDir() && Classify(strings.ToLower(strings.TrimPrefix(filepath.Ext(p), "."))) == "audio" {
+			paths = append(paths, p)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk fixtures: %v", err)
+	}
+	if len(paths) < 10 {
+		t.Fatalf("expected >=10 audio fixtures, found %d", len(paths))
+	}
+
+	// Sequential baseline (single-threaded ground truth).
+	base := make(map[string]*db.TrackModel, len(paths))
+	for _, p := range paths {
+		pf, err := parseFile(p)
+		if err != nil {
+			t.Fatalf("baseline parseFile(%s): %v", p, err)
+		}
+		base[p] = pf.Track
+	}
+
+	// Concurrent pass: every file parsed concurrently, repeated to make
+	// the interleaving denser.
+	for round := 0; round < 3; round++ {
+		jobs := make(chan string, runtime.NumCPU()*2)
+		var wg sync.WaitGroup
+		for i := 0; i < runtime.NumCPU(); i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for p := range jobs {
+					pf, err := parseFile(p)
+					if err != nil {
+						t.Errorf("concurrent parseFile(%s): %v", p, err)
+						continue
+					}
+					want := base[p]
+					if pf.Track.Title != want.Title || pf.Track.Artist != want.Artist || pf.Track.Album != want.Album {
+						t.Errorf("concurrent parse %s = (%q %q %q), want baseline (%q %q %q)",
+							p, pf.Track.Title, pf.Track.Artist, pf.Track.Album,
+							want.Title, want.Artist, want.Album)
+					}
+				}
+			}()
+		}
+		for _, p := range paths {
+			jobs <- p
+		}
+		close(jobs)
+		wg.Wait()
 	}
 }
 

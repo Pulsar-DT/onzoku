@@ -157,25 +157,30 @@ func (e *Engine) run(id int) {
 		close(wait)
 	}()
 
+	walkStart := time.Now()
 	walk, err := e.walk(ctx, id)
+	walkDur := time.Since(walkStart)
 	if err != nil {
 		e.log.Error("scan walk failed", "id", id, "err", err)
 		e.failScan(ctx, id, fmt.Sprintf("walk: %v", err))
 		return
 	}
-	e.log.Info("scan walk complete", "id", id, "audio", len(walk.audio), "files", walk.fileCount)
+	e.log.Info("scan walk complete", "id", id, "audio", len(walk.audio), "files", walk.fileCount, "walk_ms", walkDur.Milliseconds())
 	if err := e.store.Scanner.MarkWalkDone(ctx, id, len(walk.audio)); err != nil {
 		e.log.Error("mark walk done", "err", err)
 	}
 
 	albums := map[string]AlbumRef{} // album id → tag-derived identity
 	errs := &scanErrors{}
-	if err := e.parse(ctx, id, walk, errs, albums); err != nil {
+	parseStart := time.Now()
+	commitDur, err := e.parse(ctx, id, walk, errs, albums)
+	if err != nil {
 		e.log.Error("scan parse failed", "id", id, "err", err)
 		// A failed commit batch means its files were not stored; record
 		// it so getScanStatus shows why (M1 still completes the scan).
 		errs.add("commit: " + err.Error())
 	}
+	parseDur := time.Since(parseStart)
 
 	// Deletion: media_file rows whose path left the manifest.
 	removed, err := e.deleteStale(ctx, walk)
@@ -188,7 +193,9 @@ func (e *Engine) run(id int) {
 	if err := e.finalize(ctx, id, walk, errs, albums); err != nil {
 		e.log.Error("scan finalize failed", "id", id, "err", err)
 	} else {
-		e.log.Info("scan complete", "id", id, "audio", len(walk.audio), "errors", errs.len())
+		e.log.Info("scan complete", "id", id, "audio", len(walk.audio), "errors", errs.len(),
+			"walk_ms", walkDur.Milliseconds(), "parse_ms", parseDur.Milliseconds(),
+			"commit_ms", commitDur.Milliseconds())
 	}
 }
 
@@ -352,8 +359,10 @@ func (s *scanErrors) snapshot() []string {
 	return out
 }
 
-// parse runs the worker pool and batched commits.
-func (e *Engine) parse(ctx context.Context, id int, walk *walkResult, errs *scanErrors, albums map[string]AlbumRef) error {
+// parse runs the worker pool and batched commits. It returns the total
+// time spent inside commit batches (serial single-writer work, exposed
+// in the scan-complete log so parse vs commit bottlenecks are visible).
+func (e *Engine) parse(ctx context.Context, id int, walk *walkResult, errs *scanErrors, albums map[string]AlbumRef) (time.Duration, error) {
 	jobs := make(chan string, e.workers*2)
 	type result struct {
 		path string
@@ -378,7 +387,10 @@ func (e *Engine) parse(ctx context.Context, id int, walk *walkResult, errs *scan
 		close(results)
 	}()
 
+	var commitNanos int64
 	commit := func(batch []*ParsedFile) error {
+		start := time.Now()
+		defer func() { commitNanos += time.Since(start).Nanoseconds() }()
 		if len(batch) > 0 {
 			err := e.store.ExecTx(ctx, func(ts *db.Store) error {
 				for _, pf := range batch {
@@ -476,7 +488,7 @@ func (e *Engine) parse(ctx context.Context, id int, walk *walkResult, errs *scan
 	if lastErr == nil {
 		lastErr = flushBatch()
 	}
-	return lastErr
+	return time.Duration(commitNanos), lastErr
 }
 
 // libForPath maps a file path to its library id by longest root prefix.

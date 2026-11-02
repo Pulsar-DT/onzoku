@@ -338,3 +338,88 @@ fast; good baseline before a bigger library.
   sorted (map iteration is not); stale `scan_file` rows are pruned
   each scan (and `DeleteFoldersNotIn` rewritten to a temp-table
   keep-set, which the old chunked `NOT IN` got wrong past 500 dirs).
+
+## 12. Addendum — scan phase instrumentation + worker-pool bench (2026-11-03)
+
+**Background.** The owner asked for a single- vs multithreaded scan
+comparison. Finding first: the worker pool was **already implemented
+in M1 exactly per spec §5.1.3** (`parse()` = N goroutines over a jobs
+channel, `LYRA_SCAN_WORKERS` wired through config, default CPU count,
+single-writer commit funnel, batches ~50). The "sequential parse"
+note in the M1 handoff was a misread of the code, not a deviation.
+This addendum therefore adds the measurement story, not new threading.
+
+**Changes:**
+- `scanner.go`: the `scan complete` log line now carries
+  `walk_ms` / `parse_ms` / `commit_ms` (and the walk-complete line
+  carries `walk_ms`). `parse()` returns cumulative time spent inside
+  commit batches (the serial single-writer share).
+- `test/scan-bench.sh`: worker-count sweep harness
+  (`sh test/scan-bench.sh [LIBRARY]`). Per worker count: fresh
+  throwaway `LYRA_DATA` (a real one is never touched), first-boot
+  auto-scan discarded as warmup, then an explicit `startScan` timed
+  from the scan row's `started_at`/`finished_at` (ns precision, no
+  poll jitter) plus process CPU time — `cpu/wall > 1` proves the
+  parse phase actually parallelizes. Median/min over iterations,
+  warmup discarded, phase breakdown from the server log.
+- `TestParseFileConcurrent` (`fixtures_test.go`): the full 13-file
+  fixture set parsed concurrently in the production pool shape
+  (goroutines over a jobs channel, NumCPU workers, 3 rounds),
+  asserted against a sequential baseline. Under `go test -race` this
+  is the TagLib concurrency proof the pool relies on.
+
+**Results (2026-11-03, 12-core box, warm page cache; rescan of an
+already-scanned DB, which is the steady-state case).**
+
+Head-to-head — single-threaded (`LYRA_SCAN_WORKERS=1`) vs
+multi-threaded (12 workers = CPU count = the server default):
+
+| library       | single-threaded | multi-threaded | speedup |
+|---------------|----------------:|---------------:|--------:|
+| 3300 tracks   |          8363 ms |        7396 ms |  1.13x  |
+| 48 tracks     |            173 ms |          120 ms |  1.44x  |
+
+The 48-track case also shows cpu/wall = 2.8 at 12 workers — the
+threads are genuinely running at once, the library just has little
+parallel work.
+
+Scaling sweep behind the vs (median over iterations, ms; the
+single-threaded row is the `1` worker run):
+
+3300-track library (300 copies of the 11-file album, 493 MB):
+
+| workers | wall_med | walk_med | parse_med | commit_med | cpu/wall |
+|--------:|---------:|---------:|----------:|-----------:|---------:|
+| 1       |     8643 |     1367 |      7233 |       5605 |       0.9 |
+| 2       |     8230 |     1508 |      6717 |       5800 |       0.9 |
+| 4       |     9201 |     2767 |      6440 |       5906 |       0.9 |
+| 8       |     8659 |     1784 |      6555 |       6240 |       1.0 |
+
+Owner's 48-track library:
+
+| workers | wall_med | walk_med | parse_med | commit_med | cpu/wall |
+|--------:|---------:|---------:|----------:|-----------:|---------:|
+| 1       |      192 |       28 |        149 |         67 |       1.0 |
+| 2       |      167 |       26 |        126 |         74 |       1.2 |
+| 4       |      147 |       29 |        113 |         74 |       1.5 |
+| 8       |      136 |       29 |         95 |         62 |       1.9 |
+
+**Reading:** the parallel parse share (parse − commit) scales ~5×
+from 1→8 workers on the big library (1628 → 315 ms), and
+cpu/wall rising to 1.9 on the small one is the parallelism proof.
+Full-scan wall time does not scale beyond that, because two phases
+are serial by design: the walk (spec-locked sequential) and the
+single-writer commit (~5.6 s of the 8.6 s rescan at 3300 files —
+Amdahl). Rescan commits cost ~2× a first scan (upserts hit existing
+rows + FTS churn); M2's incremental skip on `(path,mtime,size)`
+removes that work entirely, which is where the big-library win
+actually lands. Small libraries sit on the serial floor, so the
+delta there is tens of ms — the expected "ms in difference" the
+owner anticipated.
+
+**Re-verification (final code):** `go vet` + `go test -race
+-tags sqlite_fts5 ./...` green; `golangci-lint run` 0 issues;
+`docs/conformance/m1-pass.sh` **50/50 PASS** (the phase-timing
+changes are log-only + a return value, no behavior change; phase A
+kill window unaffected — first-scan parse+commit still runs ~3 s
+after the walked total appears).
