@@ -4,7 +4,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"encoding/json"
-	"errors"
+	"fmt"
 	"time"
 
 	"github.com/ctag07/Lyra/internal/types"
@@ -17,14 +17,24 @@ func (j *JSONSlice[T]) Scan(value interface{}) error {
 		*j = make([]T, 0)
 		return nil
 	}
-	bytes, ok := value.([]byte)
-	if !ok {
-		return errors.New("type assertion to []byte failed")
+	// mattn/go-sqlite3 returns TEXT/JSON columns as string, BLOB as
+	// []byte; accept both.
+	var bytes []byte
+	switch v := value.(type) {
+	case []byte:
+		bytes = v
+	case string:
+		bytes = []byte(v)
+	default:
+		return fmt.Errorf("unsupported type %T for JSONSlice", value)
 	}
 	return json.Unmarshal(bytes, j)
 }
 
-func (j *JSONSlice[T]) Value() (driver.Value, error) {
+// Value uses a value receiver so both JSONSlice[T] and *JSONSlice[T]
+// satisfy driver.Valuer: database/sql converts bound arguments by value,
+// and a pointer-receiver method is invisible on the field itself.
+func (j JSONSlice[T]) Value() (driver.Value, error) {
 	if j == nil {
 		return "[]", nil
 	}

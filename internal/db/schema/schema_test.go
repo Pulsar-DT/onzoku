@@ -23,8 +23,8 @@ func TestApplyMigrationsIdempotent(t *testing.T) {
 	if err := db.QueryRow("SELECT COUNT(*) FROM schema_migrations").Scan(&n); err != nil {
 		t.Fatal(err)
 	}
-	if n != 9 {
-		t.Errorf("migrations recorded = %d, want 9", n)
+	if n != 10 {
+		t.Errorf("migrations recorded = %d, want 10", n)
 	}
 
 	// Second apply is a no-op.
@@ -34,7 +34,7 @@ func TestApplyMigrationsIdempotent(t *testing.T) {
 	if err := db.QueryRow("SELECT COUNT(*) FROM schema_migrations").Scan(&n); err != nil {
 		t.Fatal(err)
 	}
-	if n != 9 {
-		t.Errorf("after re-apply = %d, want 9", n)
+	if n != 10 {
+		t.Errorf("after re-apply = %d, want 10", n)
 	}
 }

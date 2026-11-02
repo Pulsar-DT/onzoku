@@ -33,4 +33,4 @@ bin
 # lyra build output
 dist/
 config.json
-data/
+/data/

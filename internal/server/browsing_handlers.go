@@ -3,8 +3,10 @@ package server
 import (
 	"fmt"
 	"net/http"
+	"sort"
 	"strconv"
 
+	"github.com/ctag07/Lyra/internal/db"
 	"github.com/ctag07/Lyra/internal/subsonic"
 	"github.com/ctag07/Lyra/internal/types"
 )
@@ -31,10 +33,20 @@ func (s *Server) getMusicFoldersHandler(w http.ResponseWriter, r *http.Request) 
 
 func (s *Server) getIndexesHandler(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	user := subsonic.UserFromContext(ctx)
 	libID, _ := strconv.Atoi(r.Form.Get("musicFolderId"))
 
-	// Implementation focuses on folder-based structure (file system browsing)
-	models, _ := s.store.Core.GetRootFolders(ctx, libID)
+	// OpenSubsonic contract: without musicFolderId, index the user's
+	// accessible libraries (mirrors getMusicDirectory with empty id).
+	var models []*db.FolderModel
+	if libID > 0 {
+		models, _ = s.store.Core.GetRootFolders(ctx, libID)
+	} else {
+		for _, fid := range user.Folder {
+			folders, _ := s.store.Core.GetRootFolders(ctx, fid)
+			models = append(models, folders...)
+		}
+	}
 
 	var children []types.Child
 	for _, m := range models {
@@ -54,14 +66,31 @@ func (s *Server) getMusicDirectoryHandler(w http.ResponseWriter, r *http.Request
 	user := subsonic.UserFromContext(ctx)
 	id := r.Form.Get("id")
 
-	dir, _ := s.store.Core.GetFolder(ctx, id)
-	if dir == nil {
-		s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
-		return
-	}
+	var dir *db.FolderModel
+	var subDirs []*db.FolderModel
+	var tracks []*db.TrackModel
 
-	subDirs, _ := s.store.Core.GetFoldersByParent(ctx, id)
-	tracks, _ := s.store.Tracks.GetTracksByFolder(ctx, user.ID, id)
+	if id == "" {
+		// OpenSubsonic contract: empty id = library root(s).
+		for _, fid := range user.Folder {
+			folders, _ := s.store.Core.GetRootFolders(ctx, fid)
+			subDirs = append(subDirs, folders...)
+		}
+		dir = &db.FolderModel{ID: "", Name: ""}
+	} else {
+		var err error
+		dir, err = s.store.Core.GetFolder(ctx, id)
+		if err != nil {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+			return
+		}
+		if dir == nil {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
+			return
+		}
+		subDirs, _ = s.store.Core.GetFoldersByParent(ctx, id)
+		tracks, _ = s.store.Tracks.GetTracksByFolder(ctx, user.ID, id)
+	}
 
 	var children []types.Child
 	for _, sd := range subDirs {
@@ -107,8 +136,15 @@ func (s *Server) getArtistsHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var indices []types.IndexID3
-	for k, v := range indicesMap {
-		indices = append(indices, types.IndexID3{Name: k, Artist: v})
+	// Map iteration is unordered; OpenSubsonic clients rely on the
+	// index being sorted by its letter.
+	keys := make([]string, 0, len(indicesMap))
+	for k := range indicesMap {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		indices = append(indices, types.IndexID3{Name: k, Artist: indicesMap[k]})
 	}
 
 	resp := subsonic.NewResponse(nil)

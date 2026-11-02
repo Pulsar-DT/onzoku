@@ -1,0 +1,652 @@
+#!/bin/sh
+# Lyra M1 scanner conformance harness — the self-test proof for
+# docs/milestones/m1-scanner.md §7. One command:
+#
+#   sh docs/conformance/m1-pass.sh
+#
+# Phases:
+#   A. big library (300 copies of album1, 3300 tracks): boot -> auto-scan
+#      -> getScanStatus mid-scan shows the REAL total (walk-before-parse)
+#      with processed<total -> kill -9 mid-scan -> reboot -> orphan scan
+#      row 'interrupted' -> startScan -> completes at the true count.
+#   B. committed fixture library (15 tracks, 20 files incl. hidden dir,
+#      .lrc sidecar, folder art, junk): scan -> manifest + exact counts +
+#      exact tag values (moods, replay gain, lyrics, ISRC, explicit, BPM,
+#      composer) + feat. split + compilation flag; all 8 browse endpoints
+#      with exact expected JSON; stream Range 206 + exact bytes; download
+#      Content-Disposition + Range 206; getCoverArt bytes == fixture art;
+#      rescan idempotency (stable track IDs).
+#   C. delete album2 -> rescan -> rows + FTS gone.
+#
+# Dependencies: go (builds with -tags sqlite_fts5), curl, jq, python3
+# (sqlite3 module), coreutils.
+#
+# Environment:
+#   M1_PORT       server port               (default 4200)
+#   M1_BIG_COPIES album1 copies for phase A (default 300)
+#
+# Exit: 0 when every check passed, 1 otherwise. On failure the scratch
+# workdir (DB + logs) is kept and its path is printed.
+
+set -u
+
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+REPO=$(cd "$SCRIPT_DIR/../.." && pwd)
+FIX="$REPO/test/data/fixtures"
+
+PORT="${M1_PORT:-4200}"
+URL="http://localhost:$PORT"
+BIG_COPIES="${M1_BIG_COPIES:-300}"
+BIG_TOTAL=$((BIG_COPIES * 11))
+MKEY="0123456789abcdef0123456789abcdef"
+V="1.16.1"
+C="lyra-m1"
+U="admin"
+P="password"
+
+PASS_COUNT=0
+FAIL_COUNT=0
+SRV_PID=""
+WORK=""
+
+pass() { PASS_COUNT=$((PASS_COUNT + 1)); echo "PASS  $1"; }
+fail() { FAIL_COUNT=$((FAIL_COUNT + 1)); echo "FAIL  $1  $2"; }
+note() { echo "      $*"; }
+
+cleanup() {
+	if [ -n "${SRV_PID:-}" ] && kill -0 "$SRV_PID" 2>/dev/null; then
+		kill -9 "$SRV_PID" 2>/dev/null
+		wait "$SRV_PID" 2>/dev/null
+	fi
+	if [ "$FAIL_COUNT" -eq 0 ] && [ -n "$WORK" ]; then
+		rm -rf "$WORK"
+		note "workdir removed: $WORK"
+	else
+		note "workdir kept: $WORK"
+	fi
+}
+trap cleanup EXIT
+
+# --- dependencies ---
+for tool in go curl jq python3 cmp dd; do
+	if ! command -v "$tool" >/dev/null 2>&1; then
+		echo "m1-pass: missing dependency: $tool" >&2
+		exit 1
+	fi
+done
+python3 -c 'import sqlite3' 2>/dev/null || { echo "m1-pass: python3 sqlite3 module missing" >&2; exit 1; }
+[ -d "$FIX" ] || { echo "m1-pass: fixtures missing at $FIX (run test/data/fixtures/generate.sh)" >&2; exit 1; }
+
+# --- scratch space ---
+WORK=$(mktemp -d /tmp/opencode/lyra-m1-pass.XXXXXX)
+DA="$WORK/data-a"   # phase A data dir
+DB="$WORK/data-b"   # phase B/C data dir
+DBP="$DB/lyra.db"
+
+# --- server lifecycle ---
+start_server() { # $1 data-dir $2 lib-dir $3 logfile
+	LYRA_PORT="$PORT" LYRA_MASTER_KEY="$MKEY" LYRA_DATA="$1" LYRA_LIBRARIES="$2" \
+		"$WORK/lyra" >>"$3" 2>&1 &
+	SRV_PID=$!
+}
+
+stop_server() { # SIGTERM; exit code in SRV_EXIT
+	kill -TERM "$SRV_PID" 2>/dev/null
+	wait "$SRV_PID" 2>/dev/null
+	SRV_EXIT=$?
+	SRV_PID=""
+}
+
+wait_ping() {
+	i=0
+	while [ $i -lt 100 ]; do
+		out=$(curl -s --get "$URL/rest/ping.view" -d "c=$C" -d "v=$V" -d "u=$U" -d "p=$P" -d "f=json" 2>/dev/null)
+		case $out in *'"status":"ok"'*) return 0 ;; esac
+		i=$((i + 1)); sleep 0.1
+	done
+	return 1
+}
+
+# api <endpoint> [k=v ...] -> JSON body (f=json)
+api() {
+	ep=$1; shift
+	curl -sS --get "$URL/rest/$ep.view" \
+		-d "c=$C" -d "v=$V" -d "u=$U" -d "p=$P" -d "f=json" "$@"
+}
+
+# wait_done <seconds> — polls getScanStatus until scanning=false
+wait_done() {
+	i=0
+	max=$(( $1 * 10 ))
+	while [ $i -lt $max ]; do
+		st=$(api getScanStatus 2>/dev/null || true)
+		# jq gotcha: `false // "n/a"` yields "n/a" (false is "no value");
+		# test for null explicitly instead.
+		sc=$(printf '%s' "$st" | jq -r '.["subsonic-response"].scanStatus.scanning | if . == null then "n/a" else tostring end')
+		if [ "$sc" = "false" ]; then
+			LAST_ST="$st"
+			return 0
+		fi
+		i=$((i + 1)); sleep 0.1
+	done
+	LAST_ST="$st"
+	return 1
+}
+
+# dbq <sql> — one python3 sqlite3 read against $CURDB (falls back to $DBP)
+dbq() {
+	python3 - "${CURDB:-$DBP}" "$1" <<'PY'
+import sqlite3, sys
+con = sqlite3.connect("file:%s?busy_timeout=5000" % sys.argv[1], uri=True)
+for row in con.execute(sys.argv[2]):
+    print("\t".join("" if x is None else str(x) for x in row))
+PY
+}
+
+ss_get() { # field of LAST_ST scanStatus (null/missing -> empty)
+	printf '%s' "$LAST_ST" | jq -r ".[\"subsonic-response\"].scanStatus.$1 | if . == null then \"\" else tostring end"
+}
+
+# --- build ---
+echo "building lyra (sqlite_fts5)..."
+(cd "$REPO" && go build -tags sqlite_fts5 -o "$WORK/lyra" ./cmd/main) || {
+	echo "m1-pass: build failed" >&2
+	exit 1
+}
+
+# --- preflight: port free ---
+if curl -s --max-time 1 --get "$URL/rest/ping.view" -d "c=$C" -d "v=$V" -d "f=json" 2>/dev/null | grep -q 'subsonic-response'; then
+	echo "m1-pass: port $PORT already serving; set M1_PORT" >&2
+	exit 1
+fi
+
+# =====================================================================
+# Phase A — kill -9 mid-scan on a big library
+# =====================================================================
+echo ""
+echo "== phase A: kill -9 mid-scan (big library, $BIG_TOTAL tracks) =="
+
+BIGLIB="$WORK/biglib"
+rm -rf "$BIGLIB"
+mkdir -p "$BIGLIB"
+i=1
+while [ $i -le $BIG_COPIES ]; do
+	cp -r "$FIX/album1" "$BIGLIB/album1.$i"
+	i=$((i + 1))
+done
+
+rm -rf "$DA"
+CURDB="$DA/lyra.db"
+start_server "$DA" "$BIGLIB" "$WORK/srv-a1.log"
+wait_ping || { fail "phase A boot" "ping timeout"; exit 1; }
+pass "phase A boot (auto-scan on first boot)"
+
+# Poll for the mid-scan window: total already at the real (walked) value
+# while processed is still behind. Kill -9 at the first such sample.
+killed=0
+i=0
+while [ $i -lt 400 ]; do
+	st=$(api getScanStatus 2>/dev/null || true)
+	sc=$(printf '%s' "$st" | jq -r '.["subsonic-response"].scanStatus.scanning // "n/a"')
+	if [ "$sc" = "true" ]; then
+		tot=$(printf '%s' "$st" | jq -r '.["subsonic-response"].scanStatus.total // 0')
+		pco=$(printf '%s' "$st" | jq -r '.["subsonic-response"].scanStatus.processed // 0')
+		phs=$(printf '%s' "$st" | jq -r '.["subsonic-response"].scanStatus.phase // "??"')
+		if [ "$tot" = "$BIG_TOTAL" ] && [ "$pco" -lt "$BIG_TOTAL" ] 2>/dev/null; then
+			pass "mid-scan: real total=$tot (walk before parse), processed=$pco<$tot, phase=$phs"
+			kill -9 "$SRV_PID" 2>/dev/null
+			wait "$SRV_PID" 2>/dev/null
+			SRV_EXIT=$?
+			SRV_PID=""
+			if [ "$SRV_EXIT" = "137" ]; then
+				pass "kill -9 delivered (exit 137)"
+				killed=1
+			else
+				fail "kill -9" "exit $SRV_EXIT"
+			fi
+			break
+		fi
+	fi
+	i=$((i + 1)); sleep 0.05
+done
+if [ "$killed" != "1" ]; then
+	fail "kill -9 mid-scan" "scan finished before the processed<total window was observed"
+fi
+
+# Reboot: orphan scan row must be marked interrupted.
+start_server "$DA" "$BIGLIB" "$WORK/srv-a2.log"
+wait_ping || fail "phase A reboot" "ping timeout"
+row=$(dbq "select status from scan order by id desc limit 1")
+if [ "$row" = "interrupted" ]; then
+	pass "orphan scan row marked 'interrupted' on reboot"
+else
+	fail "orphan scan row" "status=$row"
+fi
+LAST_ST=$(api getScanStatus)
+if [ "$(ss_get scanning)" = "false" ]; then
+	pass "getScanStatus consistent after reboot (scanning=false)"
+else
+	fail "getScanStatus after reboot" "$LAST_ST"
+fi
+
+# Re-scan to completion.
+api startScan >/dev/null 2>&1
+if wait_done 120; then
+	cnt=$(ss_get count)
+	lsn=$(ss_get lastScan)
+	if [ "$cnt" = "$BIG_TOTAL" ]; then
+		pass "rescan after interrupt completed: count=$cnt"
+	else
+		fail "rescan after interrupt" "count=$cnt want=$BIG_TOTAL"
+	fi
+	if [ -n "$lsn" ]; then
+		pass "lastScan set after rescan"
+	else
+		fail "lastScan" "empty"
+	fi
+else
+	fail "rescan after interrupt" "timed out: $LAST_ST"
+fi
+row=$(dbq "select status || '/' || total || '/' || processed from scan order by id desc limit 1")
+if [ "$row" = "complete/$BIG_TOTAL/$BIG_TOTAL" ]; then
+	pass "scan row: complete, processed==total==$BIG_TOTAL"
+else
+	fail "scan row after rescan" "$row"
+fi
+stop_server
+if [ "$SRV_EXIT" = "0" ]; then
+	pass "graceful SIGTERM (exit 0)"
+else
+	fail "graceful SIGTERM" "exit $SRV_EXIT"
+fi
+
+# =====================================================================
+# Phase B — committed fixture library: scan + exact assertions
+# =====================================================================
+echo ""
+echo "== phase B: fixture library (15 tracks / 20 files) =="
+
+LIBB="$WORK/library"
+rm -rf "$LIBB" "$DB"
+cp -a "$FIX" "$LIBB"
+CURDB="$DBP"
+
+start_server "$DB" "$LIBB" "$WORK/srv-b1.log"
+wait_ping || { fail "phase B boot" "ping timeout"; exit 1; }
+if wait_done 60; then
+	pass "fixture scan completed (auto-scan, first boot)"
+else
+	fail "fixture scan" "timed out: $LAST_ST"
+fi
+
+# --- scan row + manifest ---
+row=$(dbq "select status || '/' || total || '/' || processed from scan order by id desc limit 1")
+if [ "$row" = "complete/15/15" ]; then
+	pass "scan row: complete, total=15, processed=15 (true total)"
+else
+	fail "scan row" "$row"
+fi
+cnt=$(ss_get count)
+lsn=$(ss_get lastScan)
+if [ "$cnt" = "15" ] && [ -n "$lsn" ]; then
+	pass "getScanStatus: count=15, lastScan set"
+else
+	fail "getScanStatus" "count=$cnt lastScan=$lsn"
+fi
+n=$(dbq "select count(*) from scan_file")
+if [ "$n" = "20" ]; then
+	pass "scan_file manifest: 20 rows == 20 non-hidden files on disk"
+else
+	fail "scan_file manifest" "rows=$n want=20"
+fi
+row=$(dbq "select type || ':' || count(*) from scan_file group by type order by type")
+want="art:2
+audio:15
+lrc:1
+other:2"
+if [ "$row" = "$want" ]; then
+	pass "scan_file types: art=2 audio=15 lrc=1 other=2"
+else
+	fail "scan_file types" "$row"
+fi
+n=$(dbq "select count(*) from scan_file where path like '%/.hidden/%'")
+if [ "$n" = "0" ]; then
+	pass "hidden dir skipped by scanner"
+else
+	fail "hidden dir" "$n files under .hidden in manifest"
+fi
+
+# --- entity counts ---
+row=$(dbq "select (select count(*) from media_file) || '/' || (select count(*) from artist) || '/' || (select count(*) from album)")
+if [ "$row" = "15/5/3" ]; then
+	pass "counts: 15 tracks / 5 artists / 3 albums"
+else
+	fail "counts" "$row want=15/5/3"
+fi
+
+# --- exact tag values: the "full" file (track-a.flac) ---
+mism=$(python3 - "$DBP" "$LIBB" <<'PY'
+import sqlite3, sys
+con = sqlite3.connect("file:%s?busy_timeout=5000" % sys.argv[1], uri=True)
+cur = con.execute("select * from media_file where path=?", (sys.argv[2] + "/album1/track-a.flac",))
+cols = [d[0] for d in cur.description]
+row = cur.fetchone()
+if row is None:
+    sys.exit("track-a.flac missing from media_file")
+m = dict(zip(cols, row))
+exp = {
+    "title": "Track A", "artist": "Test Artist", "album": "Album One",
+    "album_artist": "Test Artist", "genre": "Ambient", "year": 2020,
+    "track_number": 1, "disc_number": 1, "sample_rate": 44100,
+    "channels": 1, "bit_depth": 16, "bpm": 120,
+    "explicit_status": "explicit", "display_composer": "Composer One",
+    "comment": "fixture comment",
+    "moods_json": '["chill","relaxed"]',
+    "genres_json": '[{"name":"Ambient"}]',
+    "isrc_json": '["USX120000001"]',
+    "lyrics": '[{"source":"embedded","text":"hello from the fixture"}]',
+    "rg_track_gain": -8.5, "rg_track_peak": 0.95,
+    "rg_album_gain": -9.1, "rg_album_peak": 0.91,
+}
+bad = []
+for k, v in exp.items():
+    got = m.get(k)
+    if isinstance(got, bytes):
+        got = got.decode()
+    if got != v:
+        bad.append("%s: want %r got %r" % (k, v, got))
+d = m.get("duration") or 0
+if not (1.9 <= d <= 2.1):
+    bad.append("duration: %r" % (d,))
+if not m.get("embed_art_path"):
+    bad.append("embed_art_path: empty")
+print("\n".join(bad))
+PY
+)
+if [ -z "$mism" ]; then
+	pass "track-a exact values (23 fields: tags, TMOO moods, replay gain, lyrics, ISRC, explicit, BPM, composer)"
+else
+	fail "track-a exact values" "$mism"
+fi
+
+# --- feat. split: track-k.mp3 ---
+row=$(dbq "select a.name || \"<\" || mfa.role || \">\" from media_file m join media_file_artists mfa on mfa.media_file_id=m.id join artist a on a.id=mfa.artist_id where m.path='$LIBB/album1/track-k.mp3' order by a.name")
+want="Guest One<feat>
+Test Artist<>"
+if [ "$row" = "$want" ]; then
+	pass "feat. split: 'Test Artist feat. Guest One' -> main + feat roles"
+else
+	fail "feat. split" "$row"
+fi
+a=$(dbq "select artist from media_file where path='$LIBB/album1/track-k.mp3'")
+if [ "$a" = "Test Artist" ]; then
+	pass "track artist = main artist ('Test Artist', not the feat. string)"
+else
+	fail "track artist" "$a"
+fi
+
+# --- compilation heuristic ---
+row=$(dbq "select name || '/' || compilation || '/' || song_count from album order by name")
+want="Album One/0/11
+Album Two/0/2
+Best Of/1/2"
+if [ "$row" = "$want" ]; then
+	pass "compilation: Best Of flagged (2 distinct track artists), others not"
+else
+	fail "compilation" "$row"
+fi
+
+# --- browse endpoints: exact expected JSON ---
+LIBID=$(dbq "select id from library where path='$LIBB'")
+TAID=$(dbq "select id from media_file where path='$LIBB/album1/track-a.flac'")
+A1ID=$(dbq "select id from album where name='Album One'")
+BOID=$(dbq "select id from album where name='Best Of'")
+TAIDART=$(dbq "select id from artist where name='Test Artist'")
+
+# 1. getMusicDirectory id="" -> library roots
+got=$(api getMusicDirectory -d "id=" | jq -c '[.["subsonic-response"].directory.child[] | {id, title, isDir}]')
+want="[{\"id\":\"$LIBB\",\"title\":\"library\",\"isDir\":true}]"
+if [ "$got" = "$want" ]; then
+	pass "getMusicDirectory roots (empty id = library roots)"
+else
+	fail "getMusicDirectory roots" "$got"
+fi
+
+# 2. getMusicDirectory at root -> 3 visible dirs (hidden skipped)
+got=$(api getMusicDirectory -d "id=$LIBB" | jq -c '[.["subsonic-response"].directory.child[].title] | sort')
+if [ "$got" = '["album1","album2","compilation"]' ]; then
+	pass "getMusicDirectory root children (3 dirs, .hidden hidden)"
+else
+	fail "getMusicDirectory root children" "$got"
+fi
+
+# 3. getMusicDirectory album1 -> 11 tracks with exact values
+b=$(api getMusicDirectory -d "id=$LIBB/album1")
+n=$(printf '%s' "$b" | jq '.["subsonic-response"].directory.child | length')
+if [ "$n" = "11" ]; then
+	pass "getMusicDirectory album1: 11 children"
+else
+	fail "getMusicDirectory album1" "children=$n"
+fi
+got=$(printf '%s' "$b" | jq -c '.["subsonic-response"].directory.child[] | select(.title=="Track A") | {track, artist, album, year, genre, duration, samplingRate, channelCount, bitDepth, bpm, suffix, coverArt}')
+want="{\"track\":1,\"artist\":\"Test Artist\",\"album\":\"Album One\",\"year\":2020,\"genre\":\"Ambient\",\"duration\":2,\"samplingRate\":44100,\"channelCount\":1,\"bitDepth\":16,\"bpm\":120,\"suffix\":\"flac\",\"coverArt\":\"mf-$TAID\"}"
+if [ "$got" = "$want" ]; then
+	pass "getMusicDirectory track-a: exact child fields"
+else
+	fail "getMusicDirectory track-a" "$got"
+fi
+got=$(printf '%s' "$b" | jq -r '.["subsonic-response"].directory.child[] | select(.title=="Track K") | .artist')
+if [ "$got" = "Test Artist" ]; then
+	pass "getMusicDirectory track-k: artist shows main artist"
+else
+	fail "getMusicDirectory track-k" "$got"
+fi
+
+# 4. getArtists -> exact index
+got=$(api getArtists | jq -c '[.["subsonic-response"].artists.index[] | {n: .name, a: [.artist[].name]}]')
+want='[{"n":"A","a":["Artist X","Artist Y"]},{"n":"G","a":["Guest One"]},{"n":"T","a":["Test Artist"]},{"n":"V","a":["Various Artists"]}]'
+if [ "$got" = "$want" ]; then
+	pass "getArtists: exact A/G/T/V index (incl. feat artist + VA)"
+else
+	fail "getArtists" "$got"
+fi
+
+# 5. getAlbum -> Album One + Best Of
+got=$(api getAlbum -d "id=$A1ID" | jq -c '.["subsonic-response"].album | {name, artist, songCount, isCompilation, songs: [.song[].title] | sort}')
+want="{\"name\":\"Album One\",\"artist\":\"Test Artist\",\"songCount\":11,\"isCompilation\":false,\"songs\":[\"Track A\",\"Track B\",\"Track C\",\"Track D\",\"Track E\",\"Track F\",\"Track G\",\"Track H\",\"Track I\",\"Track J\",\"Track K\"]}"
+if [ "$got" = "$want" ]; then
+	pass "getAlbum Album One: exact songs"
+else
+	fail "getAlbum Album One" "$got"
+fi
+got=$(api getAlbum -d "id=$BOID" | jq -c '.["subsonic-response"].album | {artist, isCompilation}')
+if [ "$got" = '{"artist":"Various Artists","isCompilation":true}' ]; then
+	pass "getAlbum Best Of: compilation, Various Artists"
+else
+	fail "getAlbum Best Of" "$got"
+fi
+
+# 6. getAlbumList2
+got=$(api getAlbumList2 -d "type=alphabeticalbyname" | jq -c '[.["subsonic-response"].albumList2.album[].name]')
+if [ "$got" = '["Album One","Album Two","Best Of"]' ]; then
+	pass "getAlbumList2 alphabeticalbyname: exact 3 albums"
+else
+	fail "getAlbumList2" "$got"
+fi
+
+# 7. getSong
+got=$(api getSong -d "id=$TAID" | jq -c '.["subsonic-response"].song | {title, album, artist, duration}')
+if [ "$got" = '{"title":"Track A","album":"Album One","artist":"Test Artist","duration":2}' ]; then
+	pass "getSong: exact values"
+else
+	fail "getSong" "$got"
+fi
+
+# 8. search2 / search3 (FTS)
+n=$(api search2 -d "query=Track" | jq '.["subsonic-response"].searchResult2.song | length')
+if [ "$n" = "15" ]; then
+	pass "search2 query=Track: 15 songs (FTS)"
+else
+	fail "search2" "songs=$n"
+fi
+n=$(api search3 -d "query=Track" -d "count=30" | jq '.["subsonic-response"].searchResult3.song | length')
+if [ "$n" = "15" ]; then
+	pass "search3 query=Track: 15 songs (FTS)"
+else
+	fail "search3" "songs=$n"
+fi
+
+# 9. getGenres
+got=$(api getGenres | jq -c '[.["subsonic-response"].genres.genre[] | {value, songCount}] | sort_by(.value)')
+if [ "$got" = '[{"value":"Ambient","songCount":1},{"value":"Rock","songCount":1}]' ]; then
+	pass "getGenres: exact Ambient/Rock"
+else
+	fail "getGenres" "$got"
+fi
+
+# 10. getIndexes (with and without musicFolderId)
+got=$(api getIndexes -d "musicFolderId=$LIBID" | jq -c '[.["subsonic-response"].indexes.child[] | {title, isDir}]')
+if [ "$got" = "[{\"title\":\"library\",\"isDir\":true}]" ]; then
+	pass "getIndexes (musicFolderId): root folder"
+else
+	fail "getIndexes" "$got"
+fi
+got=$(api getIndexes | jq -c '[.["subsonic-response"].indexes.child[] | {title, isDir}]')
+if [ "$got" = "[{\"title\":\"library\",\"isDir\":true}]" ]; then
+	pass "getIndexes (no musicFolderId): falls back to accessible libraries"
+else
+	fail "getIndexes no-folder" "$got"
+fi
+
+# --- stream / download / cover art ---
+SZ=$(stat -c %s "$LIBB/album1/track-a.flac")
+out=$(curl -sS -w '%{http_code} %{size_download} %{content_type}' \
+	--get "$URL/rest/stream.view" -d "c=$C" -d "v=$V" -d "u=$U" -d "p=$P" -d "f=json" \
+	-d "id=$TAID" -o "$WORK/stream.bin")
+if [ "$out" = "200 $SZ audio/x-flac" ]; then
+	pass "stream: 200, full file ($SZ bytes), audio/x-flac"
+else
+	fail "stream" "$out"
+fi
+curl -sS -D "$WORK/r.hdr" -o "$WORK/r100.bin" -H 'Range: bytes=0-99' \
+	--get "$URL/rest/stream.view" -d "c=$C" -d "v=$V" -d "u=$U" -d "p=$P" -d "f=json" -d "id=$TAID"
+code=$(head -1 "$WORK/r.hdr" | awk '{print $2}')
+sz100=$(wc -c < "$WORK/r100.bin" | tr -d ' ')
+head -c 100 "$LIBB/album1/track-a.flac" > "$WORK/want100.bin"
+if [ "$code" = "206" ] && [ "$sz100" = "100" ] && grep -q "Content-Range: bytes 0-99/$SZ" "$WORK/r.hdr" \
+	&& cmp -s "$WORK/want100.bin" "$WORK/r100.bin"; then
+	pass "stream Range bytes=0-99: 206 + Content-Range + exact 100 bytes"
+else
+	fail "stream Range" "code=$code size=$sz100"
+fi
+dd if="$LIBB/album1/track-a.flac" bs=1 skip=100 count=100 2>/dev/null > "$WORK/want100b.bin"
+
+out=$(curl -sS -D "$WORK/d.hdr" -w '%{http_code} %{size_download}' \
+	--get "$URL/rest/download.view" -d "c=$C" -d "v=$V" -d "u=$U" -d "p=$P" -d "f=json" \
+	-d "id=$TAID" -o "$WORK/dl.bin")
+if [ "$out" = "200 $SZ" ] && grep -qi 'Content-Disposition: *attachment; filename="track-a.flac"' "$WORK/d.hdr"; then
+	pass "download: 200 + Content-Disposition attachment; filename=\"track-a.flac\""
+else
+	fail "download" "$out / $(grep -i content-disposition "$WORK/d.hdr")"
+fi
+curl -sS -D "$WORK/dr.hdr" -o "$WORK/dr100.bin" -H 'Range: bytes=100-199' \
+	--get "$URL/rest/download.view" -d "c=$C" -d "v=$V" -d "u=$U" -d "p=$P" -d "f=json" -d "id=$TAID"
+code=$(head -1 "$WORK/dr.hdr" | awk '{print $2}')
+szb=$(wc -c < "$WORK/dr100.bin" | tr -d ' ')
+if [ "$code" = "206" ] && [ "$szb" = "100" ] && cmp -s "$WORK/want100b.bin" "$WORK/dr100.bin"; then
+	pass "download Range bytes=100-199: 206 + exact bytes"
+else
+	fail "download Range" "code=$code size=$szb"
+fi
+
+cover_ok=1
+for ref in "mf-$TAID" "al-$A1ID" "ar-$TAIDART"; do
+	curl -sS -o "$WORK/cover.bin" -w '%{http_code} %{content_type}' \
+		--get "$URL/rest/getCoverArt.view" -d "c=$C" -d "v=$V" -d "u=$U" -d "p=$P" -d "f=json" \
+		-d "id=$ref" > "$WORK/cover.out"
+	line=$(cat "$WORK/cover.out")
+	if [ "$line" = "200 image/png" ] && cmp -s "$FIX/cover.png" "$WORK/cover.bin"; then
+		pass "getCoverArt $ref: 200 image/png, bytes == fixture art"
+	else
+		fail "getCoverArt $ref" "$line / $(cmp "$FIX/cover.png" "$WORK/cover.bin" 2>&1)"
+		cover_ok=0
+	fi
+done
+
+# --- rescan idempotency: stable IDs, same rows ---
+snap1=$(dbq "select id || ' ' || path from media_file order by id")
+api startScan >/dev/null 2>&1
+if wait_done 60; then
+	snap2=$(dbq "select id || ' ' || path from media_file order by id")
+	if [ "$snap1" = "$snap2" ]; then
+		pass "rescan idempotent: 15 stable track IDs, rows unchanged"
+	else
+		fail "rescan idempotent" "id/path set changed"
+	fi
+else
+	fail "rescan" "timed out: $LAST_ST"
+fi
+stop_server
+if [ "$SRV_EXIT" = "0" ]; then
+	pass "graceful SIGTERM (exit 0)"
+else
+	fail "graceful SIGTERM" "exit $SRV_EXIT"
+fi
+
+# =====================================================================
+# Phase C — delete files -> rescan -> rows + FTS gone
+# =====================================================================
+echo ""
+echo "== phase C: deletion detection + FTS cleanup =="
+
+rm -rf "$LIBB/album2"
+start_server "$DB" "$LIBB" "$WORK/srv-c1.log"
+wait_ping || fail "phase C boot" "ping timeout"
+api startScan >/dev/null 2>&1
+if wait_done 60; then
+	pass "rescan after deletion completed"
+else
+	fail "rescan after deletion" "timed out: $LAST_ST"
+fi
+row=$(dbq "select (select count(*) from media_file) || '/' || (select count(*) from scan_file) || '/' || (select count(*) from album)")
+if [ "$row" = "13/18/2" ]; then
+	pass "rows removed: 13 tracks / 18 manifest rows / 2 albums"
+else
+	fail "rows removed" "$row want=13/18/2"
+fi
+n=$(dbq "select count(*) from album where name='Album Two'")
+if [ "$n" = "0" ]; then
+	pass "orphan album 'Album Two' deleted"
+else
+	fail "orphan album" "$n rows remain"
+fi
+n=$(api search3 -d "query=Two" -d "count=10" | jq '.["subsonic-response"].searchResult3.album // [] | length')
+if [ "$n" = "0" ]; then
+	pass "FTS: 'Album Two' no longer searchable"
+else
+	fail "FTS after deletion" "still $n album hits for 'Two'"
+fi
+n=$(api search3 -d "query=Track" -d "count=30" | jq '.["subsonic-response"].searchResult3.song | length')
+if [ "$n" = "13" ]; then
+	pass "FTS: remaining 13 songs still searchable"
+else
+	fail "FTS survivors" "songs=$n want=13"
+fi
+stop_server
+if [ "$SRV_EXIT" = "0" ]; then
+	pass "graceful SIGTERM (exit 0)"
+else
+	fail "graceful SIGTERM" "exit $SRV_EXIT"
+fi
+
+# =====================================================================
+# Summary
+# =====================================================================
+echo ""
+echo "m1-pass: $PASS_COUNT passed, $FAIL_COUNT failed"
+if [ "$FAIL_COUNT" -eq 0 ]; then
+	echo "m1-pass: PASS"
+	exit 0
+fi
+echo "m1-pass: FAIL"
+exit 1

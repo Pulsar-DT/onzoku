@@ -10,6 +10,8 @@
 > `docs/milestones/m0-foundation.md` + M0 process deltas: CI-automated
 > container smoke, M0 owner pass on the local binary, git paused per
 > owner);
+> + **delta v1.3** (2026-11-03, additive — music upload: 1.0 scope,
+> §5.9 design, `upload` registration, M6 milestone);
 > implementation starts on owner signal at M0 (Lyra is pre-production
 > until then)
 > Date: 2026-11-02
@@ -77,6 +79,8 @@ test harness during the server phase.
 - **Shares** (public URLs, optional expiry/password)
 - **Podcasts** (RSS worker, episode downloads)
 - **Internet radio** (station CRUD)
+- **Uploads** (`upload.view` — client uploads audio files into a folder;
+  ingested through the scanner stack, §5.9)
 - **Similar tracks: `getSimilarSongs2`** (tag-based, in-process) — the
   client's instant-mix/auto-extend path. `getSonicSimilarTracks`
   (AudioMuse) is **not in 1.0** — client falls back to `getSimilarSongs2`.
@@ -163,7 +167,7 @@ The existing `lyra/` codebase (Go 1.25, ~5,000 lines, 65 files) is the
 placeholder name `getSonicSimilarity`) ·
 `getJukeboxStatus` / `userPresence` / `getLyricsByArtist` (with their
 features; `getLyricsByArtist` is part of the songLyrics extension family →
-M4).
+M4) · `upload` (M6, §5.9).
 
 ---
 
@@ -318,9 +322,21 @@ work-item engine, move detection, sidecars, and multi-library.
 
 ### 5.4 Stack notes
 
-go-taglib (cgo, libtag) for tags/pictures/USLT/SYLT/replay gain · avo for
-probe (no full-file reads for duration) · imaging for cover resize (one
-original + pre-generated 120/220/384 tiers) · Docker static cgo build.
+go.senan.xyz/taglib (TagLib 2.1.1 embedded Wasm via wazero — pure Go, no
+cgo) for tags/pictures/USLT/replay gain **and** probe (duration/bitrate/
+rate/channels/depth via `ReadProperties`) · imaging for cover resize (one
+original + pre-generated 120/220/384 tiers) · Docker static cgo build
+(cgo remains only for the SQLite amalgamation).
+
+> **Delta v1.4 (2026-11-03, M1 build):** the original "go-taglib (cgo,
+> libtag) + avo" plan is superseded. The canonical libtag Go binding
+> (`vbatts/go-taglib`) is an unmaintained 2012 clone, and no current
+> `avo` module exists at the recorded path. The modern TagLib binding
+> `go.senan.xyz/taglib` (sentriz/go-taglib) embeds TagLib 2.1.1 as Wasm:
+> zero new C dependencies, no libtag build step in Docker, and
+> `ReadProperties` covers the probe the avo dep was for. Confirmed by
+> the M1 flac parse spike (tags, properties, embedded-image
+> read/write all green).
 
 ### 5.5 Cover art (per locked art-fill-only decision)
 
@@ -377,6 +393,28 @@ parallel, never blocks scan completion):
 
 Enriched values overwrite scanner-derived moods; a re-parse (tag change)
 restores the tag/genre baseline, and the next enrichment run re-applies.
+
+### 5.9 Music upload (`upload.view`, M6 — delta v1.3)
+
+Standard OpenSubsonic `upload` (multipart POST; params: `file`, optional
+`sid` target folder, optional `album`/`artist` hints). Behavior:
+
+- **Auth:** any authenticated user (no extra permission in 1.0).
+- **Target folder:** `sid` → that library folder; absent → a configurable
+  default upload folder (default `<library>/Uploads`, created on first
+  upload). A `sid` outside the library → standard error.
+- **Filename:** sanitized (path separators and control chars stripped);
+  collision → `name (1).ext` dedup, never an overwrite.
+- **Format:** extension whitelist = the §5.4 scanner format list;
+  anything else is rejected with a standard error, file not written.
+- **Size cap:** `upload.max_mb` config (default **500 MB**); over the cap
+  → error, temp file cleaned up.
+- **Ingest:** once the write lands, parse through the §5.4 stack as a
+  single file and commit its `media_file` + `scan_file` rows — the file
+  is browseable/streamable immediately, no rescan needed. `album`/
+  `artist` hints are ignored in 1.0 (local tags are truth).
+- **Response:** standard `UploadResponse` (id + id3 fields populated from
+  the parsed tags).
 
 ---
 
@@ -634,6 +672,8 @@ tests green · conformance pass · owner manual list fully passed.
 - **Podcasts** — RSS worker (channel add/refresh, episode download,
   `getPodcasts` family).
 - **Internet radio** — station CRUD, stream pass-through.
+- **Uploads** — `upload.view` per §5.9 (folder target, default upload
+  folder, format whitelist, size cap, immediate single-file ingest).
 - **Spec slice:** share URL scheme + expiry/password; podcast worker
   cadence/limits.
 - **Owner test:**
@@ -643,6 +683,9 @@ tests green · conformance pass · owner manual list fully passed.
     expiry/password variants.
   - **Dino:** add podcast feed → episodes appear → play; radio station
     CRUD + stream.
+  - **Dino:** upload a file (folder target + default folder) → appears
+    in the library and streams; bad extension rejected; >500 MB
+    rejected.
 
 ### M7 — Admin API + bundled client panel
 - Admin API per §8.2 (standard + Lyra-namespaced), incl. **log ring-buffer

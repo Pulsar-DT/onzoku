@@ -21,6 +21,7 @@ type Store struct {
 	Interactions *InteractionRepo
 	Search       *SearchRepo
 	Extras       *ExtrasRepo
+	Scanner      *ScannerRepo
 }
 
 // NewStore creates a new Store backed by a DB connection pool.
@@ -60,6 +61,9 @@ func NewStore(db *sql.DB) (*Store, error) {
 	if s.Extras, err = NewExtrasRepo(db); err != nil {
 		return nil, fmt.Errorf("failed to init ExtrasRepo: %w", err)
 	}
+	if s.Scanner, err = NewScannerRepo(db); err != nil {
+		return nil, fmt.Errorf("failed to init ScannerRepo: %w", err)
+	}
 
 	return s, nil
 }
@@ -86,6 +90,7 @@ func (s *Store) ExecTx(ctx context.Context, fn func(*Store) error) error {
 		Tracks:       s.Tracks.Copy(tx),
 		Users:        s.Users.Copy(tx),
 		Extras:       s.Extras.Copy(tx),
+		Scanner:      s.Scanner.Copy(tx),
 	}
 
 	if err = fn(txStore); err != nil {

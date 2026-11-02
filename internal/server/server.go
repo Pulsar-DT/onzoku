@@ -20,6 +20,7 @@ import (
 	"github.com/ctag07/Lyra/internal/db"
 	"github.com/ctag07/Lyra/internal/db/schema"
 	"github.com/ctag07/Lyra/internal/logging"
+	"github.com/ctag07/Lyra/internal/scanner"
 	"github.com/ctag07/Lyra/internal/subsonic"
 )
 
@@ -32,12 +33,13 @@ func initDB(dataSource string) (*sql.DB, error) {
 }
 
 type Server struct {
-	store  *db.Store
-	cache  *cache.Manager
-	config *config.Config
-	queue  *QueueManager
-	log    *slog.Logger
-	logger *logging.Logger
+	store   *db.Store
+	cache   *cache.Manager
+	config  *config.Config
+	queue   *QueueManager
+	scanner *scanner.Engine
+	log     *slog.Logger
+	logger  *logging.Logger
 }
 
 func NewServer(conf *config.Config, logger *logging.Logger) (*Server, error) {
@@ -127,6 +129,24 @@ func (s *Server) Init() error {
 			return err
 		}
 		s.log.Warn("no users found; created default admin user \"admin\" (password \"password\") — change it before exposing the server")
+	}
+
+	// M1 scanner engine: recover orphans from a previous (crashed) boot,
+	// then auto-run the first full scan if the library has never been
+	// scanned (m1-scanner.md §10: auto-scan on first boot if empty).
+	s.scanner = scanner.New(s.store, s.config.Libraries, s.config.ScanWorkers, s.config.DataDir, s.log)
+	if _, err := s.scanner.RecoverOrphans(context.Background()); err != nil {
+		s.log.Warn("scanner orphan recovery", "err", err)
+	}
+	count, err := s.store.Scanner.CountMediaFiles(context.Background())
+	if err != nil {
+		return err
+	}
+	if len(s.config.Libraries) > 0 && count == 0 {
+		s.log.Info("empty library; starting first full scan", "libraries", s.config.Libraries)
+		if _, err := s.scanner.Start(context.Background()); err != nil {
+			s.log.Error("auto scan start", "err", err)
+		}
 	}
 	return nil
 }

@@ -9,9 +9,19 @@ type License struct {
 }
 
 // ScanStatus represents the library scan status.
+//
+// M1 (docs/milestones/m1-scanner.md §3) widens the M0 {scanning, count}
+// pair with real progress: the walk pass knows `total` before parsing
+// starts, and `processed` advances in commit batches. `count` stays for
+// back-compat. This is a client-visible delta (Dino reads processed/total).
 type ScanStatus struct {
-	Scanning bool `json:"scanning" xml:"scanning,attr"`
-	Count    int  `json:"count,omitempty" xml:"count,attr,omitempty"`
+	Scanning  bool     `json:"scanning" xml:"scanning,attr"`
+	Phase     string   `json:"phase,omitempty" xml:"phase,attr,omitempty"`
+	Processed int      `json:"processed,omitempty" xml:"processed,attr,omitempty"`
+	Total     int      `json:"total,omitempty" xml:"total,attr,omitempty"`
+	LastScan  string   `json:"lastScan,omitempty" xml:"lastScan,attr,omitempty"`
+	Errors    []string `json:"errors,omitempty" xml:"errors>error"`
+	Count     int      `json:"count,omitempty" xml:"count,attr,omitempty"`
 }
 
 // OpenSubsonicExtension represents a supported OpenSubsonic API extension.
