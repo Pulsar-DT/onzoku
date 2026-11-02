@@ -95,7 +95,7 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 
 	//chat_handlers.go
 	mux.Handle("/rest/addChatMessage.view", s.authenticated(subsonic.PermComment, s.addChatMessageHandler))
-	mux.Handle("rest/getChatMessages.view", s.authenticated(subsonic.PermComment, s.getChatMessagesHandler))
+	mux.Handle("/rest/getChatMessages.view", s.authenticated(subsonic.PermComment, s.getChatMessagesHandler))
 
 	//user_management_handlers.go
 	mux.Handle("/rest/getUser.view", s.authenticated(subsonic.PermNone, s.getUserHandler))

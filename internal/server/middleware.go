@@ -18,6 +18,10 @@ func (s *Server) authenticated(requiredRole subsonic.Permission, next http.Handl
 			s.respond(w, r, subsonic.NewResponse(err))
 			return
 		}
+		// Carry params in the context from here on so early error
+		// envelopes (bad creds, permission) honour the requested format.
+		ctx = subsonic.NewContext(ctx, nil, params)
+		r = r.WithContext(ctx)
 
 		var user *db.UserModel
 		var cacheKey string

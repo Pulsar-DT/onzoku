@@ -3,9 +3,14 @@ package server
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
-	"log"
+	"log/slog"
+	"net"
 	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	_ "github.com/mattn/go-sqlite3"
@@ -14,8 +19,13 @@ import (
 	"github.com/ctag07/Lyra/internal/config"
 	"github.com/ctag07/Lyra/internal/db"
 	"github.com/ctag07/Lyra/internal/db/schema"
+	"github.com/ctag07/Lyra/internal/logging"
 	"github.com/ctag07/Lyra/internal/subsonic"
 )
+
+// shutdownGrace is how long in-flight requests get to finish once the
+// server stops accepting new connections (slice §2).
+const shutdownGrace = 5 * time.Second
 
 func initDB(dataSource string) (*sql.DB, error) {
 	return sql.Open("sqlite3", dataSource)
@@ -26,58 +36,64 @@ type Server struct {
 	cache  *cache.Manager
 	config *config.Config
 	queue  *QueueManager
+	log    *slog.Logger
+	logger *logging.Logger
 }
 
-func NewServer() *Server {
-	conf, err := config.Load("./config.json")
-	if err != nil {
-		panic(err)
-	}
+func NewServer(conf *config.Config, logger *logging.Logger) (*Server, error) {
 	cach, err := cache.New(conf)
 	if err != nil {
-		panic(err)
+		return nil, err
 	}
 	return &Server{
-		store:  nil,
 		cache:  cach,
 		config: conf,
 		queue:  NewQueueManager(),
-	}
+		log:    logger.With("server"),
+		logger: logger,
+	}, nil
 }
 
+func (s *Server) Config() *config.Config { return s.config }
+
 func (s *Server) Init() error {
-	dbPath := s.config.Server.DBPath
+	logger := s.log
+	dbPath := s.config.DBPath()
+	logger.Info("opening database", "path", dbPath)
 	conn, err := initDB(dbPath)
 	if err != nil {
 		return err
 	}
-	defer func(err error, db *sql.DB) {
+	defer func() {
 		if err != nil {
-			_ = db.Close()
+			_ = conn.Close()
 		}
-	}(err, conn)
+	}()
+
+	if err = conn.Ping(); err != nil {
+		return fmt.Errorf("connecting to %s: %w", dbPath, err)
+	}
+
+	s.log.Info("checking database schema")
+	if err = schema.Apply(conn, s.log); err != nil {
+		return err
+	}
+	s.log.Info("database schema up to date")
 	s.store, err = db.NewStore(conn)
 	if err != nil {
 		return err
 	}
 
-	if err = conn.Ping(); err != nil {
-		return err
-	}
-
-	log.Println("Checking database schema...")
-	if err = schema.Apply(conn); err != nil {
-		return err
-	}
-	log.Println("Database schema up to date.")
-
 	// Some simple logic to insert a default user with all permissions if there are no users.
 	users, err := s.store.Users.GetAllUsers(context.Background())
 	if err != nil {
-		panic(err)
+		return err
 	}
 	if len(users) == 0 {
-		pass, _ := subsonic.EncryptPassword("password")
+		pass, err := subsonic.EncryptPassword("password")
+		if err != nil {
+			return err
+		}
 		err = s.store.Users.CreateUser(
 			context.Background(),
 			&db.UserModel{
@@ -110,20 +126,70 @@ func (s *Server) Init() error {
 		if err != nil {
 			return err
 		}
+		s.log.Warn("no users found; created default admin user \"admin\" (password \"password\") — change it before exposing the server")
 	}
 	return nil
 }
 
-func (s *Server) Start() error {
-	defer func(s *Server) {
-		_ = s.store.Close()
-	}(s)
+// Run starts the HTTP server and blocks until SIGINT/SIGTERM, then
+// performs the locked graceful-shutdown sequence (slice §2). It returns
+// nil on a clean shutdown.
+func (s *Server) Run() error {
+	// Wait for the first signal before binding the port: a signal during
+	// startup should not start serving, and this keeps signal handling in
+	// one place.
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
+
 	router := s.Router()
-	log.Printf("Listening on %s:%v", s.config.Server.Host, s.config.Server.Port)
-	err := http.ListenAndServe(fmt.Sprintf("%s:%v", s.config.Server.Host, s.config.Server.Port), router)
+	addr := fmt.Sprintf("%s:%d", s.config.Host, s.config.Port)
+	ln, err := net.Listen("tcp", addr)
 	if err != nil {
+		return fmt.Errorf("listening on %s: %w", addr, err)
+	}
+
+	httpServer := &http.Server{
+		Handler:     router,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	s.log.Info("listening", "addr", addr)
+
+	serveErr := make(chan error, 1)
+	go func() {
+		err := httpServer.Serve(ln)
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			serveErr <- err
+			return
+		}
+		serveErr <- nil
+	}()
+
+	var sig os.Signal
+	select {
+	case sig = <-stop:
+	case err = <-serveErr:
+		signal.Stop(stop)
 		return err
 	}
+	signal.Stop(stop)
+	s.log.Info("shutdown signal received", "signal", sig.String())
+
+	// 1+2: stop accepting connections; in-flight requests get the grace.
+	ctx, cancel := context.WithTimeout(context.Background(), shutdownGrace)
+	defer cancel()
+	if err := httpServer.Shutdown(ctx); err != nil {
+		s.log.Error("http shutdown", "error", err)
+	}
+
+	// 3: scan pause hook (M1/M2 fills it; no-op at M0).
+	s.log.Info("pause scan")
+
+	// 4: DB closed (SQLite clean close).
+	if err := s.store.Close(); err != nil {
+		s.log.Error("closing database", "error", err)
+	}
+	s.log.Info("shutdown complete")
+	_ = s.logger.Close()
 	return nil
 }
 

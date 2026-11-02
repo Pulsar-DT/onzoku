@@ -9,21 +9,49 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"strings"
 )
 
-// MasterKey used for AES encryption.
-var masterKey []byte
+// masterKey is the AES key for password storage, resolved once at
+// startup by InitMasterKey (env $LYRA_MASTER_KEY or ephemeral).
+var (
+	masterKey          []byte
+	masterKeyEphemeral bool
+)
 
-func init() {
+// InitMasterKey resolves the AES key for password storage from
+// $LYRA_MASTER_KEY. Unset -> 32 random bytes for this boot only (stored
+// passwords will NOT survive a restart). Set -> must be exactly 16, 24,
+// or 32 bytes, otherwise a clear error. Call once at startup (and in
+// tests) before the first Encrypt/Decrypt.
+func InitMasterKey() error {
 	keyStr := os.Getenv("LYRA_MASTER_KEY")
 	if keyStr == "" {
-		masterKey = []byte("LYRA_MASTER_KEY_LYRA_MASTER_KEY_")
-	} else {
-		masterKey = []byte(keyStr)
+		key := make([]byte, 32)
+		if _, err := io.ReadFull(rand.Reader, key); err != nil {
+			return fmt.Errorf("generating ephemeral master key: %w", err)
+		}
+		masterKey = key
+		masterKeyEphemeral = true
+		return nil
 	}
+	switch len(keyStr) {
+	case 16, 24, 32:
+		masterKey = []byte(keyStr)
+		masterKeyEphemeral = false
+		return nil
+	default:
+		return fmt.Errorf("LYRA_MASTER_KEY must be 16, 24, or 32 bytes long (got %d)", len(keyStr))
+	}
+}
+
+// MasterKeyEphemeral reports whether the active key is a per-boot random
+// one (i.e. LYRA_MASTER_KEY was unset).
+func MasterKeyEphemeral() bool {
+	return masterKeyEphemeral
 }
 
 // EncryptPassword encrypts a plaintext password using AES-GCM.

@@ -141,7 +141,7 @@ func (s *Server) getAvatarHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	avatarPath := filepath.Join(s.config.Paths.Data, "avatars", username+".png")
+	avatarPath := filepath.Join(s.config.DataDir, "avatars", username+".png")
 	if !s.fileExists(avatarPath) {
 		w.WriteHeader(http.StatusNotFound)
 		return

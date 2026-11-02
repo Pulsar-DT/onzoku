@@ -5,7 +5,7 @@ import (
 	"embed"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"sort"
 	"strings"
 )
@@ -13,7 +13,7 @@ import (
 //go:embed *.sql
 var migrationFS embed.FS
 
-func Apply(db *sql.DB) error {
+func Apply(db *sql.DB, log *slog.Logger) error {
 	// Ensure foreign keys are enabled
 	if _, err := db.Exec("PRAGMA foreign_keys = ON"); err != nil {
 		return fmt.Errorf("failed to enable foreign keys: %w", err)
@@ -43,7 +43,7 @@ func Apply(db *sql.DB) error {
 	sort.Strings(migrationFiles)
 
 	for _, migrationFile := range migrationFiles {
-		if err := applyMigration(db, migrationFile); err != nil {
+		if err := applyMigration(db, migrationFile, log); err != nil {
 			return err
 		}
 	}
@@ -51,7 +51,7 @@ func Apply(db *sql.DB) error {
 	return nil
 }
 
-func applyMigration(db *sql.DB, filename string) error {
+func applyMigration(db *sql.DB, filename string, log *slog.Logger) error {
 	var exists int
 	err := db.QueryRow("SELECT 1 FROM schema_migrations WHERE filename = ?", filename).Scan(&exists)
 	if err == nil {
@@ -60,7 +60,7 @@ func applyMigration(db *sql.DB, filename string) error {
 		return fmt.Errorf("failed to check migration status for %s: %w", filename, err)
 	}
 
-	log.Printf("Applying migration %s\n", filename)
+	log.Info("applying migration", "file", filename)
 
 	// Read migration
 	content, err := migrationFS.ReadFile(filename)
@@ -73,7 +73,7 @@ func applyMigration(db *sql.DB, filename string) error {
 		return fmt.Errorf("failed to start transaction: %w", err)
 	}
 
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 
 	// Apply migration
 	if _, err = tx.Exec(string(content)); err != nil {

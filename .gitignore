@@ -29,3 +29,8 @@ go.work.sum
 
 # testing stuff here
 bin
+
+# lyra build output
+dist/
+config.json
+data/

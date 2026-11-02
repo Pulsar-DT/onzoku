@@ -40,7 +40,7 @@ func New(cfg *config.Config) (*Manager, error) {
 
 	// Image Cache (RAM-Based Count)
 	// We convert MB to Bytes for the capacity.
-	imageCapacityBytes := cfg.Cache.ImageSizeMB * 1024 * 1024
+	imageCapacityBytes := cfg.Cache.CoverMB * 1024 * 1024
 	imgCache, err := otter.MustBuilder[string, []byte](imageCapacityBytes).
 		Cost(func(key string, value []byte) uint32 {
 			return uint32(len(value))
@@ -52,7 +52,7 @@ func New(cfg *config.Config) (*Manager, error) {
 	}
 
 	// Transcode Cache (Filesize-Based Count)
-	transcodeCapacityBytes := int(cfg.Cache.TranscodeSizeMB * 1024 * 1024)
+	transcodeCapacityBytes := int(cfg.Cache.TranscodeMB * 1024 * 1024)
 
 	transcodeCache, err := otter.MustBuilder[string, string](transcodeCapacityBytes).
 		Cost(func(key string, filePath string) uint32 {

@@ -1,0 +1,46 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+      - name: go vet
+        run: make vet
+      - name: golangci-lint
+        uses: golangci/golangci-lint-action@v8
+        with:
+          version: v2.15
+      - name: unit tests
+        run: make test
+
+  # M0 process delta: the container boot/SIGTERM smoke is CI-automated.
+  container-smoke:
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+      - name: build image
+        run: docker build -t lyra:ci .
+      - name: boot, ping, SIGTERM, assert clean exit
+        run: |
+          docker run -d --name lyra -p 4100:4100 lyra:ci
+          for i in $(seq 1 50); do
+            if curl -sf -o /dev/null "http://localhost:4100/rest/ping.view?c=ci&v=1.16.1&u=admin&p=password&f=json"; then
+              break
+            fi
+            sleep 0.5
+          done
+          curl -sf "http://localhost:4100/rest/ping.view?c=ci&v=1.16.1&u=admin&p=password&f=json"
+          docker stop lyra
+          code=$(docker wait lyra)
+          echo "container exit code: $code"
+          [ "$code" = "0" ]

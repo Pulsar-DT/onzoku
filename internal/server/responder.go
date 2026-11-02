@@ -15,6 +15,10 @@ func (s *Server) respond(w http.ResponseWriter, r *http.Request, data *types.Sub
 	format := "xml"
 	if params != nil {
 		format = params.Format
+	} else if f := r.URL.Query().Get("f"); f == "json" || f == "jsonp" {
+		// Params failed to parse, so honour the requested format from
+		// the raw query so error envelopes match the client's ask.
+		format = f
 	}
 
 	resp := types.Response{SubsonicResponse: *data}

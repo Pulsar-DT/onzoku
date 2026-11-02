@@ -1,9 +1,18 @@
 # Lyra (provisional name) — OpenSubsonic Media Server
 ## Technical Specification
 
-> Status: **DRAFT v0.9** — for owner review/lock; implementation starts on
-> owner signal (Lyra is pre-production until M0)
-> Date: 2026-11-01
+> Status: **LOCKED v1.0** — locked 2026-11-02 (v0.9 draft 2026-11-01,
+> §8/§1/§9 synced to the unified admin model from mockup rounds 16–17)
+> + **delta v1.1** (2026-11-02, additive — 1.0 scanner moods §5.2,
+> optional AcousticBrainz enrichment §5.8; P2 AudioMuse-AI integration
+> model §13);
+> + **delta v1.2** (2026-11-02, additive — M0 spec slice at
+> `docs/milestones/m0-foundation.md` + M0 process deltas: CI-automated
+> container smoke, M0 owner pass on the local binary, git paused per
+> owner);
+> implementation starts on owner signal at M0 (Lyra is pre-production
+> until then)
+> Date: 2026-11-02
 > Source of truth: this spec supersedes the planning writeup
 > (`~/.opencode/plan/lyra-server-writeup.md`); the client contract is the
 > frozen `greenfield/docs/tech-spec.md` v1.0.
@@ -14,7 +23,8 @@
 
 **Lyra** is a single-binary Go server: an **OpenSubsonic-compatible media
 server** with a real scanner, FFmpeg transcoding, lyrics providers,
-scrobbling integrations, and a built-in ops dashboard. It is the primary
+scrobbling integrations, and the client's admin panel served at `/admin/`
+(the same panel, bundled in). It is the primary
 target server for the **greenfield** Flutter client (repo `greenfield`,
 spec frozen v1.0), but must work against **any** OpenSubsonic client —
 the existing `Dino` (Expo) and `dino-desktop` (React/Electron) apps are the
@@ -26,9 +36,10 @@ test harness during the server phase.
   feature should do*. Nothing is ported.
 - **Pre-production:** spec first; implementation starts on the owner's
   signal at M0. Dinosonic keeps developing in parallel.
-- **One binary, one build:** the ops dashboard at `/admin/` is `go:embed`
-  into every build (no lite/full variants). Estimated binary 15–25 MB
-  (mattn sqlite + go-taglib cgo; FFmpeg is an external exec, not linked).
+- **One binary, one build:** the admin panel (web build of the client's) is
+  `go:embed` at `/admin/` into every build (no lite/full variants).
+  Estimated binary 15–25 MB (mattn sqlite + go-taglib cgo; FFmpeg is an
+  external exec, not linked).
 
 ### Identity
 
@@ -69,16 +80,20 @@ test harness during the server phase.
 - **Similar tracks: `getSimilarSongs2`** (tag-based, in-process) — the
   client's instant-mix/auto-extend path. `getSonicSimilarTracks`
   (AudioMuse) is **not in 1.0** — client falls back to `getSimilarSongs2`.
-- **Admin surface (split model, locked):** the **full admin panel is native
-  in the greenfield client** (Server section in Settings), enabled only when
-  the server advertises the Lyra extension **and** the account is `isAdmin`
-  — users, permissions, API keys, scans, OAuth integrations, transcode
-  profiles, server info, **server logs**. The **server binary embeds a small
-  ops dashboard** at `/admin/` (`go:embed`, always present; ~50–200 KB):
-  scan trigger + status, server info, API key quick create/revoke, user
-  list, **server log viewer**. **One admin API, two frontends, no logic in
-  either frontend.** Embedding = version lock: the dashboard can never
-  drift out of sync with the admin API of its own binary (§8).
+- **Admin surface (locked):** **one admin panel — the client's — two
+  hosts.** The panel is the greenfield client's admin UI (entered only via
+  Settings → [server] → **Server admin**, shown when the server advertises
+  the Lyra extension **and** the account is `isAdmin`); the **server
+  bundles a web build of the same panel** and serves it at `/admin/`
+  (`go:embed`, always present). One area set, same names and order, both
+  hosts: **Overview · Scan · Users · Keys · Integrations · Transcode ·
+  Logs** — the web host shows the five ops essentials (Overview · Scan ·
+  Users · Keys · Logs); the client shows all seven. Chrome is identical on
+  every surface — Lyra logo, **‹ Exit admin** row below it, area nav,
+  server chip; exit is host-provided (client: back to the app exactly where
+  you left off; web: server root). **One admin API, no logic in the
+  panel.** Bundling = version lock: the panel the server serves is the
+  panel of its own build, never out of sync with its admin API (§8).
 - Version: 0.0.x during development → **1.0.0 at M8**
 
 **Out of 1.0 (dormant routes/tables, light up later):**
@@ -86,7 +101,8 @@ test harness during the server phase.
 - **Jukebox** — definitely later, with a proper design pass (dinosonic's was
   janky; do not port it)
 - HLS + captions · chat (route registered, stays stubbed)
-- Spotify covers · `sonicSimilarity` (AudioMuse)
+- Spotify covers · `sonicSimilarity` (AudioMuse — integration model
+  locked, §13; P2)
 
 ---
 
@@ -127,7 +143,7 @@ The existing `lyra/` codebase (Go 1.25, ~5,000 lines, 65 files) is the
 | Podcasts | Tables + routes, no RSS worker | M6 |
 | Scrobbling | Local table only; `getScrobbles` not registered | M5 |
 | Multi-user API | Tables exist; admin endpoints thin | M6 |
-| Admin API + dashboard | None | M7 |
+| Admin API + bundled client panel | None | M7 |
 | Ops | **0 tests, no CI, no Dockerfile, no Makefile, no flags, no graceful shutdown** | M0 |
 | Config | Hardcoded `./config.json`, auto-generated defaults, no env vars | M0 |
 
@@ -142,7 +158,9 @@ The existing `lyra/` codebase (Go 1.25, ~5,000 lines, 65 files) is the
 
 ### 3.4 Missing registrations (add as the feature lands)
 
-`getScrobbles` (M5) · `getSonicSimilarity` (later, out of 1.0) ·
+`getScrobbles` (M5) · `getSonicSimilarTracks` / `findSonicPath`
+(only when AudioMuse is linked — P2, §13; they replace the earlier
+placeholder name `getSonicSimilarity`) ·
 `getJukeboxStatus` / `userPresence` / `getLyricsByArtist` (with their
 features; `getLyricsByArtist` is part of the songLyrics extension family →
 M4).
@@ -163,7 +181,7 @@ M4).
 | Image resize | **imaging** | cover tiers 120/220/384 |
 | Transcoding | **FFmpeg** — external `exec`, binary on PATH or `LYRA_FFMPEG_PATH` | never linked |
 | Caching | `maypok86/otter` LRU (existing) + disk caches | images, transcode, provider lyrics |
-| Dashboard | static SPA, `go:embed` at `/admin/` | no framework, ~50–200 KB |
+| Admin panel (web) | web build of the client's panel, `go:embed` at `/admin/` | bundled at build time (M7) |
 | Docker | `CGO_ENABLED=1` static build | boring, well-trodden |
 
 ### 4.2 Target layout (evolves from current, no restructure)
@@ -183,8 +201,7 @@ internal/
   admin/                      # M7 — admin API + log ring buffer
   config/                     # M0 — env + file + defaults
   identity/                   # naming constants block (rename-cheap)
-  webadmin/                   # M7 — go:embed ops dashboard build output
-webadmin/                     # dashboard source (plain HTML/CSS/JS)
+  webadmin/                   # M7 — go:embed build output (web build of the client panel; source lives in the client)
 docs/
   tech-spec.md                # this file
   conformance/                # curl-based conformance script + fixtures
@@ -216,7 +233,7 @@ DB flushed → exit 0. A restart resumes any in-progress scan (§5.3).
 
 **Structured logging (M0):** every line carries `time · level · component ·
 message · kv`; feeds (a) stdout (Docker), (b) optional file, (c) the **log
-ring buffer** consumed by the admin API + `/admin/` Logs page (§8.4).
+ring buffer** consumed by the admin API + `/admin/` Logs area (§8.4).
 
 ### 4.4 New schema (on top of the existing 9 migrations)
 
@@ -278,6 +295,11 @@ work-item engine, move detection, sidecars, and multi-library.
   split-string + TPE array.
 - **Formats:** flac, mp3, ogg, opus, m4a, aac, wav, aiff, **ape, wv, dsf**
   (hi-res extras included per owner).
+- **Moods (delta v1.1):** the scanner is the only **1.0 writer** of
+  `moods_json` — ID3 `TMOO` when present, else a small fixed
+  genre→moods mapping (few dozen genres; unknown genre → empty). The
+  column/API field already exist (`Media.Moods`, album `moods_json`,
+  `ArtistInfo2.Moods`); previously nothing populated them.
 
 ### 5.3 Scan state, triggers, resumability
 
@@ -287,7 +309,7 @@ work-item engine, move detection, sidecars, and multi-library.
   `{scanning, phase, processed, total, lastScan, errors}`.
 - Triggers: `startScan` (client) + auto interval (`LYRA_SCAN_INTERVAL`,
   0 = off) + **inotify opt-in** (off by default) + **manual force-rescan
-  per library** (admin API / dashboard).
+  per library** (admin API / panel).
 - Known edge: a tag editor that preserves mtime *and* swaps
   size-identical tags is invisible → backstops are inotify (catches the
   write event) + force-rescan.
@@ -339,6 +361,22 @@ completion. Served via `getCoverArt?size=` tiers 120/220/384
 | 10 | Serial MBZ/Last.fm/Spotify tail | CAA fill only, background phase, rate-limited, parallel |
 | 11 | History lost on file move | Move detection, ID + history preserved |
 | 12 | In-memory scan state | Persisted, resumable scan state |
+
+### 5.8 Mood enrichment (optional, config-gated, off by default — delta v1.1)
+
+1.0 ships the tag/genre moods from §5.2 only. As an **opt-in background
+phase** (same pattern as CAA fill — runs after the scan, rate-limited,
+parallel, never blocks scan completion):
+
+- **AcousticBrainz** via the MusicBrainz recording IDs the CAA phase
+  already resolves: per-recording acoustic features (valence/arousal,
+  energy, danceability) mapped into the same small mood vocabulary
+  (Navidrome-style). Public API, no auth beyond a rate limit.
+- **AudioMuse-AI** (P2, §13) — when linked, its per-track mood/axis data
+  takes precedence over AcousticBrainz values.
+
+Enriched values overwrite scanner-derived moods; a re-parse (tag change)
+restores the tag/genre baseline, and the next enrichment run re-applies.
 
 ---
 
@@ -396,9 +434,9 @@ completion. Served via `getCoverArt?size=` tiers 120/220/384
 
 ---
 
-## 8. Admin API + ops dashboard (M7) — split model, LOCKED
+## 8. Admin API + admin panel (M7) — one panel, two hosts, LOCKED
 
-One admin API, two frontends, no logic in either frontend.
+One admin API, one panel (the client's), two hosts, no logic in the panel.
 
 ### 8.1 Access
 
@@ -420,7 +458,7 @@ One admin API, two frontends, no logic in either frontend.
   | Endpoint | Purpose |
   |---|---|
   | `lyra/apiKey` (create / list / revoke; label + optional expiry) | same hashed, expiring, cached tokens the client + deep links use |
-  | `lyra/scan` (trigger / status / force, per library) | drives dashboard scan card + client admin Scan area |
+  | `lyra/scan` (trigger / status / force, per library) | drives the Scan area on both hosts |
   | `lyra/server` | version, uptime, DB size/FTS health, FFmpeg presence, library counts |
   | `lyra/logs` | ring-buffer query: level filter, text search, tail cursor, limit (§8.4) |
   | `lyra/logs/download` | current buffer as `.log` (plain text) |
@@ -432,13 +470,24 @@ One admin API, two frontends, no logic in either frontend.
   directly (existing) — the client's `dino://add-server` / share deep links
   embed a scoped, optionally expiring key.
 
-### 8.3 Ops dashboard at `/admin/` (embedded)
+### 8.3 Web host at `/admin/` (bundled client panel)
 
-- Single-page, no framework, ~50–200 KB, `go:embed` (decision: always
-  embedded — single binary, version-locked to its own API).
-- Nav: **Overview** (vitals, live scan card with phase/processed/total,
-  server info) · **API keys** (quick create/revoke) · **Users** (list) ·
-  **Logs** (§8.4). Design tokens mirror the client (teal accent, dark).
+- The panel is the client's admin UI (§1); the server bundles a **web build
+  of it** and serves it at `/admin/` (`go:embed`, always present — single
+  binary, version-locked to its own admin API).
+- **One area set, same names and order on every surface: Overview · Scan ·
+  Users · Keys · Integrations · Transcode · Logs.** The web host shows the
+  five ops essentials: **Overview** (vitals, live scan card with
+  phase/processed/total, server info) · **Scan** (per-library status /
+  trigger) · **Users** (list) · **Keys** (quick create/revoke) · **Logs**
+  (§8.4); the client shows all seven. Chrome is identical on every surface
+  — Lyra logo, **‹ Exit admin** row below it, server chip — and exit is
+  host-provided (web: server root; client: back to the app where you left
+  off); at phone width the sidebar becomes horizontal segments (back header
+  = exit). (Client's former "Server" area is split: server info → Overview,
+  log preview → Logs as the full viewer — no "View all" step.)
+- Design tokens are the client's (teal accent, dark) — the panel is the
+  client.
 - While a scan is in progress the primary action is **Pause**; idle shows
   **Trigger scan** (state-paired buttons, not both primary).
 - Headless-first: this is the surface for when no client app is open.
@@ -448,12 +497,13 @@ One admin API, two frontends, no logic in either frontend.
 - **Ring buffer: last 5 000 lines** in memory (`LYRA_LOG_RING`), fed by the
   structured logger.
 - `lyra/logs`: query params `level` (info/warn/error), `q` (substring
-  search), `after` (sequence cursor for tailing), `limit`. The dashboard
-  Logs page and the client admin Server area both poll with `after` for
-  auto-refresh; both offer the `.log` download.
+  search), `after` (sequence cursor for tailing), `limit`. The viewer is
+  **one identical layout on every surface** (level filter · text search ·
+  auto-refresh · `.log` download): the web-host Logs area and the client's
+  Logs area both poll with `after` for auto-refresh.
 - **Client app logs are a separate thing** (greenfield spec, client side):
   Settings → Diagnostics → App logs — drift-backed ring buffer in the app,
-  filter All/Warnings/Errors, clear, export via OS share sheet with versions
+  filter All/Warn/Error (same labels as the server viewer), clear, export via OS share sheet with versions
   attached; visible to all users, no admin needed. Server never sees them
   except in bug-report exports.
 
@@ -474,7 +524,7 @@ tests green · conformance pass · owner manual list fully passed.
 - **dino-desktop** — old React/Electron app
 - **curl** — conformance script in `docs/conformance/` (XML/JSON + error
   codes)
-- **browser** — `/admin/` dashboard
+- **browser** — `/admin/` (web host of the panel)
 - every milestone is tested against a **live Docker container + the
   owner's real library**, never stubs.
 
@@ -486,11 +536,15 @@ tests green · conformance pass · owner manual list fully passed.
 - Unit tests: auth (all 3 modes + API keys), XML/JSON/JSONP encoding,
   param parsing, migration runner.
 - Conformance script v1: `ping` / `getLicense` / `tokenInfo` / error codes.
-- **Spec slice:** §4 (config/shutdown/logging) + conformance harness format.
-- **Owner test (curl + live container):** fresh container boot from empty
-  config → starts on 4100; SIGTERM exits clean, DB uncorrupt; ping /
-  tokenInfo conform in XML and JSON; wrong password / bad API key →
-  correct error codes.
+- **Spec slice:** §4 (config/shutdown/logging) + conformance harness
+  format — **written + locked at `docs/milestones/m0-foundation.md`
+  (delta v1.2).**
+- **Owner test (M0 process delta, delta v1.2):** runs against the
+  **local binary** (container boot/SIGTERM smoke is CI-automated): fresh
+  boot from empty config → starts on 4100; SIGTERM exits clean, DB
+  uncorrupt; ping / tokenInfo conform in XML and JSON; wrong password /
+  bad API key → correct error codes. **From M1 onward: live Docker +
+  real library per legend.**
 
 ### M1 — First playable (thin end-to-end)
 - Scanner **v1: full scans** — walk+manifest (`scan_file` from day one) →
@@ -590,16 +644,17 @@ tests green · conformance pass · owner manual list fully passed.
   - **Dino:** add podcast feed → episodes appear → play; radio station
     CRUD + stream.
 
-### M7 — Admin API + ops dashboard
+### M7 — Admin API + bundled client panel
 - Admin API per §8.2 (standard + Lyra-namespaced), incl. **log ring-buffer
   query + download**; `lyra/v1` extension advertised.
-- Ops dashboard SPA (Overview / API keys / Users / **Logs**) at `/admin/`,
-  `go:embed`; CI bundles the web build into the binary.
+- Web host: the client panel's **web build** at `/admin/` (`go:embed`;
+  five ops essentials — Overview / Scan / Users / Keys / **Logs**); CI
+  bundles it into the binary.
 - **Spec slice:** §8 (endpoint shapes frozen for the client delta).
 - **Owner test:**
-  - **browser:** full dashboard pass — trigger scan from Overview, watch
+  - **browser:** full panel pass — trigger scan from the Scan area, watch
     live progress, Pause/Trigger pairing; create + revoke a key; user
-    list; Logs page: level filter, search, auto-refresh, `.log` download.
+    list; Logs area: level filter, search, auto-refresh, `.log` download.
   - **curl:** every `lyra/*` endpoint conformance; non-admin user →
     403; `getOpenSubsonicExtensions` lists `lyra/v1`.
   - **Dino:** still fully functional (regression).
@@ -679,7 +734,65 @@ by the owner, per milestone.
 
 1. **Final naming** — "Lyra" / client "Dino" / `dino://` are placeholders;
    settled together in one rename batch (constants block §1 makes it cheap).
-2. Default port 4100 vs 5972 — spec assumes **4100** (matches mockups);
-   confirm at M0.
+2. ~~Default port 4100 vs 5972~~ — **resolved at v1.0 lock: 4100** (matches
+   mockups); the `5972` code placeholder is replaced in M0.
 3. Musixmatch API key (owner-supplied) — optional; LRCLIB works without it.
 4. Jukebox design pass — later, with a proper design (not 1.0).
+5. **AudioMuse-AI** — owner decides whether to run the service; the
+   integration model is already locked in §13 (P2), so the decision is
+   "flip it on", not "design it".
+
+---
+
+## 13. P2 — AudioMuse-AI integration (delta v1.1, decided 2026-11-02)
+
+Post-1.0 **optional** integration. When AudioMuse is not linked, Lyra
+behaves exactly as specified in §1–§12 — the client falls back to
+`getSimilarSongs2` (§2). Nothing in 1.0 assumes AudioMuse exists.
+
+- **Integration model — server-level, not per-user** (mirrors dinosonic):
+  one link for the whole server — `AUDIOMUSE_URL` + `AUDIOMUSE_API_TOKEN`
+  (env vars + admin API, §4.3/§8). Admin panel → **Integrations**: a single
+  server-wide link row (same row pattern as Last.fm / ListenBrainz, but
+  one row — no OAuth, no per-user state).
+- **Prerequisite:** AudioMuse-AI is a **separately self-hosted service**
+  (own Postgres + workers; full-library analysis run; 8 GB RAM / AVX2
+  class). The owner decides whether to run it — Lyra never bundles it.
+- **When linked:**
+  - **Moods enrichment** — background phase (§5.8, same pattern as CAA
+    fill): per-track mood/axis data pulled into `moods_json`, taking
+    precedence over AcousticBrainz and scanner values.
+  - **Sonic similarity endpoints** — `getSonicSimilarTracks` +
+    `findSonicPath` registered, and **`sonicSimilarity` advertised in
+    `getOpenSubsonicExtensions` only while linked** — the client's
+    capability probe then switches its instant-mix source (client spec
+    §5.2 / §6.11). Implementation is a **precomputed-embedding lookup**
+    (AudioMuse computes similarity at analysis time, no live analysis) —
+    must land in tens of ms.
+  - **Mix generation — overscan + sample (anti-repetition):** the
+    embedding lookup is deterministic — the same seed would return the
+    same list on every request. So a request for `size` tracks first
+    resolves the **top `3× size` candidates** (min 30) and then **samples
+    the final queue**: the top quartile of that candidate set (closest to
+    the seed) is always included, the remainder is filled by uniform
+    random from the rest. The final queue is **ordered by sonic distance
+    to the seed** so the mix still flows (seed first). Fresh sample on
+    every request → Radio on the same track yields a **different mix each
+    time**. (`findSonicPath` stays deterministic — a path is a path.)
+  - **Mix cache — cache the candidate set, not the final queue:** keyed
+    `(seed id, size)`, short TTL (~1 h). It stores the deterministic
+    top-`3×size` candidate list (the expensive AudioMuse lookup), never
+    the sampled queue; the per-request sampling above runs against the
+    cached set, so a repeat Radio is both fast *and* fresh.
+  - **`lyra/v1 getQuickPicks`** — promoted from the client spec's v1.1
+    candidate: server-side pick cards + prebuilt queues (seed + 30–50
+    tracks). The listening-history half is computed from Lyra's own
+    `track_stats` (AudioMuse cannot read Lyra's scrobbles — Lyra is not a
+    server it supports); the sonic half from AudioMuse. Sampling here is
+    **seeded by (date, user)** instead of per-request random — stable
+    within a day, consistent across devices, mirroring the client's
+    daily-seed recipe (client spec §6.11). Makes the Quick picks row
+    cross-device consistent.
+- **Out of scope for this integration:** per-user AudioMuse state, any
+  UI of our own for the AudioMuse service, live (non-cached) similarity
+  computation in the request path.
