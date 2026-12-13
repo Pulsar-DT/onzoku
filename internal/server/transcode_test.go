@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
@@ -8,10 +9,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/rapidfuge/onzoku/internal/db"
 	"github.com/rapidfuge/onzoku/internal/transcode"
 )
 
@@ -193,5 +198,158 @@ func TestGetTranscodeStreamTokenErrors(t *testing.T) {
 		"&transcodeParams="+url.QueryEscape(tok)+"&mediaId=ep-42&mediaType=podcast")
 	if code != http.StatusNotFound || !strings.Contains(body, "not found") {
 		t.Fatalf("missing media: code=%d body=%q", code, body)
+	}
+}
+
+func makeFakeFFmpeg(t *testing.T, payload string) string {
+	t.Helper()
+	script := filepath.Join(t.TempDir(), "fake-ffmpeg.sh")
+	content := "#!/bin/sh\nprintf '%s' '" + payload + "'\n"
+	if err := os.WriteFile(script, []byte(content), 0o755); err != nil {
+		t.Fatalf("write fake ffmpeg: %v", err)
+	}
+	return script
+}
+
+func TestServeTranscodedLiveDisablesRangeAndCachedSupportsRange(t *testing.T) {
+	srv := newTestServer(t)
+	payload := strings.Repeat("OggS-audio-frame-", 64)
+	fakeFFmpeg := makeFakeFFmpeg(t, payload)
+	cacheDir := t.TempDir()
+	srv.transcoder = newTranscoder(fakeFFmpeg, cacheDir, 64, 4, srv.log)
+
+	track := &db.TrackModel{
+		ID:       "track-live-1",
+		Path:     filepath.Join(t.TempDir(), "song.flac"),
+		Duration: 180,
+		BitRate:  1000,
+		Suffix:   "flac",
+	}
+	profile := &transcode.Profile{ID: "opus-128", Format: "opus", BitRate: 128}
+
+	// 1. Live uncached transcode with an incoming Range header must return 200 OK
+	// and Accept-Ranges: none (no synthetic 206).
+	req := httptest.NewRequest(http.MethodGet, "http://localhost/rest/stream", nil)
+	req.Form = url.Values{}
+	req.Header.Set("Range", "bytes=10-50")
+	w := httptest.NewRecorder()
+	if err := srv.serveTranscoded(w, req, track, profile); err != nil {
+		t.Fatalf("serveTranscoded live: %v", err)
+	}
+	if w.Code != http.StatusOK {
+		t.Fatalf("live status = %d, want 200", w.Code)
+	}
+	if got := w.Header().Get("Accept-Ranges"); got != "none" {
+		t.Fatalf("live Accept-Ranges = %q, want %q", got, "none")
+	}
+	if got := w.Header().Get("Content-Range"); got != "" {
+		t.Fatalf("live Content-Range = %q, want empty", got)
+	}
+	if w.Body.String() != payload {
+		t.Fatalf("live body len = %d, want %d", w.Body.Len(), len(payload))
+	}
+
+	// 2. Subsequent request hits the completed cache file and supports Range / 206.
+	req2 := httptest.NewRequest(http.MethodGet, "http://localhost/rest/stream", nil)
+	req2.Form = url.Values{}
+	req2.Header.Set("Range", "bytes=0-15")
+	w2 := httptest.NewRecorder()
+	if err := srv.serveTranscoded(w2, req2, track, profile); err != nil {
+		t.Fatalf("serveTranscoded cached: %v", err)
+	}
+	if w2.Code != http.StatusPartialContent {
+		t.Fatalf("cached status = %d, want 206", w2.Code)
+	}
+	if got := w2.Header().Get("Accept-Ranges"); got != "bytes" {
+		t.Fatalf("cached Accept-Ranges = %q, want %q", got, "bytes")
+	}
+	if !strings.HasPrefix(w2.Header().Get("Content-Range"), "bytes 0-15/") {
+		t.Fatalf("cached Content-Range = %q, want prefix bytes 0-15/", w2.Header().Get("Content-Range"))
+	}
+	if !bytes.Equal(w2.Body.Bytes(), []byte(payload[:16])) {
+		t.Fatalf("cached range body = %q, want %q", w2.Body.String(), payload[:16])
+	}
+}
+
+func TestServeTranscodedInFlightContentionFallsBackUncached(t *testing.T) {
+	srv := newTestServer(t)
+	payload := "uncached-fallback-stream-bytes"
+	fakeFFmpeg := makeFakeFFmpeg(t, payload)
+	cacheDir := t.TempDir()
+	srv.transcoder = newTranscoder(fakeFFmpeg, cacheDir, 64, 4, srv.log)
+	srv.transcoder.inFlightWait = 80 * time.Millisecond
+
+	track := &db.TrackModel{
+		ID:       "track-stalled-1",
+		Path:     filepath.Join(t.TempDir(), "song.flac"),
+		Duration: 180,
+		BitRate:  1000,
+		Suffix:   "flac",
+	}
+	profile := &transcode.Profile{ID: "opus-128", Format: "opus", BitRate: 128}
+	_, _, suffix, _ := transcode.ContainerFor(profile.Format)
+	cachePath := filepath.Join(cacheDir, entryName(track.ID, 0, profile.ID, suffix))
+
+	// Simulate an earlier stalled client holding the singleflight key indefinitely.
+	_, started := srv.transcoder.beginKey(cachePath)
+	if !started {
+		t.Fatal("expected to acquire in-flight key")
+	}
+	defer srv.transcoder.finishKey(cachePath)
+
+	start := time.Now()
+	req := httptest.NewRequest(http.MethodGet, "http://localhost/rest/stream", nil)
+	req.Form = url.Values{}
+	w := httptest.NewRecorder()
+	if err := srv.serveTranscoded(w, req, track, profile); err != nil {
+		t.Fatalf("serveTranscoded fallback: %v", err)
+	}
+	elapsed := time.Since(start)
+	if elapsed > 2*time.Second {
+		t.Fatalf("serveTranscoded blocked for %v, expected bounded fallback", elapsed)
+	}
+	if w.Code != http.StatusOK {
+		t.Fatalf("fallback status = %d, want 200", w.Code)
+	}
+	if got := w.Header().Get("Accept-Ranges"); got != "none" {
+		t.Fatalf("fallback Accept-Ranges = %q, want none", got)
+	}
+	if w.Body.String() != payload {
+		t.Fatalf("fallback body = %q, want %q", w.Body.String(), payload)
+	}
+	if _, err := os.Stat(cachePath); !os.IsNotExist(err) {
+		t.Fatalf("fallback unexpectedly created cache file %s (err=%v)", cachePath, err)
+	}
+}
+
+func TestFFmpegArgsLowLatencyFlags(t *testing.T) {
+	hasFlagPair := func(args []string, flag, val string) bool {
+		for i := 0; i+1 < len(args); i++ {
+			if args[i] == flag && args[i+1] == val {
+				return true
+			}
+		}
+		return false
+	}
+
+	for _, format := range []string{"opus", "ogg", "aac", "mp3", "flac"} {
+		args := ffmpegArgs("/music/a.flac", format+"-128", format, 128, "flac", 0)
+		if !hasFlagPair(args, "-flush_packets", "1") {
+			t.Errorf("format %s missing -flush_packets 1: %v", format, args)
+		}
+		switch format {
+		case "opus", "ogg":
+			if !hasFlagPair(args, "-page_duration", "100000") {
+				t.Errorf("format %s missing -page_duration 100000: %v", format, args)
+			}
+		case "aac":
+			if !hasFlagPair(args, "-movflags", "frag_keyframe+empty_moov+default_base_moof") {
+				t.Errorf("format %s missing fragmented movflags: %v", format, args)
+			}
+		default:
+			if slices.Contains(args, "-page_duration") {
+				t.Errorf("format %s unexpectedly has -page_duration: %v", format, args)
+			}
+		}
 	}
 }

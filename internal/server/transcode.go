@@ -33,23 +33,27 @@ type transcoder struct {
 
 	evictMu sync.Mutex
 
-	mu         sync.Mutex
-	inFlight   map[string]chan struct{}
-	evicting   bool
-	evictAgain bool
+	mu           sync.Mutex
+	inFlight     map[string]chan struct{}
+	inFlightWait time.Duration
+	evicting     bool
+	evictAgain   bool
 }
+
+const defaultInFlightWait = 3 * time.Second
 
 func newTranscoder(ffmpegPath, dir string, budgetMB int64, workers int, log *slog.Logger) *transcoder {
 	if workers < 1 {
 		workers = runtime.NumCPU()
 	}
 	t := &transcoder{
-		ffmpeg:   ffmpegPath,
-		dir:      dir,
-		budget:   budgetMB * 1024 * 1024,
-		log:      log,
-		sem:      make(chan struct{}, workers),
-		inFlight: map[string]chan struct{}{},
+		ffmpeg:       ffmpegPath,
+		dir:          dir,
+		budget:       budgetMB * 1024 * 1024,
+		log:          log,
+		sem:          make(chan struct{}, workers),
+		inFlight:     map[string]chan struct{}{},
+		inFlightWait: defaultInFlightWait,
 	}
 	t.sweepStaleTmp(time.Hour)
 	return t
@@ -231,10 +235,13 @@ func ffmpegArgs(src string, profileID, format string, bitrateKbps int, srcCodec 
 		}
 	}
 	container, _, _, _ := transcode.ContainerFor(format)
-	if container == "mp4" {
-		args = append(args, "-movflags", "frag_keyframe+empty_moov")
+	switch container {
+	case "mp4":
+		args = append(args, "-movflags", "frag_keyframe+empty_moov+default_base_moof")
+	case "ogg":
+		args = append(args, "-page_duration", "100000")
 	}
-	args = append(args, "-f", container, "pipe:1")
+	args = append(args, "-flush_packets", "1", "-f", container, "pipe:1")
 	return args
 }
 

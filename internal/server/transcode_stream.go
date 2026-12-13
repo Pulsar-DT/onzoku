@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/rapidfuge/onzoku/internal/db"
 	"github.com/rapidfuge/onzoku/internal/subsonic"
@@ -65,78 +66,22 @@ func (s *Server) resolveDecision(ctx context.Context, user *types.User, r *http.
 	return dec, nil
 }
 
-func parseRange(spec string) (start, end int64, ok bool) {
-	spec = strings.TrimSpace(strings.TrimPrefix(spec, "bytes="))
-	if spec == "" {
-		return 0, -1, false
-	}
-	parts := strings.SplitN(spec, "-", 2)
-	n, err := strconv.ParseInt(parts[0], 10, 64)
-	if err != nil || n < 0 {
-		return 0, -1, false
-	}
-	start = n
-	end = -1
-	if len(parts) == 2 && parts[1] != "" {
-		m, err := strconv.ParseInt(parts[1], 10, 64)
-		if err != nil || m < start {
-			return 0, -1, false
-		}
-		end = m
-	}
-	return start, end, true
-}
-
-func estimateSizeScale(format string) float64 {
-	switch format {
-	case "mp3":
-		return 1.02
-	case "aac":
-		return 1.10
-	case "ogg":
-		return 1.15
-	case "opus":
-		return 1.25
-	case "flac":
-		return 1.15
-	default:
-		return 1.15
-	}
-}
+const (
+	transcodeWriteTimeout  = 30 * time.Second
+	transcodeFlushBytes    = 16 * 1024
+	transcodeFlushInterval = 100 * time.Millisecond
+)
 
 func (s *Server) serveTranscoded(w http.ResponseWriter, r *http.Request, track *db.TrackModel, profile *transcode.Profile) error {
 	ctx := r.Context()
 
 	_, contentType, suffix, _ := transcode.ContainerFor(profile.Format)
 
-	timeOffset := float64(0)
+	seekSec := float64(0)
 	if v := r.Form.Get("timeOffset"); v != "" {
 		if f, err := strconv.ParseFloat(v, 64); err == nil && f > 0 {
-			timeOffset = f
+			seekSec = f
 		}
-	}
-
-	rangeStart, rangeEnd, hasRange := parseRange(r.Header.Get("Range"))
-
-	effKbps := profile.BitRate
-	if effKbps == 0 {
-		effKbps = track.BitRate
-	}
-	if effKbps == 0 && track.Size > 0 && track.Duration > 0 {
-		effKbps = int(float64(track.Size) * 8 / track.Duration / 1000)
-	}
-	total := int64(0)
-	if track.Duration > 0 && effKbps > 0 {
-		total = int64(float64(track.Duration) * float64(effKbps) * 125 * estimateSizeScale(profile.Format))
-	}
-	partial := hasRange && total > 0 && (rangeStart > 0 || rangeEnd >= 0)
-	seekSec := timeOffset
-	if partial && rangeStart > 0 && effKbps > 0 {
-		scale := 1.0
-		if r.Form.Get("estimateContentLength") == "true" {
-			scale = estimateSizeScale(profile.Format)
-		}
-		seekSec += float64(rangeStart) * 8 / (float64(effKbps) * 1000 * scale)
 	}
 
 	mtime, _ := s.store.Scanner.GetFileMtime(ctx, track.Path)
@@ -154,19 +99,21 @@ func (s *Server) serveTranscoded(w http.ResponseWriter, r *http.Request, track *
 			return nil
 		}
 
-		if !partial {
-			owned := false
-			for attempt := 0; attempt < 2; attempt++ {
-				done, started := s.transcoder.beginKey(cachePath)
-				if started {
-					owned = true
-					break
-				}
-				select {
-				case <-ctx.Done():
-					return ctx.Err()
-				case <-done:
-				}
+		done, started := s.transcoder.beginKey(cachePath)
+		if started {
+			defer s.transcoder.finishKey(cachePath)
+		} else {
+			waitDur := s.transcoder.inFlightWait
+			if waitDur <= 0 {
+				waitDur = defaultInFlightWait
+			}
+			timer := time.NewTimer(waitDur)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-done:
+				timer.Stop()
 				if st, err := os.Stat(cachePath); err == nil && st.Size() > 0 {
 					s.transcoder.touch(cachePath)
 					s.log.Debug("stream: cache hit (waited)", "id", track.ID, "profile", profile.ID)
@@ -174,52 +121,31 @@ func (s *Server) serveTranscoded(w http.ResponseWriter, r *http.Request, track *
 					http.ServeFile(w, r, cachePath)
 					return nil
 				}
+				if _, claimed := s.transcoder.beginKey(cachePath); claimed {
+					defer s.transcoder.finishKey(cachePath)
+				} else {
+					cachePath = ""
+				}
+			case <-timer.C:
+				s.log.Debug("stream: in-flight wait timed out, streaming uncached", "id", track.ID, "profile", profile.ID)
+				cachePath = ""
 			}
-			if owned {
-				defer s.transcoder.finishKey(cachePath)
-			}
-		} else {
-			cachePath = ""
-		}
-	}
-
-	if partial && rangeStart >= total {
-		w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", total))
-		w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
-		return nil
-	}
-
-	var rangeEndClamped int64
-	if partial {
-		rangeEndClamped = total - 1
-		if rangeEnd >= 0 && rangeEnd < rangeEndClamped {
-			rangeEndClamped = rangeEnd
 		}
 	}
 
 	writeHeaders := func() {
 		w.Header().Set("Content-Type", contentType)
-		w.Header().Set("Accept-Ranges", "bytes")
-		if partial {
-			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", rangeStart, rangeEndClamped, total))
-			w.WriteHeader(http.StatusPartialContent)
-		}
+		w.Header().Set("Accept-Ranges", "none")
 	}
 
-	limited := partial && rangeEnd >= 0
-	err := s.encodeToClient(ctx, track, profile, seekSec, cachePath, func(pr io.Reader) io.Reader {
-		if limited {
-			return io.LimitReader(pr, rangeEndClamped-rangeStart+1)
-		}
-		return pr
-	}, writeHeaders, w)
+	err := s.encodeToClient(ctx, track, profile, seekSec, cachePath, writeHeaders, w)
 	if err == nil && cachePath != "" {
 		s.transcoder.evictAsync()
 	}
 	return err
 }
 
-func (s *Server) encodeToClient(ctx context.Context, track *db.TrackModel, profile *transcode.Profile, seekSec float64, cachePath string, limit func(io.Reader) io.Reader, writeHeaders func(), clientWriter io.Writer) error {
+func (s *Server) encodeToClient(ctx context.Context, track *db.TrackModel, profile *transcode.Profile, seekSec float64, cachePath string, writeHeaders func(), w http.ResponseWriter) error {
 	if !s.transcoder.ffmpegReady() {
 		return errors.New("ffmpeg not found: " + s.transcoder.ffmpeg)
 	}
@@ -243,9 +169,8 @@ func (s *Server) encodeToClient(ctx context.Context, track *db.TrackModel, profi
 		pw.CloseWithError(encErr)
 	}()
 
-	src := limit(pr)
 	var first [4096]byte
-	n, firstErr := src.Read(first[:])
+	n, firstErr := pr.Read(first[:])
 	if n == 0 && firstErr != nil {
 		encCancel()
 		_ = pr.Close()
@@ -269,14 +194,20 @@ func (s *Server) encodeToClient(ctx context.Context, track *db.TrackModel, profi
 		writeHeaders()
 	}
 
+	rc := http.NewResponseController(w)
+	defer func() { _ = rc.SetWriteDeadline(time.Time{}) }()
+
 	var copyErr error
 	if n > 0 {
-		if _, err := clientWriter.Write(first[:n]); err != nil {
+		_ = rc.SetWriteDeadline(time.Now().Add(transcodeWriteTimeout))
+		if _, err := w.Write(first[:n]); err != nil {
 			copyErr = err
+		} else {
+			_ = rc.Flush()
 		}
 	}
 	if copyErr == nil && firstErr == nil {
-		_, copyErr = io.Copy(clientWriter, src)
+		copyErr = copyWithFlush(w, rc, pr, transcodeWriteTimeout, transcodeFlushBytes, transcodeFlushInterval)
 	} else if copyErr == nil && firstErr != io.EOF {
 		copyErr = firstErr
 	}
@@ -292,6 +223,40 @@ func (s *Server) encodeToClient(ctx context.Context, track *db.TrackModel, profi
 		return encErr
 	default:
 		return copyErr
+	}
+}
+
+func copyWithFlush(w io.Writer, rc *http.ResponseController, src io.Reader, writeTimeout time.Duration, flushBytes int, flushInterval time.Duration) error {
+	buf := make([]byte, 16*1024)
+	unflushed := 0
+	lastFlush := time.Now()
+	for {
+		nr, rerr := src.Read(buf)
+		if nr > 0 {
+			_ = rc.SetWriteDeadline(time.Now().Add(writeTimeout))
+			nw, werr := w.Write(buf[:nr])
+			unflushed += nw
+			if werr != nil {
+				return werr
+			}
+			if nw != nr {
+				return io.ErrShortWrite
+			}
+			if unflushed >= flushBytes || time.Since(lastFlush) >= flushInterval {
+				_ = rc.Flush()
+				unflushed = 0
+				lastFlush = time.Now()
+			}
+		}
+		if rerr != nil {
+			if unflushed > 0 {
+				_ = rc.Flush()
+			}
+			if rerr == io.EOF {
+				return nil
+			}
+			return rerr
+		}
 	}
 }
 
