@@ -1,15 +1,22 @@
-# Multi-stage static cgo/SQLite FTS5 build.
+# Multi-stage static cgo/SQLite FTS5 build with embedded Kikite Web SPA.
+ARG KIKITE_WEB_IMAGE=ghcr.io/rapidfuge/kikite:latest
+FROM ${KIKITE_WEB_IMAGE} AS kikite-web
+
 FROM golang:1.26-alpine AS build
 RUN apk add --no-cache gcc musl-dev make
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
-ARG ONZOKU_TAGS=sqlite_fts5
+COPY --from=kikite-web /usr/share/nginx/html/ /kikite-web/
+ARG ONZOKU_TAGS="sqlite_fts5 embed_web"
 ARG ONZOKU_VERSION=dev
 ARG ONZOKU_COMMIT=unknown
 ARG ONZOKU_BUILDDATE=1970-01-01T00:00:00Z
-RUN CGO_ENABLED=1 GOOS=linux go build -tags "${ONZOKU_TAGS}" -trimpath \
+RUN if [ ! -f internal/webclient/dist/index.html ]; then \
+      rm -rf internal/webclient/dist && cp -r /kikite-web internal/webclient/dist; \
+    fi && \
+    CGO_ENABLED=1 GOOS=linux go build -tags "${ONZOKU_TAGS}" -trimpath \
     -ldflags "-s -w -extldflags -static \
         -X github.com/rapidfuge/onzoku/internal/subsonic.Version=$${ONZOKU_VERSION} \
         -X github.com/rapidfuge/onzoku/internal/subsonic.GitCommit=$${ONZOKU_COMMIT} \

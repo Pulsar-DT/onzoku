@@ -82,6 +82,10 @@ jobs:
           admin_status=$(curl -s -o /dev/null -w "%{http_code}" "http://localhost:4100/admin/")
           echo "admin status: $admin_status"
           [ "$admin_status" = "200" ]
+          web_status=$(curl -s -o /dev/null -w "%{http_code}" "http://localhost:4100/")
+          echo "kikite web status: $web_status"
+          [ "$web_status" = "200" ]
+          curl -sf "http://localhost:4100/settings.js" | grep -q 'serverLock: true'
           docker stop onzoku
           code=$(docker wait onzoku)
           echo "container exit code: $code"
