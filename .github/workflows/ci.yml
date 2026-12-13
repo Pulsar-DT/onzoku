@@ -60,7 +60,7 @@ jobs:
     needs: test
     steps:
       - uses: actions/checkout@v4
-      - name: build image (M7: version ldflags)
+      - name: "build image (M7: version ldflags)"
         run: |
           docker build -t onzoku:ci \
             --build-arg ONZOKU_VERSION="$(git describe --tags --always --dirty)" \
