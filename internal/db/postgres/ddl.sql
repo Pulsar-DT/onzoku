@@ -615,3 +615,18 @@ CREATE INDEX IF NOT EXISTS idx_library_artist_artist_id ON library_artist(artist
 CREATE INDEX IF NOT EXISTS idx_playlist_tracks_media_file_id ON playlist_tracks(media_file_id);
 CREATE INDEX IF NOT EXISTS idx_track_stats_user_plays ON track_stats(user_id, play_count DESC, play_date DESC);
 CREATE INDEX IF NOT EXISTS idx_scrobbles_user_time ON scrobbles(user_id, submission_time);
+
+-- 025 smart playlists
+CREATE TABLE IF NOT EXISTS smart_playlists (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES "user"(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    comment TEXT NOT NULL DEFAULT '',
+    public BOOLEAN NOT NULL DEFAULT FALSE,
+    rules_json TEXT NOT NULL,
+    sort_by TEXT NOT NULL DEFAULT 'recently_added',
+    max_items INTEGER NOT NULL DEFAULT 100,
+    created_at TIMESTAMPTZ NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_smart_playlists_user ON smart_playlists(user_id);

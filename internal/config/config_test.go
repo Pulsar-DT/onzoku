@@ -5,12 +5,13 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+	"time"
 )
 
 var onzokuEnv = []string{
 	"ONZOKU_HOST", "ONZOKU_PORT", "ONZOKU_DATA", "ONZOKU_LIBRARIES", "ONZOKU_LOG_LEVEL",
 	"ONZOKU_DB", "ONZOKU_DB_DSN",
-	"ONZOKU_SCAN_WORKERS", "ONZOKU_SCAN_INTERVAL", "ONZOKU_INOTIFY", "ONZOKU_SCAN_BATCH", "ONZOKU_COMPUTE_REPLAYGAIN", "ONZOKU_FFMPEG_PATH",
+	"ONZOKU_SCAN_WORKERS", "ONZOKU_SCAN_INTERVAL", "ONZOKU_INOTIFY", "ONZOKU_WATCH", "ONZOKU_WATCH_DEBOUNCE", "ONZOKU_SCAN_BATCH", "ONZOKU_COMPUTE_REPLAYGAIN", "ONZOKU_FFMPEG_PATH",
 	"ONZOKU_TRANSCODE_WORKERS", "ONZOKU_TRANS_CACHE_DIR", "ONZOKU_TRANS_CACHE_SIZE", "ONZOKU_COVER_CACHE_SIZE",
 	"ONZOKU_AUTH_CACHE_SIZE", "ONZOKU_METADATA_CACHE_SIZE",
 	"ONZOKU_LOG_RING", "ONZOKU_CONFIG",
@@ -54,8 +55,8 @@ func TestDefaults(t *testing.T) {
 	if cfg.ScanWorkers != runtime.NumCPU() {
 		t.Errorf("ScanWorkers = %d, want NumCPU", cfg.ScanWorkers)
 	}
-	if cfg.ScanInterval != 0 || cfg.Inotify || !cfg.ComputeReplayGain {
-		t.Errorf("Scan defaults: interval=%d inotify=%v computeReplayGain=%v, want 0/false/true", cfg.ScanInterval, cfg.Inotify, cfg.ComputeReplayGain)
+	if cfg.ScanInterval != 0 || cfg.Inotify || cfg.Watch || cfg.WatchDebounce != 5*time.Second || !cfg.ComputeReplayGain {
+		t.Errorf("Scan defaults: interval=%d inotify=%v watch=%v watchDebounce=%v computeReplayGain=%v, want 0/false/false/5s/true", cfg.ScanInterval, cfg.Inotify, cfg.Watch, cfg.WatchDebounce, cfg.ComputeReplayGain)
 	}
 	if cfg.FFmpegPath != "ffmpeg" {
 		t.Errorf("FFmpegPath = %q, want ffmpeg", cfg.FFmpegPath)
@@ -94,6 +95,8 @@ func TestEnvOverrides(t *testing.T) {
 	t.Setenv("ONZOKU_SCAN_WORKERS", "2")
 	t.Setenv("ONZOKU_SCAN_INTERVAL", "30")
 	t.Setenv("ONZOKU_INOTIFY", "on")
+	t.Setenv("ONZOKU_WATCH", "true")
+	t.Setenv("ONZOKU_WATCH_DEBOUNCE", "12s")
 	t.Setenv("ONZOKU_COMPUTE_REPLAYGAIN", "false")
 	t.Setenv("ONZOKU_FFMPEG_PATH", "/usr/bin/ffmpeg")
 	t.Setenv("ONZOKU_TRANS_CACHE_DIR", "/tmp/tc")
@@ -117,8 +120,8 @@ func TestEnvOverrides(t *testing.T) {
 	if cfg.LogLevel != "debug" {
 		t.Errorf("LogLevel = %q", cfg.LogLevel)
 	}
-	if cfg.ScanWorkers != 2 || cfg.ScanInterval != 30 || !cfg.Inotify || cfg.ComputeReplayGain {
-		t.Errorf("scan = workers %d interval %d inotify %v computeReplayGain %v", cfg.ScanWorkers, cfg.ScanInterval, cfg.Inotify, cfg.ComputeReplayGain)
+	if cfg.ScanWorkers != 2 || cfg.ScanInterval != 30 || !cfg.Inotify || !cfg.Watch || cfg.WatchDebounce != 12*time.Second || cfg.ComputeReplayGain {
+		t.Errorf("scan = workers %d interval %d inotify %v watch %v watchDebounce %v computeReplayGain %v", cfg.ScanWorkers, cfg.ScanInterval, cfg.Inotify, cfg.Watch, cfg.WatchDebounce, cfg.ComputeReplayGain)
 	}
 	if cfg.FFmpegPath != "/usr/bin/ffmpeg" {
 		t.Errorf("FFmpegPath = %q", cfg.FFmpegPath)

@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // Database engines.
@@ -31,6 +32,8 @@ type Config struct {
 	ScanBatch     int
 	ScanInterval      int
 	Inotify           bool
+	Watch             bool
+	WatchDebounce     time.Duration
 	ComputeReplayGain bool
 	FFmpegPath        string
 	TranscodeDir  string
@@ -99,6 +102,8 @@ func defaults() *Config {
 		ScanBatch:           0,
 		ScanInterval:        0,
 		Inotify:             false,
+		Watch:               false,
+		WatchDebounce:       5 * time.Second,
 		ComputeReplayGain:   true,
 		FFmpegPath:          "ffmpeg",
 		TranscodeDir:        "",
@@ -142,11 +147,13 @@ type fileConfig struct {
 		Ring  *int    `json:"ring"`
 	} `json:"logging"`
 	Scan struct {
-		Workers           *int  `json:"workers"`
-		Interval          *int  `json:"interval"`
-		Inotify           *bool `json:"inotify"`
-		Batch             *int  `json:"batch"`
-		ComputeReplayGain *bool `json:"computeReplayGain"`
+		Workers           *int    `json:"workers"`
+		Interval          *int    `json:"interval"`
+		Inotify           *bool   `json:"inotify"`
+		Watch             *bool   `json:"watch"`
+		WatchDebounce     *string `json:"watchDebounce"`
+		Batch             *int    `json:"batch"`
+		ComputeReplayGain *bool   `json:"computeReplayGain"`
 	} `json:"scan"`
 	Cache struct {
 		AuthSize     *int   `json:"authSize"`
@@ -234,6 +241,14 @@ func (f *fileConfig) apply(cfg *Config) {
 	}
 	if f.Scan.Inotify != nil {
 		cfg.Inotify = *f.Scan.Inotify
+	}
+	if f.Scan.Watch != nil {
+		cfg.Watch = *f.Scan.Watch
+	}
+	if f.Scan.WatchDebounce != nil {
+		if d, err := time.ParseDuration(*f.Scan.WatchDebounce); err == nil {
+			cfg.WatchDebounce = d
+		}
 	}
 	if f.Scan.Batch != nil {
 		cfg.ScanBatch = *f.Scan.Batch
@@ -401,6 +416,23 @@ func applyEnv(cfg *Config) error {
 			return fmt.Errorf("ONZOKU_INOTIFY: %w", err)
 		}
 		cfg.Inotify = on
+	}
+	if v := os.Getenv("ONZOKU_WATCH"); v != "" {
+		on, err := parseBoolEnv(v)
+		if err != nil {
+			return fmt.Errorf("ONZOKU_WATCH: %w", err)
+		}
+		cfg.Watch = on
+	}
+	if v := os.Getenv("ONZOKU_WATCH_DEBOUNCE"); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			return fmt.Errorf("ONZOKU_WATCH_DEBOUNCE: %w", err)
+		}
+		if d <= 0 {
+			return fmt.Errorf("ONZOKU_WATCH_DEBOUNCE: %s must be > 0", d)
+		}
+		cfg.WatchDebounce = d
 	}
 	if v := os.Getenv("ONZOKU_COMPUTE_REPLAYGAIN"); v != "" {
 		on, err := parseBoolEnv(v)
@@ -628,6 +660,9 @@ func validate(cfg *Config) error {
 	}
 	if cfg.ScanWorkers < 0 {
 		return fmt.Errorf("scan workers %d must be >= 0", cfg.ScanWorkers)
+	}
+	if cfg.WatchDebounce <= 0 {
+		return fmt.Errorf("watch debounce %s must be > 0", cfg.WatchDebounce)
 	}
 	if cfg.Cache.CoverMB < 1 {
 		return fmt.Errorf("cover cache size %d MB below minimum 1", cfg.Cache.CoverMB)

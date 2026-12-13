@@ -56,6 +56,7 @@ type Server struct {
 	lyricProv *lyricsProvider
 
 	fsWatcher    *scanner.FSWatcher
+	watcher      *scanner.Watcher
 	scanStop     chan struct{}
 	scanStopOnce sync.Once
 	transcoder   *transcoder
@@ -339,6 +340,25 @@ func (s *Server) resolveTrackMeta(ctx context.Context, userID, trackID string) (
 }
 
 func (s *Server) startScanTriggers() {
+	if s.config.Watch {
+		targets := s.collectWatchTargets()
+		if len(targets) > 0 {
+			w := scanner.NewWatcher(targets, s.config.WatchDebounce, s.log.With("scope", "watcher"), func(libraryID int) {
+				if s.scanner == nil {
+					return
+				}
+				if _, _, err := s.scanner.Trigger(s.bgCtx, libraryID); err != nil {
+					s.log.Debug("watch-triggered rescan", "libraryId", libraryID, "err", err)
+				}
+			})
+			if err := w.Start(); err != nil {
+				s.log.Warn("realtime watcher start", "err", err)
+			} else {
+				s.watcher = w
+				s.log.Info("realtime filesystem watcher enabled", "targets", len(targets), "debounce", s.config.WatchDebounce)
+			}
+		}
+	}
 	if len(s.config.Libraries) == 0 {
 		return
 	}
@@ -378,8 +398,49 @@ func (s *Server) startScanTriggers() {
 	}
 }
 
+func (s *Server) collectWatchTargets() []scanner.LibraryWatchTarget {
+	seen := make(map[string]bool)
+	var targets []scanner.LibraryWatchTarget
+	if s.store != nil {
+		if libs, err := s.store.Core.GetAllLibraries(context.Background()); err == nil {
+			for _, l := range libs {
+				if l.Path == "" {
+					continue
+				}
+				abs, err := filepath.Abs(l.Path)
+				if err != nil {
+					abs = l.Path
+				}
+				abs = filepath.Clean(abs)
+				if !seen[abs] {
+					seen[abs] = true
+					targets = append(targets, scanner.LibraryWatchTarget{ID: l.ID, Path: abs})
+				}
+			}
+		}
+	}
+	for _, p := range s.config.Libraries {
+		if p == "" {
+			continue
+		}
+		abs, err := filepath.Abs(p)
+		if err != nil {
+			abs = p
+		}
+		abs = filepath.Clean(abs)
+		if !seen[abs] {
+			seen[abs] = true
+			targets = append(targets, scanner.LibraryWatchTarget{ID: 0, Path: abs})
+		}
+	}
+	return targets
+}
+
 func (s *Server) stopScanTriggers() {
 	s.scanStopOnce.Do(func() {
+		if s.watcher != nil {
+			s.watcher.Stop()
+		}
 		if s.fsWatcher != nil {
 			s.fsWatcher.Stop()
 		}

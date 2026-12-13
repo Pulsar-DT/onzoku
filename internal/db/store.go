@@ -21,8 +21,10 @@ type Store struct {
 	Search       *SearchRepo
 	Extras       *ExtrasRepo
 	Scanner      *ScannerRepo
-	Transcode    *TranscodeRepo
-	Integrations *IntegrationsRepo
+	Transcode      *TranscodeRepo
+	Integrations   *IntegrationsRepo
+	Stats          *StatsRepo
+	SmartPlaylists *SmartPlaylistRepo
 }
 
 // NewStore creates a new Store backed by a DB connection pool.
@@ -69,6 +71,12 @@ func NewStore(db *sql.DB) (*Store, error) {
 	if s.Integrations, err = NewIntegrationsRepo(db); err != nil {
 		return nil, fmt.Errorf("failed to init IntegrationsRepo: %w", err)
 	}
+	if s.Stats, err = NewStatsRepo(db); err != nil {
+		return nil, fmt.Errorf("failed to init StatsRepo: %w", err)
+	}
+	if s.SmartPlaylists, err = NewSmartPlaylistRepo(db); err != nil {
+		return nil, fmt.Errorf("failed to init SmartPlaylistRepo: %w", err)
+	}
 
 	return s, nil
 }
@@ -106,8 +114,10 @@ func (s *Store) ExecTx(ctx context.Context, fn func(*Store) error) error {
 		Users:        s.Users.Copy(tx),
 		Extras:       s.Extras.Copy(tx),
 		Scanner:      s.Scanner.Copy(tx),
-		Transcode:    s.Transcode.Copy(tx),
-		Integrations: s.Integrations.Copy(tx),
+		Transcode:      s.Transcode.Copy(tx),
+		Integrations:   s.Integrations.Copy(tx),
+		Stats:          s.Stats.Copy(tx),
+		SmartPlaylists: s.SmartPlaylists.Copy(tx),
 	}
 
 	if err = fn(txStore); err != nil {

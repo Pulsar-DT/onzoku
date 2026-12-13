@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"sort"
 	"strconv"
+	"strings"
 
 	"github.com/rapidfuge/onzoku/internal/db"
 	"github.com/rapidfuge/onzoku/internal/subsonic"
@@ -41,12 +42,36 @@ func (s *Server) getPlaylistsHandler(w http.ResponseWriter, r *http.Request) {
 		for _, m := range models {
 			playlists = append(playlists, s.playlistToAPI(m))
 		}
+		if err == nil {
+			smartModels, sErr := s.store.SmartPlaylists.ListByUser(ctx, targetUser.ID)
+			if sErr != nil {
+				err = sErr
+			} else {
+				for _, sp := range smartModels {
+					if pl, _, evalErr := s.smartPlaylistToAPI(ctx, user.ID, sp); evalErr == nil {
+						playlists = append(playlists, pl)
+					}
+				}
+			}
+		}
 	} else {
 		models, err = s.store.Playlists.GetPlaylists(ctx)
 
 		for _, m := range models {
 			if m.Public || m.OwnerID == user.ID {
 				playlists = append(playlists, s.playlistToAPI(m))
+			}
+		}
+		if err == nil {
+			smartModels, sErr := s.store.SmartPlaylists.ListVisible(ctx, user.ID)
+			if sErr != nil {
+				err = sErr
+			} else {
+				for _, sp := range smartModels {
+					if pl, _, evalErr := s.smartPlaylistToAPI(ctx, user.ID, sp); evalErr == nil {
+						playlists = append(playlists, pl)
+					}
+				}
 			}
 		}
 	}
@@ -68,6 +93,35 @@ func (s *Server) getPlaylistHandler(w http.ResponseWriter, r *http.Request) {
 
 	if id == "" {
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrMissingParameter))
+		return
+	}
+
+	if strings.HasPrefix(id, db.SmartPlaylistIDPrefix) {
+		rawID := strings.TrimPrefix(id, db.SmartPlaylistIDPrefix)
+		sp, err := s.store.SmartPlaylists.Get(ctx, rawID)
+		if err != nil || sp == nil {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
+			return
+		}
+		if !user.AdminRole && !sp.Public && sp.UserID != user.ID {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrUnauthorized))
+			return
+		}
+		plAPI, tracks, err := s.smartPlaylistToAPI(ctx, user.ID, sp)
+		if err != nil {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+			return
+		}
+		entries := make([]types.Child, len(tracks))
+		for i, t := range tracks {
+			entries[i] = t.ToAPI()
+		}
+		resp := subsonic.NewResponse(nil)
+		resp.Playlist = &types.PlaylistWithSongs{
+			Playlist: plAPI,
+			Entry:    entries,
+		}
+		s.respond(w, r, resp)
 		return
 	}
 
@@ -195,6 +249,35 @@ func (s *Server) updatePlaylistHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if strings.HasPrefix(id, db.SmartPlaylistIDPrefix) {
+		rawID := strings.TrimPrefix(id, db.SmartPlaylistIDPrefix)
+		sp, err := s.store.SmartPlaylists.Get(ctx, rawID)
+		if err != nil || sp == nil {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
+			return
+		}
+		if !user.AdminRole && !sp.Public && sp.UserID != user.ID {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrUnauthorized))
+			return
+		}
+		plAPI, tracks, err := s.smartPlaylistToAPI(ctx, user.ID, sp)
+		if err != nil {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+			return
+		}
+		entries := make([]types.Child, len(tracks))
+		for i, t := range tracks {
+			entries[i] = t.ToAPI()
+		}
+		resp := subsonic.NewResponse(nil)
+		resp.Playlist = &types.PlaylistWithSongs{
+			Playlist: plAPI,
+			Entry:    entries,
+		}
+		s.respond(w, r, resp)
+		return
+	}
+
 	model, err := s.store.Playlists.GetPlaylist(ctx, id)
 	if err != nil || model == nil {
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
@@ -283,6 +366,35 @@ func (s *Server) deletePlaylistHandler(w http.ResponseWriter, r *http.Request) {
 
 	if id == "" {
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrMissingParameter))
+		return
+	}
+
+	if strings.HasPrefix(id, db.SmartPlaylistIDPrefix) {
+		rawID := strings.TrimPrefix(id, db.SmartPlaylistIDPrefix)
+		sp, err := s.store.SmartPlaylists.Get(ctx, rawID)
+		if err != nil || sp == nil {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
+			return
+		}
+		if !user.AdminRole && !sp.Public && sp.UserID != user.ID {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrUnauthorized))
+			return
+		}
+		plAPI, tracks, err := s.smartPlaylistToAPI(ctx, user.ID, sp)
+		if err != nil {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+			return
+		}
+		entries := make([]types.Child, len(tracks))
+		for i, t := range tracks {
+			entries[i] = t.ToAPI()
+		}
+		resp := subsonic.NewResponse(nil)
+		resp.Playlist = &types.PlaylistWithSongs{
+			Playlist: plAPI,
+			Entry:    entries,
+		}
+		s.respond(w, r, resp)
 		return
 	}
 

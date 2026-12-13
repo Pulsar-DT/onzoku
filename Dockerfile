@@ -1,6 +1,6 @@
 # Multi-stage static cgo/SQLite FTS5 build with embedded Kikite Web SPA.
 ARG KIKITE_WEB_IMAGE=ghcr.io/rapidfuge/kikite:latest
-FROM ${KIKITE_WEB_IMAGE} AS kikite-web
+FROM --platform=$BUILDPLATFORM ${KIKITE_WEB_IMAGE} AS kikite-web
 
 FROM golang:1.26-alpine AS build
 RUN apk add --no-cache gcc musl-dev make
