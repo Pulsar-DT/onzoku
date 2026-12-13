@@ -237,6 +237,317 @@ code {
   flex: 1 1 160px;
 }
 
+/* ── Beets Tagger ─────────────────────────────────────────────── */
+.tagger-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+.tagger-header h2 {
+  margin: 0;
+}
+.tagger-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+.tagger-install-log {
+  background: #070a0e;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+  margin: 12px 0 0;
+  font: 12px/1.45 ui-monospace, "SF Mono", Menlo, monospace;
+  color: var(--text);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 240px;
+  overflow: auto;
+}
+.tagger-toggles {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 8px 16px;
+  margin-bottom: 12px;
+}
+.tagger-slider-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 8px 0 12px;
+  flex-wrap: wrap;
+}
+.tagger-slider-row input[type="range"] {
+  flex: 1 1 200px;
+  max-width: 340px;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+.tagger-slider-row input[type="range"]:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.tagger-slider-val {
+  min-width: 44px;
+  font-weight: 600;
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+}
+.tagger-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 8px 0;
+}
+.tagger-preset-chip {
+  background: var(--elevated);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 3px 10px;
+  margin: 0;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.tagger-preset-chip:hover {
+  background: var(--elevated);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.tagger-preset-chip.active {
+  background: rgba(45, 212, 191, 0.14);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.tagger-preview {
+  background: #070a0e;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+  margin-top: 8px;
+  font: 12px/1.6 ui-monospace, "SF Mono", Menlo, monospace;
+  color: var(--text);
+  overflow-x: auto;
+}
+.tagger-preview-line {
+  white-space: nowrap;
+}
+.tagger-filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+.tagger-filter-btn {
+  background: var(--card);
+  color: var(--muted);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 4px 12px;
+  margin: 0;
+  font-size: 13px;
+  font-weight: 500;
+}
+.tagger-filter-btn:hover {
+  background: var(--elevated);
+  color: var(--text);
+}
+.tagger-filter-btn.active {
+  background: rgba(45, 212, 191, 0.14);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.tagger-item-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--border);
+}
+.tagger-item-title {
+  font-size: 15px;
+  font-weight: 600;
+  word-break: break-word;
+}
+.tagger-item-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--muted);
+  margin-top: 2px;
+}
+.tagger-candidates {
+  display: flex;
+  gap: 10px;
+  overflow-x: auto;
+  padding: 2px 2px 8px;
+  margin-bottom: 12px;
+  -webkit-overflow-scrolling: touch;
+}
+.tagger-cand {
+  flex: 0 0 280px;
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  background: var(--elevated);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px;
+  cursor: pointer;
+  text-align: left;
+  color: var(--text);
+  margin: 0;
+  font-weight: 400;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+.tagger-cand:hover {
+  background: var(--elevated);
+  border-color: var(--muted);
+}
+.tagger-cand.selected {
+  border-color: var(--accent);
+  background: rgba(45, 212, 191, 0.08);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+.tagger-cover {
+  width: 60px;
+  height: 60px;
+  flex: 0 0 60px;
+  border-radius: 6px;
+  object-fit: cover;
+  background: #0b0f14;
+  border: 1px solid var(--border);
+}
+.tagger-cover-ph {
+  width: 60px;
+  height: 60px;
+  flex: 0 0 60px;
+  border-radius: 6px;
+  background: #0b0f14;
+  border: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 22px;
+  color: var(--muted);
+}
+.tagger-cand-body {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.tagger-cand-album {
+  font-weight: 600;
+  font-size: 13px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tagger-cand-artist {
+  font-size: 12px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  margin-bottom: 6px;
+}
+.tagger-cand-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.tagger-cand-pills .pill {
+  font-size: 11px;
+  padding: 0 6px;
+}
+.pill.conf-high {
+  color: var(--ok);
+  border-color: var(--ok);
+  background: rgba(52, 211, 153, 0.1);
+  font-weight: 600;
+}
+.pill.conf-mid {
+  color: var(--warn);
+  border-color: var(--warn);
+  background: rgba(251, 191, 36, 0.1);
+  font-weight: 600;
+}
+.pill.conf-low {
+  color: var(--error);
+  border-color: var(--error);
+  background: rgba(248, 113, 113, 0.1);
+  font-weight: 600;
+}
+.tagger-diff-table td {
+  vertical-align: top;
+  font-size: 13px;
+}
+.diff-changed {
+  background: rgba(45, 212, 191, 0.08);
+}
+.diff-old {
+  color: var(--muted);
+  text-decoration: line-through;
+  font-size: 12px;
+  margin-right: 4px;
+}
+.diff-arrow {
+  color: var(--muted);
+  margin-right: 4px;
+  font-size: 11px;
+}
+.diff-new {
+  color: var(--ok);
+  font-weight: 500;
+}
+.diff-dest {
+  font: 12px ui-monospace, "SF Mono", Menlo, monospace;
+  color: var(--muted);
+  white-space: normal;
+  word-break: break-all;
+}
+.tagger-override-box {
+  margin-top: 12px;
+  padding: 12px;
+  background: var(--elevated);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+.tagger-override-table input {
+  padding: 4px 6px;
+  font-size: 12px;
+  min-width: 90px;
+}
+.tagger-override-table input.num-in {
+  width: 58px;
+  min-width: 58px;
+}
+.tagger-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+.tagger-actions button {
+  margin-top: 0;
+}
+
 @media (max-width: 640px) {
   #chrome { padding: 8px 12px; gap: 8px; }
   #tabs { padding: 6px 12px 0; }
@@ -248,4 +559,6 @@ code {
   .log-controls select,
   .log-controls input[type="search"] { width: 100%; }
   #toast { max-width: calc(100vw - 24px); text-align: center; }
+  .tagger-cand { flex: 0 0 240px; }
+  .tagger-toggles { grid-template-columns: 1fr; }
 }

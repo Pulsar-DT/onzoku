@@ -154,6 +154,17 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	view(mux, "/rest/onzoku/uploadLibrary", s.authenticated(subsonic.PermNone, s.onzokuUploadLibraryHandler))
 	view(mux, "/rest/onzoku/getQuickPicks", s.authenticated(subsonic.PermNone, s.onzokuGetQuickPicksHandler))
 
+	view(mux, "/rest/onzoku/tagger/status", s.authenticated(subsonic.PermAdmin, s.taggerStatusHandler))
+	view(mux, "/rest/onzoku/tagger/install", s.authenticated(subsonic.PermAdmin, s.taggerInstallHandler))
+	view(mux, "/rest/onzoku/tagger/uninstall", s.authenticated(subsonic.PermAdmin, s.taggerUninstallHandler))
+	view(mux, "/rest/onzoku/tagger/config", s.authenticated(subsonic.PermAdmin, s.taggerConfigHandler))
+	view(mux, "/rest/onzoku/tagger/previewPath", s.authenticated(subsonic.PermAdmin, s.taggerPreviewPathHandler))
+	view(mux, "/rest/onzoku/tagger/queue", s.authenticated(subsonic.PermAdmin, s.taggerQueueHandler))
+	view(mux, "/rest/onzoku/tagger/identify", s.authenticated(subsonic.PermAdmin, s.taggerIdentifyHandler))
+	view(mux, "/rest/onzoku/tagger/apply", s.authenticated(subsonic.PermAdmin, s.taggerApplyHandler))
+	view(mux, "/rest/onzoku/tagger/skip", s.authenticated(subsonic.PermAdmin, s.taggerSkipHandler))
+	view(mux, "/rest/onzoku/tagger/delete", s.authenticated(subsonic.PermAdmin, s.taggerDeleteHandler))
+
 	mux.Handle("/admin", http.HandlerFunc(s.adminRedirectHandler))
 	mux.Handle("/admin/", http.StripPrefix("/admin", webadmin.Handler()))
 	mux.Handle("/", webclient.Handler(s.config.WebDir, "Onzoku"))

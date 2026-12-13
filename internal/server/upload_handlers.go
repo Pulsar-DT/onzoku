@@ -288,6 +288,8 @@ func (s *Server) uploadHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.maybeEnqueueTaggerUpload(libID, folderPath, []string{pf.Path})
+
 	resp := subsonic.NewResponse(nil)
 	resp.Upload = &types.UploadResult{Uploads: []types.Upload{uploadEntryFromParsed(pf)}}
 	s.respond(w, r, resp)
@@ -631,6 +633,7 @@ func (s *Server) finishArchiveUpload(w http.ResponseWriter, r *http.Request, ctx
 
 	sort.Strings(audio)
 	uploads := make([]types.Upload, 0, len(audio))
+	ingestedPaths := make([]string, 0, len(audio))
 	var firstFail string
 	for _, p := range audio {
 		preserveID := ""
@@ -654,6 +657,7 @@ func (s *Server) finishArchiveUpload(w http.ResponseWriter, r *http.Request, ctx
 			continue
 		}
 		uploads = append(uploads, uploadEntryFromParsed(pf))
+		ingestedPaths = append(ingestedPaths, pf.Path)
 	}
 	if firstFail != "" {
 		s.uploadError(w, r, subsonic.ErrGeneric, "ingest failed for "+firstFail+" — the archive and the ingested files are kept (rescan to pick up the rest)")
@@ -664,9 +668,26 @@ func (s *Server) finishArchiveUpload(w http.ResponseWriter, r *http.Request, ctx
 		s.log.Warn("upload: remove archive", "path", dst, "err", err)
 	}
 
+	s.maybeEnqueueTaggerUpload(libID, folderPath, ingestedPaths)
+
 	resp := subsonic.NewResponse(nil)
 	resp.Upload = &types.UploadResult{Uploads: uploads, Skipped: skipped}
 	s.respond(w, r, resp)
+}
+
+func (s *Server) maybeEnqueueTaggerUpload(libID int, folderPath string, files []string) {
+	if s.tagger == nil || len(files) == 0 {
+		return
+	}
+	if !s.tagger.Config().Enabled {
+		return
+	}
+	if _, err := os.Stat(s.tagger.VenvPython()); err != nil {
+		return
+	}
+	if _, err := s.tagger.EnqueueUpload(s.bgCtx, libID, folderPath, files); err != nil {
+		s.log.Warn("tagger: enqueue upload failed", "libraryId", libID, "dir", folderPath, "err", err)
+	}
 }
 
 func (s *Server) uploadError(w http.ResponseWriter, r *http.Request, code int, msg string) {

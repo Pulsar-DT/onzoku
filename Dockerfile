@@ -37,7 +37,7 @@ VOLUME ["/data"]
 ENTRYPOINT ["/usr/local/bin/onzoku"]
 
 FROM alpine:3.22 AS runtime
-RUN apk add --no-cache ca-certificates tzdata ffmpeg mpv \
+RUN apk add --no-cache ca-certificates tzdata ffmpeg mpv python3 py3-pip chromaprint \
     && addgroup -g 1000 onzoku \
     && adduser -u 1000 -G onzoku -s /sbin/nologin -D onzoku
 COPY --from=build --chown=1000:1000 /out/onzoku /usr/local/bin/onzoku

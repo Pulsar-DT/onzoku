@@ -25,6 +25,7 @@ import (
 	"github.com/rapidfuge/onzoku/internal/podcast"
 	"github.com/rapidfuge/onzoku/internal/scanner"
 	"github.com/rapidfuge/onzoku/internal/subsonic"
+	"github.com/rapidfuge/onzoku/internal/tagger"
 )
 
 const shutdownGrace = 5 * time.Second
@@ -72,6 +73,7 @@ type Server struct {
 	sonicCache map[string]*sonicPoolEntry
 
 	podcastWorker *podcast.Worker
+	tagger        *tagger.Manager
 
 	shareVisitMu sync.Mutex
 	shareVisits  map[string]time.Time
@@ -227,6 +229,14 @@ func (s *Server) Init() (err error) {
 	}
 	s.startScanTriggers()
 	s.startIntegrations()
+	s.tagger = tagger.NewManager(s.config.DataDir, s.log.With("scope", "tagger"), func(_ context.Context, libraryID int) {
+		if s.scanner == nil {
+			return
+		}
+		if _, _, err := s.scanner.Trigger(s.bgCtx, libraryID); err != nil {
+			s.log.Warn("tagger rescan trigger failed", "libraryId", libraryID, "err", err)
+		}
+	})
 	return nil
 }
 
@@ -463,6 +473,10 @@ func (s *Server) Shutdown() {
 
 		if s.scanner != nil {
 			s.scanner.WaitBackground()
+		}
+
+		if s.tagger != nil {
+			s.tagger.Wait()
 		}
 
 		s.bgWG.Wait()

@@ -187,6 +187,7 @@ $("exit").onclick = () => {
   lyricSrcRows = [];
   lyricAllowByModel = false;
   integrationsUser = "";
+  taggerState = { filter: "all", selectedCand: {}, overrides: {}, editorOpen: {} };
   history.replaceState(null, "", location.pathname + location.search);
   enterLogin();
 };
@@ -205,6 +206,7 @@ const routes = {
   scan: renderScan,
   transcode: renderTranscode,
   upload: renderUpload,
+  tagger: renderTagger,
   lyrics: renderLyrics,
   integrations: renderIntegrations,
   users: renderUsers,
@@ -1352,6 +1354,1086 @@ async function renderLogs(gen) {
   if (gen === pollGen && initLgen === logsGen && !logPaused) {
     pollTimer = setTimeout(() => pollLogs(gen, initLgen), 2000);
   }
+}
+
+// ── Beets Tagger ───────────────────────────────────────────────
+
+function el(tag, attrs, ...children) {
+  const node = document.createElement(tag);
+  if (attrs) {
+    for (const [k, v] of Object.entries(attrs)) {
+      if (v === undefined || v === null || v === false) continue;
+      if (k === "className") node.className = v;
+      else if (k === "textContent") node.textContent = v;
+      else if (k === "style" && typeof v === "object") Object.assign(node.style, v);
+      else if (k === "dataset" && typeof v === "object") Object.assign(node.dataset, v);
+      else if (k.startsWith("on") && typeof v === "function") node[k.toLowerCase()] = v;
+      else if (k in node && k !== "list" && k !== "type" && k !== "role") node[k] = v;
+      else node.setAttribute(k, v === true ? "" : String(v));
+    }
+  }
+  for (const ch of children.flat(Infinity)) {
+    if (ch === undefined || ch === null || ch === false) continue;
+    node.appendChild(typeof ch === "string" || typeof ch === "number" ? document.createTextNode(String(ch)) : ch);
+  }
+  return node;
+}
+
+function elPill(text, cls) {
+  return el("span", { className: cls ? `pill ${cls}` : "pill" }, text);
+}
+
+function safeHttpUrl(raw) {
+  if (!raw || typeof raw !== "string") return "";
+  try {
+    const u = new URL(raw);
+    return u.protocol === "http:" || u.protocol === "https:" ? u.href : "";
+  } catch {
+    return "";
+  }
+}
+
+async function taggerApi(endpoint, opts = {}) {
+  const method = opts.method || "GET";
+  const auth = CRED.key ? { apiKey: CRED.key } : { u: CRED.user, p: CRED.pass };
+  const qs = enc({ v: "1.16.1", c: "onzoku-admin", f: "json", ...auth });
+  const url = `/rest/onzoku/tagger/${endpoint}?${qs}`;
+  const fetchOpts = { method };
+  if (opts.body !== undefined) {
+    fetchOpts.headers = { "Content-Type": "application/json" };
+    fetchOpts.body = JSON.stringify(opts.body);
+  }
+  const res = await fetch(url, fetchOpts);
+  if (res.status === 404) return { error: { code: 404, message: "HTTP 404 — tagger route not found" } };
+  const body = await res.json().catch(() => null);
+  if (body && body["subsonic-response"]) {
+    const sr = body["subsonic-response"];
+    if (sr.status === "failed") return { error: sr.error || { code: 50, message: "error" } };
+    return sr;
+  }
+  if (!res.ok) {
+    const msg =
+      (body && typeof body.error === "string" && body.error) ||
+      (body && body.error && body.error.message) ||
+      (body && body.message) ||
+      `HTTP ${res.status}`;
+    return { error: { code: res.status, message: msg } };
+  }
+  if (body && body.error) {
+    return { error: typeof body.error === "string" ? { code: 500, message: body.error } : body.error };
+  }
+  return body || {};
+}
+
+let taggerState = {
+  filter: "all",
+  selectedCand: {},
+  overrides: {},
+  editorOpen: {},
+};
+
+function taggerPathBase(p) {
+  if (!p) return "(unknown)";
+  const parts = String(p).replace(/[/\\]+$/, "").split(/[/\\]/);
+  return parts[parts.length - 1] || p;
+}
+
+function taggerFmtTime(ts) {
+  if (!ts) return "";
+  try {
+    const d = new Date(ts);
+    if (Number.isNaN(d.getTime())) return String(ts);
+    return d.toLocaleString();
+  } catch {
+    return String(ts);
+  }
+}
+
+function taggerStatusPill(st) {
+  switch (st) {
+    case "identifying":
+      return elPill("Identifying…", "accent");
+    case "pending_review":
+      return elPill("Pending Review", "warn");
+    case "applied":
+      return elPill("Applied", "ok");
+    case "skipped":
+      return elPill("Skipped");
+    case "error":
+      return elPill("Error", "error");
+    default:
+      return elPill(st || "unknown");
+  }
+}
+
+function taggerConfClass(conf) {
+  const n = Number(conf) || 0;
+  if (n >= 90) return "conf-high";
+  if (n >= 70) return "conf-mid";
+  return "conf-low";
+}
+
+function taggerBaseTracksForItem(item, cand) {
+  if (cand && Array.isArray(cand.tracks) && cand.tracks.length) {
+    return cand.tracks.map((tm) => {
+      const a = tm.after || {};
+      const src = tm.sourcePath || a.path || (tm.before && tm.before.path) || "";
+      return {
+        path: src,
+        filename: a.filename || (tm.before && tm.before.filename) || taggerPathBase(src),
+        title: a.title || "",
+        artist: a.artist || "",
+        album: a.album || "",
+        albumArtist: a.albumArtist || "",
+        genre: a.genre || "",
+        year: Number(a.year) || 0,
+        track: Number(a.track) || 0,
+        trackTotal: Number(a.trackTotal) || 0,
+        disc: Number(a.disc) || 0,
+        discTotal: Number(a.discTotal) || 0,
+      };
+    });
+  }
+  if (Array.isArray(item.currentTags) && item.currentTags.length) {
+    return item.currentTags.map((t) => ({
+      path: t.path || "",
+      filename: t.filename || taggerPathBase(t.path || ""),
+      title: t.title || "",
+      artist: t.artist || "",
+      album: t.album || "",
+      albumArtist: t.albumArtist || "",
+      genre: t.genre || "",
+      year: Number(t.year) || 0,
+      track: Number(t.track) || 0,
+      trackTotal: Number(t.trackTotal) || 0,
+      disc: Number(t.disc) || 0,
+      discTotal: Number(t.discTotal) || 0,
+    }));
+  }
+  return (item.files || []).map((f) => ({
+    path: f,
+    filename: taggerPathBase(f),
+    title: "",
+    artist: "",
+    album: "",
+    albumArtist: "",
+    genre: "",
+    year: 0,
+    track: 0,
+    trackTotal: 0,
+    disc: 0,
+    discTotal: 0,
+  }));
+}
+
+async function renderTagger(gen) {
+  const [stRes, qRes] = await Promise.all([
+    taggerApi("status"),
+    taggerApi("queue"),
+  ]);
+  if (gen !== pollGen) return;
+  if (stRes.error) throw stRes.error;
+  if (qRes.error) throw qRes.error;
+
+  let status = stRes.status || {};
+  const presets = Array.isArray(stRes.presets) ? stRes.presets : [];
+  const libraries = Array.isArray(stRes.libraries) ? stRes.libraries : [];
+  let queueItems = Array.isArray(qRes.items) ? qRes.items : [];
+  let cfg = Object.assign(
+    {
+      enabled: false,
+      autoApplyThreshold: 0.9,
+      reviewAll: false,
+      pathTemplate: "$albumartist/$album ($year)/$track - $title",
+      singletonTemplate: "$artist/$title",
+      fetchArt: true,
+      useAcoustID: true,
+      acoustIDKey: "",
+      organizeFiles: true,
+    },
+    status.config || {}
+  );
+
+  const main = $("main");
+  const backendCard = el("div", { className: "card" });
+  const configCard = el("div", { className: "card" });
+  const identifyCard = el("div", { className: "card" });
+  const queueSection = el("div");
+  main.replaceChildren(backendCard, configCard, identifyCard, queueSection);
+
+  let identifyBtnRef = null;
+  let previewDebounce = null;
+  let previewSeq = 0;
+
+  function scheduleTaggerPoll() {
+    if (gen !== pollGen) return;
+    if (pollTimer) {
+      clearTimeout(pollTimer);
+      pollTimer = null;
+    }
+    const needsInstallPoll = !!status.installing;
+    const needsQueuePoll = queueItems.some((it) => it.status === "identifying");
+    if (!needsInstallPoll && !needsQueuePoll) return;
+    pollTimer = setTimeout(async () => {
+      if (gen !== pollGen) return;
+      try {
+        if (needsInstallPoll) {
+          const r = await taggerApi("status");
+          if (gen !== pollGen) return;
+          if (!r.error && r.status) {
+            const wasInstalling = !!status.installing;
+            status = r.status;
+            renderBackendCard();
+            updateIdentifyBtnState();
+            if (wasInstalling && !status.installing) {
+              if (status.installed) toast("Beets installed successfully.");
+              else if (status.lastError) toast("Beets install failed: " + status.lastError, true);
+            }
+          }
+        }
+        if (needsQueuePoll) {
+          const qr = await taggerApi("queue");
+          if (gen !== pollGen) return;
+          if (!qr.error && Array.isArray(qr.items)) {
+            queueItems = qr.items;
+            renderQueueSection();
+          }
+        }
+      } catch {}
+      scheduleTaggerPoll();
+    }, 2000);
+  }
+
+  function updateIdentifyBtnState() {
+    if (identifyBtnRef) {
+      identifyBtnRef.disabled = !status.installed || libraries.length === 0;
+    }
+  }
+
+  // ── 1. Beets Backend Card ───────────────────────────────────
+  function renderBackendCard() {
+    const pyPill = status.pythonAvailable
+      ? elPill("Python 3: Available", "ok")
+      : elPill("Python 3: Missing", "error");
+    const fpPill = status.fpcalcAvailable
+      ? elPill("fpcalc (AcoustID): Available", "ok")
+      : elPill("fpcalc (AcoustID): Missing", "warn");
+    const beetsPill = status.installing
+      ? elPill("Beets: Installing…", "accent")
+      : status.installed
+      ? elPill(`Beets: ${status.beetsVersion || "Installed"}`, "ok")
+      : elPill("Beets: Not installed");
+
+    const actionWrap = el("div", { className: "row" });
+    if (status.installing) {
+      actionWrap.appendChild(
+        el("button", { type: "button", disabled: true, style: { marginTop: "0" } }, "Installing…")
+      );
+    } else if (status.installed) {
+      const unBtn = el(
+        "button",
+        {
+          type: "button",
+          className: "ghost danger",
+          onclick: async () => {
+            if (!confirm("Uninstall the managed Beets virtualenv? Your music files and settings will not be deleted.")) {
+              return;
+            }
+            await withBusy(unBtn, async () => {
+              const r = await taggerApi("uninstall", { method: "POST" });
+              if (r.error) {
+                toast(r.error.message || "Uninstall failed", true);
+                return;
+              }
+              if (r.status) status = r.status;
+              else status.installed = false;
+              toast("Beets uninstalled.");
+              renderBackendCard();
+              updateIdentifyBtnState();
+            });
+          },
+        },
+        "Uninstall Beets"
+      );
+      actionWrap.appendChild(unBtn);
+    } else {
+      const inBtn = el(
+        "button",
+        {
+          type: "button",
+          disabled: !status.pythonAvailable,
+          style: { marginTop: "0" },
+          onclick: async () => {
+            await withBusy(inBtn, async () => {
+              const r = await taggerApi("install", { method: "POST" });
+              if (r.error) {
+                toast(r.error.message || "Install failed to start", true);
+                return;
+              }
+              if (r.status) status = r.status;
+              else status.installing = true;
+              toast("Beets installation started…");
+              renderBackendCard();
+              updateIdentifyBtnState();
+              scheduleTaggerPoll();
+            });
+          },
+        },
+        "Install Beets"
+      );
+      actionWrap.appendChild(inBtn);
+    }
+
+    const children = [
+      el(
+        "div",
+        { className: "tagger-header" },
+        el("h2", null, "Beets Backend"),
+        actionWrap
+      ),
+      el("div", { className: "tagger-chips" }, pyPill, fpPill, beetsPill),
+    ];
+
+    if (status.venvPath) {
+      children.push(
+        el(
+          "div",
+          { className: "muted", style: { fontSize: "12px", marginTop: "8px" } },
+          "Venv: ",
+          el("code", null, status.venvPath)
+        )
+      );
+    }
+    if (status.lastError) {
+      children.push(
+        el("div", { className: "error", style: { marginTop: "8px", fontSize: "13px" } }, status.lastError)
+      );
+    }
+    if (status.installing || status.installLog) {
+      const logPre = el("pre", { className: "tagger-install-log" }, status.installLog || "Starting installation…");
+      children.push(logPre);
+      requestAnimationFrame(() => {
+        if (logPre.isConnected) logPre.scrollTop = logPre.scrollHeight;
+      });
+    }
+
+    backendCard.replaceChildren(...children);
+  }
+
+  // ── 2. Configuration & Path Template Card ───────────────────
+  function renderConfigCard() {
+    const mkToggle = (key, labelText) => {
+      const cb = el("input", { type: "checkbox", checked: !!cfg[key] });
+      cb.onchange = () => {
+        cfg[key] = cb.checked;
+        if (key === "reviewAll") {
+          slider.disabled = cb.checked;
+        }
+      };
+      return {
+        input: cb,
+        node: el("label", { className: "chk" }, cb, el("span", null, labelText)),
+      };
+    };
+
+    const tEnabled = mkToggle("enabled", "Auto-tag new uploads");
+    const tReviewAll = mkToggle("reviewAll", "Always hold for manual review");
+    const tOrganize = mkToggle("organizeFiles", "Organize / rename files on apply");
+    const tFetchArt = mkToggle("fetchArt", "Fetch & embed cover art");
+    const tAcoustID = mkToggle("useAcoustID", "Use AcoustID fingerprinting");
+
+    const initPct = Math.min(100, Math.max(50, Math.round((Number(cfg.autoApplyThreshold) || 0.9) * 100)));
+    const sliderVal = el("span", { className: "tagger-slider-val" }, `${initPct}%`);
+    const slider = el("input", {
+      type: "range",
+      min: "50",
+      max: "100",
+      step: "1",
+      value: String(initPct),
+      disabled: !!cfg.reviewAll,
+      ariaLabel: "Auto-apply confidence threshold",
+    });
+    slider.oninput = () => {
+      sliderVal.textContent = `${slider.value}%`;
+      cfg.autoApplyThreshold = Number(slider.value) / 100;
+    };
+
+    const tplInput = el("input", {
+      type: "text",
+      value: cfg.pathTemplate || "",
+      spellcheck: false,
+      placeholder: "$albumartist/$album ($year)/$track - $title",
+    });
+
+    const previewBox = el("div", { className: "tagger-preview" }, el("span", { className: "muted" }, "Loading preview…"));
+
+    const presetButtons = [];
+    const syncPresetHighlight = () => {
+      const cur = tplInput.value.trim();
+      for (const { btn, tpl } of presetButtons) {
+        btn.classList.toggle("active", cur === tpl);
+      }
+    };
+
+    const runPreview = async (templateStr) => {
+      const seq = ++previewSeq;
+      const r = await taggerApi("previewPath", { method: "POST", body: { template: templateStr } });
+      if (gen !== pollGen || seq !== previewSeq || !previewBox.isConnected) return;
+      if (r.error) {
+        previewBox.replaceChildren(el("span", { className: "error" }, r.error.message || "Preview failed"));
+        return;
+      }
+      const samples = Array.isArray(r.samples) ? r.samples : [];
+      if (!samples.length) {
+        previewBox.replaceChildren(el("span", { className: "muted" }, "No preview samples returned."));
+        return;
+      }
+      previewBox.replaceChildren(...samples.map((s) => el("div", { className: "tagger-preview-line" }, s)));
+    };
+
+    const schedulePreview = () => {
+      clearTimeout(previewDebounce);
+      previewDebounce = setTimeout(() => {
+        if (gen !== pollGen) return;
+        runPreview(tplInput.value);
+      }, 250);
+    };
+
+    tplInput.oninput = () => {
+      cfg.pathTemplate = tplInput.value;
+      syncPresetHighlight();
+      schedulePreview();
+    };
+
+    const presetsRow = el("div", { className: "tagger-presets" });
+    for (const p of presets) {
+      const b = el(
+        "button",
+        {
+          type: "button",
+          className: "tagger-preset-chip",
+          title: p.description || p.template,
+          onclick: () => {
+            tplInput.value = p.template;
+            cfg.pathTemplate = p.template;
+            syncPresetHighlight();
+            clearTimeout(previewDebounce);
+            runPreview(p.template);
+          },
+        },
+        p.name
+      );
+      presetButtons.push({ btn: b, tpl: p.template });
+      presetsRow.appendChild(b);
+    }
+    syncPresetHighlight();
+
+    const acoustKeyInput = el("input", {
+      type: "password",
+      autocomplete: "off",
+      spellcheck: false,
+      value: cfg.acoustIDKey || "",
+      placeholder: "Optional — uses default key if blank",
+    });
+    acoustKeyInput.oninput = () => {
+      cfg.acoustIDKey = acoustKeyInput.value.trim();
+    };
+
+    const saveBtn = el(
+      "button",
+      {
+        type: "submit",
+      },
+      "Save Settings"
+    );
+
+    const form = el(
+      "form",
+      {
+        onsubmit: async (e) => {
+          e.preventDefault();
+          const payload = {
+            enabled: tEnabled.input.checked,
+            reviewAll: tReviewAll.input.checked,
+            organizeFiles: tOrganize.input.checked,
+            fetchArt: tFetchArt.input.checked,
+            useAcoustID: tAcoustID.input.checked,
+            autoApplyThreshold: Number(slider.value) / 100,
+            pathTemplate: tplInput.value.trim(),
+            singletonTemplate: cfg.singletonTemplate || "$artist/$title",
+            acoustIDKey: acoustKeyInput.value.trim(),
+          };
+          await withBusy(saveBtn, async () => {
+            const r = await taggerApi("config", { method: "POST", body: payload });
+            if (r.error) {
+              toast(r.error.message || "Failed to save settings", true);
+              return;
+            }
+            if (r.config) cfg = Object.assign(cfg, r.config);
+            if (r.status) status = r.status;
+            toast("Tagger settings saved.");
+          });
+        },
+      },
+      el("h2", { style: { marginTop: "0" } }, "Configuration & Path Template"),
+      el(
+        "div",
+        { className: "tagger-toggles" },
+        tEnabled.node,
+        tReviewAll.node,
+        tOrganize.node,
+        tFetchArt.node,
+        tAcoustID.node
+      ),
+      el(
+        "div",
+        { className: "tagger-slider-row" },
+        el("span", { className: "muted", style: { fontSize: "13px" } }, "Auto-apply confidence threshold:"),
+        slider,
+        sliderVal
+      ),
+      el("label", null, "Path Template", tplInput),
+      presets.length ? presetsRow : null,
+      el("div", { className: "muted", style: { fontSize: "12px", marginTop: "6px" } }, "Live Path Preview"),
+      previewBox,
+      el("label", { style: { marginTop: "12px" } }, "AcoustID API Key (optional)", acoustKeyInput),
+      saveBtn
+    );
+
+    configCard.replaceChildren(form);
+    runPreview(tplInput.value);
+  }
+
+  // ── 3. Manual Identify Card ─────────────────────────────────
+  function renderIdentifyCard() {
+    const libSelect = el("select");
+    if (!libraries.length) {
+      libSelect.appendChild(el("option", { value: "" }, "No libraries configured"));
+    } else {
+      for (const lib of libraries) {
+        libSelect.appendChild(
+          el("option", { value: String(lib.id) }, `${lib.name} (${lib.path})`)
+        );
+      }
+    }
+
+    const dirInput = el("input", {
+      type: "text",
+      placeholder: "Optional relative subfolder (e.g. Artist/Album)",
+      spellcheck: false,
+    });
+
+    const idBtn = el(
+      "button",
+      {
+        type: "submit",
+        disabled: !status.installed || libraries.length === 0,
+      },
+      "Identify Now"
+    );
+    identifyBtnRef = idBtn;
+
+    const form = el(
+      "form",
+      {
+        onsubmit: async (e) => {
+          e.preventDefault();
+          if (!status.installed) {
+            toast("Install Beets first.", true);
+            return;
+          }
+          const libId = Number(libSelect.value);
+          if (!libId) {
+            toast("Select a library.", true);
+            return;
+          }
+          await withBusy(idBtn, async () => {
+            const r = await taggerApi("identify", {
+              method: "POST",
+              body: { libraryId: libId, dir: dirInput.value.trim() },
+            });
+            if (r.error) {
+              toast(r.error.message || "Identify failed", true);
+              return;
+            }
+            toast("Folder queued for identification.");
+            dirInput.value = "";
+            await refreshQueue();
+          });
+        },
+      },
+      el("h2", { style: { marginTop: "0" } }, "Manual Identify"),
+      el(
+        "div",
+        { className: "row" },
+        el("div", { className: "grow" }, el("label", null, "Library", libSelect)),
+        el("div", { className: "grow" }, el("label", null, "Subfolder (optional)", dirInput))
+      ),
+      idBtn
+    );
+
+    identifyCard.replaceChildren(form);
+  }
+
+  // ── 4. Visual Review Queue ──────────────────────────────────
+  async function refreshQueue() {
+    const qr = await taggerApi("queue");
+    if (gen !== pollGen) return;
+    if (qr.error) {
+      toast(qr.error.message || "Failed to refresh queue", true);
+      return;
+    }
+    queueItems = Array.isArray(qr.items) ? qr.items : [];
+    renderQueueSection();
+    scheduleTaggerPoll();
+  }
+
+  function renderDiffCell(beforeVal, afterVal) {
+    const bStr = beforeVal === undefined || beforeVal === null || beforeVal === 0 ? "" : String(beforeVal);
+    const aStr = afterVal === undefined || afterVal === null || afterVal === 0 ? "" : String(afterVal);
+    if (bStr === aStr) {
+      return el("td", { className: "wrap" }, aStr || "—");
+    }
+    const parts = [];
+    if (bStr) {
+      parts.push(el("span", { className: "diff-old" }, bStr));
+      parts.push(el("span", { className: "diff-arrow" }, "→"));
+    }
+    parts.push(el("span", { className: "diff-new" }, aStr || "—"));
+    return el("td", { className: "wrap diff-changed" }, ...parts);
+  }
+
+  function renderQueueItemCard(item) {
+    const card = el("div", { className: "card" });
+    const cands = Array.isArray(item.candidates) ? item.candidates : [];
+
+    // Resolve selected candidate for this item
+    let selCandId = taggerState.selectedCand[item.id];
+    if (cands.length) {
+      if (!selCandId || !cands.some((c) => c.id === selCandId)) {
+        selCandId =
+          (item.selectedCandidateId && cands.some((c) => c.id === item.selectedCandidateId)
+            ? item.selectedCandidateId
+            : cands[0].id);
+        taggerState.selectedCand[item.id] = selCandId;
+      }
+    } else {
+      selCandId = "";
+    }
+    const selectedCand = cands.find((c) => c.id === selCandId) || null;
+
+    const trackCount =
+      (selectedCand && selectedCand.tracks && selectedCand.tracks.length) ||
+      (item.files && item.files.length) ||
+      (item.currentTags && item.currentTags.length) ||
+      0;
+
+    // Header
+    const head = el(
+      "div",
+      { className: "tagger-item-head" },
+      el(
+        "div",
+        null,
+        el("div", { className: "tagger-item-title", title: item.sourceDir || "" }, taggerPathBase(item.sourceDir)),
+        el(
+          "div",
+          { className: "tagger-item-meta" },
+          el("span", null, `${trackCount} track${trackCount === 1 ? "" : "s"}`),
+          item.sourceDir ? el("code", null, item.sourceDir) : null,
+          item.updatedAt || item.createdAt ? el("span", null, taggerFmtTime(item.updatedAt || item.createdAt)) : null
+        )
+      ),
+      el("div", { className: "row" }, taggerStatusPill(item.status))
+    );
+
+    const bodyNodes = [head];
+
+    if (item.error) {
+      bodyNodes.push(
+        el("div", { className: "error", style: { marginBottom: "10px", fontSize: "13px" } }, item.error)
+      );
+    }
+
+    if (item.status === "applied" && Array.isArray(item.appliedPaths) && item.appliedPaths.length) {
+      bodyNodes.push(
+        el(
+          "div",
+          { className: "muted", style: { fontSize: "12px", marginBottom: "10px" } },
+          `Applied to ${item.appliedPaths.length} file(s).`
+        )
+      );
+    }
+
+    // Candidate selector strip
+    if (cands.length) {
+      const strip = el("div", { className: "tagger-candidates" });
+      for (const c of cands) {
+        const isSel = c.id === selCandId;
+        const safeUrl = safeHttpUrl(c.coverUrl);
+        let artNode;
+        if (safeUrl) {
+          const img = el("img", {
+            className: "tagger-cover",
+            src: safeUrl,
+            alt: c.album || "Cover art",
+            loading: "lazy",
+          });
+          img.onerror = () => {
+            const ph = el("div", { className: "tagger-cover-ph", ariaHidden: "true" }, "♪");
+            img.replaceWith(ph);
+          };
+          artNode = img;
+        } else {
+          artNode = el("div", { className: "tagger-cover-ph", ariaHidden: "true" }, "♪");
+        }
+
+        const confPct = Math.round(Number(c.confidence) || 0);
+        const pills = [elPill(`${confPct}%`, taggerConfClass(confPct))];
+        if (c.year) pills.push(elPill(String(c.year)));
+        if (c.country) pills.push(elPill(c.country));
+        if (c.media) pills.push(elPill(c.media));
+        if (c.dataSource) pills.push(elPill(c.dataSource, "accent"));
+        if (c.trackCount) pills.push(elPill(`${c.trackCount} trk`));
+
+        const candBtn = el(
+          "button",
+          {
+            type: "button",
+            className: isSel ? "tagger-cand selected" : "tagger-cand",
+            onclick: () => {
+              if (taggerState.selectedCand[item.id] === c.id) return;
+              taggerState.selectedCand[item.id] = c.id;
+              delete taggerState.overrides[item.id];
+              renderQueueSection();
+            },
+          },
+          artNode,
+          el(
+            "div",
+            { className: "tagger-cand-body" },
+            el("div", { className: "tagger-cand-album", title: c.album || "" }, c.album || "(Unknown Album)"),
+            el("div", { className: "tagger-cand-artist", title: c.artist || "" }, c.artist || "(Unknown Artist)"),
+            el("div", { className: "tagger-cand-pills" }, ...pills)
+          )
+        );
+        strip.appendChild(candBtn);
+      }
+      bodyNodes.push(strip);
+    } else if (item.status === "pending_review") {
+      bodyNodes.push(
+        el(
+          "div",
+          { className: "muted", style: { fontSize: "13px", marginBottom: "10px" } },
+          "No MusicBrainz match found — you can edit tags manually below and apply, or skip."
+        )
+      );
+    }
+
+    // Track-by-Track Before -> After Diff Table
+    const activeOverrides = taggerState.overrides[item.id];
+    const diffRows = [];
+    if (selectedCand && Array.isArray(selectedCand.tracks) && selectedCand.tracks.length) {
+      selectedCand.tracks.forEach((tm, idx) => {
+        const b = tm.before || {};
+        const a = (activeOverrides && activeOverrides[idx]) || tm.after || {};
+        const dest = tm.destPath || tm.sourcePath || a.path || "";
+        diffRows.push(
+          el(
+            "tr",
+            null,
+            renderDiffCell(b.track || "", a.track || ""),
+            renderDiffCell(b.title || b.filename || "", a.title || ""),
+            renderDiffCell(b.artist || "", a.artist || ""),
+            renderDiffCell(b.album || "", a.album || ""),
+            renderDiffCell(b.year || "", a.year || ""),
+            el("td", { className: "diff-dest" }, dest || "—")
+          )
+        );
+      });
+    } else {
+      const baseTracks = taggerBaseTracksForItem(item, null);
+      baseTracks.forEach((b, idx) => {
+        const a = (activeOverrides && activeOverrides[idx]) || b;
+        diffRows.push(
+          el(
+            "tr",
+            null,
+            renderDiffCell(b.track || "", a.track || ""),
+            renderDiffCell(b.title || b.filename || "", a.title || ""),
+            renderDiffCell(b.artist || "", a.artist || ""),
+            renderDiffCell(b.album || "", a.album || ""),
+            renderDiffCell(b.year || "", a.year || ""),
+            el("td", { className: "diff-dest" }, b.path || b.filename || "—")
+          )
+        );
+      });
+    }
+
+    if (diffRows.length) {
+      const diffTable = el(
+        "div",
+        { className: "table-wrap" },
+        el(
+          "table",
+          { className: "tagger-diff-table" },
+          el(
+            "thead",
+            null,
+            el(
+              "tr",
+              null,
+              el("th", { scope: "col" }, "Track #"),
+              el("th", { scope: "col" }, "Title"),
+              el("th", { scope: "col" }, "Artist"),
+              el("th", { scope: "col" }, "Album"),
+              el("th", { scope: "col" }, "Year"),
+              el("th", { scope: "col" }, "Destination Path")
+            )
+          ),
+          el("tbody", null, ...diffRows)
+        )
+      );
+      bodyNodes.push(diffTable);
+    }
+
+    // Inline Manual Override Editor (collapsible)
+    const isEditorOpen = !!taggerState.editorOpen[item.id];
+    const editorToggleBtn = el(
+      "button",
+      {
+        type: "button",
+        className: "ghost",
+        style: { marginTop: "10px" },
+        onclick: () => {
+          taggerState.editorOpen[item.id] = !taggerState.editorOpen[item.id];
+          if (taggerState.editorOpen[item.id] && !taggerState.overrides[item.id]) {
+            taggerState.overrides[item.id] = taggerBaseTracksForItem(item, selectedCand);
+          }
+          renderQueueSection();
+        },
+      },
+      isEditorOpen ? "Hide manual tag editor" : "Edit tags manually"
+    );
+    bodyNodes.push(editorToggleBtn);
+
+    if (isEditorOpen) {
+      if (!taggerState.overrides[item.id]) {
+        taggerState.overrides[item.id] = taggerBaseTracksForItem(item, selectedCand);
+      }
+      const ovList = taggerState.overrides[item.id];
+      const edRows = ovList.map((t) => {
+        const mkIn = (field, isNum) => {
+          const inp = el("input", {
+            type: isNum ? "number" : "text",
+            className: isNum ? "num-in" : "",
+            value: isNum ? (t[field] ? String(t[field]) : "") : t[field] || "",
+          });
+          inp.oninput = () => {
+            t[field] = isNum ? parseInt(inp.value, 10) || 0 : inp.value;
+          };
+          return el("td", null, inp);
+        };
+        return el(
+          "tr",
+          null,
+          mkIn("track", true),
+          mkIn("title", false),
+          mkIn("artist", false),
+          mkIn("album", false),
+          mkIn("albumArtist", false),
+          mkIn("year", true),
+          mkIn("genre", false)
+        );
+      });
+
+      const editorBox = el(
+        "div",
+        { className: "tagger-override-box" },
+        el(
+          "div",
+          { className: "table-wrap" },
+          el(
+            "table",
+            { className: "tagger-override-table" },
+            el(
+              "thead",
+              null,
+              el(
+                "tr",
+                null,
+                el("th", { scope: "col" }, "Track #"),
+                el("th", { scope: "col" }, "Title"),
+                el("th", { scope: "col" }, "Artist"),
+                el("th", { scope: "col" }, "Album"),
+                el("th", { scope: "col" }, "Album Artist"),
+                el("th", { scope: "col" }, "Year"),
+                el("th", { scope: "col" }, "Genre")
+              )
+            ),
+            el("tbody", null, ...edRows)
+          )
+        )
+      );
+      bodyNodes.push(editorBox);
+    }
+
+    // Action bar
+    const actions = el("div", { className: "tagger-actions" });
+    if (item.status !== "identifying") {
+      const applyBtn = el(
+        "button",
+        {
+          type: "button",
+          disabled: !status.installed,
+          onclick: async () => {
+            await withBusy(applyBtn, async () => {
+              const payload = {
+                queueId: item.id,
+                candidateId: selCandId || "",
+                organizeFiles: !!cfg.organizeFiles,
+                fetchArt: !!cfg.fetchArt,
+                pathTemplate: cfg.pathTemplate || "",
+              };
+              if (taggerState.overrides[item.id] && taggerState.overrides[item.id].length) {
+                payload.overrides = taggerState.overrides[item.id];
+              }
+              const r = await taggerApi("apply", { method: "POST", body: payload });
+              if (r.error) {
+                toast(r.error.message || "Apply failed", true);
+                return;
+              }
+              delete taggerState.overrides[item.id];
+              delete taggerState.editorOpen[item.id];
+              toast("Tags applied.");
+              await refreshQueue();
+            });
+          },
+        },
+        cfg.organizeFiles ? "Apply & Organize" : "Apply Tags"
+      );
+      actions.appendChild(applyBtn);
+
+      if (item.status !== "skipped" && item.status !== "applied") {
+        const skipBtn = el(
+          "button",
+          {
+            type: "button",
+            className: "ghost",
+            onclick: async () => {
+              await withBusy(skipBtn, async () => {
+                const r = await taggerApi("skip", { method: "POST", body: { id: item.id } });
+                if (r.error) {
+                  toast(r.error.message || "Skip failed", true);
+                  return;
+                }
+                toast("Item skipped (kept as-is).");
+                await refreshQueue();
+              });
+            },
+          },
+          "Skip (Keep As-Is)"
+        );
+        actions.appendChild(skipBtn);
+      }
+    }
+
+    const delBtn = el(
+      "button",
+      {
+        type: "button",
+        className: "ghost danger",
+        onclick: async () => {
+          await withBusy(delBtn, async () => {
+            const r = await taggerApi("delete", { method: "POST", body: { id: item.id } });
+            if (r.error) {
+              toast(r.error.message || "Remove failed", true);
+              return;
+            }
+            delete taggerState.selectedCand[item.id];
+            delete taggerState.overrides[item.id];
+            delete taggerState.editorOpen[item.id];
+            toast("Removed from queue.");
+            await refreshQueue();
+          });
+        },
+      },
+      "Remove from Queue"
+    );
+    actions.appendChild(delBtn);
+    bodyNodes.push(actions);
+
+    card.replaceChildren(...bodyNodes);
+    return card;
+  }
+
+  function renderQueueSection() {
+    const filters = [
+      { id: "all", label: "All", match: () => true },
+      { id: "pending_review", label: "Pending Review", match: (it) => it.status === "pending_review" || it.status === "identifying" },
+      { id: "applied", label: "Applied", match: (it) => it.status === "applied" },
+      { id: "skipped", label: "Skipped", match: (it) => it.status === "skipped" },
+      { id: "error", label: "Errors", match: (it) => it.status === "error" },
+    ];
+
+    const filterBar = el("div", { className: "tagger-filter-bar" });
+    for (const f of filters) {
+      const count = queueItems.filter(f.match).length;
+      const btn = el(
+        "button",
+        {
+          type: "button",
+          className: taggerState.filter === f.id ? "tagger-filter-btn active" : "tagger-filter-btn",
+          onclick: () => {
+            taggerState.filter = f.id;
+            renderQueueSection();
+          },
+        },
+        `${f.label} (${count})`
+      );
+      filterBar.appendChild(btn);
+    }
+
+    const refreshBtn = el(
+      "button",
+      {
+        type: "button",
+        className: "ghost",
+        style: { marginLeft: "auto" },
+        onclick: () => withBusy(refreshBtn, refreshQueue),
+      },
+      "Refresh"
+    );
+    filterBar.appendChild(refreshBtn);
+
+    const activeFilter = filters.find((f) => f.id === taggerState.filter) || filters[0];
+    const filtered = queueItems.filter(activeFilter.match);
+
+    const nodes = [el("h2", null, "Review Queue"), filterBar];
+    if (!filtered.length) {
+      nodes.push(
+        el(
+          "div",
+          { className: "card muted" },
+          queueItems.length
+            ? "No queue items match this filter."
+            : "Review queue is empty. Upload music or use Manual Identify above."
+        )
+      );
+    } else {
+      for (const item of filtered) {
+        nodes.push(renderQueueItemCard(item));
+      }
+    }
+
+    queueSection.replaceChildren(...nodes);
+  }
+
+  renderBackendCard();
+  renderConfigCard();
+  renderIdentifyCard();
+  renderQueueSection();
+  scheduleTaggerPoll();
 }
 
 boot();
