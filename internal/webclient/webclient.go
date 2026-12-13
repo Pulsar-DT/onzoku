@@ -31,8 +31,7 @@ func Handler(webDir, serverName string) http.Handler {
 			return
 		}
 		if cleanPath == "/rest" || strings.HasPrefix(cleanPath, "/rest/") ||
-			cleanPath == "/share" || strings.HasPrefix(cleanPath, "/share/") ||
-			cleanPath == "/admin" {
+			cleanPath == "/share" || strings.HasPrefix(cleanPath, "/share/") {
 			http.NotFound(w, r)
 			return
 		}
@@ -175,7 +174,7 @@ func serveFallbackStatus(w http.ResponseWriter, r *http.Request, serverName stri
 <html><head><meta charset="utf-8"><title>%s</title></head>
 <body style="background:#0f0f11;color:#eceef2;font-family:system-ui,sans-serif;padding:40px;max-width:600px;margin:auto">
 <h2>%s OpenSubsonic Server</h2>
-<p>Backend API (<code>/rest/*</code>) and <a href="/admin/" style="color:#6ea8fe">/admin/</a> are running.</p>
+<p>Backend API (<code>/rest/*</code>) is running.</p>
 <p>Web frontend assets are not bundled in this build. Build with <code>make build-full</code> or set <code>ONZOKU_WEB_DIR</code>.</p>
 </body></html>`, serverName, serverName)
 }

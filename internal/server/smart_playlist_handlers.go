@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -10,6 +11,25 @@ import (
 	"github.com/rapidfuge/onzoku/internal/subsonic"
 	"github.com/rapidfuge/onzoku/internal/types"
 )
+
+const smartPlaylistSummaryTTL = 30 * time.Second
+
+type cachedSmartPlaylistSummary struct {
+	updatedAt   int64
+	scrobbleGen uint64
+	cachedAt    time.Time
+	summary     *db.SmartPlaylistSummary
+}
+
+func (s *Server) evictSmartPlaylistSummary(spID string) {
+	if s.cache == nil || spID == "" {
+		return
+	}
+	suffix := ":" + spID
+	s.cache.Metadata.DeleteByFunc(func(key string, _ any) bool {
+		return strings.HasPrefix(key, "smartpl:sum:") && strings.HasSuffix(key, suffix)
+	})
+}
 
 type smartPlaylistUpsertReq struct {
 	ID       string                `json:"id"`
@@ -122,6 +142,7 @@ func (s *Server) onzokuSmartPlaylistUpsert(w http.ResponseWriter, r *http.Reques
 			writeOnzokuError(w, http.StatusInternalServerError, "failed to update smart playlist")
 			return
 		}
+		s.evictSmartPlaylistSummary(existing.ID)
 		updated, err := s.store.SmartPlaylists.Get(ctx, existing.ID)
 		if err != nil || updated == nil {
 			updated = existing
@@ -187,7 +208,58 @@ func (s *Server) onzokuSmartPlaylistDelete(w http.ResponseWriter, r *http.Reques
 		writeOnzokuError(w, http.StatusInternalServerError, "failed to delete smart playlist")
 		return
 	}
+	s.evictSmartPlaylistSummary(rawID)
 	writeOnzokuJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) smartPlaylistSummaryToAPI(ctx context.Context, userID string, sp *db.SmartPlaylistModel) (types.Playlist, error) {
+	now := time.Now().UTC()
+	scrobbleGen := s.store.Interactions.ScrobbleGen()
+	updatedNano := sp.UpdatedAt.UnixNano()
+	cacheKey := fmt.Sprintf("smartpl:sum:%s:%s", userID, sp.ID)
+
+	var summary *db.SmartPlaylistSummary
+	if s.cache != nil {
+		if val, ok := s.cache.Metadata.Get(cacheKey); ok {
+			if entry, ok := val.(*cachedSmartPlaylistSummary); ok && entry != nil &&
+				entry.updatedAt == updatedNano &&
+				entry.scrobbleGen == scrobbleGen &&
+				now.Sub(entry.cachedAt) < smartPlaylistSummaryTTL {
+				summary = entry.summary
+			}
+		}
+	}
+	if summary == nil {
+		var err error
+		summary, err = s.store.SmartPlaylists.EvaluateSummary(ctx, userID, sp, now)
+		if err != nil {
+			return types.Playlist{}, err
+		}
+		if s.cache != nil {
+			s.cache.Metadata.Set(cacheKey, &cachedSmartPlaylistSummary{
+				updatedAt:   updatedNano,
+				scrobbleGen: scrobbleGen,
+				cachedAt:    now,
+				summary:     summary,
+			})
+		}
+	}
+
+	pl := types.Playlist{
+		ID:        db.SmartPlaylistIDPrefix + sp.ID,
+		Name:      sp.Name,
+		Comment:   sp.Comment,
+		Owner:     sp.OwnerName,
+		Public:    sp.Public,
+		SongCount: summary.SongCount,
+		Duration:  summary.TotalDuration,
+		Created:   sp.CreatedAt.UTC().Format(time.RFC3339),
+		Changed:   sp.UpdatedAt.UTC().Format(time.RFC3339),
+	}
+	if summary.FirstTrackID != "" {
+		pl.CoverArt = "mf-" + summary.FirstTrackID
+	}
+	return pl, nil
 }
 
 func (s *Server) smartPlaylistToAPI(ctx context.Context, userID string, sp *db.SmartPlaylistModel) (types.Playlist, []*db.TrackModel, error) {

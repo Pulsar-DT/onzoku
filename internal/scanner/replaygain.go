@@ -1,13 +1,13 @@
 package scanner
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"math"
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -17,9 +17,61 @@ const (
 	maxReplayGainDB       = 30.0
 	minReplayGainPeak     = 0.0001
 	maxReplayGainPeak     = 2.0
-	defaultReplayGainPeak = 1.0
-	replayGainTimeout     = 30 * time.Second
+	defaultReplayGainPeak   = 1.0
+	replayGainTimeout       = 30 * time.Second
+	replayGainStderrTailMax = 16 * 1024
 )
+
+type lookPathEntry struct {
+	path string
+	err  error
+}
+
+var ffmpegLookPathCache sync.Map // map[string]lookPathEntry
+
+func resolveFFmpegPath(ffmpegBin string) (string, error) {
+	if ffmpegBin == "" {
+		ffmpegBin = "ffmpeg"
+	}
+	if v, ok := ffmpegLookPathCache.Load(ffmpegBin); ok {
+		ent := v.(lookPathEntry)
+		return ent.path, ent.err
+	}
+	resolved, err := exec.LookPath(ffmpegBin)
+	ffmpegLookPathCache.Store(ffmpegBin, lookPathEntry{path: resolved, err: err})
+	return resolved, err
+}
+
+// tailBuffer retains only the last max bytes written to it, bounding memory
+// when FFmpeg prints per-frame loudness lines for long audio files.
+type tailBuffer struct {
+	max  int
+	data []byte
+}
+
+func (b *tailBuffer) Write(p []byte) (int, error) {
+	n := len(p)
+	if b.max <= 0 {
+		return n, nil
+	}
+	if len(p) >= b.max {
+		b.data = append(b.data[:0], p[len(p)-b.max:]...)
+		return n, nil
+	}
+	b.data = append(b.data, p...)
+	if len(b.data) > b.max*2 {
+		copy(b.data, b.data[len(b.data)-b.max:])
+		b.data = b.data[:b.max]
+	}
+	return n, nil
+}
+
+func (b *tailBuffer) String() string {
+	if len(b.data) > b.max {
+		return string(b.data[len(b.data)-b.max:])
+	}
+	return string(b.data)
+}
 
 // ParseEBUR128Output parses FFmpeg's `ebur128=peak=true` stderr summary block
 // and returns the ReplayGain 2.0 track gain in dB (relative to -18.0 LUFS) and
@@ -120,10 +172,7 @@ func ComputeTrackReplayGain(ctx context.Context, ffmpegBin string, filePath stri
 	if filePath == "" {
 		return 0, 0, false
 	}
-	if ffmpegBin == "" {
-		ffmpegBin = "ffmpeg"
-	}
-	resolved, err := exec.LookPath(ffmpegBin)
+	resolved, err := resolveFFmpegPath(ffmpegBin)
 	if err != nil {
 		return 0, 0, false
 	}
@@ -133,13 +182,14 @@ func ComputeTrackReplayGain(ctx context.Context, ffmpegBin string, filePath stri
 
 	cmd := exec.CommandContext(runCtx, resolved,
 		"-nostdin", "-hide_banner",
+		"-threads", "1",
 		"-i", filePath,
 		"-vn",
 		"-af", "ebur128=peak=true",
 		"-f", "null", "-",
 	)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
+	stderr := &tailBuffer{max: replayGainStderrTailMax}
+	cmd.Stderr = stderr
 	if err := cmd.Run(); err != nil {
 		return 0, 0, false
 	}
@@ -232,6 +282,14 @@ func (e *Engine) maybeComputeReplayGain(ctx context.Context, pf *ParsedFile) {
 	if fn == nil {
 		fn = ComputeTrackReplayGain
 	}
+	if e.rgSem != nil {
+		select {
+		case e.rgSem <- struct{}{}:
+			defer func() { <-e.rgSem }()
+		case <-ctx.Done():
+			return
+		}
+	}
 	gain, peak, ok := fn(ctx, ffmpegBin, pf.Path)
 	if !ok {
 		return
@@ -242,20 +300,22 @@ func (e *Engine) maybeComputeReplayGain(ctx context.Context, pf *ParsedFile) {
 	}
 }
 
-func (e *Engine) fillAlbumReplayGain(ctx context.Context, albumID string) {
+type albumReplayGainUpdate struct {
+	albumID string
+	gain    float64
+	peak    any
+}
+
+func (e *Engine) computeAlbumReplayGainUpdate(ctx context.Context, albumID string) (albumReplayGainUpdate, bool) {
 	if albumID == "" {
-		return
-	}
-	enabled, _, _ := e.replayGainConfig()
-	if !enabled {
-		return
+		return albumReplayGainUpdate{}, false
 	}
 	rows, err := e.store.DB().QueryContext(ctx,
 		`SELECT rg_track_gain, rg_track_peak, rg_album_gain, duration FROM media_file WHERE album_id = ?`,
 		albumID,
 	)
 	if err != nil {
-		return
+		return albumReplayGainUpdate{}, false
 	}
 	var (
 		tracks      []trackReplayGain
@@ -268,7 +328,7 @@ func (e *Engine) fillAlbumReplayGain(ctx context.Context, albumID string) {
 		)
 		if err := rows.Scan(&tg, &tp, &ag, &dur); err != nil {
 			_ = rows.Close()
-			return
+			return albumReplayGainUpdate{}, false
 		}
 		if !ag.Valid {
 			needsUpdate = true
@@ -283,23 +343,83 @@ func (e *Engine) fillAlbumReplayGain(ctx context.Context, albumID string) {
 		}
 	}
 	if err := rows.Close(); err != nil || rows.Err() != nil {
-		return
+		return albumReplayGainUpdate{}, false
 	}
 	if !needsUpdate || len(tracks) == 0 {
-		return
+		return albumReplayGainUpdate{}, false
 	}
 	albumGain, albumPeak, hasPeak, ok := ComputeAlbumReplayGain(tracks)
 	if !ok {
-		return
+		return albumReplayGainUpdate{}, false
 	}
 	var peakArg any
 	if hasPeak {
 		peakArg = albumPeak
 	}
-	if _, err := e.store.DB().ExecContext(ctx,
-		`UPDATE media_file SET rg_album_gain = ?, rg_album_peak = COALESCE(rg_album_peak, ?) WHERE album_id = ? AND rg_album_gain IS NULL`,
-		albumGain, peakArg, albumID,
-	); err != nil {
-		e.log.Warn("replaygain: update album gain", "album", albumID, "err", err)
+	return albumReplayGainUpdate{albumID: albumID, gain: albumGain, peak: peakArg}, true
+}
+
+func (e *Engine) applyAlbumReplayGainUpdates(ctx context.Context, updates []albumReplayGainUpdate) {
+	if len(updates) == 0 {
+		return
 	}
+	e.writeMu.Lock()
+	defer e.writeMu.Unlock()
+	tx, err := e.store.DB().BeginTx(ctx, nil)
+	if err != nil {
+		e.log.Warn("replaygain: begin tx", "err", err)
+		return
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
+	for _, u := range updates {
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE media_file SET rg_album_gain = ?, rg_album_peak = COALESCE(rg_album_peak, ?) WHERE album_id = ? AND rg_album_gain IS NULL`,
+			u.gain, u.peak, u.albumID,
+		); err != nil {
+			e.log.Warn("replaygain: update album gain", "album", u.albumID, "err", err)
+			return
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		e.log.Warn("replaygain: commit album gain", "err", err)
+		return
+	}
+	committed = true
+}
+
+func (e *Engine) fillAlbumReplayGain(ctx context.Context, albumID string) {
+	if albumID == "" {
+		return
+	}
+	enabled, _, _ := e.replayGainConfig()
+	if !enabled {
+		return
+	}
+	u, ok := e.computeAlbumReplayGainUpdate(ctx, albumID)
+	if !ok {
+		return
+	}
+	e.applyAlbumReplayGainUpdates(ctx, []albumReplayGainUpdate{u})
+}
+
+func (e *Engine) fillAlbumReplayGainBatch(ctx context.Context, albumIDs []string) {
+	if len(albumIDs) == 0 {
+		return
+	}
+	enabled, _, _ := e.replayGainConfig()
+	if !enabled {
+		return
+	}
+	var updates []albumReplayGainUpdate
+	for _, id := range albumIDs {
+		if u, ok := e.computeAlbumReplayGainUpdate(ctx, id); ok {
+			updates = append(updates, u)
+		}
+	}
+	e.applyAlbumReplayGainUpdates(ctx, updates)
 }

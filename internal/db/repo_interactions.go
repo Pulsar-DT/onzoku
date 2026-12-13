@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"time"
 )
 
@@ -58,6 +59,8 @@ const (
 type InteractionRepo struct {
 	db DBExecutor
 
+	scrobbleGen *atomic.Uint64
+
 	stmtUpsertTrackStats  *sql.Stmt
 	stmtUpsertAlbumStats  *sql.Stmt
 	stmtUpsertArtistStats *sql.Stmt
@@ -92,7 +95,7 @@ type InteractionRepo struct {
 }
 
 func NewInteractionRepo(db DBExecutor) (*InteractionRepo, error) {
-	r := &InteractionRepo{db: db}
+	r := &InteractionRepo{db: db, scrobbleGen: &atomic.Uint64{}}
 	var err error
 
 	stmts := []struct {
@@ -140,6 +143,7 @@ func NewInteractionRepo(db DBExecutor) (*InteractionRepo, error) {
 func (r *InteractionRepo) Copy(db DBExecutor) *InteractionRepo {
 	return &InteractionRepo{
 		db:                   db,
+		scrobbleGen:          r.scrobbleGen,
 		stmtUpsertTrackStats: r.stmtUpsertTrackStats, stmtUpsertAlbumStats: r.stmtUpsertAlbumStats, stmtUpsertArtistStats: r.stmtUpsertArtistStats,
 		stmtGetStarredTracks: r.stmtGetStarredTracks, stmtGetStarredAlbums: r.stmtGetStarredAlbums, stmtGetStarredArtists: r.stmtGetStarredArtists,
 		stmtAddScrobble: r.stmtAddScrobble, stmtGetBookmarks: r.stmtGetBookmarks, stmtUpsertBookmark: r.stmtUpsertBookmark,
@@ -243,9 +247,20 @@ func (r *InteractionRepo) SetArtistStarred(ctx context.Context, userID, artistID
 	return err
 }
 
+// ScrobbleGen returns a monotonically increasing counter bumped whenever a scrobble is recorded.
+func (r *InteractionRepo) ScrobbleGen() uint64 {
+	if r.scrobbleGen == nil {
+		return 0
+	}
+	return r.scrobbleGen.Load()
+}
+
 func (r *InteractionRepo) AddScrobble(ctx context.Context, userID, trackID string) error {
 	stmt := ResolveStmt(r.db, r.stmtAddScrobble)
 	_, err := stmt.ExecContext(ctx, userID, trackID, time.Now().UnixMilli())
+	if err == nil && r.scrobbleGen != nil {
+		r.scrobbleGen.Add(1)
+	}
 	return err
 }
 

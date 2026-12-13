@@ -274,27 +274,16 @@ func (s *Server) getStarredHandler(w http.ResponseWriter, r *http.Request) {
 	libID, _ := strconv.Atoi(r.Form.Get("musicFolderId"))
 
 	tIDs, _ := s.store.Interactions.GetStarredTrackIDs(ctx, user.ID)
-	songs := make([]types.Child, 0)
-	for _, id := range tIDs {
-		cacheKey := fmt.Sprintf("track:%s:%s", user.ID, id)
-		if cached, ok := s.cache.Metadata.Get(cacheKey); ok {
-			if data, ok := cached.(*types.Child); ok {
-				songs = append(songs, *data)
-				continue
-			}
-		}
-
-		if m, _ := s.store.Tracks.GetTrack(ctx, user.ID, id); m != nil {
-			api := m.ToAPI()
-			s.cache.Metadata.Set(cacheKey, &api)
-			songs = append(songs, api)
-		}
+	songs, _ := s.hydrateTracksByIDs(ctx, user.ID, tIDs)
+	if songs == nil {
+		songs = make([]types.Child, 0)
 	}
 
 	alIDs, _ := s.store.Interactions.GetStarredAlbumIDs(ctx, user.ID)
-	albums := make([]types.Child, 0)
+	albumModels, _ := s.store.Albums.GetAlbumsByIDs(ctx, user.ID, alIDs)
+	albums := make([]types.Child, 0, len(alIDs))
 	for _, id := range alIDs {
-		m, _ := s.store.Albums.GetAlbum(ctx, user.ID, id)
+		m := albumModels[id]
 		if m == nil {
 			continue
 		}
@@ -309,9 +298,10 @@ func (s *Server) getStarredHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	aIDs, _ := s.store.Interactions.GetStarredArtistIDs(ctx, user.ID)
+	artistModels, _ := s.store.Artists.GetArtistsByIDs(ctx, user.ID, aIDs)
 	artists := make([]types.Artist, 0, len(aIDs))
 	for _, id := range aIDs {
-		if m, _ := s.store.Artists.GetArtist(ctx, user.ID, id); m != nil {
+		if m := artistModels[id]; m != nil {
 			ar := types.Artist{
 				ID:   m.ID,
 				Name: m.Name,
@@ -335,37 +325,34 @@ func (s *Server) getStarred2Handler(w http.ResponseWriter, r *http.Request) {
 	libID, _ := strconv.Atoi(r.Form.Get("musicFolderId"))
 
 	tIDs, _ := s.store.Interactions.GetStarredTrackIDs(ctx, user.ID)
-	songs := make([]types.Child, 0)
-	for _, id := range tIDs {
-		cacheKey := fmt.Sprintf("track:%s:%s", user.ID, id)
-		if cached, ok := s.cache.Metadata.Get(cacheKey); ok {
-			if data, ok := cached.(*types.Child); ok {
-				songs = append(songs, *data)
-				continue
-			}
-		}
-
-		if m, _ := s.store.Tracks.GetTrack(ctx, user.ID, id); m != nil {
-			api := m.ToAPI()
-			s.cache.Metadata.Set(cacheKey, &api)
-			songs = append(songs, api)
-		}
+	songs, _ := s.hydrateTracksByIDs(ctx, user.ID, tIDs)
+	if songs == nil {
+		songs = make([]types.Child, 0)
 	}
 
 	alIDs, _ := s.store.Interactions.GetStarredAlbumIDs(ctx, user.ID)
-	albums := make([]types.AlbumID3, 0, len(alIDs))
+	cachedAlbums := make(map[string]*types.AlbumID3WithSongs, len(alIDs))
+	missingAlbums := make([]string, 0, len(alIDs))
 	for _, id := range alIDs {
 		if libID == 0 {
 			cacheKey := fmt.Sprintf("album:%s:%s", user.ID, id)
-			if cached, ok := s.cache.Metadata.Get(cacheKey); ok {
-				if data, ok := cached.(*types.AlbumID3WithSongs); ok {
-					albums = append(albums, data.AlbumID3)
+			if val, ok := s.cache.Metadata.Get(cacheKey); ok {
+				if data, ok := val.(*types.AlbumID3WithSongs); ok {
+					cachedAlbums[id] = data
 					continue
 				}
 			}
 		}
-
-		if m, _ := s.store.Albums.GetAlbum(ctx, user.ID, id); m != nil {
+		missingAlbums = append(missingAlbums, id)
+	}
+	albumModels, _ := s.store.Albums.GetAlbumsByIDs(ctx, user.ID, missingAlbums)
+	albums := make([]types.AlbumID3, 0, len(alIDs))
+	for _, id := range alIDs {
+		if data, ok := cachedAlbums[id]; ok {
+			albums = append(albums, data.AlbumID3)
+			continue
+		}
+		if m := albumModels[id]; m != nil {
 			if libID > 0 && m.LibraryID != libID {
 				continue
 			}
@@ -374,9 +361,10 @@ func (s *Server) getStarred2Handler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	aIDs, _ := s.store.Interactions.GetStarredArtistIDs(ctx, user.ID)
+	artistModels, _ := s.store.Artists.GetArtistsByIDs(ctx, user.ID, aIDs)
 	artists := make([]types.ArtistID3, 0, len(aIDs))
 	for _, id := range aIDs {
-		if m, _ := s.store.Artists.GetArtist(ctx, user.ID, id); m != nil {
+		if m := artistModels[id]; m != nil {
 			artists = append(artists, m.ToAPI())
 		}
 	}

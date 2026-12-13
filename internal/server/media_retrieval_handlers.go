@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"golang.org/x/image/draw"
+	"golang.org/x/sync/singleflight"
 
 	"github.com/rapidfuge/onzoku/internal/db"
 	"github.com/rapidfuge/onzoku/internal/subsonic"
@@ -66,6 +67,8 @@ var (
 
 	radioCoverHTTPClientOnce sync.Once
 	radioCoverHTTPClient     *http.Client
+
+	coverArtFlight singleflight.Group
 )
 
 func isPrivateOrBlockedIP(ip net.IP) bool {
@@ -334,7 +337,16 @@ func resizeCoverImage(data []byte, targetSize int) []byte {
 	if targetSize <= 0 {
 		return data
 	}
-	if !isSafeCoverDimensions(data) {
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil {
+		return data
+	}
+	if cfg.Width <= 0 || cfg.Height <= 0 ||
+		cfg.Width > maxCoverDecodeDim || cfg.Height > maxCoverDecodeDim ||
+		int64(cfg.Width)*int64(cfg.Height) > maxCoverDecodePixels {
+		return data
+	}
+	if max(cfg.Width, cfg.Height) == targetSize {
 		return data
 	}
 	img, _, err := image.Decode(bytes.NewReader(data))
@@ -423,7 +435,7 @@ func (s *Server) getCoverArtHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	path := s.resolveCoverPath(ctx, user.ID, id, sizeKey)
-	if path == "" || !s.fileExists(path) {
+	if path == "" {
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
 		return
 	}
@@ -434,18 +446,31 @@ func (s *Server) getCoverArtHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	imgData, err := os.ReadFile(path)
+	flightKey := fmt.Sprintf("%p:%s:%s", s, cacheKey, path)
+	v, err, _ := coverArtFlight.Do(flightKey, func() (any, error) {
+		if imgData, ok := s.cache.Images.Get(cacheKey); ok {
+			return imgData, nil
+		}
+		imgData, readErr := os.ReadFile(path)
+		if readErr != nil {
+			return nil, readErr
+		}
+		if reqSize > 0 {
+			imgData = resizeCoverImage(imgData, reqSize)
+		}
+		s.cache.Images.Set(cacheKey, imgData)
+		return imgData, nil
+	})
 	if err != nil {
+		if os.IsNotExist(err) {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
+			return
+		}
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 		return
 	}
 
-	if reqSize > 0 {
-		imgData = resizeCoverImage(imgData, reqSize)
-	}
-
-	s.cache.Images.Set(cacheKey, imgData)
-
+	imgData, _ := v.([]byte)
 	writeCoverBytes(w, imgData, "MISS")
 }
 

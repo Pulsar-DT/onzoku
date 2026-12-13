@@ -85,6 +85,7 @@ type Engine struct {
 	computeReplayGain bool
 	ffmpegPath        string
 	computeRGFn       func(ctx context.Context, ffmpegBin, filePath string) (float64, float64, bool)
+	rgSem             chan struct{}
 }
 
 // SetListenBrainzSyncHook registers (nil = clear) the post-scan ListenBrainz loved-sync callback.
@@ -204,10 +205,15 @@ func New(store *db.Store, paths []string, workers, batch int, dataDir string, lo
 	if caaBase == "" {
 		caaBase = defaultCAABaseURL
 	}
+	rgSlots := runtime.NumCPU() / 2
+	if rgSlots < 1 {
+		rgSlots = 1
+	}
 	return &Engine{
 		store: store, paths: paths, workers: workers, batch: batch,
 		dataDir: dataDir, log: log, active: map[int]bool{},
 		libOf: map[int]int{}, pauseReq: map[int]bool{}, caaBase: caaBase,
+		rgSem: make(chan struct{}, rgSlots),
 	}
 }
 
@@ -581,14 +587,17 @@ func (e *Engine) run(scanID int, root string, forced bool) {
 	}
 
 	libIDForScan, _ := e.store.Scanner.LibraryIDByPath(ctx, root)
-	reparseIDs, preParsed := e.reconcileMetadataMoves(ctx, libIDForScan, plan, tracksMine)
+	reparseIDs, preParsed := e.reconcileMetadataMoves(ctx, libIDForScan, plan, tracksMine, walk.lrcFiles)
 
 	e.writeMu.Lock()
 	_ = e.store.Scanner.MarkWalkDone(ctx, scanID, plan.total())
+	e.writeMu.Unlock()
+
 	albums := map[string]AlbumRef{}
 	e.execMoves(ctx, scanID, plan, tracksMine, errs)
 	e.execDeletes(ctx, scanID, plan, errs)
 	if tripped := e.execParse(ctx, scanID, plan, walk, albums, errs, tracksMine, reparseIDs, preParsed); tripped {
+		e.writeMu.Lock()
 		e.pauseScan(ctx, scanID)
 		e.writeMu.Unlock()
 		return
@@ -603,14 +612,15 @@ func (e *Engine) run(scanID int, root string, forced bool) {
 	for p := range walk.files {
 		keepFiles[p] = true
 	}
+	keepDirs := make(map[string]bool, len(walk.dirs))
+	for d := range walk.dirs {
+		keepDirs[d] = true
+	}
+	e.writeMu.Lock()
 	if removed, err := e.store.Scanner.DeleteScanFilesNotIn(ctx, root, keepFiles); err == nil && removed > 0 {
 		e.log.Info("stale manifest rows deleted", "files", removed)
 	} else if err != nil {
 		e.log.Error("delete stale manifest rows", "err", err)
-	}
-	keepDirs := make(map[string]bool, len(walk.dirs))
-	for d := range walk.dirs {
-		keepDirs[d] = true
 	}
 	if _, err := e.store.Scanner.DeleteFoldersNotIn(ctx, root, keepDirs); err != nil {
 		e.log.Error("delete stale folders", "err", err)
@@ -621,30 +631,38 @@ func (e *Engine) run(scanID int, root string, forced bool) {
 	if _, err := e.store.Scanner.DeleteOrphanArtists(ctx); err != nil {
 		e.log.Error("delete orphan artists", "err", err)
 	}
+	e.writeMu.Unlock()
 
-	if plan.total() > 0 || forced {
+	hasChanges := plan.total() > 0 || forced
+	if hasChanges {
 		if err := e.finalize(ctx, scanID, walk, errs, albums); err != nil {
 			e.log.Error("scan finalize failed", "id", scanID, "err", err)
 		}
+		if tripped := e.coversPhase(ctx, scanID); tripped {
+			e.writeMu.Lock()
+			e.pauseScan(ctx, scanID)
+			e.writeMu.Unlock()
+			return
+		}
 	} else {
+		e.writeMu.Lock()
 		if err := e.updateLibraryStats(ctx, walk.root, time.Now()); err != nil {
 			e.log.Error("scan library stats update failed", "id", scanID, "err", err)
 		}
-	}
-	if tripped := e.coversPhase(ctx, scanID); tripped {
-		e.pauseScan(ctx, scanID)
 		e.writeMu.Unlock()
-		return
 	}
-	e.writeMu.Unlock()
 
 	if len(errs.snapshot()) > 0 {
+		e.writeMu.Lock()
 		_ = e.store.Scanner.SetErrors(ctx, scanID, mustJSON(errs.snapshot()))
+		e.writeMu.Unlock()
 	}
-	if e.OnScanComplete != nil {
+	if hasChanges && e.OnScanComplete != nil {
 		e.OnScanComplete()
 	}
+	e.writeMu.Lock()
 	_ = e.store.Scanner.Complete(ctx, scanID, time.Now())
+	e.writeMu.Unlock()
 	e.log.Info("scan complete", "id", scanID, "library", root, "ms", time.Since(start).Milliseconds())
 	e.StartCAAFill()
 	e.StartAudioMuseMoods()
@@ -672,12 +690,14 @@ type walkResult struct {
 	dirs      map[string]bool
 	dirCounts map[string]int
 	artByDir  map[string][]string
+	lrcFiles  map[string]bool
 }
 
 func (e *Engine) walk(ctx context.Context, root string) (*walkResult, error) {
 	res := &walkResult{
 		root: root, dirs: map[string]bool{}, dirCounts: map[string]int{},
 		files: map[string]bool{}, artByDir: map[string][]string{},
+		lrcFiles: map[string]bool{},
 	}
 
 	libID, err := e.store.Scanner.UpsertLibrary(ctx, filepath.Base(root), root)
@@ -704,6 +724,29 @@ func (e *Engine) walk(ctx context.Context, root string) (*walkResult, error) {
 		e.log.Warn("flag library scanning", "lib", libID, "err", err)
 	}
 
+	type folderRow struct {
+		path, parent, name string
+	}
+	folders := make([]folderRow, 0, manifestBatch)
+	flushFolders := func() error {
+		if len(folders) == 0 {
+			return nil
+		}
+		batch := folders
+		folders = make([]folderRow, 0, manifestBatch)
+		e.writeMu.Lock()
+		err := e.store.ExecTx(ctx, func(ts *db.Store) error {
+			for _, f := range batch {
+				if err := ts.Scanner.UpsertFolder(ctx, f.path, libID, f.parent, f.name); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		e.writeMu.Unlock()
+		return err
+	}
+
 	manifest := make([]db.ScanFileRow, 0, manifestBatch)
 	flush := func() error {
 		if len(manifest) == 0 {
@@ -711,6 +754,7 @@ func (e *Engine) walk(ctx context.Context, root string) (*walkResult, error) {
 		}
 		rows := manifest
 		manifest = make([]db.ScanFileRow, 0, manifestBatch)
+		e.writeMu.Lock()
 		err := e.store.ExecTx(ctx, func(ts *db.Store) error {
 			for _, row := range rows {
 				if err := ts.Scanner.UpsertScanFile(ctx, row); err != nil {
@@ -719,6 +763,7 @@ func (e *Engine) walk(ctx context.Context, root string) (*walkResult, error) {
 			}
 			return nil
 		})
+		e.writeMu.Unlock()
 		return err
 	}
 
@@ -742,8 +787,11 @@ func (e *Engine) walk(ctx context.Context, root string) (*walkResult, error) {
 			if path != root {
 				parent = filepath.Dir(path)
 			}
-			if err := e.store.Scanner.UpsertFolder(ctx, path, libID, parent, name); err != nil {
-				return fmt.Errorf("upsert folder %q: %w", path, err)
+			folders = append(folders, folderRow{path: path, parent: parent, name: name})
+			if len(folders) >= manifestBatch {
+				if err := flushFolders(); err != nil {
+					return fmt.Errorf("upsert folders: %w", err)
+				}
 			}
 			return nil
 		}
@@ -773,11 +821,16 @@ func (e *Engine) walk(ctx context.Context, root string) (*walkResult, error) {
 			res.dirCounts[filepath.Dir(path)]++
 		case "art":
 			res.artByDir[filepath.Dir(path)] = append(res.artByDir[filepath.Dir(path)], path)
+		case "lrc":
+			res.lrcFiles[path] = true
 		}
 		return nil
 	})
 	if walkErr != nil {
 		return nil, fmt.Errorf("walk %q: %w", root, walkErr)
+	}
+	if err := flushFolders(); err != nil {
+		return nil, err
 	}
 	if err := flush(); err != nil {
 		return nil, err
@@ -822,7 +875,7 @@ func extractArt(dataDir, trackID, ext string, data []byte) (string, error) {
 	return p, nil
 }
 
-func (e *Engine) reconcileMetadataMoves(ctx context.Context, libID int, plan *Plan, tracks map[string]string) (map[string]string, map[string]*ParsedFile) {
+func (e *Engine) reconcileMetadataMoves(ctx context.Context, libID int, plan *Plan, tracks map[string]string, lrcFiles map[string]bool) (map[string]string, map[string]*ParsedFile) {
 	reparseIDs := map[string]string{}
 	preParsed := map[string]*ParsedFile{}
 	if libID <= 0 || len(plan.Delete) == 0 || len(plan.Add) == 0 {
@@ -838,15 +891,13 @@ func (e *Engine) reconcileMetadataMoves(ctx context.Context, libID int, plan *Pl
 		byID[c.ID] = c
 	}
 
-	delByID := make(map[string]int, len(plan.Delete))
 	delCands := make([]db.TrackMatchCandidate, 0, len(plan.Delete))
-	for i, d := range plan.Delete {
+	for _, d := range plan.Delete {
 		id := d.TrackID
 		if id == "" {
 			id = tracks[d.Path]
 		}
 		if c, ok := byID[id]; ok {
-			delByID[id] = i
 			delCands = append(delCands, c)
 		}
 	}
@@ -854,6 +905,7 @@ func (e *Engine) reconcileMetadataMoves(ctx context.Context, libID int, plan *Pl
 		return reparseIDs, preParsed
 	}
 
+	idx := newTrackMatchIndex(delCands)
 	usedDel := map[string]bool{}
 	keptAdd := make([]string, 0, len(plan.Add))
 	for _, addPath := range plan.Add {
@@ -862,19 +914,21 @@ func (e *Engine) reconcileMetadataMoves(ctx context.Context, libID int, plan *Pl
 			keptAdd = append(keptAdd, addPath)
 			continue
 		}
-		if lrcPath, text, ok := readSidecarLRC(addPath); ok {
-			pf.SidecarPath = lrcPath
-			pf.SidecarText = text
-		}
-		preParsed[addPath] = pf
-
-		avail := make([]db.TrackMatchCandidate, 0, len(delCands))
-		for _, c := range delCands {
-			if !usedDel[c.ID] {
-				avail = append(avail, c)
+		// Never retain embedded art buffers across the entire plan.Add slice.
+		// Tracks with embedded art will be re-parsed in execParse's bounded
+		// worker pool so art extraction still runs without OOMing.
+		hadArt := len(pf.ArtBytes) > 0 || len(pf.DiscArtBytes) > 0
+		pf.ArtBytes = nil
+		pf.DiscArtBytes = nil
+		if !hadArt {
+			if lrcPath, text, ok := readSidecarLRCKnown(addPath, lrcFiles); ok {
+				pf.SidecarPath = lrcPath
+				pf.SidecarText = text
 			}
+			preParsed[addPath] = pf
 		}
-		if m := MatchTrackCandidate(pf, avail); m != nil {
+
+		if m := idx.MatchAndConsume(pf); m != nil {
 			usedDel[m.ID] = true
 			reparseIDs[addPath] = m.ID
 			plan.Move = append(plan.Move, WorkItem{Kind: WorkMove, Path: addPath, TrackID: m.ID})
@@ -908,10 +962,26 @@ func (e *Engine) execParse(ctx context.Context, scanID int, plan *Plan, walk *wa
 		return
 	}
 
+	e.writeMu.Lock()
 	libID, err := e.store.Scanner.UpsertLibrary(ctx, filepath.Base(walk.root), walk.root)
+	e.writeMu.Unlock()
 	if err != nil {
 		errs.add("lib: " + err.Error())
 		return
+	}
+
+	lrcFiles := walk.lrcFiles
+	if lrcFiles == nil {
+		lrcFiles = make(map[string]bool)
+		for _, row := range walk.rows {
+			if row.Type == "lrc" {
+				lrcFiles[row.Path] = true
+			}
+		}
+	}
+	reparseSet := make(map[string]bool, len(plan.Reparse))
+	for _, p := range plan.Reparse {
+		reparseSet[p] = true
 	}
 
 	parseCtx, cancelParse := context.WithCancel(ctx)
@@ -946,7 +1016,7 @@ func (e *Engine) execParse(ctx context.Context, scanID int, plan *Plan, walk *wa
 					} else {
 						pf, err = parseFile(path)
 						if err == nil && pf != nil {
-							if lrcPath, text, ok := readSidecarLRC(path); ok {
+							if lrcPath, text, ok := readSidecarLRCKnown(path, lrcFiles); ok {
 								pf.SidecarPath = lrcPath
 								pf.SidecarText = text
 							}
@@ -1021,6 +1091,7 @@ func (e *Engine) execParse(ctx context.Context, scanID int, plan *Plan, walk *wa
 			}
 		}
 		if len(batch) > 0 {
+			e.writeMu.Lock()
 			err := e.store.ExecTx(ctx, func(ts *db.Store) error {
 				for _, pf := range batch {
 					pf.Track.LibraryID = sql.NullInt64{Int64: int64(libID), Valid: true}
@@ -1089,6 +1160,10 @@ func (e *Engine) execParse(ctx context.Context, scanID int, plan *Plan, walk *wa
 				}
 				return nil
 			})
+			if err == nil {
+				err = e.store.Scanner.BumpProcessed(ctx, scanID, len(batch))
+			}
+			e.writeMu.Unlock()
 			if err != nil {
 				return err
 			}
@@ -1096,20 +1171,22 @@ func (e *Engine) execParse(ctx context.Context, scanID int, plan *Plan, walk *wa
 				albums[pf.Album.ID] = pf.Album
 			}
 		}
-		return e.store.Scanner.BumpProcessed(ctx, scanID, len(batch))
+		return nil
 	}
 
+	var reparsedTrackIDs []string
 	batchFiles := make([]*ParsedFile, 0, e.batch)
 	flushBatch := func() error {
-		ids := make([]string, 0, len(batchFiles))
-		for _, pf := range batchFiles {
-			ids = append(ids, pf.Track.ID)
+		if len(batchFiles) == 0 {
+			return nil
 		}
 		if err := commit(batchFiles); err != nil {
 			return err
 		}
-		if len(ids) > 0 && e.OnTracksCommitted != nil {
-			e.OnTracksCommitted(ids)
+		for _, pf := range batchFiles {
+			if reparseSet[pf.Path] {
+				reparsedTrackIDs = append(reparsedTrackIDs, pf.Track.ID)
+			}
 		}
 		batchFiles = make([]*ParsedFile, 0, e.batch)
 		return nil
@@ -1125,7 +1202,9 @@ func (e *Engine) execParse(ctx context.Context, scanID int, plan *Plan, walk *wa
 		if r.err != nil {
 			msg := fmt.Sprintf("%s: %v", r.path, r.err)
 			errs.add(msg)
+			e.writeMu.Lock()
 			_ = e.store.Scanner.SetErrors(ctx, scanID, mustJSON(errs.snapshot()))
+			e.writeMu.Unlock()
 			continue
 		}
 		batchFiles = append(batchFiles, r.pf)
@@ -1140,6 +1219,9 @@ func (e *Engine) execParse(ctx context.Context, scanID int, plan *Plan, walk *wa
 	if !tripped && lastErr == nil {
 		lastErr = flushBatch()
 	}
+	if len(reparsedTrackIDs) > 0 && e.OnTracksCommitted != nil {
+		e.OnTracksCommitted(reparsedTrackIDs)
+	}
 	if lastErr != nil {
 		errs.add("commit: " + lastErr.Error())
 	}
@@ -1150,46 +1232,64 @@ func (e *Engine) execMoves(ctx context.Context, scanID int, plan *Plan, tracks m
 	if len(plan.Move) == 0 {
 		return
 	}
-	err := e.store.ExecTx(ctx, func(ts *db.Store) error {
-		for _, m := range plan.Move {
-			if m.TrackID == "" {
-				errs.add("move: no track id for " + m.Path)
-				continue
-			}
-			if err := ts.Scanner.MoveTrack(ctx, m.TrackID, m.Path, filepath.Dir(m.Path)); err != nil {
-				return err
-			}
-			if err := ts.Scanner.SetScanFileMedia(ctx, m.Path, m.TrackID); err != nil {
-				return err
-			}
+	for start := 0; start < len(plan.Move); start += finalizeBatchSize {
+		end := start + finalizeBatchSize
+		if end > len(plan.Move) {
+			end = len(plan.Move)
 		}
-		return nil
-	})
-	if err != nil {
-		errs.add("move: " + err.Error())
+		chunk := plan.Move[start:end]
+		e.writeMu.Lock()
+		err := e.store.ExecTx(ctx, func(ts *db.Store) error {
+			for _, m := range chunk {
+				if m.TrackID == "" {
+					errs.add("move: no track id for " + m.Path)
+					continue
+				}
+				if err := ts.Scanner.MoveTrack(ctx, m.TrackID, m.Path, filepath.Dir(m.Path)); err != nil {
+					return err
+				}
+				if err := ts.Scanner.SetScanFileMedia(ctx, m.Path, m.TrackID); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		_ = e.store.Scanner.BumpProcessed(ctx, scanID, len(chunk))
+		e.writeMu.Unlock()
+		if err != nil {
+			errs.add("move: " + err.Error())
+		}
 	}
-	_ = e.store.Scanner.BumpProcessed(ctx, scanID, len(plan.Move))
 }
 
 func (e *Engine) execDeletes(ctx context.Context, scanID int, plan *Plan, errs *scanErrors) {
 	if len(plan.Delete) == 0 {
 		return
 	}
-	err := e.store.ExecTx(ctx, func(ts *db.Store) error {
-		for _, d := range plan.Delete {
-			if d.TrackID == "" {
-				continue
-			}
-			if err := ts.Scanner.DeleteTrack(ctx, d.TrackID); err != nil {
-				return err
-			}
+	for start := 0; start < len(plan.Delete); start += finalizeBatchSize {
+		end := start + finalizeBatchSize
+		if end > len(plan.Delete) {
+			end = len(plan.Delete)
 		}
-		return nil
-	})
-	if err != nil {
-		errs.add("delete: " + err.Error())
+		chunk := plan.Delete[start:end]
+		e.writeMu.Lock()
+		err := e.store.ExecTx(ctx, func(ts *db.Store) error {
+			for _, d := range chunk {
+				if d.TrackID == "" {
+					continue
+				}
+				if err := ts.Scanner.DeleteTrack(ctx, d.TrackID); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		_ = e.store.Scanner.BumpProcessed(ctx, scanID, len(chunk))
+		e.writeMu.Unlock()
+		if err != nil {
+			errs.add("delete: " + err.Error())
+		}
 	}
-	_ = e.store.Scanner.BumpProcessed(ctx, scanID, len(plan.Delete))
 }
 
 func (e *Engine) execLyrics(ctx context.Context, scanID int, plan *Plan, tracks map[string]string, errs *scanErrors) {
@@ -1206,17 +1306,51 @@ func (e *Engine) execLyrics(ctx context.Context, scanID int, plan *Plan, tracks 
 	for _, d := range plan.Delete {
 		delete(ids, d.Path)
 	}
+	type lyricUpdate struct {
+		item WorkItem
+		text string
+	}
+	updates := make([]lyricUpdate, 0, len(plan.Lyrics))
 	for _, l := range plan.Lyrics {
 		if id, ok := ids[l.Track]; ok {
 			l.TrackID = id
 		} else {
 			l.TrackID = trackID(l.Track)
 		}
-		if err := e.applyLyrics(ctx, l); err != nil {
+		var text string
+		if l.Present {
+			b, err := os.ReadFile(l.Lrc)
+			if err != nil {
+				errs.add(fmt.Sprintf("lyrics: read %q: %v", l.Lrc, err))
+				continue
+			}
+			text = string(b)
+		}
+		updates = append(updates, lyricUpdate{item: l, text: text})
+	}
+	for start := 0; start < len(updates); start += finalizeBatchSize {
+		end := start + finalizeBatchSize
+		if end > len(updates) {
+			end = len(updates)
+		}
+		chunk := updates[start:end]
+		e.writeMu.Lock()
+		err := e.store.ExecTx(ctx, func(ts *db.Store) error {
+			for _, u := range chunk {
+				if err := applyLyricsTx(ctx, ts, u.item, u.text); err != nil {
+					errs.add("lyrics: " + err.Error())
+				}
+			}
+			return nil
+		})
+		e.writeMu.Unlock()
+		if err != nil {
 			errs.add("lyrics: " + err.Error())
 		}
 	}
+	e.writeMu.Lock()
 	_ = e.store.Scanner.BumpProcessed(ctx, scanID, len(plan.Lyrics))
+	e.writeMu.Unlock()
 }
 
 func hashFile(path string) (string, error) {
@@ -1495,7 +1629,8 @@ func (e *Engine) finalize(ctx context.Context, scanID int, walk *walkResult, err
 			}
 			batch = append(batch, albumWrite{parts: parts, agg: agg})
 		}
-		if err := e.store.ExecTx(ctx, func(ts *db.Store) error {
+		e.writeMu.Lock()
+		txErr := e.store.ExecTx(ctx, func(ts *db.Store) error {
 			for i := range batch {
 				for _, p := range batch[i].parts {
 					id := artistID(p)
@@ -1511,12 +1646,16 @@ func (e *Engine) finalize(ctx context.Context, scanID int, walk *walkResult, err
 				}
 			}
 			return nil
-		}); err != nil {
-			return err
+		})
+		e.writeMu.Unlock()
+		if txErr != nil {
+			return txErr
 		}
+		rgAlbumIDs := make([]string, len(batch))
 		for i := range batch {
-			e.fillAlbumReplayGain(ctx, batch[i].agg.ID)
+			rgAlbumIDs[i] = batch[i].agg.ID
 		}
+		e.fillAlbumReplayGainBatch(ctx, rgAlbumIDs)
 	}
 
 	if rows, err := e.store.Scanner.ArtistDisambiguationModes(ctx); err == nil {
@@ -1539,13 +1678,16 @@ func (e *Engine) finalize(ctx context.Context, scanID int, walk *walkResult, err
 				end = len(disambigs)
 			}
 			chunk := disambigs[start:end]
-			if err := e.store.ExecTx(ctx, func(ts *db.Store) error {
+			e.writeMu.Lock()
+			txErr := e.store.ExecTx(ctx, func(ts *db.Store) error {
 				for _, d := range chunk {
 					_ = ts.Scanner.SetArtistDisambiguation(ctx, d.artistID, d.value)
 				}
 				return nil
-			}); err != nil {
-				e.log.Warn("finalize: artist disambiguation batch", "err", err)
+			})
+			e.writeMu.Unlock()
+			if txErr != nil {
+				e.log.Warn("finalize: artist disambiguation batch", "err", txErr)
 			}
 		}
 	}
@@ -1569,17 +1711,23 @@ func (e *Engine) finalize(ctx context.Context, scanID int, walk *walkResult, err
 			end = len(folderCounts)
 		}
 		chunk := folderCounts[start:end]
-		if err := e.store.ExecTx(ctx, func(ts *db.Store) error {
+		e.writeMu.Lock()
+		txErr := e.store.ExecTx(ctx, func(ts *db.Store) error {
 			for _, fc := range chunk {
 				_ = ts.Scanner.SetFolderCount(ctx, fc.dir, fc.count)
 			}
 			return nil
-		}); err != nil {
-			e.log.Warn("finalize: folder count batch", "err", err)
+		})
+		e.writeMu.Unlock()
+		if txErr != nil {
+			e.log.Warn("finalize: folder count batch", "err", txErr)
 		}
 	}
 
-	return e.updateLibraryStats(ctx, walk.root, now)
+	e.writeMu.Lock()
+	err = e.updateLibraryStats(ctx, walk.root, now)
+	e.writeMu.Unlock()
+	return err
 }
 
 func (e *Engine) updateLibraryStats(ctx context.Context, root string, now time.Time) error {

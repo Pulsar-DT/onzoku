@@ -357,7 +357,7 @@ BEGIN
             tv = EXCLUDED.tv;
     RETURN NEW;
 END $$;
-CREATE OR REPLACE TRIGGER trg_search_artist AFTER INSERT OR UPDATE ON artist
+CREATE OR REPLACE TRIGGER trg_search_artist AFTER INSERT OR UPDATE OF name, biography ON artist
     FOR EACH ROW EXECUTE FUNCTION fts_sync_artist();
 CREATE OR REPLACE FUNCTION fts_del_artist() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
@@ -377,7 +377,7 @@ BEGIN
             tv = EXCLUDED.tv;
     RETURN NEW;
 END $$;
-CREATE OR REPLACE TRIGGER trg_search_album AFTER INSERT OR UPDATE ON album
+CREATE OR REPLACE TRIGGER trg_search_album AFTER INSERT OR UPDATE OF name, album_artist, description ON album
     FOR EACH ROW EXECUTE FUNCTION fts_sync_album();
 CREATE OR REPLACE FUNCTION fts_del_album() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
@@ -397,7 +397,7 @@ BEGIN
             tv = EXCLUDED.tv;
     RETURN NEW;
 END $$;
-CREATE OR REPLACE TRIGGER trg_search_track AFTER INSERT OR UPDATE ON media_file
+CREATE OR REPLACE TRIGGER trg_search_track AFTER INSERT OR UPDATE OF title, artist, album, genre ON media_file
     FOR EACH ROW EXECUTE FUNCTION fts_sync_track();
 CREATE OR REPLACE FUNCTION fts_del_track() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
@@ -630,3 +630,15 @@ CREATE TABLE IF NOT EXISTS smart_playlists (
     updated_at TIMESTAMPTZ NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_smart_playlists_user ON smart_playlists(user_id);
+
+-- 026 perf indexes
+CREATE INDEX IF NOT EXISTS idx_media_file_lib_created ON media_file(library_id, created_at DESC, id);
+CREATE INDEX IF NOT EXISTS idx_media_file_sort_title_raw ON media_file(sort_title, id);
+CREATE INDEX IF NOT EXISTS idx_album_lib_sort_name ON album(library_id, sort_album_name);
+CREATE INDEX IF NOT EXISTS idx_album_lib_genre_sort ON album(library_id, genre, sort_album_name);
+CREATE INDEX IF NOT EXISTS idx_album_lib_release_created ON album(library_id, release_date DESC, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_artist_sort_name_raw ON artist(sort_artist_name, id);
+CREATE INDEX IF NOT EXISTS idx_track_stats_user_starred_at ON track_stats(user_id, starred, starred_at DESC);
+CREATE INDEX IF NOT EXISTS idx_album_stats_user_starred_at ON album_stats(user_id, starred, starred_at DESC);
+CREATE INDEX IF NOT EXISTS idx_artist_stats_user_starred_at ON artist_stats(user_id, starred, starred_at DESC);
+CREATE INDEX IF NOT EXISTS idx_scrobbles_user_time_track ON scrobbles(user_id, submission_time, media_file_id);

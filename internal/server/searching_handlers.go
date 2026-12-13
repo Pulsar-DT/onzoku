@@ -88,24 +88,38 @@ func (s *Server) hydrateSearchArtists(ctx context.Context, user *types.User, que
 	if err != nil {
 		return artists, err
 	}
+	if len(aIds) == 0 {
+		return artists, nil
+	}
+
+	cached := make(map[string]*types.ArtistWithAlbumsID3, len(aIds))
+	missing := make([]string, 0, len(aIds))
 	for _, id := range aIds {
 		cacheKey := fmt.Sprintf("artist:%s:%s", user.ID, id)
-		if cached, ok := s.cache.Metadata.Get(cacheKey); ok {
-			if data, ok := cached.(*types.ArtistWithAlbumsID3); ok {
-				artists = append(artists, types.Artist{
-					ID: data.ID, Name: data.Name, CoverArt: data.CoverArt,
-					ArtistImageURL: data.ArtistImageURL, Starred: data.Starred,
-					UserRating: data.UserRating,
-				})
+		if val, ok := s.cache.Metadata.Get(cacheKey); ok {
+			if data, ok := val.(*types.ArtistWithAlbumsID3); ok {
+				cached[id] = data
 				continue
 			}
 		}
+		missing = append(missing, id)
+	}
 
-		m, err := s.store.Artists.GetArtist(ctx, user.ID, id)
-		if err != nil {
-			return nil, err
+	fetched, err := s.store.Artists.GetArtistsByIDs(ctx, user.ID, missing)
+	if err != nil {
+		return nil, err
+	}
+
+	for _, id := range aIds {
+		if data, ok := cached[id]; ok {
+			artists = append(artists, types.Artist{
+				ID: data.ID, Name: data.Name, CoverArt: data.CoverArt,
+				ArtistImageURL: data.ArtistImageURL, Starred: data.Starred,
+				UserRating: data.UserRating,
+			})
+			continue
 		}
-		if m != nil {
+		if m, ok := fetched[id]; ok && m != nil {
 			api := m.ToAPI()
 			artists = append(artists, types.Artist{
 				ID: api.ID, Name: api.Name, CoverArt: api.CoverArt,
@@ -124,27 +138,41 @@ func (s *Server) hydrateSearchAlbums(ctx context.Context, user *types.User, quer
 	if err != nil {
 		return albums, err
 	}
+	if len(alIds) == 0 {
+		return albums, nil
+	}
+
+	cached := make(map[string]*types.AlbumID3WithSongs, len(alIds))
+	missing := make([]string, 0, len(alIds))
 	for _, id := range alIds {
 		cacheKey := fmt.Sprintf("album:%s:%s", user.ID, id)
-		if cached, ok := s.cache.Metadata.Get(cacheKey); ok {
-			if data, ok := cached.(*types.AlbumID3WithSongs); ok {
-				if libID > 0 && data.LibraryID != libID {
-					continue
-				}
-				albums = append(albums, types.Child{
-					ID: data.ID, IsDir: true, Title: data.Name, Artist: data.Artist,
-					Year: data.Year, Genre: data.Genre, CoverArt: data.CoverArt,
-					ArtistID: data.ArtistID, Type: "music",
-				})
+		if val, ok := s.cache.Metadata.Get(cacheKey); ok {
+			if data, ok := val.(*types.AlbumID3WithSongs); ok {
+				cached[id] = data
 				continue
 			}
 		}
+		missing = append(missing, id)
+	}
 
-		m, err := s.store.Albums.GetAlbum(ctx, user.ID, id)
-		if err != nil {
-			return nil, err
+	fetched, err := s.store.Albums.GetAlbumsByIDs(ctx, user.ID, missing)
+	if err != nil {
+		return nil, err
+	}
+
+	for _, id := range alIds {
+		if data, ok := cached[id]; ok {
+			if libID > 0 && data.LibraryID != libID {
+				continue
+			}
+			albums = append(albums, types.Child{
+				ID: data.ID, IsDir: true, Title: data.Name, Artist: data.Artist,
+				Year: data.Year, Genre: data.Genre, CoverArt: data.CoverArt,
+				ArtistID: data.ArtistID, Type: "music",
+			})
+			continue
 		}
-		if m != nil && (libID == 0 || m.LibraryID == libID) {
+		if m, ok := fetched[id]; ok && m != nil && (libID == 0 || m.LibraryID == libID) {
 			api := m.ToAPI()
 			albums = append(albums, types.Child{
 				ID: api.ID, IsDir: true, Title: api.Name, Artist: api.Artist,
@@ -156,33 +184,57 @@ func (s *Server) hydrateSearchAlbums(ctx context.Context, user *types.User, quer
 	return albums, nil
 }
 
-// hydrateSearchSongs resolves an FTS query to Child song rows.
-func (s *Server) hydrateSearchSongs(ctx context.Context, user *types.User, query string, count, offset int) ([]types.Child, error) {
-	songs := make([]types.Child, 0)
-	sIds, err := s.store.Search.SearchByType(ctx, query, "track", count, offset)
-	if err != nil {
-		return songs, err
+// hydrateTracksByIDs resolves track IDs in order, using Metadata cache and chunked DB batch fetch for misses.
+func (s *Server) hydrateTracksByIDs(ctx context.Context, userID string, ids []string) ([]types.Child, error) {
+	songs := make([]types.Child, 0, len(ids))
+	if len(ids) == 0 {
+		return songs, nil
 	}
-	for _, id := range sIds {
-		cacheKey := fmt.Sprintf("track:%s:%s", user.ID, id)
-		if cached, ok := s.cache.Metadata.Get(cacheKey); ok {
-			if data, ok := cached.(*types.Child); ok {
-				songs = append(songs, *data)
+
+	cached := make(map[string]*types.Child, len(ids))
+	missing := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if _, ok := cached[id]; ok {
+			continue
+		}
+		cacheKey := fmt.Sprintf("track:%s:%s", userID, id)
+		if val, ok := s.cache.Metadata.Get(cacheKey); ok {
+			if data, ok := val.(*types.Child); ok {
+				cached[id] = data
 				continue
 			}
 		}
+		missing = append(missing, id)
+	}
 
-		m, err := s.store.Tracks.GetTrack(ctx, user.ID, id)
-		if err != nil {
-			return nil, err
+	fetched, err := s.store.Tracks.GetTracksByIDs(ctx, userID, missing)
+	if err != nil {
+		return nil, err
+	}
+	for id, m := range fetched {
+		if m == nil {
+			continue
 		}
-		if m != nil {
-			api := m.ToAPI()
-			s.cache.Metadata.Set(cacheKey, &api)
-			songs = append(songs, api)
+		api := m.ToAPI()
+		s.cache.Metadata.Set(fmt.Sprintf("track:%s:%s", userID, id), &api)
+		cached[id] = &api
+	}
+
+	for _, id := range ids {
+		if data, ok := cached[id]; ok && data != nil {
+			songs = append(songs, *data)
 		}
 	}
 	return songs, nil
+}
+
+// hydrateSearchSongs resolves an FTS query to Child song rows.
+func (s *Server) hydrateSearchSongs(ctx context.Context, user *types.User, query string, count, offset int) ([]types.Child, error) {
+	sIds, err := s.store.Search.SearchByType(ctx, query, "track", count, offset)
+	if err != nil {
+		return make([]types.Child, 0), err
+	}
+	return s.hydrateTracksByIDs(ctx, user.ID, sIds)
 }
 
 func (s *Server) search2Handler(w http.ResponseWriter, r *http.Request) {
@@ -299,22 +351,32 @@ func (s *Server) search3Handler(w http.ResponseWriter, r *http.Request) {
 			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 			return
 		}
-		for _, id := range aIds {
-			cacheKey := fmt.Sprintf("artist:%s:%s", user.ID, id)
-			if cached, ok := s.cache.Metadata.Get(cacheKey); ok {
-				if data, ok := cached.(*types.ArtistWithAlbumsID3); ok {
-					artists = append(artists, data.ArtistID3)
-					continue
+		if len(aIds) > 0 {
+			cachedArtists := make(map[string]*types.ArtistWithAlbumsID3, len(aIds))
+			missingArtists := make([]string, 0, len(aIds))
+			for _, id := range aIds {
+				cacheKey := fmt.Sprintf("artist:%s:%s", user.ID, id)
+				if val, ok := s.cache.Metadata.Get(cacheKey); ok {
+					if data, ok := val.(*types.ArtistWithAlbumsID3); ok {
+						cachedArtists[id] = data
+						continue
+					}
 				}
+				missingArtists = append(missingArtists, id)
 			}
-
-			m, err := s.store.Artists.GetArtist(ctx, user.ID, id)
+			fetchedArtists, err := s.store.Artists.GetArtistsByIDs(ctx, user.ID, missingArtists)
 			if err != nil {
 				s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 				return
 			}
-			if m != nil {
-				artists = append(artists, m.ToAPI())
+			for _, id := range aIds {
+				if data, ok := cachedArtists[id]; ok {
+					artists = append(artists, data.ArtistID3)
+					continue
+				}
+				if m, ok := fetchedArtists[id]; ok && m != nil {
+					artists = append(artists, m.ToAPI())
+				}
 			}
 		}
 
@@ -323,24 +385,34 @@ func (s *Server) search3Handler(w http.ResponseWriter, r *http.Request) {
 			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 			return
 		}
-		for _, id := range alIds {
-			cacheKey := fmt.Sprintf("album:%s:%s", user.ID, id)
-			if cached, ok := s.cache.Metadata.Get(cacheKey); ok {
-				if data, ok := cached.(*types.AlbumID3WithSongs); ok {
+		if len(alIds) > 0 {
+			cachedAlbums := make(map[string]*types.AlbumID3WithSongs, len(alIds))
+			missingAlbums := make([]string, 0, len(alIds))
+			for _, id := range alIds {
+				cacheKey := fmt.Sprintf("album:%s:%s", user.ID, id)
+				if val, ok := s.cache.Metadata.Get(cacheKey); ok {
+					if data, ok := val.(*types.AlbumID3WithSongs); ok {
+						cachedAlbums[id] = data
+						continue
+					}
+				}
+				missingAlbums = append(missingAlbums, id)
+			}
+			fetchedAlbums, err := s.store.Albums.GetAlbumsByIDs(ctx, user.ID, missingAlbums)
+			if err != nil {
+				s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+				return
+			}
+			for _, id := range alIds {
+				if data, ok := cachedAlbums[id]; ok {
 					if libID == 0 || data.LibraryID == libID {
 						albums = append(albums, data.AlbumID3)
 					}
 					continue
 				}
-			}
-
-			m, err := s.store.Albums.GetAlbum(ctx, user.ID, id)
-			if err != nil {
-				s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
-				return
-			}
-			if m != nil && (libID == 0 || m.LibraryID == libID) {
-				albums = append(albums, m.ToAPI())
+				if m, ok := fetchedAlbums[id]; ok && m != nil && (libID == 0 || m.LibraryID == libID) {
+					albums = append(albums, m.ToAPI())
+				}
 			}
 		}
 
@@ -349,25 +421,10 @@ func (s *Server) search3Handler(w http.ResponseWriter, r *http.Request) {
 			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 			return
 		}
-		for _, id := range sIds {
-			cacheKey := fmt.Sprintf("track:%s:%s", user.ID, id)
-			if cached, ok := s.cache.Metadata.Get(cacheKey); ok {
-				if data, ok := cached.(*types.Child); ok {
-					songs = append(songs, *data)
-					continue
-				}
-			}
-
-			m, err := s.store.Tracks.GetTrack(ctx, user.ID, id)
-			if err != nil {
-				s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
-				return
-			}
-			if m != nil {
-				api := m.ToAPI()
-				s.cache.Metadata.Set(cacheKey, &api)
-				songs = append(songs, api)
-			}
+		songs, err = s.hydrateTracksByIDs(ctx, user.ID, sIds)
+		if err != nil {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+			return
 		}
 	}
 

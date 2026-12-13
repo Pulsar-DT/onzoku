@@ -920,11 +920,7 @@ func (s *Server) resolveArtistForInfo(ctx context.Context, user *types.User, id 
 	return nil
 }
 
-func (s *Server) publicCoverURL(ctx context.Context, r *http.Request, userID, coverID string, size int) string {
-	tok, err := s.store.Interactions.GetOrCreateCoverShare(ctx, coverID, userID)
-	if err != nil || tok == "" {
-		return ""
-	}
+func (s *Server) publicCoverURLBase(r *http.Request) string {
 	base := strings.TrimRight(s.config.PublicURLBase(), "/")
 	if base == "" {
 		scheme := "http"
@@ -933,11 +929,23 @@ func (s *Server) publicCoverURL(ctx context.Context, r *http.Request, userID, co
 		}
 		base = scheme + "://" + r.Host
 	}
+	return base
+}
+
+func formatPublicCoverURL(base, coverID, tok string, size int) string {
 	u := base + "/rest/publicCover.view?id=" + url.QueryEscape(coverID) + "&token=" + url.QueryEscape(tok)
 	if size > 0 {
 		u += "&size=" + strconv.Itoa(size)
 	}
 	return u
+}
+
+func (s *Server) publicCoverURL(ctx context.Context, r *http.Request, userID, coverID string, size int) string {
+	tok, err := s.store.Interactions.GetOrCreateCoverShare(ctx, coverID, userID)
+	if err != nil || tok == "" {
+		return ""
+	}
+	return formatPublicCoverURL(s.publicCoverURLBase(r), coverID, tok, size)
 }
 
 func parseSimilarParams(q url.Values) (int, bool) {
@@ -1066,14 +1074,20 @@ func (s *Server) respondAlbumInfo(w http.ResponseWriter, r *http.Request) {
 		info.Notes = a.Description
 	}
 	info.MusicBrainzID = a.MusicBrainzAlbumID
-	if a.SmallImageURL != "" {
-		info.SmallImageURL = s.publicCoverURL(ctx, r, user.ID, "al-"+a.ID, 120)
-	}
-	if a.MediumImageURL != "" {
-		info.MediumImageURL = s.publicCoverURL(ctx, r, user.ID, "al-"+a.ID, 220)
-	}
-	if a.LargeImageURL != "" {
-		info.LargeImageURL = s.publicCoverURL(ctx, r, user.ID, "al-"+a.ID, 384)
+	if a.SmallImageURL != "" || a.MediumImageURL != "" || a.LargeImageURL != "" {
+		coverID := "al-" + a.ID
+		if tok, tokErr := s.store.Interactions.GetOrCreateCoverShare(ctx, coverID, user.ID); tokErr == nil && tok != "" {
+			base := s.publicCoverURLBase(r)
+			if a.SmallImageURL != "" {
+				info.SmallImageURL = formatPublicCoverURL(base, coverID, tok, 120)
+			}
+			if a.MediumImageURL != "" {
+				info.MediumImageURL = formatPublicCoverURL(base, coverID, tok, 220)
+			}
+			if a.LargeImageURL != "" {
+				info.LargeImageURL = formatPublicCoverURL(base, coverID, tok, 384)
+			}
+		}
 	}
 	s.albumInfo.Enqueue(ctx, a.ID)
 	resp := subsonic.NewResponse(nil)

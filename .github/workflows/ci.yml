@@ -81,9 +81,6 @@ jobs:
           ver_json=$(curl -sf "http://localhost:4100/rest/ping.view?c=ci&v=1.16.1&u=admin&p=password&f=json" | grep -o '"serverVersion":"[^"]*"')
           echo "reported $ver_json"
           [ "$ver_json" = "\"serverVersion\":\"${{ github.ref_name }}\"" ]
-          admin_status=$(curl -s -o /dev/null -w "%{http_code}" "http://localhost:4100/admin/")
-          echo "admin status: $admin_status"
-          [ "$admin_status" = "200" ]
           web_status=$(curl -s -o /dev/null -w "%{http_code}" "http://localhost:4100/")
           echo "kikite web status: $web_status"
           [ "$web_status" = "200" ]

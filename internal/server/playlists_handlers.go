@@ -48,7 +48,7 @@ func (s *Server) getPlaylistsHandler(w http.ResponseWriter, r *http.Request) {
 				err = sErr
 			} else {
 				for _, sp := range smartModels {
-					if pl, _, evalErr := s.smartPlaylistToAPI(ctx, user.ID, sp); evalErr == nil {
+					if pl, evalErr := s.smartPlaylistSummaryToAPI(ctx, user.ID, sp); evalErr == nil {
 						playlists = append(playlists, pl)
 					}
 				}
@@ -68,7 +68,7 @@ func (s *Server) getPlaylistsHandler(w http.ResponseWriter, r *http.Request) {
 				err = sErr
 			} else {
 				for _, sp := range smartModels {
-					if pl, _, evalErr := s.smartPlaylistToAPI(ctx, user.ID, sp); evalErr == nil {
+					if pl, evalErr := s.smartPlaylistSummaryToAPI(ctx, user.ID, sp); evalErr == nil {
 						playlists = append(playlists, pl)
 					}
 				}
@@ -315,7 +315,13 @@ func (s *Server) updatePlaylistHandler(w http.ResponseWriter, r *http.Request) {
 	toAdd := q["songIdToAdd"]
 	toRemove := q["songIndexToRemove"]
 
-	if len(toAdd) > 0 || len(toRemove) > 0 {
+	if len(toRemove) == 0 && len(toAdd) > 0 {
+		if err := s.store.Playlists.AppendPlaylistTracks(ctx, id, toAdd); err != nil {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+			return
+		}
+		s.invalidatePlaylistCoverCache(id)
+	} else if len(toAdd) > 0 || len(toRemove) > 0 {
 		tracks, err := s.store.Playlists.GetPlaylistTracks(ctx, user.ID, id)
 		if err != nil {
 			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))

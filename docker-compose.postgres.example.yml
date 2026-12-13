@@ -6,8 +6,7 @@
 #   docker compose up -d
 #
 # Onzoku will be available at http://localhost:4100
-#   - Bundled Kikite Web Player: http://localhost:4100/
-#   - Admin UI (Libraries, Users, Tagger, Logs): http://localhost:4100/admin/
+#   - Bundled Kikite Web Player (includes built-in Server Admin panel): http://localhost:4100/
 #   - OpenSubsonic API: http://localhost:4100/rest/
 services:
   postgres:

@@ -38,8 +38,8 @@ func TestWatcherTriggersDebouncedCallbackAndShutsDownCleanly(t *testing.T) {
 	}
 	defer w.Stop()
 
-	// Ignored files should NOT trigger callback.
-	for _, name := range []string{".DS_Store", "track.tmp", "album.part", ".hidden.flac"} {
+	// Ignored and non-media files should NOT trigger callback.
+	for _, name := range []string{".DS_Store", "track.tmp", "album.part", ".hidden.flac", "album.nfo", "rip.log"} {
 		if err := os.WriteFile(filepath.Join(root1, name), []byte("x"), 0o644); err != nil {
 			t.Fatalf("write ignored file %s: %v", name, err)
 		}

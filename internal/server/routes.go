@@ -5,7 +5,6 @@ import (
 	"strings"
 
 	"github.com/rapidfuge/onzoku/internal/subsonic"
-	"github.com/rapidfuge/onzoku/internal/webadmin"
 	"github.com/rapidfuge/onzoku/internal/webclient"
 )
 
@@ -167,15 +166,5 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	view(mux, "/rest/onzoku/tagger/skip", s.authenticated(subsonic.PermAdmin, s.taggerSkipHandler))
 	view(mux, "/rest/onzoku/tagger/delete", s.authenticated(subsonic.PermAdmin, s.taggerDeleteHandler))
 
-	mux.Handle("/admin", http.HandlerFunc(s.adminRedirectHandler))
-	mux.Handle("/admin/", http.StripPrefix("/admin", webadmin.Handler()))
 	mux.Handle("/", webclient.Handler(s.config.WebDir, "Onzoku"))
-}
-
-func (s *Server) adminRedirectHandler(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path == "/admin" {
-		http.Redirect(w, r, "/admin/", http.StatusFound)
-		return
-	}
-	http.NotFound(w, r)
 }

@@ -410,12 +410,44 @@ func (r *IntegrationsRepo) RemoveListenBrainzSyncTracks(ctx context.Context, use
 	if len(trackIDs) == 0 {
 		return nil
 	}
-	ph := strings.Repeat("?,", len(trackIDs)-1) + "?"
-	args := append([]any{userID}, toAnyStrings(trackIDs)...)
-	if _, err := r.db.ExecContext(ctx,
-		fmt.Sprintf(`DELETE FROM listenbrainz_sync_track WHERE user_id = ? AND track_id IN (%s)`, ph), args...); err != nil {
-		return fmt.Errorf("remove listenbrainz sync tracks: %w", err)
+	run := func(exec DBExecutor) error {
+		for start := 0; start < len(trackIDs); start += idBatchSize {
+			end := start + idBatchSize
+			if end > len(trackIDs) {
+				end = len(trackIDs)
+			}
+			chunk := trackIDs[start:end]
+			ph := strings.Repeat("?,", len(chunk)-1) + "?"
+			args := append([]any{userID}, toAnyStrings(chunk)...)
+			if _, err := exec.ExecContext(ctx,
+				fmt.Sprintf(`DELETE FROM listenbrainz_sync_track WHERE user_id = ? AND track_id IN (%s)`, ph), args...); err != nil {
+				return fmt.Errorf("remove listenbrainz sync tracks: %w", err)
+			}
+		}
+		return nil
 	}
+
+	sqlDB, ok := r.db.(*sql.DB)
+	if !ok {
+		return run(r.db)
+	}
+	tx, err := sqlDB.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin remove listenbrainz sync tracks: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
+	if err := run(tx); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit remove listenbrainz sync tracks: %w", err)
+	}
+	committed = true
 	return nil
 }
 

@@ -21,28 +21,28 @@
 </div>
 
 <p align="center">
-  <img src="docs/images/admin-overview.jpg" alt="Onzoku Admin Dashboard Overview" width="100%" />
+  <img src="docs/images/onzoku-overview.jpg" alt="Onzoku Server Managed via Bundled Kikite Web Player" width="100%" />
 </p>
 
 ---
 
 ## Features
 
-- **Full OpenSubsonic API (`1.16.1`)** — Compatible with [Kikite](https://github.com/RapidFuge/kikite), Symfonium, Feishin, Tempo, Amperfy, and standard Subsonic clients, plus Onzoku extensions (`getQuickPicks`, `smartPlaylists`, `stats`, `tagger`, `upload.view`, lyrics preferences).
-- **Bundled Kikite Web Player** — Official GHCR Docker images ship with the [Kikite](https://github.com/RapidFuge/kikite) web SPA embedded at `/`, ready to stream out of the box alongside the built-in `/admin/` dashboard.
-- **PostgreSQL & SQLite** — Production-ready PostgreSQL backend and zero-dependency SQLite (FTS5) backend with full schema and query parity.
-- **Fast Scanner & Real-Time Watcher** — Concurrent multi-worker metadata/artwork scanner, optional real-time filesystem watching (`ONZOKU_WATCH=true` via `fsnotify` with configurable debounce), and automatic **EBU R128 ReplayGain** computation (`ONZOKU_COMPUTE_REPLAYGAIN=true`).
-- **Visual Beets MusicBrainz Tagger (`/admin/#/tagger`)** — Optional, on-demand installable Python `beets` + Chromaprint (`fpcalc`) auto-tagger with a visual review queue, confidence badges, Before → After track diff previews, path templates, and automatic upload tagging.
+- **Full OpenSubsonic API (`1.16.1`)** — Compatible with [Kikite](https://github.com/RapidFuge/kikite), Symfonium, Feishin, Tempo, Amperfy, and standard Subsonic clients, plus Onzoku extensions (`getQuickPicks`, `smartPlaylist`, `stats`, `tagger`, `upload.view`, lyrics preferences).
+- **Bundled Kikite Web Player & Built-In Server Admin** — Official GHCR Docker images ship with the [Kikite](https://github.com/RapidFuge/kikite) web SPA embedded at `/`, giving you both a full music player and a native **Server Admin** panel (Overview, Libraries/Scan, Users, API Keys, Integrations, Lyrics, Beets Tagger, Transcode, Logs) out of the box.
+- **Built for Large Libraries** — PostgreSQL and SQLite (WAL + FTS5 + 256 MiB mmap) backends with scoped FTS triggers, hot query indexes, chunked batch lookups, `singleflight` cover caching, and batched multi-worker scanning.
+- **Real-Time Watcher & EBU R128 ReplayGain** — Cross-platform `fsnotify` watcher (`ONZOKU_WATCH=true` with debounced incremental scans) and throttled automatic **EBU R128 ReplayGain** computation (`ONZOKU_COMPUTE_REPLAYGAIN=true`).
+- **Unified Uploads & Visual Beets MusicBrainz Tagger** — Streamed single-file, multi-file, folder, and archive uploads land directly in your Uploads folder (preserving relative paths + `cover.jpg`/`.lrc` sidecars). When the optional Python `beets` + Chromaprint (`fpcalc`) tagger is enabled, entire album batches are identified together and sorted cleanly into your music library.
 - **Smart / Dynamic Playlists** — Rule-based playlists (genre, rating, play count, year, artist, starred, added date, duration, etc.) exposed seamlessly through standard `getPlaylists` / `getPlaylist` endpoints.
 - **Listening Stats API** — Per-user listening hours, total plays, top artists/albums/tracks, and daily activity breakdowns (`7d`, `30d`, `90d`, `365d`, `all`).
-- **On-Demand Transcoding & Jukebox** — FFmpeg-powered transcoding with bounded disk cache, range-seek support, and `mpv`-backed server jukebox mode pre-installed in the Alpine Docker image.
-- **Multi-Source Synced Lyrics** — Embedded tags, sidecar `.lrc` files, LRCLib, **lrc.red** (with per-user `byModel` AI-lyrics opt-in/out), and NetEase Cloud Music, normalized to OpenSubsonic `getLyricsBySongId` including word-level timing.
-- **Rich Ecosystem Integrations** — MusicBrainz artist/album enrichment, ListenBrainz scrobbling & play-history sync mirror, AudioMuse-AI sonic similarity (`getSimilarSongs`), Podcasts, Internet Radio, authenticated Uploads, and Public Shares.
+- **On-Demand Transcoding & Jukebox** — FFmpeg-powered transcoding with atomic-budgeted disk cache, range-seek support, Chromecast-ready CORS & audio MIME headers, and `mpv`-backed server jukebox mode pre-installed in the Alpine Docker image.
+- **Multi-Source Synced Lyrics** — Embedded tags, standard `<track>.lrc` sidecars, LRCLib, **lrc.red** (with per-user `byModel` AI-lyrics opt-in/out), and NetEase Cloud Music, normalized to OpenSubsonic `getLyricsBySongId` including word-level timing.
+- **Rich Ecosystem Integrations** — MusicBrainz artist/album enrichment, ListenBrainz scrobbling & play-history sync mirror, AudioMuse-AI sonic similarity (`getSimilarSongs`), Podcasts, Internet Radio, and Public Shares.
 
-### Visual Beets MusicBrainz Tagger
+### Unified Uploads & Visual Beets Tagger
 
 <p align="center">
-  <img src="docs/images/admin-tagger.jpg" alt="Onzoku Visual Beets MusicBrainz Tagger" width="100%" />
+  <img src="docs/images/tagger-uploads.jpg" alt="Unified Folder Uploads & Visual Beets MusicBrainz Tagger" width="100%" />
 </p>
 
 ---
@@ -61,9 +61,10 @@ docker compose up -d
 ```
 
 Once running:
-- **Web Player (Kikite):** `http://localhost:4100/`
-- **Admin Dashboard:** `http://localhost:4100/admin/` (first-run bootstrap creates your admin account)
+- **Bundled Kikite Web Player & Server Admin:** `http://localhost:4100/` (sign in as `admin` / `password` on first run and change your password in Server Admin → Users)
 - **OpenSubsonic API:** `http://localhost:4100/rest/`
+
+> **Note:** Both Docker Compose examples mount `/music` read-write so uploads and Beets library sorting work out of the box. You can append `:ro` if you only use read-only scanning.
 
 ### Option 2: Docker Compose — SQLite (Single Container)
 

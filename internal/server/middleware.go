@@ -24,6 +24,11 @@ type cachedAPIKeyAuth struct {
 	expiresAt *time.Time
 }
 
+type cachedUserLibs struct {
+	gen uint64
+	ids []int
+}
+
 func (s *Server) evictAuthKey(keyHash string) {
 	if s.cache == nil || keyHash == "" {
 		return
@@ -36,6 +41,30 @@ func (s *Server) clearAuthCache() {
 		return
 	}
 	s.cache.ClearAuth()
+}
+
+func (s *Server) getUserLibraryAccessCached(ctx context.Context, userID string) ([]int, error) {
+	gen := s.store.Users.LibAccessGen()
+	libsKey := "auth:libs:" + userID
+	if s.cache != nil {
+		if val, ok := s.cache.Auth.Get(libsKey); ok {
+			if entry, ok := val.(*cachedUserLibs); ok && entry != nil && entry.gen == gen {
+				out := make([]int, len(entry.ids))
+				copy(out, entry.ids)
+				return out, nil
+			}
+		}
+	}
+	folderIDs, err := s.store.Users.GetUserLibraryAccess(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	if s.cache != nil {
+		cached := make([]int, len(folderIDs))
+		copy(cached, folderIDs)
+		s.cache.Auth.Set(libsKey, &cachedUserLibs{gen: gen, ids: cached})
+	}
+	return folderIDs, nil
 }
 
 const lastLoginDebounce = 60 * time.Second
@@ -328,7 +357,7 @@ func (s *Server) authenticated(requiredRole subsonic.Permission, next http.Handl
 			return
 		}
 
-		folderIDs, dbErr := s.store.Users.GetUserLibraryAccess(ctx, user.ID)
+		folderIDs, dbErr := s.getUserLibraryAccessCached(ctx, user.ID)
 		if dbErr != nil {
 			s.log.Warn("auth: get user library access", "user", user.ID, "err", dbErr)
 			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
@@ -363,7 +392,7 @@ func cors(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
 		h.Set("X-Content-Type-Options", "nosniff")
-		if p := r.URL.Path; p == "/admin" || strings.HasPrefix(p, "/admin/") || p == "/share" || strings.HasPrefix(p, "/share/") {
+		if p := r.URL.Path; p == "/share" || strings.HasPrefix(p, "/share/") {
 			h.Set("X-Frame-Options", "SAMEORIGIN")
 			h.Set("Content-Security-Policy", uiContentSecurityPolicy)
 			h.Set("Referrer-Policy", "no-referrer")
@@ -393,8 +422,7 @@ func (w *statusWriter) Unwrap() http.ResponseWriter {
 
 func (s *Server) accessLog(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if p := r.URL.Path; p == "/admin" || strings.HasPrefix(p, "/admin/") ||
-			strings.HasPrefix(p, "/assets/") || strings.HasPrefix(p, "/canvaskit/") {
+		if p := r.URL.Path; strings.HasPrefix(p, "/assets/") || strings.HasPrefix(p, "/canvaskit/") {
 			next.ServeHTTP(w, r)
 			return
 		}

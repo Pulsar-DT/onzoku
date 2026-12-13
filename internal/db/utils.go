@@ -72,3 +72,26 @@ func ResolveStmt(ex DBExecutor, stmt *sql.Stmt) *sql.Stmt {
 func NullTimePtr(t time.Time) sql.NullTime {
 	return sql.NullTime{Time: t, Valid: true}
 }
+
+// idBatchSize caps SQLite/Postgres IN (...) clause size per batch query.
+const idBatchSize = 500
+
+// dedupeStrings returns unique non-empty strings preserving first-seen order.
+func dedupeStrings(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(in))
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		if s == "" {
+			continue
+		}
+		if _, ok := seen[s]; ok {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	return out
+}

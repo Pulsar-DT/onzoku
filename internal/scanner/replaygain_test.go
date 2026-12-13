@@ -212,6 +212,22 @@ EOF
 	}
 }
 
+func TestTailBufferBoundsMemoryAndKeepsSummary(t *testing.T) {
+	tb := &tailBuffer{max: 128}
+	for i := 0; i < 100; i++ {
+		_, _ = tb.Write([]byte("0123456789abcdef0123456789abcdef\n"))
+	}
+	summary := "Summary:\n  Integrated loudness:\n    I: -14.0 LUFS\n"
+	_, _ = tb.Write([]byte(summary))
+	got := tb.String()
+	if len(got) > 128 {
+		t.Fatalf("tailBuffer exceeded max: len=%d", len(got))
+	}
+	if len(got) < len(summary) || got[len(got)-len(summary):] != summary {
+		t.Fatalf("tailBuffer lost trailing summary: got %q", got)
+	}
+}
+
 func TestComputeAlbumReplayGain(t *testing.T) {
 	if _, _, _, ok := ComputeAlbumReplayGain(nil); ok {
 		t.Fatal("expected ok=false for empty track slice")

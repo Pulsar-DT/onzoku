@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/rapidfuge/onzoku/internal/db"
 )
 
 type lyricEntry struct {
@@ -33,7 +35,16 @@ func sidecarLRCPaths(audioPath string) []string {
 
 // readSidecarLRC returns the first readable sidecar .lrc file for audioPath.
 func readSidecarLRC(audioPath string) (lrcPath, text string, ok bool) {
+	return readSidecarLRCKnown(audioPath, nil)
+}
+
+// readSidecarLRCKnown returns the first readable sidecar .lrc file for audioPath.
+// When lrcFiles is non-nil, only candidate paths present in lrcFiles are read from disk.
+func readSidecarLRCKnown(audioPath string, lrcFiles map[string]bool) (lrcPath, text string, ok bool) {
 	for _, p := range sidecarLRCPaths(audioPath) {
+		if lrcFiles != nil && !lrcFiles[p] {
+			continue
+		}
 		if b, err := os.ReadFile(p); err == nil {
 			return p, string(b), true
 		}
@@ -41,34 +52,22 @@ func readSidecarLRC(audioPath string) (lrcPath, text string, ok bool) {
 	return "", "", false
 }
 
-func (e *Engine) applyLyrics(ctx context.Context, item WorkItem) error {
+func applyLyricsTx(ctx context.Context, store *db.Store, item WorkItem, text string) error {
 	if item.TrackID == "" {
 		item.TrackID = trackID(item.Track)
 	}
-	entries, err := e.loadLyrics(ctx, item.TrackID)
+	b, err := store.Scanner.GetLyrics(ctx, item.TrackID)
 	if err != nil {
-		return err
+		return fmt.Errorf("load lyrics %q: %w", item.TrackID, err)
 	}
+	entries := lyricsOf(b)
+	src := lyricSource(item.Lrc)
 	if item.Present {
-		text, err := os.ReadFile(item.Lrc)
-		if err != nil {
-			return fmt.Errorf("read %q: %w", item.Lrc, err)
-		}
-		src := lyricSource(item.Lrc)
-		entries = upsertEntry(entries, src, string(text))
+		entries = upsertEntry(entries, src, text)
 	} else {
-		src := lyricSource(item.Lrc)
 		entries = dropEntry(entries, src)
 	}
-	return e.store.Scanner.SetLyrics(ctx, item.TrackID, mustJSON(entries))
-}
-
-func (e *Engine) loadLyrics(ctx context.Context, trackID string) ([]lyricEntry, error) {
-	b, err := e.store.Scanner.GetLyrics(ctx, trackID)
-	if err != nil {
-		return nil, fmt.Errorf("load lyrics %q: %w", trackID, err)
-	}
-	return lyricsOf(b), nil
+	return store.Scanner.SetLyrics(ctx, item.TrackID, mustJSON(entries))
 }
 
 func lyricsOf(b []byte) []lyricEntry {

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/rapidfuge/onzoku/internal/db"
@@ -92,7 +93,7 @@ func (s *Server) serveTranscoded(w http.ResponseWriter, r *http.Request, track *
 
 	if cachePath != "" {
 		if st, err := os.Stat(cachePath); err == nil && st.Size() > 0 {
-			s.transcoder.touch(cachePath)
+			s.transcoder.touchIfStale(cachePath, st.ModTime())
 			s.log.Debug("stream: cache hit", "id", track.ID, "profile", profile.ID)
 			w.Header().Set("Content-Type", contentType)
 			http.ServeFile(w, r, cachePath)
@@ -115,7 +116,7 @@ func (s *Server) serveTranscoded(w http.ResponseWriter, r *http.Request, track *
 			case <-done:
 				timer.Stop()
 				if st, err := os.Stat(cachePath); err == nil && st.Size() > 0 {
-					s.transcoder.touch(cachePath)
+					s.transcoder.touchIfStale(cachePath, st.ModTime())
 					s.log.Debug("stream: cache hit (waited)", "id", track.ID, "profile", profile.ID)
 					w.Header().Set("Content-Type", contentType)
 					http.ServeFile(w, r, cachePath)
@@ -226,14 +227,30 @@ func (s *Server) encodeToClient(ctx context.Context, track *db.TrackModel, profi
 	}
 }
 
+var transcodeCopyBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 16*1024)
+		return &b
+	},
+}
+
 func copyWithFlush(w io.Writer, rc *http.ResponseController, src io.Reader, writeTimeout time.Duration, flushBytes int, flushInterval time.Duration) error {
-	buf := make([]byte, 16*1024)
+	bufPtr := transcodeCopyBufPool.Get().(*[]byte)
+	defer transcodeCopyBufPool.Put(bufPtr)
+	buf := *bufPtr
+
 	unflushed := 0
-	lastFlush := time.Now()
+	now := time.Now()
+	lastFlush := now
+	var lastDeadline time.Time
 	for {
 		nr, rerr := src.Read(buf)
 		if nr > 0 {
-			_ = rc.SetWriteDeadline(time.Now().Add(writeTimeout))
+			now = time.Now()
+			if lastDeadline.IsZero() || now.Sub(lastDeadline) >= time.Second {
+				_ = rc.SetWriteDeadline(now.Add(writeTimeout))
+				lastDeadline = now
+			}
 			nw, werr := w.Write(buf[:nr])
 			unflushed += nw
 			if werr != nil {

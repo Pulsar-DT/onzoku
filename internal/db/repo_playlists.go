@@ -268,6 +268,31 @@ func (r *PlaylistRepo) UpdatePlaylistTracks(ctx context.Context, playlistID stri
 	})
 }
 
+// AppendPlaylistTracks appends trackIDs to the end of a playlist without clearing and re-inserting existing tracks.
+func (r *PlaylistRepo) AppendPlaylistTracks(ctx context.Context, playlistID string, trackIDs []string) error {
+	if len(trackIDs) == 0 {
+		return nil
+	}
+	return r.withTx(ctx, func(exec DBExecutor) error {
+		var maxPos int
+		if err := exec.QueryRowContext(ctx,
+			`SELECT COALESCE(MAX(id), -1) FROM playlist_tracks WHERE playlist_id = ?`, playlistID,
+		).Scan(&maxPos); err != nil {
+			return err
+		}
+
+		stmtAdd := ResolveStmt(exec, r.stmtAddPlaylistTrack)
+		for i, trackID := range trackIDs {
+			if _, err := stmtAdd.ExecContext(ctx, maxPos+1+i, playlistID, trackID); err != nil {
+				return err
+			}
+		}
+
+		_, err := exec.ExecContext(ctx, queryUpdatePlaylistStats, time.Now(), playlistID, playlistID, playlistID, playlistID)
+		return err
+	})
+}
+
 func (r *PlaylistRepo) UpdatePlaylistMetadata(ctx context.Context, id, name, comment string, public bool) error {
 	_, err := r.db.ExecContext(ctx, queryUpdatePlaylist, name, comment, public, time.Now(), id, id, id, id)
 	return err

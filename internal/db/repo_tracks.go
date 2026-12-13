@@ -238,6 +238,39 @@ func (r *TrackRepo) GetTrack(ctx context.Context, userID, id string) (*TrackMode
 	return t, err
 }
 
+// GetTracksByIDs fetches tracks visible to userID in chunked IN (...) batches of 500.
+func (r *TrackRepo) GetTracksByIDs(ctx context.Context, userID string, ids []string) (map[string]*TrackModel, error) {
+	unique := dedupeStrings(ids)
+	out := make(map[string]*TrackModel, len(unique))
+	if len(unique) == 0 {
+		return out, nil
+	}
+	for start := 0; start < len(unique); start += idBatchSize {
+		end := start + idBatchSize
+		if end > len(unique) {
+			end = len(unique)
+		}
+		chunk := unique[start:end]
+		ph := strings.Repeat("?,", len(chunk)-1) + "?"
+		args := make([]any, 0, len(chunk)+2)
+		args = append(args, userID)
+		for _, id := range chunk {
+			args = append(args, id)
+		}
+		args = append(args, userID)
+
+		query := queryGetTrackBase + ` WHERE t.id IN (` + ph + `) AND t.library_id` + userLibAccess
+		tracks, err := r.scanTracks(ctx, query, args...)
+		if err != nil {
+			return nil, fmt.Errorf("get tracks by ids: %w", err)
+		}
+		for _, t := range tracks {
+			out[t.ID] = t
+		}
+	}
+	return out, nil
+}
+
 // LibraryTrackRef names one track row of a library with its album and primary artist ids.
 type LibraryTrackRef struct {
 	TrackID  string

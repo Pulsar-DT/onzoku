@@ -130,6 +130,7 @@ func (e *Engine) IngestOneWithID(ctx context.Context, absPath string, libID int,
 		}
 		return nil
 	})
+	e.writeMu.Unlock()
 	if err == nil {
 		if ferr := e.finalizeAlbum(ctx, pf.Album.ID, libID, pf); ferr != nil {
 			e.log.Warn("ingest post-scan pass", "album", pf.Album.ID, "err", ferr)
@@ -138,7 +139,6 @@ func (e *Engine) IngestOneWithID(ctx context.Context, absPath string, libID int,
 			e.OnIngest(pf)
 		}
 	}
-	e.writeMu.Unlock()
 	if err != nil {
 		return nil, fmt.Errorf("ingest commit: %w", err)
 	}
@@ -312,7 +312,8 @@ func (e *Engine) finalizeAlbum(ctx context.Context, albumID string, libID int, p
 	dir := filepath.Dir(pf.Path)
 	folderCount, folderCountErr := e.store.Scanner.MediaCountForFolder(ctx, dir)
 
-	if err := e.store.ExecTx(ctx, func(ts *db.Store) error {
+	e.writeMu.Lock()
+	txErr := e.store.ExecTx(ctx, func(ts *db.Store) error {
 		for _, p := range parts {
 			if err := ts.Scanner.UpsertArtist(ctx, artistID(p), p, stripLeadingArticle(p)); err != nil {
 				return err
@@ -340,8 +341,10 @@ func (e *Engine) finalizeAlbum(ctx context.Context, albumID string, libID int, p
 			return fmt.Errorf("library albums: %w", err)
 		}
 		return ts.Scanner.SetLibraryTotals(ctx, libID, songs, albums, artists, size, dur)
-	}); err != nil {
-		return err
+	})
+	e.writeMu.Unlock()
+	if txErr != nil {
+		return txErr
 	}
 
 	e.fillAlbumReplayGain(ctx, albumID)
@@ -376,10 +379,12 @@ func (e *Engine) setArtistCoverForAlbum(ctx context.Context, albumID string) {
 	if len(updates) == 0 {
 		return
 	}
+	e.writeMu.Lock()
 	_ = e.store.ExecTx(ctx, func(ts *db.Store) error {
 		for _, u := range updates {
 			_ = ts.Scanner.SetArtistCover(ctx, u.id, u.cover)
 		}
 		return nil
 	})
+	e.writeMu.Unlock()
 }

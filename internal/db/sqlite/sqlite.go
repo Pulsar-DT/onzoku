@@ -8,7 +8,7 @@ import (
 )
 
 // BatchDefault is the scanner's per-commit write batch on SQLite.
-const BatchDefault = 1000
+const BatchDefault = 200
 
 // Open opens the SQLite database at path with WAL journaling.
 func Open(path string) (*sql.DB, error) {
@@ -22,6 +22,7 @@ func Open(path string) (*sql.DB, error) {
 		"PRAGMA synchronous = NORMAL;",
 		"PRAGMA cache_size = -64000;",
 		"PRAGMA temp_store = MEMORY;",
+		"PRAGMA mmap_size = 268435456;",
 		"PRAGMA busy_timeout = 10000;",
 	}
 	for _, p := range pragmas {

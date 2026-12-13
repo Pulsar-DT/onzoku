@@ -1,6 +1,7 @@
 package scanner
 
 import (
+	"errors"
 	"io/fs"
 	"log/slog"
 	"os"
@@ -12,12 +13,20 @@ import (
 	"github.com/fsnotify/fsnotify"
 )
 
-const defaultWatchDebounce = 5 * time.Second
+const (
+	defaultWatchDebounce = 5 * time.Second
+	watchDirQueueSize    = 256
+)
 
 // LibraryWatchTarget associates a library ID with its filesystem root path.
 type LibraryWatchTarget struct {
 	ID   int
 	Path string
+}
+
+type watchTimer struct {
+	timer  *time.Timer
+	active int
 }
 
 // Watcher monitors configured library roots recursively, ignores hidden and
@@ -28,13 +37,15 @@ type Watcher struct {
 	log       *slog.Logger
 	onTrigger func(libraryID int)
 
-	mu      sync.Mutex
-	w       *fsnotify.Watcher
-	roots   []LibraryWatchTarget // resolved absolute paths
-	timers  map[int]*time.Timer
-	stopped bool
-	stopCh  chan struct{}
-	wg      sync.WaitGroup
+	mu           sync.Mutex
+	w            *fsnotify.Watcher
+	roots        []LibraryWatchTarget // resolved absolute paths
+	timers       map[int]*watchTimer
+	stopped      bool
+	stopCh       chan struct{}
+	watchDirCh   chan string
+	watchErrOnce sync.Once
+	wg           sync.WaitGroup
 }
 
 // NewWatcher creates a real-time filesystem watcher for the given library targets.
@@ -52,7 +63,7 @@ func NewWatcher(targets []LibraryWatchTarget, debounce time.Duration, log *slog.
 		debounce:  debounce,
 		log:       log,
 		onTrigger: onTrigger,
-		timers:    make(map[int]*time.Timer),
+		timers:    make(map[int]*watchTimer),
 	}
 }
 
@@ -89,8 +100,14 @@ func (w *Watcher) Start() error {
 	w.stopped = false
 	stopCh := make(chan struct{})
 	w.stopCh = stopCh
+	watchDirCh := make(chan string, watchDirQueueSize)
+	w.watchDirCh = watchDirCh
 
-	w.wg.Add(1)
+	w.wg.Add(2)
+	go func() {
+		defer w.wg.Done()
+		w.watchDirLoop(fsw, watchDirCh, stopCh)
+	}()
 	go func() {
 		defer w.wg.Done()
 		w.loop(fsw.Events, fsw.Errors, stopCh)
@@ -107,8 +124,9 @@ func (w *Watcher) Stop() {
 		return
 	}
 	w.stopped = true
-	for libID, timer := range w.timers {
-		if timer.Stop() {
+	for libID, wt := range w.timers {
+		if wt.timer.Stop() {
+			wt.active--
 			w.wg.Done()
 		}
 		delete(w.timers, libID)
@@ -116,6 +134,7 @@ func (w *Watcher) Stop() {
 	close(w.stopCh)
 	_ = w.w.Close()
 	w.w = nil
+	w.watchDirCh = nil
 	w.mu.Unlock()
 
 	w.wg.Wait()
@@ -171,10 +190,29 @@ func (w *Watcher) watchTree(fsw *fsnotify.Watcher, root string) error {
 			return filepath.SkipDir
 		}
 		if err := fsw.Add(path); err != nil {
+			if os.IsNotExist(err) || errors.Is(err, fsnotify.ErrClosed) {
+				return nil
+			}
+			w.watchErrOnce.Do(func() {
+				w.log.Warn("watcher: failed to watch directory; real-time updates may be incomplete (on Linux, consider raising fs.inotify.max_user_watches)", "path", path, "err", err)
+			})
 			w.log.Debug("watcher: add dir", "path", path, "err", err)
 		}
 		return nil
 	})
+}
+
+func (w *Watcher) watchDirLoop(fsw *fsnotify.Watcher, dirs <-chan string, stopCh <-chan struct{}) {
+	for {
+		select {
+		case <-stopCh:
+			return
+		case dir := <-dirs:
+			if err := w.watchTree(fsw, dir); err != nil {
+				w.log.Debug("watcher: add new dir", "path", dir, "err", err)
+			}
+		}
+	}
 }
 
 func (w *Watcher) loop(events <-chan fsnotify.Event, errs <-chan error, stopCh <-chan struct{}) {
@@ -208,6 +246,7 @@ func (w *Watcher) handle(ev fsnotify.Event) {
 
 	w.mu.Lock()
 	fsw := w.w
+	watchDirCh := w.watchDirCh
 	w.mu.Unlock()
 	if fsw == nil {
 		return
@@ -216,12 +255,25 @@ func (w *Watcher) handle(ev fsnotify.Event) {
 	switch {
 	case ev.Op&fsnotify.Create != 0:
 		if fi, err := os.Stat(ev.Name); err == nil && fi.IsDir() {
-			if err := w.watchTree(fsw, ev.Name); err != nil {
-				w.log.Debug("watcher: add new dir", "path", ev.Name, "err", err)
+			if watchDirCh != nil {
+				select {
+				case watchDirCh <- ev.Name:
+				default:
+					w.log.Warn("watcher: directory watch queue full, skipping recursive watch", "path", ev.Name)
+				}
 			}
+		} else if !isRelevantWatchFile(ev.Name) {
+			return
 		}
 	case ev.Op&fsnotify.Remove != 0 || ev.Op&fsnotify.Rename != 0:
-		_ = fsw.Remove(ev.Name)
+		wasWatchedDir := fsw.Remove(ev.Name) == nil
+		if !wasWatchedDir && !isRelevantWatchFile(ev.Name) {
+			return
+		}
+	default:
+		if !isRelevantWatchFile(ev.Name) {
+			return
+		}
 	}
 
 	libID, ok := w.libraryIDForPath(ev.Name)
@@ -257,26 +309,41 @@ func (w *Watcher) schedule(libraryID int) {
 		return
 	}
 	if existing, ok := w.timers[libraryID]; ok {
-		if existing.Stop() {
-			w.wg.Done()
+		if !existing.timer.Reset(w.debounce) {
+			existing.active++
+			w.wg.Add(1)
 		}
+		return
 	}
 	w.wg.Add(1)
-	w.timers[libraryID] = time.AfterFunc(w.debounce, func() {
+	wt := &watchTimer{active: 1}
+	wt.timer = time.AfterFunc(w.debounce, func() {
 		defer w.wg.Done()
 		w.mu.Lock()
-		if w.stopped {
-			w.mu.Unlock()
+		wt.active--
+		if wt.active == 0 && w.timers[libraryID] == wt {
+			delete(w.timers, libraryID)
+		}
+		stopped := w.stopped
+		w.mu.Unlock()
+		if stopped {
 			return
 		}
-		delete(w.timers, libraryID)
-		w.mu.Unlock()
 
 		w.log.Debug("watcher: filesystem change detected; triggering rescan", "libraryId", libraryID)
 		if w.onTrigger != nil {
 			w.onTrigger(libraryID)
 		}
 	})
+	w.timers[libraryID] = wt
+}
+
+func isRelevantWatchFile(path string) bool {
+	ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(path)), ".")
+	if ext == "" {
+		return false
+	}
+	return Classify(ext) != "other"
 }
 
 func isIgnoredWatchPath(path string) bool {

@@ -52,7 +52,7 @@ func TestHandlerServesSettingsDiskAssetsAndSPAFallback(t *testing.T) {
 func TestHandlerFallbackStatusWhenUnbundled(t *testing.T) {
 	rec := httptest.NewRecorder()
 	serveFallbackStatus(rec, httptest.NewRequest(http.MethodGet, "/", nil), "Onzoku")
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "/admin/") {
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "/rest/*") {
 		t.Fatalf("fallback status=%d body=%q", rec.Code, rec.Body.String())
 	}
 }

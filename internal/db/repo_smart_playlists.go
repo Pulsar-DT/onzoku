@@ -270,20 +270,27 @@ func (r *SmartPlaylistRepo) listQuery(ctx context.Context, query string, args ..
 	return out, rows.Err()
 }
 
-// Evaluate executes a smart playlist's rules for userID and returns matching tracks.
-func (r *SmartPlaylistRepo) Evaluate(ctx context.Context, userID string, sp *SmartPlaylistModel, now time.Time) ([]*TrackModel, error) {
+// SmartPlaylistSummary holds lightweight aggregate metadata for a smart playlist
+// without hydrating full 65-column TrackModel rows.
+type SmartPlaylistSummary struct {
+	SongCount     int
+	TotalDuration int
+	FirstTrackID  string
+}
+
+func buildSmartPlaylistQueryParts(userID string, sp *SmartPlaylistModel, now time.Time) (whereSQL, orderBy string, args []any, err error) {
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	args := []any{userID, userID}
+	args = []any{userID, userID}
 	where := []string{"t.library_id" + userLibAccess}
 
 	if len(sp.Rules.Conditions) > 0 {
 		condClauses := make([]string, 0, len(sp.Rules.Conditions))
 		for _, c := range sp.Rules.Conditions {
-			clause, cArgs, err := buildSmartConditionSQL(c, now)
-			if err != nil {
-				return nil, fmt.Errorf("smart playlist %s rule error: %w", sp.ID, err)
+			clause, cArgs, cErr := buildSmartConditionSQL(c, now)
+			if cErr != nil {
+				return "", "", nil, fmt.Errorf("smart playlist %s rule error: %w", sp.ID, cErr)
 			}
 			condClauses = append(condClauses, "("+clause+")")
 			args = append(args, cArgs...)
@@ -307,12 +314,57 @@ func (r *SmartPlaylistRepo) Evaluate(ctx context.Context, userID string, sp *Sma
 	if limit > 1000 {
 		limit = 1000
 	}
+	args = append(args, limit)
+	return strings.Join(where, " AND "), orderBy, args, nil
+}
+
+// EvaluateSummary computes song count, total duration, and first track ID for a smart playlist
+// without hydrating full TrackModel rows.
+func (r *SmartPlaylistRepo) EvaluateSummary(ctx context.Context, userID string, sp *SmartPlaylistModel, now time.Time) (*SmartPlaylistSummary, error) {
+	whereSQL, orderBy, args, err := buildSmartPlaylistQueryParts(userID, sp, now)
+	if err != nil {
+		return nil, err
+	}
+
+	query := `SELECT t.id, t.duration FROM media_file t` +
+		` LEFT JOIN track_stats s ON s.media_file_id = t.id AND s.user_id = ?` +
+		` WHERE ` + whereSQL +
+		` ORDER BY ` + orderBy +
+		` LIMIT ?`
+
+	rows, err := r.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("evaluate smart playlist summary: %w", err)
+	}
+	defer func(rows *sql.Rows) { _ = rows.Close() }(rows)
+
+	summary := &SmartPlaylistSummary{}
+	for rows.Next() {
+		var id string
+		var dur float64
+		if err := rows.Scan(&id, &dur); err != nil {
+			return nil, fmt.Errorf("scan smart playlist summary: %w", err)
+		}
+		if summary.SongCount == 0 {
+			summary.FirstTrackID = id
+		}
+		summary.SongCount++
+		summary.TotalDuration += int(dur)
+	}
+	return summary, rows.Err()
+}
+
+// Evaluate executes a smart playlist's rules for userID and returns matching tracks.
+func (r *SmartPlaylistRepo) Evaluate(ctx context.Context, userID string, sp *SmartPlaylistModel, now time.Time) ([]*TrackModel, error) {
+	whereSQL, orderBy, args, err := buildSmartPlaylistQueryParts(userID, sp, now)
+	if err != nil {
+		return nil, err
+	}
 
 	query := queryGetTrackBase +
-		" WHERE " + strings.Join(where, " AND ") +
+		" WHERE " + whereSQL +
 		" ORDER BY " + orderBy +
 		" LIMIT ?"
-	args = append(args, limit)
 
 	rows, err := r.db.QueryContext(ctx, query, args...)
 	if err != nil {

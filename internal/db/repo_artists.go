@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -21,7 +22,9 @@ const (
 		a.external_info_updated_at, a.created_at, a.updated_at,
 		(SELECT COUNT(*) FROM album WHERE album_artist_id = a.id) as album_count`
 
-	artistVisible = `a.id IN (SELECT mfa.artist_id FROM media_file_artists mfa JOIN media_file mf ON mf.id = mfa.media_file_id WHERE mf.library_id` + userLibAccess + ` UNION SELECT album_artist_id FROM album WHERE library_id` + userLibAccess + `)`
+	artistVisible = `(EXISTS (SELECT 1 FROM library_artist la WHERE la.artist_id = a.id AND la.library_id` + userLibAccess + `) OR EXISTS (SELECT 1 FROM album al WHERE al.album_artist_id = a.id AND al.library_id` + userLibAccess + `) OR EXISTS (SELECT 1 FROM media_file_artists mfa JOIN media_file mf ON mf.id = mfa.media_file_id WHERE mfa.artist_id = a.id AND mf.library_id` + userLibAccess + `))`
+
+	artistVisibleInLibrary = `EXISTS (SELECT 1 FROM user_library_access ula WHERE ula.user_id = ? AND ula.library_id = ?) AND (EXISTS (SELECT 1 FROM library_artist la WHERE la.artist_id = a.id AND la.library_id = ?) OR EXISTS (SELECT 1 FROM album al WHERE al.album_artist_id = a.id AND al.library_id = ?) OR EXISTS (SELECT 1 FROM media_file_artists mfa JOIN media_file mf ON mf.id = mfa.media_file_id WHERE mfa.artist_id = a.id AND mf.library_id = ?))`
 
 	queryGetArtist = `
 		SELECT ` + artistCols + `, IFNULL(s.rating, 0), s.starred_at
@@ -102,17 +105,60 @@ func (r *ArtistRepo) scanArtist(row Scannable) (*ArtistModel, error) {
 
 func (r *ArtistRepo) GetArtist(ctx context.Context, userID, id string) (*ArtistModel, error) {
 	stmt := ResolveStmt(r.db, r.stmtGetArtist)
-	a, err := r.scanArtist(stmt.QueryRowContext(ctx, userID, id, userID, userID))
+	a, err := r.scanArtist(stmt.QueryRowContext(ctx, userID, id, userID, userID, userID))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	return a, err
 }
 
+// GetArtistsByIDs fetches artists visible to userID in chunked IN (...) batches of 500.
+func (r *ArtistRepo) GetArtistsByIDs(ctx context.Context, userID string, ids []string) (map[string]*ArtistModel, error) {
+	unique := dedupeStrings(ids)
+	out := make(map[string]*ArtistModel, len(unique))
+	if len(unique) == 0 {
+		return out, nil
+	}
+	for start := 0; start < len(unique); start += idBatchSize {
+		end := start + idBatchSize
+		if end > len(unique) {
+			end = len(unique)
+		}
+		chunk := unique[start:end]
+		ph := strings.Repeat("?,", len(chunk)-1) + "?"
+		args := make([]any, 0, len(chunk)+4)
+		args = append(args, userID)
+		for _, id := range chunk {
+			args = append(args, id)
+		}
+		args = append(args, userID, userID, userID)
+
+		query := queryGetArtistsWithStats + ` WHERE a.id IN (` + ph + `) AND ` + artistVisible
+		rows, err := r.db.QueryContext(ctx, query, args...)
+		if err != nil {
+			return nil, fmt.Errorf("get artists by ids: %w", err)
+		}
+		for rows.Next() {
+			a, scanErr := r.scanArtist(rows)
+			if scanErr != nil {
+				_ = rows.Close()
+				return nil, scanErr
+			}
+			out[a.ID] = a
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		_ = rows.Close()
+	}
+	return out, nil
+}
+
 // GetArtistByName resolves an exact artist name to its row, limited to artists visible to the caller.
 func (r *ArtistRepo) GetArtistByName(ctx context.Context, userID, name string) (*ArtistModel, error) {
 	query := queryGetArtistsWithStats + ` WHERE a.name = ? AND ` + artistVisible + ` LIMIT 1`
-	row := r.db.QueryRowContext(ctx, query, userID, name, userID, userID)
+	row := r.db.QueryRowContext(ctx, query, userID, name, userID, userID, userID)
 	a, err := r.scanArtist(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -132,11 +178,11 @@ func (r *ArtistRepo) GetArtists(ctx context.Context, userID string, libraryID in
 	args = append(args, userID)
 
 	if libraryID > 0 {
-		query += ` WHERE a.id IN (SELECT mfa.artist_id FROM media_file_artists mfa JOIN media_file mf ON mf.id = mfa.media_file_id WHERE mf.library_id = ? UNION SELECT album_artist_id FROM album WHERE library_id = ?) AND ` + artistVisible
-		args = append(args, libraryID, libraryID, userID, userID)
+		query += ` WHERE ` + artistVisibleInLibrary
+		args = append(args, userID, libraryID, libraryID, libraryID, libraryID)
 	} else {
 		query += ` WHERE ` + artistVisible
-		args = append(args, userID, userID)
+		args = append(args, userID, userID, userID)
 	}
 
 	query += fmt.Sprintf(" ORDER BY a.%s ASC", sortCol)
@@ -178,11 +224,11 @@ func (r *ArtistRepo) GetArtistsPage(ctx context.Context, userID string, libraryI
 	query := queryGetArtistsWithStats
 	args := []any{userID}
 	if libraryID > 0 {
-		query += ` WHERE a.id IN (SELECT mfa.artist_id FROM media_file_artists mfa JOIN media_file mf ON mf.id = mfa.media_file_id WHERE mf.library_id = ? UNION SELECT album_artist_id FROM album WHERE library_id = ?) AND ` + artistVisible
-		args = append(args, libraryID, libraryID, userID, userID)
+		query += ` WHERE ` + artistVisibleInLibrary
+		args = append(args, userID, libraryID, libraryID, libraryID, libraryID)
 	} else {
 		query += ` WHERE ` + artistVisible
-		args = append(args, userID, userID)
+		args = append(args, userID, userID, userID)
 	}
 	query += ` ORDER BY a.sort_artist_name ASC, a.id ASC LIMIT ? OFFSET ?`
 	args = append(args, limit, offset)
@@ -210,7 +256,7 @@ func (r *ArtistRepo) GetArtistsPage(ctx context.Context, userID string, libraryI
 func (r *ArtistRepo) GetStarredArtists(ctx context.Context, userID string) ([]*ArtistModel, error) {
 	query := queryGetArtistsWithStats + ` WHERE s.starred = 1 AND ` + artistVisible + ` ORDER BY a.sort_artist_name ASC`
 
-	rows, err := r.db.QueryContext(ctx, query, userID, userID, userID)
+	rows, err := r.db.QueryContext(ctx, query, userID, userID, userID, userID)
 	if err != nil {
 		return nil, err
 	}

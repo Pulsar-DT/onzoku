@@ -656,6 +656,7 @@ func (s *Server) onzokuLibraryHandler(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
+		s.clearAuthCache()
 		lib, err := s.store.Core.GetLibrary(ctx, id)
 		if err != nil || lib == nil {
 			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
@@ -698,6 +699,7 @@ func (s *Server) onzokuLibraryHandler(w http.ResponseWriter, r *http.Request) {
 			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 			return
 		}
+		s.clearAuthCache()
 		s.respondOK(w, r)
 
 	case "share", "unshare":
@@ -719,6 +721,7 @@ func (s *Server) onzokuLibraryHandler(w http.ResponseWriter, r *http.Request) {
 			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 			return
 		}
+		s.clearAuthCache()
 		s.respondOK(w, r)
 
 	case "forceRescan":

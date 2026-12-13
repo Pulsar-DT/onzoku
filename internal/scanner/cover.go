@@ -17,6 +17,8 @@ import (
 	_ "golang.org/x/image/bmp"
 	"golang.org/x/image/draw"
 	_ "golang.org/x/image/webp"
+
+	"github.com/rapidfuge/onzoku/internal/db"
 )
 
 const (
@@ -164,7 +166,10 @@ func (e *Engine) resolveAlbumCover(ctx context.Context, albumID string) error {
 	if err != nil {
 		return err
 	}
-	return e.store.Scanner.SetAlbumCover(ctx, albumID, small, medium, large, canonical, source)
+	e.writeMu.Lock()
+	err = e.store.Scanner.SetAlbumCover(ctx, albumID, small, medium, large, canonical, source)
+	e.writeMu.Unlock()
+	return err
 }
 
 func (e *Engine) materializeCover(albumID, srcPath string) (canonical, small, medium, large string, err error) {
@@ -202,18 +207,29 @@ func (e *Engine) materializeCover(albumID, srcPath string) (canonical, small, me
 	}
 
 	img, format, derr := image.Decode(bytes.NewReader(data))
-	tiers := [3]int{coverTierSmall, coverTierMedium, coverTierLarge}
+	// Cascade downscaling largest-to-smallest (orig -> 384 -> 220 -> 120) so we
+	// only resample from the full-resolution source once.
+	tiers := [3]struct {
+		idx  int
+		size int
+	}{
+		{idx: 2, size: coverTierLarge},
+		{idx: 1, size: coverTierMedium},
+		{idx: 0, size: coverTierSmall},
+	}
 	out := make([]string, 3)
-	for i, size := range tiers {
-		tp := filepath.Join(dir, fmt.Sprintf("%s.%d.%s", albumID, size, ext))
-		out[i] = tp
-		if derr != nil || img == nil {
+	src := img
+	for _, tier := range tiers {
+		tp := filepath.Join(dir, fmt.Sprintf("%s.%d.%s", albumID, tier.size, ext))
+		out[tier.idx] = tp
+		if derr != nil || src == nil {
 			if werr := os.WriteFile(tp, data, 0o644); werr != nil {
 				return "", "", "", "", werr
 			}
 			continue
 		}
-		resized := resizeSquare(img, size)
+		resized := resizeSquare(src, tier.size)
+		src = resized
 		var werr error
 		switch format {
 		case "jpeg":
@@ -268,7 +284,10 @@ func resizeSquare(img image.Image, size int) *image.RGBA {
 }
 
 func (e *Engine) clearAlbumCover(ctx context.Context, albumID string) error {
-	return e.store.Scanner.SetAlbumCover(ctx, albumID, "", "", "", "", "")
+	e.writeMu.Lock()
+	err := e.store.Scanner.SetAlbumCover(ctx, albumID, "", "", "", "", "")
+	e.writeMu.Unlock()
+	return err
 }
 
 func (e *Engine) cleanupOrphans(ctx context.Context) {
@@ -336,9 +355,32 @@ func (e *Engine) setArtistCovers(ctx context.Context) {
 			best[r.ArtistID] = r.Cover
 		}
 	}
+	type coverUpdate struct {
+		id    string
+		cover string
+	}
+	var updates []coverUpdate
 	for id, cover := range best {
 		if fileExists(cover) {
-			_ = e.store.Scanner.SetArtistCover(ctx, id, cover)
+			updates = append(updates, coverUpdate{id: id, cover: cover})
 		}
+	}
+	if len(updates) == 0 {
+		return
+	}
+	for start := 0; start < len(updates); start += finalizeBatchSize {
+		end := start + finalizeBatchSize
+		if end > len(updates) {
+			end = len(updates)
+		}
+		chunk := updates[start:end]
+		e.writeMu.Lock()
+		_ = e.store.ExecTx(ctx, func(ts *db.Store) error {
+			for _, u := range chunk {
+				_ = ts.Scanner.SetArtistCover(ctx, u.id, u.cover)
+			}
+			return nil
+		})
+		e.writeMu.Unlock()
 	}
 }

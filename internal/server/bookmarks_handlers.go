@@ -1,7 +1,6 @@
 package server
 
 import (
-	"fmt"
 	"net/http"
 	"strconv"
 	"time"
@@ -20,25 +19,23 @@ func (s *Server) getBookmarksHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	trackIDs := make([]string, len(models))
+	for i, m := range models {
+		trackIDs[i] = m.MediaFileID
+	}
+	hydrated, _ := s.hydrateTracksByIDs(ctx, user.ID, trackIDs)
+	trackMap := make(map[string]types.Child, len(hydrated))
+	for _, t := range hydrated {
+		trackMap[t.ID] = t
+	}
+
 	bookmarks := make([]types.Bookmark, 0, len(models))
 	for _, m := range models {
-		cacheKey := fmt.Sprintf("track:%s:%s", user.ID, m.MediaFileID)
-		if cached, ok := s.cache.Metadata.Get(cacheKey); ok {
-			if data, ok := cached.(*types.Child); ok {
-				b := m.ToAPI(*data)
-				b.Username = user.Username
-				bookmarks = append(bookmarks, b)
-				continue
-			}
-		}
-
-		track, err := s.store.Tracks.GetTrack(ctx, user.ID, m.MediaFileID)
-		if err != nil || track == nil {
+		t, ok := trackMap[m.MediaFileID]
+		if !ok {
 			continue
 		}
-		api := track.ToAPI()
-		s.cache.Metadata.Set(cacheKey, &api)
-		b := m.ToAPI(api)
+		b := m.ToAPI(t)
 		b.Username = user.Username
 		bookmarks = append(bookmarks, b)
 	}
@@ -127,23 +124,7 @@ func (s *Server) savePlayQueueHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	entries := make([]types.Child, 0, len(ids))
-	for _, id := range ids {
-		cacheKey := fmt.Sprintf("track:%s:%s", user.ID, id)
-		if cached, ok := s.cache.Metadata.Get(cacheKey); ok {
-			if data, ok := cached.(*types.Child); ok {
-				entries = append(entries, *data)
-				continue
-			}
-		}
-
-		track, err := s.store.Tracks.GetTrack(ctx, user.ID, id)
-		if err == nil && track != nil {
-			api := track.ToAPI()
-			s.cache.Metadata.Set(cacheKey, &api)
-			entries = append(entries, api)
-		}
-	}
+	entries, _ := s.hydrateTracksByIDs(ctx, user.ID, ids)
 
 	pos := int64(0)
 	if positionStr != "" {
@@ -214,23 +195,7 @@ func (s *Server) savePlayQueueByIndexHandler(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	entries := make([]types.Child, 0, len(ids))
-	for _, id := range ids {
-		cacheKey := fmt.Sprintf("track:%s:%s", user.ID, id)
-		if cached, ok := s.cache.Metadata.Get(cacheKey); ok {
-			if data, ok := cached.(*types.Child); ok {
-				entries = append(entries, *data)
-				continue
-			}
-		}
-
-		track, err := s.store.Tracks.GetTrack(ctx, user.ID, id)
-		if err == nil && track != nil {
-			api := track.ToAPI()
-			s.cache.Metadata.Set(cacheKey, &api)
-			entries = append(entries, api)
-		}
-	}
+	entries, _ := s.hydrateTracksByIDs(ctx, user.ID, ids)
 
 	pos := int64(0)
 	if positionStr != "" {

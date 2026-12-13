@@ -40,7 +40,24 @@ const (
 		al.explicit_status, al.disc_titles_json,
 		al.enriched_release_type, al.enriched_release_type_source`
 
+	albumColsNoPlayStats = `
+		al.id, al.library_id, al.name, al.version, al.mbz_album_id, al.mbz_release_group_id, 
+		al.album_artist, al.album_artist_id, al.artists_json, al.display_artist,
+		al.min_year, al.max_year, al.original_release_date, al.release_date, 
+		al.created_at, al.updated_at, NULL,
+		al.embed_art_path, al.compilation, al.genre, al.genres_json, al.moods_json, al.record_labels_json, al.release_types_json, 
+		al.description, al.small_image_url, al.medium_image_url, al.large_image_url, al.external_url,
+		al.song_count, al.duration, al.size, 0, IFNULL(s.rating, 0),
+		al.order_album_name, al.order_album_artist_name, al.sort_album_name, al.sort_album_artist_name,
+		al.explicit_status, al.disc_titles_json,
+		al.enriched_release_type, al.enriched_release_type_source`
+
 	queryGetAlbumBase = `
+		SELECT ` + albumColsNoPlayStats + `, s.starred_at
+		FROM album al
+		LEFT JOIN album_stats s ON s.album_id = al.id AND s.user_id = ?`
+
+	queryGetAlbumBaseWithPlayStats = `
 		SELECT ` + albumCols + `, s.starred_at
 		FROM album al
 		LEFT JOIN album_stats s ON s.album_id = al.id AND s.user_id = ?
@@ -85,7 +102,7 @@ const (
 		FROM album al
 		WHERE al.id = ?`
 
-	queryGetAlbumsByArtist = queryGetAlbumBase + ` 
+	queryGetAlbumsByArtist = queryGetAlbumBaseWithPlayStats + ` 
 		WHERE al.album_artist_id = ? AND al.library_id` + userLibAccess + `
 		ORDER BY al.max_year DESC, al.sort_album_name ASC`
 )
@@ -148,6 +165,66 @@ func (r *AlbumRepo) GetAlbum(ctx context.Context, userID, id string) (*AlbumMode
 	return al, err
 }
 
+// GetAlbumsByIDs fetches albums visible to userID in chunked IN (...) batches of 500.
+func (r *AlbumRepo) GetAlbumsByIDs(ctx context.Context, userID string, ids []string) (map[string]*AlbumModel, error) {
+	unique := dedupeStrings(ids)
+	out := make(map[string]*AlbumModel, len(unique))
+	if len(unique) == 0 {
+		return out, nil
+	}
+	for start := 0; start < len(unique); start += idBatchSize {
+		end := start + idBatchSize
+		if end > len(unique) {
+			end = len(unique)
+		}
+		chunk := unique[start:end]
+		ph := strings.Repeat("?,", len(chunk)-1) + "?"
+		args := make([]any, 0, len(chunk)*2+3)
+		args = append(args, userID, userID)
+		for _, id := range chunk {
+			args = append(args, id)
+		}
+		for _, id := range chunk {
+			args = append(args, id)
+		}
+		args = append(args, userID)
+
+		query := `
+		SELECT ` + albumCols + `, s.starred_at
+		FROM album al
+		LEFT JOIN album_stats s ON s.album_id = al.id AND s.user_id = ?
+		LEFT JOIN (
+			SELECT m.album_id AS album_id,
+				SUM(ts.play_count) AS play_count,
+				MAX(ts.play_date) AS last_play
+			FROM track_stats ts
+			JOIN media_file m ON m.id = ts.media_file_id
+			WHERE ts.user_id = ? AND m.album_id IN (` + ph + `)
+			GROUP BY m.album_id
+		) ps ON ps.album_id = al.id
+		WHERE al.id IN (` + ph + `) AND al.library_id` + userLibAccess
+
+		rows, err := r.db.QueryContext(ctx, query, args...)
+		if err != nil {
+			return nil, fmt.Errorf("get albums by ids: %w", err)
+		}
+		for rows.Next() {
+			al, scanErr := r.scanAlbum(rows)
+			if scanErr != nil {
+				_ = rows.Close()
+				return nil, scanErr
+			}
+			out[al.ID] = al
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		_ = rows.Close()
+	}
+	return out, nil
+}
+
 // GetAlbumRow fetches the album row by id without a user-visibility filter; (nil, nil) when absent.
 func (r *AlbumRepo) GetAlbumRow(ctx context.Context, id string) (*AlbumModel, error) {
 	row := r.db.QueryRowContext(ctx, queryGetAlbumRow, id)
@@ -181,15 +258,22 @@ func (r *AlbumRepo) GetAlbumsByArtist(ctx context.Context, userID, artistID stri
 
 // GetAlbumList implements the logic for getAlbumList/getAlbumList2 with filters and pagination.
 func (r *AlbumRepo) GetAlbumList(ctx context.Context, userID string, listType string, size, offset int, fromYear, toYear int, genre string, libraryID int) ([]*AlbumModel, error) {
-	orderBy, ok := albumListSortMap[strings.ToLower(listType)]
+	lt := strings.ToLower(listType)
+	orderBy, ok := albumListSortMap[lt]
 	if !ok {
 		return nil, ErrInvalidListType
 	}
 
-	query := queryGetAlbumBase
+	var query string
 	var whereClauses []string
 	var args []any
-	args = append(args, userID, userID)
+	if lt == "frequent" || lt == "recent" {
+		query = queryGetAlbumBaseWithPlayStats
+		args = append(args, userID, userID)
+	} else {
+		query = queryGetAlbumBase
+		args = append(args, userID)
+	}
 
 	whereClauses = append(whereClauses, "al.library_id"+userLibAccess)
 	args = append(args, userID)
@@ -300,7 +384,7 @@ func (r *AlbumRepo) CountAlbums(ctx context.Context) (int, error) {
 func (r *AlbumRepo) GetAlbumByName(ctx context.Context, userID, name string) (*AlbumModel, error) {
 	row := r.db.QueryRowContext(ctx, queryGetAlbumBase+
 		` WHERE al.name = ? AND al.library_id`+userLibAccess+` LIMIT 1`,
-		userID, userID, name, userID)
+		userID, name, userID)
 	al, err := r.scanAlbum(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil

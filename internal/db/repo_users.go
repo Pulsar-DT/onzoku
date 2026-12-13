@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"time"
 )
 
@@ -56,6 +57,8 @@ const (
 type UserRepo struct {
 	db DBExecutor
 
+	libAccessGen *atomic.Uint64
+
 	stmtGetUser             *sql.Stmt
 	stmtGetUserByUsername   *sql.Stmt
 	stmtGetUsers            *sql.Stmt
@@ -80,7 +83,7 @@ type UserRepo struct {
 }
 
 func NewUserRepo(db DBExecutor) (*UserRepo, error) {
-	r := &UserRepo{db: db}
+	r := &UserRepo{db: db, libAccessGen: &atomic.Uint64{}}
 	var err error
 
 	stmts := []struct {
@@ -118,7 +121,8 @@ func NewUserRepo(db DBExecutor) (*UserRepo, error) {
 
 func (r *UserRepo) Copy(db DBExecutor) *UserRepo {
 	return &UserRepo{
-		db:          db,
+		db:           db,
+		libAccessGen: r.libAccessGen,
 		stmtGetUser: r.stmtGetUser, stmtGetUserByUsername: r.stmtGetUserByUsername, stmtGetUsers: r.stmtGetUsers,
 		stmtCreateUser: r.stmtCreateUser, stmtUpdateUser: r.stmtUpdateUser, stmtDeleteUser: r.stmtDeleteUser,
 		stmtUpdateUserLastLogin: r.stmtUpdateUserLastLogin, stmtSetUserProp: r.stmtSetUserProp,
@@ -221,15 +225,36 @@ func (r *UserRepo) GetUserLibraryAccess(ctx context.Context, userID string) ([]i
 	return ids, nil
 }
 
+// LibAccessGen returns a monotonically increasing generation counter bumped whenever
+// any user's library access rows are modified.
+func (r *UserRepo) LibAccessGen() uint64 {
+	if r.libAccessGen == nil {
+		return 0
+	}
+	return r.libAccessGen.Load()
+}
+
+func (r *UserRepo) bumpLibAccessGen() {
+	if r.libAccessGen != nil {
+		r.libAccessGen.Add(1)
+	}
+}
+
 func (r *UserRepo) GrantLibraryAccess(ctx context.Context, userID string, libraryID int) error {
 	stmt := ResolveStmt(r.db, r.stmtGrantLibraryAccess)
 	_, err := stmt.ExecContext(ctx, userID, libraryID)
+	if err == nil {
+		r.bumpLibAccessGen()
+	}
 	return err
 }
 
 // RevokeLibraryAccessForAllExcept drops every user's access row for one library except the owner's.
 func (r *UserRepo) RevokeLibraryAccessForAllExcept(ctx context.Context, libraryID int, ownerID string) error {
 	_, err := r.db.ExecContext(ctx, queryRevokeLibraryForAllExcept, libraryID, ownerID)
+	if err == nil {
+		r.bumpLibAccessGen()
+	}
 	return err
 }
 
@@ -245,6 +270,7 @@ func (r *UserRepo) SetUserLibraryAccess(ctx context.Context, userID string, libr
 	if _, err := r.db.ExecContext(ctx, queryRevokeAllLibraryAccess, userID); err != nil {
 		return fmt.Errorf("revoke all library access: %w", err)
 	}
+	r.bumpLibAccessGen()
 	for _, id := range libraryIDs {
 		if err := r.GrantLibraryAccess(ctx, userID, id); err != nil {
 			return fmt.Errorf("grant library %d: %w", id, err)

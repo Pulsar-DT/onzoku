@@ -222,9 +222,6 @@ func TestSecurityHeaders(t *testing.T) {
 		wantFrame bool
 	}{
 		{"/rest/ping.view?" + base + "&u=alice&p=wonderland", false},
-		{"/admin", true},
-		{"/admin/", true},
-		{"/admin/index.html", true},
 		{"/share", true},
 		{"/share/test-id", true},
 	} {

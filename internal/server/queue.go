@@ -57,10 +57,10 @@ func (m *QueueManager) Get(userID string) (*types.PlayQueue, bool) {
 	if row.EntryIDsJSON != "" {
 		_ = json.Unmarshal([]byte(row.EntryIDsJSON), &ids)
 	}
+	tracksByID, _ := store.Tracks.GetTracksByIDs(ctx, userID, ids)
 	entries := make([]types.Child, 0, len(ids))
 	for _, id := range ids {
-		track, err := store.Tracks.GetTrack(ctx, userID, id)
-		if err == nil && track != nil {
+		if track := tracksByID[id]; track != nil {
 			entries = append(entries, track.ToAPI())
 		}
 	}

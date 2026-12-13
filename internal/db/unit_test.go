@@ -233,3 +233,144 @@ func TestPlaylistFractionalDurationScan(t *testing.T) {
 		t.Fatalf("GetPlaylist = (%+v, %v)", single, err)
 	}
 }
+
+func TestPerfOptimizationsDB(t *testing.T) {
+	ctx := context.Background()
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	dbh, err := dbsqlite.Open(filepath.Join(t.TempDir(), "perf.db"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	t.Cleanup(func() { _ = dbh.Close() })
+	if err := dbsqlite.Apply(dbh, log); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	s, err := NewStore(dbh)
+	if err != nil {
+		t.Fatalf("store: %v", err)
+	}
+
+	if err := s.Users.CreateUser(ctx, &UserModel{ID: "u1", UserName: "u1", Password: "pw"}); err != nil {
+		t.Fatal(err)
+	}
+	libID, err := s.Scanner.UpsertLibrary(ctx, "Lib", "/music")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gen0 := s.Users.LibAccessGen()
+	if err := s.Users.GrantLibraryAccess(ctx, "u1", libID); err != nil {
+		t.Fatal(err)
+	}
+	if s.Users.LibAccessGen() <= gen0 {
+		t.Fatalf("expected LibAccessGen to increment after GrantLibraryAccess")
+	}
+	if err := s.Scanner.UpsertFolder(ctx, "f1", libID, "", "f1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Artists.CreateArtist(ctx, &ArtistModel{ID: "ar1", Name: "Artist One", SortArtistName: "artist one"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.DB().ExecContext(ctx,
+		`INSERT INTO album (id, library_id, name, album_artist, album_artist_id, sort_album_name, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
+		"al1", libID, "Album One", "Artist One", "ar1", "album one",
+	); err != nil {
+		t.Fatal(err)
+	}
+	for i, tid := range []string{"t1", "t2", "t3"} {
+		if err := s.Scanner.UpsertTrack(ctx, &TrackModel{
+			ID:        tid,
+			LibraryID: sql.NullInt64{Int64: int64(libID), Valid: true},
+			FolderID:  "f1",
+			Path:      "/music/f1/" + tid + ".flac",
+			Suffix:    "flac",
+			Title:     "Song " + tid,
+			SortTitle: "song " + tid,
+			Artist:    "Artist One",
+			ArtistID:  sql.NullString{String: "ar1", Valid: true},
+			Album:     "Album One",
+			AlbumID:   sql.NullString{String: "al1", Valid: true},
+			Genre:     "Rock",
+			Lyrics:    []byte("[]"),
+			Duration:  float64(100 + i*10),
+			Size:      1024,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Batch getters
+	tracks, err := s.Tracks.GetTracksByIDs(ctx, "u1", []string{"t3", "t1", "t3", "missing"})
+	if err != nil || len(tracks) != 2 || tracks["t1"] == nil || tracks["t3"] == nil {
+		t.Fatalf("GetTracksByIDs = (%v, %v)", tracks, err)
+	}
+	albums, err := s.Albums.GetAlbumsByIDs(ctx, "u1", []string{"al1", "missing"})
+	if err != nil || len(albums) != 1 || albums["al1"] == nil {
+		t.Fatalf("GetAlbumsByIDs = (%v, %v)", albums, err)
+	}
+	artists, err := s.Artists.GetArtistsByIDs(ctx, "u1", []string{"ar1", "missing"})
+	if err != nil || len(artists) != 1 || artists["ar1"] == nil {
+		t.Fatalf("GetArtistsByIDs = (%v, %v)", artists, err)
+	}
+
+	// AppendPlaylistTracks fast path
+	if err := s.Playlists.CreatePlaylist(ctx, &PlaylistModel{ID: "p1", OwnerID: "u1", Name: "Mix"}, []string{"t1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Playlists.AppendPlaylistTracks(ctx, "p1", []string{"t2", "t3"}); err != nil {
+		t.Fatalf("AppendPlaylistTracks: %v", err)
+	}
+	plTracks, err := s.Playlists.GetPlaylistTracks(ctx, "u1", "p1")
+	if err != nil || len(plTracks) != 3 || plTracks[0].ID != "t1" || plTracks[1].ID != "t2" || plTracks[2].ID != "t3" {
+		t.Fatalf("GetPlaylistTracks after append = (%+v, %v)", plTracks, err)
+	}
+	pl, err := s.Playlists.GetPlaylist(ctx, "p1")
+	if err != nil || pl == nil || pl.SongCount != 3 || int(pl.Duration) != 330 {
+		t.Fatalf("GetPlaylist after append = (%+v, %v)", pl, err)
+	}
+
+	// SmartPlaylist EvaluateSummary parity with Evaluate
+	sp := &SmartPlaylistModel{
+		ID:       "sp1",
+		UserID:   "u1",
+		Name:     "All Rock",
+		Rules:    SmartPlaylistRules{Match: "all", Conditions: []SmartPlaylistCondition{{Field: "genre", Op: "is", Value: "Rock"}}},
+		SortBy:   "title",
+		MaxItems: 10,
+	}
+	now := time.Now().UTC()
+	evalTracks, err := s.SmartPlaylists.Evaluate(ctx, "u1", sp, now)
+	if err != nil {
+		t.Fatalf("Evaluate: %v", err)
+	}
+	summary, err := s.SmartPlaylists.EvaluateSummary(ctx, "u1", sp, now)
+	if err != nil {
+		t.Fatalf("EvaluateSummary: %v", err)
+	}
+	if summary.SongCount != len(evalTracks) || summary.TotalDuration != 330 || summary.FirstTrackID != evalTracks[0].ID {
+		t.Fatalf("EvaluateSummary = %+v, want count=%d dur=330 first=%s", summary, len(evalTracks), evalTracks[0].ID)
+	}
+
+	// ScrobbleGen bump
+	sGen0 := s.Interactions.ScrobbleGen()
+	if err := s.Interactions.AddScrobble(ctx, "u1", "t1"); err != nil {
+		t.Fatal(err)
+	}
+	if s.Interactions.ScrobbleGen() <= sGen0 {
+		t.Fatalf("expected ScrobbleGen to increment after AddScrobble")
+	}
+
+	// RemoveListenBrainzSyncTracks chunked delete
+	for _, tid := range []string{"t1", "t2", "t3"} {
+		if err := s.Integrations.AddListenBrainzSyncTrack(ctx, "u1", tid); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.Integrations.RemoveListenBrainzSyncTracks(ctx, "u1", []string{"t1", "t3"}); err != nil {
+		t.Fatalf("RemoveListenBrainzSyncTracks: %v", err)
+	}
+	rem, err := s.Integrations.ListListenBrainzSyncTracks(ctx, "u1")
+	if err != nil || len(rem) != 1 || rem[0] != "t2" {
+		t.Fatalf("remaining sync tracks = (%v, %v), want [t2]", rem, err)
+	}
+}

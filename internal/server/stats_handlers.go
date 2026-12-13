@@ -2,18 +2,28 @@ package server
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/rapidfuge/onzoku/internal/db"
 	"github.com/rapidfuge/onzoku/internal/subsonic"
 )
 
 const (
 	statsDefaultLimit = 10
 	statsMaxLimit     = 50
+	statsCacheTTL     = 5 * time.Minute
 )
+
+type cachedListeningStats struct {
+	scrobbleGen uint64
+	sinceMin    int64
+	cachedAt    time.Time
+	stats       *db.ListeningStats
+}
 
 // statsNow is overridable in tests for deterministic time-range testing.
 var statsNow = time.Now
@@ -65,7 +75,8 @@ func (s *Server) onzokuStatsHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	rangeLabel, sinceMS, ok := parseStatsRange(r.Form.Get("range"), statsNow().UTC())
+	now := statsNow().UTC()
+	rangeLabel, sinceMS, ok := parseStatsRange(r.Form.Get("range"), now)
 	if !ok {
 		writeOnzokuError(w, http.StatusBadRequest, "invalid range (want 7d, 30d, 90d, 1y, or all)")
 		return
@@ -84,11 +95,36 @@ func (s *Server) onzokuStatsHandler(w http.ResponseWriter, r *http.Request) {
 		limit = n
 	}
 
+	cacheKey := fmt.Sprintf("stats:%s:%s:%d", user.ID, rangeLabel, limit)
+	scrobbleGen := s.store.Interactions.ScrobbleGen()
+	sinceMin := sinceMS / 60_000
+	if s.cache != nil {
+		if val, hit := s.cache.Metadata.Get(cacheKey); hit {
+			if entry, ok := val.(*cachedListeningStats); ok && entry != nil &&
+				entry.scrobbleGen == scrobbleGen &&
+				entry.sinceMin == sinceMin &&
+				now.Sub(entry.cachedAt) < statsCacheTTL &&
+				!now.Before(entry.cachedAt) {
+				writeOnzokuJSON(w, http.StatusOK, entry.stats)
+				return
+			}
+		}
+	}
+
 	stats, err := s.store.Stats.GetListeningStats(ctx, user.ID, rangeLabel, sinceMS, limit)
 	if err != nil {
 		s.log.Error("listening stats query failed", "userId", user.ID, "range", rangeLabel, "err", err)
 		writeOnzokuError(w, http.StatusInternalServerError, "failed to load listening stats")
 		return
+	}
+
+	if s.cache != nil {
+		s.cache.Metadata.Set(cacheKey, &cachedListeningStats{
+			scrobbleGen: scrobbleGen,
+			sinceMin:    sinceMin,
+			cachedAt:    now,
+			stats:       stats,
+		})
 	}
 
 	writeOnzokuJSON(w, http.StatusOK, stats)

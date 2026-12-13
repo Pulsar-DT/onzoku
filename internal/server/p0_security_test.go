@@ -131,7 +131,7 @@ func TestP0CSPAndReferrerPolicyHeaders(t *testing.T) {
 	srv := newTestServer(t)
 	wantCSP := "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'self'"
 
-	for _, path := range []string{"/admin/", "/admin/index.html", "/share/nonexistent"} {
+	for _, path := range []string{"/share/nonexistent"} {
 		req := httptest.NewRequest(http.MethodGet, "http://localhost"+path, nil)
 		w := httptest.NewRecorder()
 		srv.Router().ServeHTTP(w, req)

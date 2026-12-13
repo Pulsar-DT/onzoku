@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bufio"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -14,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"log/slog"
@@ -31,7 +33,8 @@ type transcoder struct {
 	ffmpegOnce  sync.Once
 	ffmpegFound bool
 
-	evictMu sync.Mutex
+	evictMu     sync.Mutex
+	approxBytes atomic.Int64
 
 	mu           sync.Mutex
 	inFlight     map[string]chan struct{}
@@ -40,7 +43,11 @@ type transcoder struct {
 	evictAgain   bool
 }
 
-const defaultInFlightWait = 3 * time.Second
+const (
+	defaultInFlightWait  = 3 * time.Second
+	transcodeTouchWindow = 5 * time.Minute
+	transcodeTmpBufSize  = 128 * 1024
+)
 
 func newTranscoder(ffmpegPath, dir string, budgetMB int64, workers int, log *slog.Logger) *transcoder {
 	if workers < 1 {
@@ -68,24 +75,29 @@ func (t *transcoder) sweepStaleTmp(maxAge time.Duration) {
 		return
 	}
 	cutoff := time.Now().Add(-maxAge)
+	var total int64
 	for _, e := range entries {
 		if e.IsDir() {
 			continue
 		}
 		name := e.Name()
-		if !strings.HasPrefix(name, "t-") || !strings.HasSuffix(name, ".tmp") {
-			continue
-		}
 		info, err := e.Info()
 		if err != nil {
 			continue
 		}
-		if info.ModTime().Before(cutoff) {
-			if err := os.Remove(filepath.Join(t.dir, name)); err == nil && t.log != nil {
-				t.log.Debug("transcode cache: removed stale tmp", "name", name)
+		if strings.HasPrefix(name, "t-") && strings.HasSuffix(name, ".tmp") {
+			if info.ModTime().Before(cutoff) {
+				if err := os.Remove(filepath.Join(t.dir, name)); err == nil && t.log != nil {
+					t.log.Debug("transcode cache: removed stale tmp", "name", name)
+				}
 			}
+			continue
+		}
+		if !strings.HasSuffix(name, ".tmp") {
+			total += info.Size()
 		}
 	}
+	t.approxBytes.Store(total)
 }
 
 func (t *transcoder) ffmpegReady() bool {
@@ -130,14 +142,22 @@ func (t *transcoder) InvalidateTracks(trackIDs []string) {
 			continue
 		}
 		path := filepath.Join(t.dir, e.Name())
-		if err := os.Remove(path); err != nil && !os.IsNotExist(err) && t.log != nil {
-			t.log.Warn("transcode cache: remove", "path", path, "err", err)
+		var size int64
+		if info, ierr := e.Info(); ierr == nil {
+			size = info.Size()
+		}
+		if err := os.Remove(path); err != nil {
+			if !os.IsNotExist(err) && t.log != nil {
+				t.log.Warn("transcode cache: remove", "path", path, "err", err)
+			}
+		} else if size > 0 {
+			t.approxBytes.Add(-size)
 		}
 	}
 }
 
 func (t *transcoder) evictAsync() {
-	if t.dir == "" {
+	if t.dir == "" || t.approxBytes.Load() <= t.budget {
 		return
 	}
 	t.mu.Lock()
@@ -196,7 +216,7 @@ func (t *transcoder) evict() {
 	sort.Slice(list, func(i, j int) bool { return list[i].at.Before(list[j].at) })
 	for _, e := range list {
 		if total <= t.budget {
-			return
+			break
 		}
 		if err := os.Remove(filepath.Join(t.dir, e.name)); err == nil {
 			total -= e.size
@@ -205,11 +225,18 @@ func (t *transcoder) evict() {
 			}
 		}
 	}
+	t.approxBytes.Store(total)
 }
 
 func (t *transcoder) touch(path string) {
 	now := time.Now()
 	_ = os.Chtimes(path, now, now)
+}
+
+func (t *transcoder) touchIfStale(path string, modTime time.Time) {
+	if time.Since(modTime) > transcodeTouchWindow {
+		t.touch(path)
+	}
 }
 
 func ffmpegArgs(src string, profileID, format string, bitrateKbps int, srcCodec string, seekSec float64) []string {
@@ -253,6 +280,7 @@ func (t *transcoder) encode(ctx context.Context, src string, profile *transcode.
 	cmd.Stderr = stderr
 
 	var tmp *os.File
+	var tmpBuf *bufio.Writer
 	if cachePath != "" {
 		var err error
 		tmp, err = os.CreateTemp(t.dir, "t-*.tmp")
@@ -260,7 +288,8 @@ func (t *transcoder) encode(ctx context.Context, src string, profile *transcode.
 			return fmt.Errorf("transcode cache tmp: %w", err)
 		}
 		defer func() { _ = tmp.Close() }()
-		w = io.MultiWriter(w, tmp)
+		tmpBuf = bufio.NewWriterSize(tmp, transcodeTmpBufSize)
+		w = io.MultiWriter(w, tmpBuf)
 	}
 
 	cmd.Stdout = w
@@ -282,6 +311,14 @@ func (t *transcoder) encode(ctx context.Context, src string, profile *transcode.
 		return fmt.Errorf("ffmpeg: %v: %s", waitErr, stderr.Tail())
 	}
 	if cachePath != "" {
+		if err := tmpBuf.Flush(); err != nil {
+			_ = os.Remove(tmp.Name())
+			return fmt.Errorf("cache finalize: %w", err)
+		}
+		var written int64
+		if fi, err := tmp.Stat(); err == nil {
+			written = fi.Size()
+		}
 		if err := tmp.Close(); err != nil {
 			_ = os.Remove(tmp.Name())
 			return fmt.Errorf("cache finalize: %w", err)
@@ -290,6 +327,7 @@ func (t *transcoder) encode(ctx context.Context, src string, profile *transcode.
 			_ = os.Remove(tmp.Name())
 			return fmt.Errorf("cache finalize: %w", err)
 		}
+		t.approxBytes.Add(written)
 		t.touch(cachePath)
 	}
 	return nil
