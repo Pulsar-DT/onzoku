@@ -395,6 +395,12 @@ func (s *Server) onzokuTranscodeProfileHandler(w http.ResponseWriter, r *http.Re
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrMissingParameter))
 		return
 	}
+	caller := subsonic.UserFromContext(ctx)
+	isAdmin := caller != nil && caller.AdminRole
+	if action != "list" && !isAdmin {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrForbidden))
+		return
+	}
 	switch action {
 	case "list":
 		profiles, err := s.store.Transcode.ListAllProfiles(ctx)
@@ -402,13 +408,11 @@ func (s *Server) onzokuTranscodeProfileHandler(w http.ResponseWriter, r *http.Re
 			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 			return
 		}
-		prefs, err := s.store.Transcode.ListPrefs(ctx)
-		if err != nil {
-			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
-			return
-		}
 		items := make([]types.OnzokuTranscodeProfile, 0, len(profiles))
 		for _, p := range profiles {
+			if !isAdmin && !p.Enabled {
+				continue
+			}
 			items = append(items, types.OnzokuTranscodeProfile{
 				ID:      p.ID,
 				Format:  p.Format,
@@ -417,20 +421,29 @@ func (s *Server) onzokuTranscodeProfileHandler(w http.ResponseWriter, r *http.Re
 				Enabled: p.Enabled,
 			})
 		}
-		prefItems := make([]types.OnzokuTranscodePref, 0, len(prefs))
-		for _, p := range prefs {
-			prefItems = append(prefItems, types.OnzokuTranscodePref{
-				UserID:  p.UserID,
-				User:    p.UserName,
-				Client:  p.Client,
-				Format:  p.Format,
-				BitRate: p.BitRate,
-			})
+		var prefsOut *types.OnzokuTranscodePrefs
+		if isAdmin {
+			prefs, err := s.store.Transcode.ListPrefs(ctx)
+			if err != nil {
+				s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+				return
+			}
+			prefItems := make([]types.OnzokuTranscodePref, 0, len(prefs))
+			for _, p := range prefs {
+				prefItems = append(prefItems, types.OnzokuTranscodePref{
+					UserID:  p.UserID,
+					User:    p.UserName,
+					Client:  p.Client,
+					Format:  p.Format,
+					BitRate: p.BitRate,
+				})
+			}
+			prefsOut = &types.OnzokuTranscodePrefs{Pref: prefItems}
 		}
 		resp := subsonic.NewResponse(nil)
 		resp.OnzokuTranscodeProfiles = &types.OnzokuTranscodeProfiles{
 			Profiles: items,
-			Prefs:    &types.OnzokuTranscodePrefs{Pref: prefItems},
+			Prefs:    prefsOut,
 		}
 		s.respond(w, r, resp)
 

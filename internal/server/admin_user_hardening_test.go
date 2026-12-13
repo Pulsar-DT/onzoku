@@ -173,6 +173,25 @@ func TestAdminHandlerErrorCodesAndAuthCacheEviction(t *testing.T) {
 		t.Fatalf("duplicate create profile = %+v, want ErrGeneric (%d)", c2, subsonic.ErrGeneric)
 	}
 
+	// Non-admin user may list enabled profiles (without prefs), but cannot mutate profiles.
+	_, userKey, _ := seedLibraryUser(t, srv, "regularuser", false)
+	uList := callREST(t, srv, http.MethodGet, "onzoku/transcodeProfile?"+testQS+"&apiKey="+userKey+"&action=list")
+	if uList.Status != "ok" || uList.OnzokuTranscodeProfiles == nil || len(uList.OnzokuTranscodeProfiles.Profiles) == 0 {
+		t.Fatalf("non-admin list transcode profiles = %+v", uList)
+	}
+	if uList.OnzokuTranscodeProfiles.Prefs != nil {
+		t.Fatalf("non-admin should not receive transcode prefs, got %+v", uList.OnzokuTranscodeProfiles.Prefs)
+	}
+	for _, p := range uList.OnzokuTranscodeProfiles.Profiles {
+		if !p.Enabled {
+			t.Fatalf("non-admin received disabled profile: %+v", p)
+		}
+	}
+	uCreate := callREST(t, srv, http.MethodGet, "onzoku/transcodeProfile?"+testQS+"&apiKey="+userKey+"&action=create&format=mp3&bitrate=160")
+	if uCreate.Status != "failed" || uCreate.Error == nil || uCreate.Error.Code != subsonic.ErrForbidden {
+		t.Fatalf("non-admin create profile = %+v, want ErrForbidden (%d)", uCreate, subsonic.ErrForbidden)
+	}
+
 	// 2. Revoking an API key must evict it from the auth cache immediately.
 	created := callREST(t, srv, http.MethodGet, "onzoku/apiKey?"+testQS+"&apiKey="+adminKey+"&action=create&name=ephemeral&user=alice")
 	if created.Status != "ok" || created.OnzokuAPIKeys == nil || len(created.OnzokuAPIKeys.APIKey) != 1 {

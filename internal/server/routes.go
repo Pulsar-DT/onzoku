@@ -145,7 +145,7 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	view(mux, "/rest/onzoku/server", s.authenticated(subsonic.PermAdmin, s.onzokuServerHandler))
 	view(mux, "/rest/onzoku/logs", s.authenticated(subsonic.PermAdmin, s.onzokuLogsHandler))
 	view(mux, "/rest/onzoku/logs/download", s.authenticated(subsonic.PermAdmin, s.onzokuLogsDownloadHandler))
-	view(mux, "/rest/onzoku/transcodeProfile", s.authenticated(subsonic.PermAdmin, s.onzokuTranscodeProfileHandler))
+	view(mux, "/rest/onzoku/transcodeProfile", s.authenticated(subsonic.PermNone, s.onzokuTranscodeProfileHandler))
 	view(mux, "/rest/onzoku/transcodeStats", s.authenticated(subsonic.PermAdmin, s.onzokuTranscodeStatsHandler))
 	view(mux, "/rest/onzoku/transcodeClear", s.authenticated(subsonic.PermAdmin, s.onzokuTranscodeClearHandler))
 	view(mux, "/rest/onzoku/library", s.authenticated(subsonic.PermAdmin, s.onzokuLibraryHandler))
