@@ -18,9 +18,9 @@ RUN if [ ! -f internal/webclient/dist/index.html ]; then \
     fi && \
     CGO_ENABLED=1 GOOS=linux go build -tags "${ONZOKU_TAGS}" -trimpath \
     -ldflags "-s -w -extldflags -static \
-        -X github.com/rapidfuge/onzoku/internal/subsonic.Version=$${ONZOKU_VERSION} \
-        -X github.com/rapidfuge/onzoku/internal/subsonic.GitCommit=$${ONZOKU_COMMIT} \
-        -X github.com/rapidfuge/onzoku/internal/subsonic.BuildDate=$${ONZOKU_BUILDDATE}" \
+        -X github.com/rapidfuge/onzoku/internal/subsonic.Version=${ONZOKU_VERSION} \
+        -X github.com/rapidfuge/onzoku/internal/subsonic.GitCommit=${ONZOKU_COMMIT} \
+        -X github.com/rapidfuge/onzoku/internal/subsonic.BuildDate=${ONZOKU_BUILDDATE}" \
     -o /out/onzoku ./cmd/main \
     && mkdir -p /out/data
 
