@@ -41,7 +41,20 @@ func (s *Server) getOpenSubsonicExtensionsHandler(w http.ResponseWriter, r *http
 			},
 		},
 	}
+	sonicReady := false
 	if client, ok := s.audioMuseClient(r.Context()); ok && client.Enabled() {
+		sonicReady = true
+	} else if s.sonic != nil {
+		st := s.sonic.Status(r.Context())
+		if st.Enabled || st.Analyzed > 0 {
+			sonicReady = true
+		}
+	} else if s.store != nil && s.store.Sonic != nil {
+		if analyzed, _, err := s.store.Sonic.CountStats(r.Context()); err == nil && analyzed > 0 {
+			sonicReady = true
+		}
+	}
+	if sonicReady {
 		response.Extensions = append(response.Extensions,
 			types.OpenSubsonicExtension{Name: "sonicSimilarity", Versions: []int{1}})
 	}
