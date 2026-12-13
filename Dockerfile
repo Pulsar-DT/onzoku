@@ -1,6 +1,7 @@
 # Multi-stage static cgo/SQLite FTS5 build with embedded Kikite Web SPA.
+# Kikite Web image only contains static HTML/JS/WASM assets (published as linux/amd64).
 ARG KIKITE_WEB_IMAGE=ghcr.io/rapidfuge/kikite:latest
-FROM --platform=$BUILDPLATFORM ${KIKITE_WEB_IMAGE} AS kikite-web
+FROM --platform=linux/amd64 ${KIKITE_WEB_IMAGE} AS kikite-web
 
 FROM golang:1.26-alpine AS build
 RUN apk add --no-cache gcc musl-dev make
