@@ -53,7 +53,7 @@ func TestFetchFeed(t *testing.T) {
   </channel>
 </rss>`
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		fmt.Fprint(w, feed)
+		_, _ = fmt.Fprint(w, feed)
 	}))
 	defer srv.Close()
 
@@ -109,7 +109,7 @@ func TestFetchCappedAt100(t *testing.T) {
 	b.WriteString(`</channel></rss>`)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		fmt.Fprint(w, b.String())
+		_, _ = fmt.Fprint(w, b.String())
 	}))
 	defer srv.Close()
 
@@ -139,7 +139,7 @@ func TestFetchNonHTTPURL(t *testing.T) {
 func TestFetchFeedSizeCap(t *testing.T) {
 	body := strings.Repeat("a", maxFeedSize+1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		fmt.Fprint(w, body)
+		_, _ = fmt.Fprint(w, body)
 	}))
 	defer srv.Close()
 	if _, err := Fetch(context.Background(), srv.URL); err == nil || !strings.Contains(err.Error(), "exceeds") {
@@ -317,7 +317,7 @@ func TestDownload(t *testing.T) {
 		body := []byte("ID3 fake mpeg bytes")
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Content-Type", "audio/mpeg")
-			w.Write(body)
+			_, _ = w.Write(body)
 		}))
 		defer srv.Close()
 		dir := t.TempDir()
@@ -338,7 +338,7 @@ func TestDownload(t *testing.T) {
 	t.Run("non-audio content type is an error", func(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Content-Type", "text/plain")
-			fmt.Fprint(w, "hello")
+			_, _ = fmt.Fprint(w, "hello")
 		}))
 		defer srv.Close()
 		dir := t.TempDir()
@@ -359,7 +359,7 @@ func TestDownload(t *testing.T) {
 		body := make([]byte, (2<<20)+16)
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Content-Type", "audio/mpeg")
-			w.Write(body)
+			_, _ = w.Write(body)
 		}))
 		defer srv.Close()
 		dir := t.TempDir()
@@ -428,7 +428,7 @@ func TestWorkerDrainSizeCap(t *testing.T) {
 	body := make([]byte, (2<<20)+16)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "audio/mpeg")
-		w.Write(body)
+		_, _ = w.Write(body)
 	}))
 	defer srv.Close()
 	seedEpisode(t, st, "ep1", "ch1", srv.URL+"/enc")
@@ -455,7 +455,7 @@ func TestWorkerDrainNonAudio(t *testing.T) {
 	st, dataDir, eng, log := newWorkerEnv(t)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
-		fmt.Fprint(w, "<html>not audio</html>")
+		_, _ = fmt.Fprint(w, "<html>not audio</html>")
 	}))
 	defer srv.Close()
 	seedEpisode(t, st, "ep1", "ch1", srv.URL+"/enc")
@@ -483,10 +483,10 @@ func TestWorkerDrainRetryAfterError(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		if mode == 0 {
 			w.Header().Set("Content-Type", "audio/mp4")
-			w.Write([]byte("ftypM4A "))
+			_, _ = w.Write([]byte("ftypM4A "))
 		} else {
 			w.Header().Set("Content-Type", "audio/flac")
-			w.Write(flac)
+			_, _ = w.Write(flac)
 		}
 	}))
 	defer srv.Close()

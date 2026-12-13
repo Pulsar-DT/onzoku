@@ -210,7 +210,7 @@ func (s *Server) uploadHandler(w http.ResponseWriter, r *http.Request) {
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrMissingParameter))
 		return
 	}
-	defer fh.Close()
+	defer func() { _ = fh.Close() }()
 
 	name := sanitizeUploadName(hdr.Filename)
 	ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(name)), ".")
@@ -245,7 +245,7 @@ func (s *Server) uploadHandler(w http.ResponseWriter, r *http.Request) {
 		err = closeErr
 	}
 	if err != nil || overflow {
-		os.Remove(tmp)
+		_ = os.Remove(tmp)
 		s.uploadError(w, r, subsonic.ErrMissingParameter, fmt.Sprintf("file exceeds ONZOKU_UPLOAD_MAX_MB (%d MB)", s.config.UploadMaxMB))
 		return
 	}
@@ -254,7 +254,7 @@ func (s *Server) uploadHandler(w http.ResponseWriter, r *http.Request) {
 	if archive {
 		dst := uniqueUploadPath(folderPath, name)
 		if err := os.Rename(tmp, dst); err != nil {
-			os.Remove(tmp)
+			_ = os.Remove(tmp)
 			s.uploadError(w, r, subsonic.ErrGeneric, "cannot finalize the uploaded file")
 			return
 		}
@@ -264,7 +264,7 @@ func (s *Server) uploadHandler(w http.ResponseWriter, r *http.Request) {
 
 	pf, err := s.ingestUploadedAudio(ctx, tmp, folderPath, name, libID)
 	if err != nil {
-		os.Remove(tmp)
+		_ = os.Remove(tmp)
 		s.log.Warn("upload: ingest", "name", name, "err", err)
 		s.uploadError(w, r, subsonic.ErrGeneric, "ingest failed: "+err.Error())
 		return
@@ -438,12 +438,12 @@ func (a *archiveWalk) entry(name string, size int64, r io.Reader, isDir bool) er
 		err = closeErr
 	}
 	if err != nil || overflow {
-		os.Remove(dest)
+		_ = os.Remove(dest)
 		return fmt.Errorf("entry %q exceeds ONZOKU_UPLOAD_MAX_MB (%d MB) per file", name, a.maxFile>>20)
 	}
 	a.unpacked += written
 	if a.unpacked > a.maxTotal {
-		os.Remove(dest)
+		_ = os.Remove(dest)
 		return fmt.Errorf("archive unpacks to more than ONZOKU_UPLOAD_MAX_UNPACKED_MB (%d MB)", a.maxTotal>>20)
 	}
 	if cls == "audio" {
@@ -458,7 +458,7 @@ func (s *Server) extractArchive(dst, destDir string, maxFile, maxTotal int64) ([
 	if err != nil {
 		return nil, nil, err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	switch strings.TrimPrefix(strings.ToLower(filepath.Ext(dst)), ".") {
 	case "zip":
@@ -478,7 +478,7 @@ func (s *Server) extractArchive(dst, destDir string, maxFile, maxTotal int64) ([
 					if err != nil {
 						return fmt.Errorf("corrupt zip entry %q: %w", h.Name, err)
 					}
-					defer er.Close()
+					defer func() { _ = er.Close() }()
 					r = er
 				}
 				return a.entry(h.Name, int64(h.UncompressedSize64), r, h.FileInfo().IsDir())
@@ -496,7 +496,7 @@ func (s *Server) extractArchive(dst, destDir string, maxFile, maxTotal int64) ([
 			if err != nil {
 				return nil, nil, fmt.Errorf("corrupt gzip: %w", err)
 			}
-			defer gz.Close()
+			defer func() { _ = gz.Close() }()
 			limited = &io.LimitedReader{R: gz, N: maxTotal + 1}
 			zr = limited
 		} else if strings.HasSuffix(lowerDst, ".tbz2") || strings.HasSuffix(lowerDst, ".tar.bz2") {
@@ -593,7 +593,7 @@ func (s *Server) finishArchiveUpload(w http.ResponseWriter, r *http.Request, ctx
 		s.uploadError(w, r, subsonic.ErrGeneric, "cannot create archive staging folder")
 		return
 	}
-	defer os.RemoveAll(stageDir)
+	defer func() { _ = os.RemoveAll(stageDir) }()
 
 	stagedAudio, skipped, err := s.extractArchive(dst, stageDir, maxFile, maxTotal)
 	if err != nil {
@@ -628,7 +628,7 @@ func (s *Server) finishArchiveUpload(w http.ResponseWriter, r *http.Request, ctx
 		}
 		pf, ierr := s.scanner.IngestOneWithID(ctx, p, libID, preserveID)
 		if ierr != nil {
-			os.Remove(p)
+			_ = os.Remove(p)
 			s.log.Warn("upload: archive ingest", "path", p, "err", ierr)
 			if firstFail == "" {
 				firstFail = filepath.Base(p) + ": " + ierr.Error()

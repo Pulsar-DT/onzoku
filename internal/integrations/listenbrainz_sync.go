@@ -67,7 +67,7 @@ func (e *ListenBrainzSyncEngine) Wait() {
 		return
 	}
 	e.mu.Lock()
-	e.mu.Unlock()
+	e.mu.Unlock() //nolint:staticcheck // barrier: wait for in-flight wg.Add under mu before wg.Wait
 	e.wg.Wait()
 }
 

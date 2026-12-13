@@ -790,12 +790,6 @@ func (s *scanErrors) add(msg string) {
 	}
 }
 
-func (s *scanErrors) len() int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return len(s.list)
-}
-
 func (s *scanErrors) snapshot() []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()

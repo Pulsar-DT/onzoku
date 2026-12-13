@@ -234,7 +234,7 @@ func (s *Server) proxyRadioStream(w http.ResponseWriter, r *http.Request, ctx co
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 		return
 	}
-	defer up.Body.Close()
+	defer func() { _ = up.Body.Close() }()
 	w.Header().Set("Content-Type", sanitizeRadioContentType(up.Header.Get("Content-Type")))
 	w.Header().Set("Content-Security-Policy", "sandbox")
 	if _, err := io.Copy(w, up.Body); err != nil {

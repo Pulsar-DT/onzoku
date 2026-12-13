@@ -118,21 +118,6 @@ func (p *lyricsProvider) acquirePaced(ctx context.Context, maxWait time.Duration
 	return true
 }
 
-func (p *lyricsProvider) tryAcquire() bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if time.Since(p.lastAt) < lyricsProviderMinGap {
-		return false
-	}
-	select {
-	case p.sem <- struct{}{}:
-		p.lastAt = time.Now()
-		return true
-	default:
-		return false
-	}
-}
-
 func (p *lyricsProvider) acquireForTrace(ctx context.Context) bool {
 	select {
 	case p.sem <- struct{}{}:
@@ -711,11 +696,6 @@ func lrclibBestWithPlain(results []lrclibResult) (string, string, string, bool, 
 	return best, bestPlain, bestFile, bestSynced, bestInstrumental, bestLink
 }
 
-func (p *lyricsProvider) fetchLRCLib(ctx context.Context, artist, title, album string, durationSec float64) (string, string, bool, bool, string, string) {
-	t, _, f, s, i, l, det := p.fetchLRCLibWithPlain(ctx, artist, title, album, durationSec)
-	return t, f, s, i, l, det
-}
-
 func (p *lyricsProvider) fetchLRCLibWithPlain(ctx context.Context, artist, title, album string, durationSec float64) (string, string, string, bool, bool, string, string) {
 	q := url.Values{}
 	q.Set("artist_name", artist)
@@ -770,7 +750,7 @@ func lrcredBest(hits []lrcredSearchHit, artist, title string, durationSec float6
 			continue
 		}
 		rank := 1
-		if strings.ToLower(strings.TrimSpace(h.Artist)) == strings.ToLower(strings.TrimSpace(artist)) {
+		if strings.EqualFold(strings.TrimSpace(h.Artist), strings.TrimSpace(artist)) {
 			rank++
 		}
 		if durationSec >= 1 && h.Duration > 0 &&

@@ -327,7 +327,7 @@ func (s *Server) search3Handler(w http.ResponseWriter, r *http.Request) {
 			cacheKey := fmt.Sprintf("album:%s:%s", user.ID, id)
 			if cached, ok := s.cache.Metadata.Get(cacheKey); ok {
 				if data, ok := cached.(*types.AlbumID3WithSongs); ok {
-					if libID == 0 || data.AlbumID3.LibraryID == libID {
+					if libID == 0 || data.LibraryID == libID {
 						albums = append(albums, data.AlbumID3)
 					}
 					continue

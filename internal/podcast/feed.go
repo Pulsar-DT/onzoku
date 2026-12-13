@@ -209,7 +209,7 @@ func Fetch(ctx context.Context, feedURL string) (*Feed, error) {
 	if err != nil {
 		return nil, fmt.Errorf("fetch feed: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("fetch feed: status %d", resp.StatusCode)
 	}

@@ -33,7 +33,7 @@ func TestTranscodeParamsRoundTrip(t *testing.T) {
 		t.Fatalf("profile claim: %+v", claim)
 	}
 	exp := time.Unix(claim.Exp, 0)
-	if d := exp.Sub(time.Now()); d < 14*time.Minute || d > 16*time.Minute {
+	if d := time.Until(exp); d < 14*time.Minute || d > 16*time.Minute {
 		t.Fatalf("exp not ~now+15m: %v", d)
 	}
 }

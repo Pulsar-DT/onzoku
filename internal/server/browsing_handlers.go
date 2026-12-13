@@ -683,10 +683,6 @@ func (s *Server) similarSongsForTrack(ctx context.Context, user *types.User, anc
 	return out, nil
 }
 
-func trackSimilarity(base, cand *db.TrackModel) float64 {
-	return trackSimilarityPrecomputed(base, normTitle(base.Genre), artistSet(base), cand)
-}
-
 func trackSimilarityPrecomputed(base *db.TrackModel, baseGenre string, baseSet map[string]bool, cand *db.TrackModel) float64 {
 	var score float64
 

@@ -33,7 +33,7 @@ func TestIngestOne(t *testing.T) {
 	if err != nil {
 		t.Skipf("fixture missing: %v", err)
 	}
-	defer src.Close()
+	defer func() { _ = src.Close() }()
 	out, err := os.Create(dst)
 	if err != nil {
 		t.Fatal(err)
@@ -41,7 +41,9 @@ func TestIngestOne(t *testing.T) {
 	if _, err := io.Copy(out, src); err != nil {
 		t.Fatal(err)
 	}
-	out.Close()
+	if err := out.Close(); err != nil {
+		t.Fatal(err)
+	}
 
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	dbh, err := dbsqlite.Open(filepath.Join(data, "ingest.db"))
@@ -258,7 +260,7 @@ func TestConcurrentFirstScan(t *testing.T) {
 	fix := fixturesDir(t)
 	iters := 15
 	if v := os.Getenv("ONZOKU_SCAN_ITERS"); v != "" {
-		fmt.Sscanf(v, "%d", &iters)
+		_, _ = fmt.Sscanf(v, "%d", &iters)
 	}
 	for i := 0; i < iters; i++ {
 		tmp := t.TempDir()
@@ -274,29 +276,29 @@ func TestConcurrentFirstScan(t *testing.T) {
 		}
 		log := slog.New(slog.NewTextHandler(io.Discard, nil))
 		if err := dbsqlite.Apply(dbh, log); err != nil {
-			dbh.Close()
+			_ = dbh.Close()
 			t.Fatalf("iter %d: migrate: %v", i, err)
 		}
 		store, err := db.NewStore(dbh)
 		if err != nil {
-			dbh.Close()
+			_ = dbh.Close()
 			t.Fatalf("iter %d: store: %v", i, err)
 		}
 		e := New(store, []string{lib1, lib2}, 12, 1000, filepath.Join(tmp, "data"), log)
 		if _, err := e.Start(context.Background()); err != nil {
-			dbh.Close()
+			_ = dbh.Close()
 			t.Fatalf("iter %d: start: %v", i, err)
 		}
 		e.Wait()
 		n, err := store.Scanner.CountMediaFiles(context.Background())
 		if err != nil {
-			dbh.Close()
+			_ = dbh.Close()
 			t.Fatalf("iter %d: count: %v", i, err)
 		}
 		if n != 15 {
 			t.Errorf("iter %d: media_file = %d, want 15", i, n)
 		}
-		dbh.Close()
+		_ = dbh.Close()
 	}
 }
 

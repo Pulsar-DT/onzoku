@@ -549,20 +549,6 @@ func (s *Server) publicCoverError(w http.ResponseWriter, status int, msg string)
 	_, _ = w.Write([]byte(msg))
 }
 
-func publicCoverExt(contentType string) string {
-	switch contentType {
-	case "image/png":
-		return "png"
-	case "image/gif":
-		return "gif"
-	case "image/webp":
-		return "webp"
-	case "image/bmp":
-		return "bmp"
-	}
-	return "jpg"
-}
-
 func (s *Server) resizePublicCover(id string, size int, src string) ([]byte, bool) {
 	if size < minCoverSize {
 		size = minCoverSize

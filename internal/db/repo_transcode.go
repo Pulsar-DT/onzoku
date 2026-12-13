@@ -85,7 +85,7 @@ func (r *TranscodeRepo) ListProfiles(ctx context.Context) ([]TranscodeProfile, e
 	if err != nil {
 		return nil, fmt.Errorf("list transcode profiles: %w", err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	var profiles []TranscodeProfile
 	for rows.Next() {
@@ -141,7 +141,7 @@ func (r *TranscodeRepo) ListAllProfiles(ctx context.Context) ([]TranscodeProfile
 	if err != nil {
 		return nil, fmt.Errorf("list transcode profiles: %w", err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var profiles []TranscodeProfile
 	for rows.Next() {
 		var p TranscodeProfile
@@ -203,7 +203,7 @@ func (r *TranscodeRepo) ListPrefs(ctx context.Context) ([]TranscodePrefRecord, e
 	if err != nil {
 		return nil, fmt.Errorf("list transcode prefs: %w", err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var prefs []TranscodePrefRecord
 	for rows.Next() {
 		var p TranscodePrefRecord

@@ -158,7 +158,7 @@ func (w *Worker) download(ctx context.Context, rawURL, dstNoExt string, limit in
 	if err != nil {
 		return "", fmt.Errorf("fetch enclosure: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("fetch enclosure: status %d", resp.StatusCode)
 	}
