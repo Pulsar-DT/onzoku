@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
+	"strings"
 )
 
 type lyricEntry struct {
@@ -13,6 +15,31 @@ type lyricEntry struct {
 }
 
 func lyricSource(lrcPath string) string { return "sidecar:" + lrcPath }
+
+// sidecarLRCPaths returns candidate sidecar .lrc paths for audioPath in preference order:
+// standard stem-based (<stem>.lrc) first, then legacy full-path (<audioPath>.lrc).
+func sidecarLRCPaths(audioPath string) []string {
+	legacy := audioPath + ".lrc"
+	ext := filepath.Ext(audioPath)
+	if ext == "" {
+		return []string{legacy}
+	}
+	stem := strings.TrimSuffix(audioPath, ext) + ".lrc"
+	if stem == legacy {
+		return []string{legacy}
+	}
+	return []string{stem, legacy}
+}
+
+// readSidecarLRC returns the first readable sidecar .lrc file for audioPath.
+func readSidecarLRC(audioPath string) (lrcPath, text string, ok bool) {
+	for _, p := range sidecarLRCPaths(audioPath) {
+		if b, err := os.ReadFile(p); err == nil {
+			return p, string(b), true
+		}
+	}
+	return "", "", false
+}
 
 func (e *Engine) applyLyrics(ctx context.Context, item WorkItem) error {
 	if item.TrackID == "" {

@@ -1,6 +1,7 @@
 package scanner
 
 import (
+	"path/filepath"
 	"sort"
 	"strings"
 
@@ -178,6 +179,25 @@ func diff(old, new []db.ScanFileRow, tracks map[string]string) *Plan {
 		plan.Add = append(plan.Add, path)
 	}
 
+	audioByStem := map[string][]string{}
+	for path, r := range newByPath {
+		if r.Type != "audio" {
+			continue
+		}
+		stem := strings.TrimSuffix(path, filepath.Ext(path))
+		audioByStem[stem] = append(audioByStem[stem], path)
+	}
+	for stem := range audioByStem {
+		sort.Strings(audioByStem[stem])
+	}
+	lrcTargets := func(lrcPath string) []string {
+		base := strings.TrimSuffix(lrcPath, filepath.Ext(lrcPath))
+		if newByPath[base].Type == "audio" {
+			return []string{base}
+		}
+		return audioByStem[base]
+	}
+
 	for path, r := range oldByPath {
 		if r.Type != "lrc" {
 			continue
@@ -185,29 +205,34 @@ func diff(old, new []db.ScanFileRow, tracks map[string]string) *Plan {
 		if _, ok := newByPath[path]; ok {
 			continue
 		}
-		track := strings.TrimSuffix(path, ".lrc")
-		if newByPath[track].Type != "audio" {
-			continue
+		for _, track := range lrcTargets(path) {
+			plan.Lyrics = append(plan.Lyrics, WorkItem{Kind: WorkLyrics, Lrc: path, Track: track, Present: false})
 		}
-		plan.Lyrics = append(plan.Lyrics, WorkItem{Kind: WorkLyrics, Lrc: path, Track: track, Present: false})
 	}
 	for path, r := range newByPath {
 		if r.Type != "lrc" {
 			continue
 		}
-		track := strings.TrimSuffix(path, ".lrc")
-		if newByPath[track].Type != "audio" {
+		targets := lrcTargets(path)
+		if len(targets) == 0 {
 			continue
 		}
 		or, ok := oldByPath[path]
 		if !ok || or.Size != r.Size || or.Mtime != r.Mtime {
-			plan.Lyrics = append(plan.Lyrics, WorkItem{Kind: WorkLyrics, Lrc: path, Track: track, Present: true})
+			for _, track := range targets {
+				plan.Lyrics = append(plan.Lyrics, WorkItem{Kind: WorkLyrics, Lrc: path, Track: track, Present: true})
+			}
 		}
 	}
 
 	sort.Strings(plan.Add)
 	sort.Strings(plan.Reparse)
-	sort.Slice(plan.Lyrics, func(i, j int) bool { return plan.Lyrics[i].Lrc < plan.Lyrics[j].Lrc })
+	sort.Slice(plan.Lyrics, func(i, j int) bool {
+		if plan.Lyrics[i].Lrc != plan.Lyrics[j].Lrc {
+			return plan.Lyrics[i].Lrc < plan.Lyrics[j].Lrc
+		}
+		return plan.Lyrics[i].Track < plan.Lyrics[j].Track
+	})
 	sort.Slice(plan.Delete, func(i, j int) bool { return plan.Delete[i].Path < plan.Delete[j].Path })
 	return plan
 }

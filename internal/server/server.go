@@ -114,6 +114,12 @@ func NewServer(conf *config.Config, logger *logging.Logger) (*Server, error) {
 
 func (s *Server) Config() *config.Config { return s.config }
 
+func (s *Server) invalidateScanCache() {
+	if s.cache != nil {
+		s.cache.ClearMetadata()
+	}
+}
+
 func (s *Server) Init() (err error) {
 	conn, err := s.openDB()
 	if err != nil {
@@ -210,6 +216,7 @@ func (s *Server) Init() (err error) {
 	s.scanner.SetReplayGain(s.config.ComputeReplayGain, s.config.FFmpegPath)
 	s.scanner.OnTracksCommitted = s.transcoder.InvalidateTracks
 	s.scanner.OnIngest = s.invalidateIngested
+	s.scanner.OnScanComplete = s.invalidateScanCache
 	if err := os.MkdirAll(s.config.TranscodeDir, 0o755); err != nil {
 		return fmt.Errorf("transcode dir: %w", err)
 	}

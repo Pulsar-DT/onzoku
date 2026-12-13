@@ -150,6 +150,39 @@ func TestDiffLrcSidecarLifecycle(t *testing.T) {
 	}
 }
 
+func TestDiffStemLrcSidecarLifecycle(t *testing.T) {
+	baseOld := []db.ScanFileRow{srow("/lib/a.flac", "audio", 100, 10, "", "t-a")}
+	baseNew := []db.ScanFileRow{srow("/lib/a.flac", "audio", 100, 10, "", "t-a")}
+	lrc := srow("/lib/a.lrc", "lrc", 100, 5, "", "")
+
+	plan := diff(baseOld, append(append([]db.ScanFileRow{}, baseNew...), lrc), map[string]string{})
+	if len(plan.Lyrics) != 1 || !plan.Lyrics[0].Present || plan.Lyrics[0].Lrc != "/lib/a.lrc" || plan.Lyrics[0].Track != "/lib/a.flac" {
+		t.Errorf("appeared: %+v", plan.Lyrics)
+	}
+
+	plan = diff(append(baseOld, lrc), append(append([]db.ScanFileRow{}, baseNew...), lrc), map[string]string{})
+	if len(plan.Lyrics) != 0 {
+		t.Errorf("unchanged: %+v", plan.Lyrics)
+	}
+
+	changed := lrc
+	changed.Mtime = 101
+	plan = diff(append(baseOld, lrc), append(append([]db.ScanFileRow{}, baseNew...), changed), map[string]string{})
+	if len(plan.Lyrics) != 1 || !plan.Lyrics[0].Present || plan.Lyrics[0].Lrc != "/lib/a.lrc" || plan.Lyrics[0].Track != "/lib/a.flac" {
+		t.Errorf("edited: %+v", plan.Lyrics)
+	}
+
+	plan = diff(append(baseOld, lrc), baseNew, map[string]string{})
+	if len(plan.Lyrics) != 1 || plan.Lyrics[0].Present || plan.Lyrics[0].Lrc != "/lib/a.lrc" || plan.Lyrics[0].Track != "/lib/a.flac" {
+		t.Errorf("deleted: %+v", plan.Lyrics)
+	}
+
+	plan = diff(append(baseOld, lrc), nil, map[string]string{})
+	if len(plan.Lyrics) != 0 {
+		t.Errorf("audio gone: %+v", plan.Lyrics)
+	}
+}
+
 func TestDiffLrcWithoutAudio(t *testing.T) {
 	plan := diff(nil, []db.ScanFileRow{srow("/lib/notes.txt.lrc", "lrc", 100, 5, "", "")}, map[string]string{})
 	if len(plan.Lyrics) != 0 {

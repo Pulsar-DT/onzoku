@@ -71,3 +71,8 @@ func (m *Manager) ClearAuth() {
 	defer m.clearAuthMu.Unlock()
 	m.Auth.Clear()
 }
+
+// ClearMetadata removes all entries from the metadata cache.
+func (m *Manager) ClearMetadata() {
+	m.Metadata.Clear()
+}

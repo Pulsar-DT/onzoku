@@ -14,8 +14,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/rapidfuge/onzoku/internal/config"
 	"github.com/rapidfuge/onzoku/internal/db"
 	"github.com/rapidfuge/onzoku/internal/integrations"
+	"github.com/rapidfuge/onzoku/internal/logging"
 	"github.com/rapidfuge/onzoku/internal/subsonic"
 	"github.com/rapidfuge/onzoku/internal/types"
 )
@@ -280,5 +282,99 @@ func TestBrowsingValidationAndCoreEndpoints(t *testing.T) {
 	bad := callREST(t, srv, http.MethodGet, "getCoverArt?"+testQS+"&apiKey="+apiKey)
 	if bad.Status != "failed" || bad.Error == nil || bad.Error.Code != 10 {
 		t.Fatalf("missing id = %+v, want error 10", bad)
+	}
+}
+
+func TestGetAlbumInvalidatedAfterScan(t *testing.T) {
+	fixDir := filepath.Join("..", "..", "test", "data", "fixtures", "album1")
+	trackASrc := filepath.Join(fixDir, "track-a.flac")
+	trackBSrc := filepath.Join(fixDir, "track-b.ogg")
+	if _, err := os.Stat(trackASrc); err != nil {
+		t.Skipf("fixtures missing: %v", err)
+	}
+
+	copyFile := func(src, dst string) {
+		t.Helper()
+		b, err := os.ReadFile(src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(dst, b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Setenv("ONZOKU_DB", config.DBSQLite)
+	dataDir := t.TempDir()
+	libDir := filepath.Join(dataDir, "music")
+	copyFile(trackASrc, filepath.Join(libDir, "Album One", "track-a.flac"))
+
+	conf, err := config.Load(config.LoadOptions{DataDir: dataDir})
+	if err != nil {
+		t.Fatalf("config: %v", err)
+	}
+	conf.Libraries = []string{libDir}
+	logger, err := logging.New("debug", conf.LogFile(), 100)
+	if err != nil {
+		t.Fatalf("logging: %v", err)
+	}
+	t.Cleanup(func() { _ = logger.Close() })
+
+	srv, err := NewServer(conf, logger)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	if err := srv.Init(); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	t.Cleanup(srv.Shutdown)
+	srv.scanner.Wait()
+
+	// Create API key for default admin user.
+	ctx := context.Background()
+	users, err := srv.store.Users.GetAllUsers(ctx)
+	if err != nil || len(users) == 0 {
+		t.Fatalf("users: %v (len=%d)", err, len(users))
+	}
+	apiKey := "scan-cache-key"
+	if err := srv.store.Users.CreateAPIKey(ctx, &db.APIKeyModel{
+		ID: subsonic.GenerateID(), UserID: users[0].ID, Name: "test",
+		APIKeyHash: subsonic.HashAPIKey(apiKey), CreatedAt: time.Now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Fetch album list and populate metadata cache via getAlbum.view.
+	listResp := callREST(t, srv, http.MethodGet, "getAlbumList2.view?"+testQS+"&apiKey="+apiKey+"&type=alphabeticalByName")
+	if listResp.Status != "ok" || listResp.AlbumList2 == nil || len(listResp.AlbumList2.Album) != 1 {
+		t.Fatalf("getAlbumList2 = %+v", listResp)
+	}
+	albumID := listResp.AlbumList2.Album[0].ID
+
+	first := callREST(t, srv, http.MethodGet, "getAlbum.view?"+testQS+"&apiKey="+apiKey+"&id="+albumID)
+	if first.Status != "ok" || first.Album == nil {
+		t.Fatalf("first getAlbum = %+v", first)
+	}
+	if first.Album.SongCount != 1 || len(first.Album.Song) != 1 {
+		t.Fatalf("first getAlbum songCount=%d songs=%d, want 1", first.Album.SongCount, len(first.Album.Song))
+	}
+
+	// Add a second track to the same album and run an incremental scan.
+	copyFile(trackBSrc, filepath.Join(libDir, "Album One", "track-b.ogg"))
+	if _, err := srv.scanner.Start(ctx); err != nil {
+		t.Fatalf("rescan Start: %v", err)
+	}
+	srv.scanner.Wait()
+
+	// getAlbum.view must reflect the new track instead of serving the cached 1-track response.
+	second := callREST(t, srv, http.MethodGet, "getAlbum.view?"+testQS+"&apiKey="+apiKey+"&id="+albumID)
+	if second.Status != "ok" || second.Album == nil {
+		t.Fatalf("second getAlbum = %+v", second)
+	}
+	if second.Album.SongCount != 2 || len(second.Album.Song) != 2 {
+		t.Fatalf("second getAlbum songCount=%d songs=%d, want 2 (stale metadata cache)", second.Album.SongCount, len(second.Album.Song))
 	}
 }

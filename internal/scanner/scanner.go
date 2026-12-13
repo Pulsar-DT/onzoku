@@ -68,6 +68,8 @@ type Engine struct {
 
 	OnIngest func(pf *ParsedFile)
 
+	OnScanComplete func()
+
 	listenBzSyncHook func(ctx context.Context)
 	lbSyncMu         sync.Mutex
 	lbSyncRunning    bool
@@ -639,6 +641,9 @@ func (e *Engine) run(scanID int, root string, forced bool) {
 	if len(errs.snapshot()) > 0 {
 		_ = e.store.Scanner.SetErrors(ctx, scanID, mustJSON(errs.snapshot()))
 	}
+	if e.OnScanComplete != nil {
+		e.OnScanComplete()
+	}
 	_ = e.store.Scanner.Complete(ctx, scanID, time.Now())
 	e.log.Info("scan complete", "id", scanID, "library", root, "ms", time.Since(start).Milliseconds())
 	e.StartCAAFill()
@@ -857,8 +862,9 @@ func (e *Engine) reconcileMetadataMoves(ctx context.Context, libID int, plan *Pl
 			keptAdd = append(keptAdd, addPath)
 			continue
 		}
-		if b, rerr := os.ReadFile(addPath + ".lrc"); rerr == nil {
-			pf.SidecarText = string(b)
+		if lrcPath, text, ok := readSidecarLRC(addPath); ok {
+			pf.SidecarPath = lrcPath
+			pf.SidecarText = text
 		}
 		preParsed[addPath] = pf
 
@@ -940,8 +946,9 @@ func (e *Engine) execParse(ctx context.Context, scanID int, plan *Plan, walk *wa
 					} else {
 						pf, err = parseFile(path)
 						if err == nil && pf != nil {
-							if b, rerr := os.ReadFile(path + ".lrc"); rerr == nil {
-								pf.SidecarText = string(b)
+							if lrcPath, text, ok := readSidecarLRC(path); ok {
+								pf.SidecarPath = lrcPath
+								pf.SidecarText = text
 							}
 						}
 					}
@@ -1058,8 +1065,12 @@ func (e *Engine) execParse(ctx context.Context, scanID int, plan *Plan, walk *wa
 						return err
 					}
 					if pf.SidecarText != "" {
+						srcPath := pf.SidecarPath
+						if srcPath == "" {
+							srcPath = pf.Path + ".lrc"
+						}
 						entries := lyricsOf(pf.Track.Lyrics)
-						entries = upsertEntry(entries, lyricSource(pf.Path+".lrc"), pf.SidecarText)
+						entries = upsertEntry(entries, lyricSource(srcPath), pf.SidecarText)
 						pf.Track.Lyrics = mustJSON(entries)
 					}
 					if err := ts.Scanner.UpsertTrack(ctx, pf.Track); err != nil {

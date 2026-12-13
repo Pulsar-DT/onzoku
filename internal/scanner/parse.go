@@ -78,6 +78,7 @@ type ParsedFile struct {
 	DiscArtBytes []byte
 	DiscArtExt   string
 
+	SidecarPath string
 	SidecarText string
 }
 

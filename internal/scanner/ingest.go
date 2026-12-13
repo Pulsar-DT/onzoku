@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -27,8 +26,9 @@ func (e *Engine) IngestOneWithID(ctx context.Context, absPath string, libID int,
 	if preserveTrackID != "" {
 		pf.Track.ID = preserveTrackID
 	}
-	if b, rerr := os.ReadFile(absPath + ".lrc"); rerr == nil {
-		pf.SidecarText = string(b)
+	if lrcPath, text, ok := readSidecarLRC(absPath); ok {
+		pf.SidecarPath = lrcPath
+		pf.SidecarText = text
 	}
 	e.maybeComputeReplayGain(ctx, pf)
 
@@ -86,8 +86,12 @@ func (e *Engine) IngestOneWithID(ctx context.Context, absPath string, libID int,
 			return err
 		}
 		if pf.SidecarText != "" {
+			srcPath := pf.SidecarPath
+			if srcPath == "" {
+				srcPath = pf.Path + ".lrc"
+			}
 			entries := lyricsOf(pf.Track.Lyrics)
-			entries = upsertEntry(entries, lyricSource(pf.Path+".lrc"), pf.SidecarText)
+			entries = upsertEntry(entries, lyricSource(srcPath), pf.SidecarText)
 			pf.Track.Lyrics = mustJSON(entries)
 		}
 		if err := ts.Scanner.UpsertTrack(ctx, pf.Track); err != nil {
