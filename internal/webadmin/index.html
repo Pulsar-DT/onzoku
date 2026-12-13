@@ -11,13 +11,14 @@
 <header id="chrome">
   <img src="/admin/icon.png" alt="Onzoku" width="22" height="22">
   <span class="wordmark">Onzoku</span>
-  <a id="exit" href="#">‹ Exit admin</a>
+  <button id="exit" type="button" hidden>Sign out</button>
   <span id="version-chip" class="chip" hidden></span>
 </header>
 
-<nav id="tabs" hidden>
+<nav id="tabs" aria-label="Admin sections" hidden>
   <a href="#/overview" data-route="overview" data-admin>Overview</a>
   <a href="#/scan" data-route="scan" data-admin>Scan</a>
+  <a href="#/transcode" data-route="transcode" data-admin>Transcode</a>
   <a href="#/upload" data-route="upload">Upload</a>
   <a href="#/lyrics" data-route="lyrics">Lyrics</a>
   <a href="#/integrations" data-route="integrations">Integrations</a>
@@ -26,19 +27,23 @@
   <a href="#/logs" data-route="logs" data-admin>Logs</a>
 </nav>
 
-<main id="main" hidden></main>
+<main>
+  <div id="main" hidden></div>
 
-<div id="login" class="card login" hidden>
-  <h1>Onzoku admin</h1>
-  <p class="muted">Sign in with your Onzoku account or an API key. Admins get every tab; other accounts get the user-level tabs (Upload, Lyrics, Integrations).</p>
-  <label>Username <input id="login-user" type="text" autocomplete="username"></label>
-  <label>Password <input id="login-pass" type="password" autocomplete="current-password"></label>
-  <label>API key <input id="login-key" type="text" autocomplete="off" spellcheck="false"></label>
-  <button id="login-btn">Sign in</button>
-  <p id="login-err" class="error" hidden></p>
-</div>
+  <div id="login" class="card login" hidden>
+    <h1>Onzoku admin</h1>
+    <p class="muted">Sign in with your Onzoku account or an API key. Admins get every tab; other accounts get the user-level tabs (Upload, Lyrics, Integrations).</p>
+    <form id="login-form">
+      <label>Username <input id="login-user" type="text" autocomplete="username"></label>
+      <label>Password <input id="login-pass" type="password" autocomplete="current-password"></label>
+      <label>API key <input id="login-key" type="password" autocomplete="off" spellcheck="false"></label>
+      <button id="login-btn" type="submit">Sign in</button>
+    </form>
+    <p id="login-err" class="error" role="alert" hidden></p>
+  </div>
+</main>
 
-<div id="toast" class="toast" hidden></div>
+<div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 <script src="/admin/app.js"></script>
 </body>
 </html>

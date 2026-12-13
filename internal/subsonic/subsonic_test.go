@@ -123,3 +123,31 @@ func TestParseParams(t *testing.T) {
 		t.Fatalf("enc = %+v, err=%v", p, err)
 	}
 }
+
+func TestServerNameRelease(t *testing.T) {
+	if ServerName != "Onzoku" {
+		t.Fatalf("ServerName = %q, want %q", ServerName, "Onzoku")
+	}
+	if resp := NewResponse(nil); resp.Type != "Onzoku" {
+		t.Fatalf("NewResponse(nil).Type = %q, want %q", resp.Type, "Onzoku")
+	}
+}
+
+func TestValidateCredentialsEdgeCases(t *testing.T) {
+	stored, err := EncryptPassword("hunter2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ValidateCredentials("not-valid-ciphertext", &Params{Password: "hunter2"}) {
+		t.Error("expected false for invalid stored ciphertext")
+	}
+	if ValidateCredentials(stored, &Params{Password: ""}) {
+		t.Error("expected false for empty password")
+	}
+	if ValidateCredentials(stored, &Params{Password: "hunter22"}) {
+		t.Error("expected false for mismatched password length")
+	}
+	if ValidateCredentials(stored, &Params{Token: "short", Salt: "abc123"}) {
+		t.Error("expected false for short token")
+	}
+}

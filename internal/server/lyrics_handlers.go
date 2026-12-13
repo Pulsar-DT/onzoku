@@ -37,6 +37,9 @@ func (s *Server) resolveLyrics(ctx context.Context, artist, title, album string,
 		if raw, err := s.store.Users.GetUserProp(ctx, user.ID, lyricPropKey); err == nil {
 			ctx = ctxWithLyricPref(ctx, normalizeLyricPrefs(raw))
 		}
+		if allow, err := s.getUserAllowByModel(ctx, user.ID); err == nil {
+			ctx = ctxWithLyricAllowByModel(ctx, allow)
+		}
 	}
 
 	var (

@@ -1,18 +1,29 @@
 package server
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"image"
+	"image/jpeg"
+	"image/png"
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+
+	"golang.org/x/image/draw"
 
 	"github.com/rapidfuge/onzoku/internal/db"
 	"github.com/rapidfuge/onzoku/internal/subsonic"
@@ -20,7 +31,152 @@ import (
 	"github.com/rapidfuge/onzoku/internal/types"
 )
 
-var discCoverID = regexp.MustCompile(`^(al-.+)-d([0-9]+)$`)
+const (
+	minCoverSize             = 16
+	maxCoverSize             = 2048
+	defaultPlaylistCoverSize = 384
+	maxCoverDecodeDim        = 8192
+	maxCoverDecodePixels     = 64_000_000
+	coverCacheControl        = "public, max-age=86400"
+)
+
+// allowPrivateURLs is an internal test hook allowing loopback/private IPs in unit tests.
+var allowPrivateURLs = false
+
+var (
+	discCoverID       = regexp.MustCompile(`^(al-.+)-d([0-9]+)$`)
+	playlistCoverExts = []string{".jpg", ".jpeg", ".png"}
+
+	ssrfBlockedPrefixes = []netip.Prefix{
+		netip.MustParsePrefix("0.0.0.0/8"),
+		netip.MustParsePrefix("10.0.0.0/8"),
+		netip.MustParsePrefix("100.64.0.0/10"),
+		netip.MustParsePrefix("127.0.0.0/8"),
+		netip.MustParsePrefix("169.254.0.0/16"),
+		netip.MustParsePrefix("172.16.0.0/12"),
+		netip.MustParsePrefix("192.168.0.0/16"),
+		netip.MustParsePrefix("::/128"),
+		netip.MustParsePrefix("::1/128"),
+		netip.MustParsePrefix("fc00::/7"),
+		netip.MustParsePrefix("fe80::/10"),
+	}
+
+	radioHTTPClientOnce sync.Once
+	radioHTTPClient     *http.Client
+
+	radioCoverHTTPClientOnce sync.Once
+	radioCoverHTTPClient     *http.Client
+)
+
+func isPrivateOrBlockedIP(ip net.IP) bool {
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return true
+	}
+	addr = addr.Unmap()
+	if addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() || addr.IsUnspecified() || addr.IsMulticast() {
+		return true
+	}
+	for _, p := range ssrfBlockedPrefixes {
+		if p.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+func safeDialContext(dialer *net.Dialer) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if allowPrivateURLs {
+			return dialer.DialContext(ctx, network, addr)
+		}
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, fmt.Errorf("ssrf: invalid address %q: %w", addr, err)
+		}
+		if ip := net.ParseIP(host); ip != nil {
+			if isPrivateOrBlockedIP(ip) {
+				return nil, fmt.Errorf("ssrf: blocked private/local IP %s", ip)
+			}
+			return dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+		}
+		ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+		if err != nil {
+			return nil, err
+		}
+		if len(ips) == 0 {
+			return nil, fmt.Errorf("ssrf: host %q resolved to no addresses", host)
+		}
+		for _, ipAddr := range ips {
+			if isPrivateOrBlockedIP(ipAddr.IP) {
+				return nil, fmt.Errorf("ssrf: host %q resolved to blocked IP %s", host, ipAddr.IP)
+			}
+		}
+		var lastErr error
+		for _, ipAddr := range ips {
+			conn, derr := dialer.DialContext(ctx, network, net.JoinHostPort(ipAddr.IP.String(), port))
+			if derr == nil {
+				return conn, nil
+			}
+			lastErr = derr
+		}
+		return nil, lastErr
+	}
+}
+
+func safeCheckRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
+		return fmt.Errorf("ssrf: disallowed redirect scheme %q", req.URL.Scheme)
+	}
+	if !allowPrivateURLs {
+		host := req.URL.Hostname()
+		if ip := net.ParseIP(host); ip != nil && isPrivateOrBlockedIP(ip) {
+			return fmt.Errorf("ssrf: blocked redirect to private IP %s", ip)
+		}
+	}
+	return nil
+}
+
+func getRadioHTTPClient() *http.Client {
+	radioHTTPClientOnce.Do(func() {
+		radioHTTPClient = &http.Client{
+			CheckRedirect: safeCheckRedirect,
+			Transport: &http.Transport{
+				Proxy:                 http.ProxyFromEnvironment,
+				DialContext:           safeDialContext(&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}),
+				ResponseHeaderTimeout: 15 * time.Second,
+				MaxIdleConns:          32,
+				IdleConnTimeout:       90 * time.Second,
+				TLSHandshakeTimeout:   10 * time.Second,
+				ExpectContinueTimeout: 1 * time.Second,
+			},
+		}
+	})
+	return radioHTTPClient
+}
+
+func getRadioCoverHTTPClient() *http.Client {
+	radioCoverHTTPClientOnce.Do(func() {
+		radioCoverHTTPClient = &http.Client{
+			Timeout:       15 * time.Second,
+			CheckRedirect: safeCheckRedirect,
+			Transport: &http.Transport{
+				Proxy:                 http.ProxyFromEnvironment,
+				DialContext:           safeDialContext(&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}),
+				ResponseHeaderTimeout: 15 * time.Second,
+				MaxIdleConns:          16,
+				IdleConnTimeout:       90 * time.Second,
+				TLSHandshakeTimeout:   10 * time.Second,
+				ExpectContinueTimeout: 1 * time.Second,
+			},
+		}
+	})
+	return radioCoverHTTPClient
+}
 
 func (s *Server) streamHandler(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
@@ -50,27 +206,37 @@ func (s *Server) streamHandler(w http.ResponseWriter, r *http.Request) {
 	s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
 }
 
+func sanitizeRadioContentType(raw string) string {
+	media := strings.TrimSpace(strings.ToLower(raw))
+	if i := strings.IndexByte(media, ';'); i >= 0 {
+		media = strings.TrimSpace(media[:i])
+	}
+	if strings.HasPrefix(media, "audio/") || media == "application/ogg" || media == "application/octet-stream" {
+		return media
+	}
+	return "application/octet-stream"
+}
+
 func (s *Server) proxyRadioStream(w http.ResponseWriter, r *http.Request, ctx context.Context, st *db.RadioStationModel) {
+	u, err := url.Parse(st.StreamURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+		return
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, st.StreamURL, nil)
 	if err != nil {
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 		return
 	}
-	client := &http.Client{
-		Transport: &http.Transport{
-			DialContext: (&net.Dialer{Timeout: 15 * time.Second}).DialContext,
-		},
-	}
-	up, err := client.Do(req)
+	up, err := getRadioHTTPClient().Do(req)
 	if err != nil {
 		s.log.Warn("radio stream: upstream", "station", st.ID, "err", err)
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 		return
 	}
 	defer up.Body.Close()
-	if ct := up.Header.Get("Content-Type"); ct != "" {
-		w.Header().Set("Content-Type", ct)
-	}
+	w.Header().Set("Content-Type", sanitizeRadioContentType(up.Header.Get("Content-Type")))
+	w.Header().Set("Content-Security-Policy", "sandbox")
 	if _, err := io.Copy(w, up.Body); err != nil {
 		s.log.Debug("radio stream: copy", "station", st.ID, "err", err)
 	}
@@ -130,44 +296,157 @@ func (s *Server) serveMedia(w http.ResponseWriter, r *http.Request, ctx context.
 	}
 }
 
+func parseCoverSize(raw string) (int, string) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0, ""
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n <= 0 {
+		return 0, ""
+	}
+	if n < minCoverSize {
+		n = minCoverSize
+	} else if n > maxCoverSize {
+		n = maxCoverSize
+	}
+	return n, strconv.Itoa(n)
+}
+
+func isSafeCoverDimensions(data []byte) bool {
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil {
+		return false
+	}
+	if cfg.Width <= 0 || cfg.Height <= 0 {
+		return false
+	}
+	if cfg.Width > maxCoverDecodeDim || cfg.Height > maxCoverDecodeDim {
+		return false
+	}
+	if int64(cfg.Width)*int64(cfg.Height) > maxCoverDecodePixels {
+		return false
+	}
+	return true
+}
+
+func resizeCoverImage(data []byte, targetSize int) []byte {
+	if targetSize <= 0 {
+		return data
+	}
+	if !isSafeCoverDimensions(data) {
+		return data
+	}
+	img, _, err := image.Decode(bytes.NewReader(data))
+	if err != nil || img == nil {
+		return data
+	}
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w <= 0 || h <= 0 {
+		return data
+	}
+	maxDim := w
+	if h > maxDim {
+		maxDim = h
+	}
+	if maxDim == targetSize {
+		return data
+	}
+	var newW, newH int
+	if w >= h {
+		newW = targetSize
+		newH = max(1, (h*targetSize+w/2)/w)
+	} else {
+		newH = targetSize
+		newW = max(1, (w*targetSize+h/2)/h)
+	}
+	dst := image.NewRGBA(image.Rect(0, 0, newW, newH))
+	draw.CatmullRom.Scale(dst, dst.Bounds(), img, b, draw.Src, nil)
+
+	var buf bytes.Buffer
+	if imageHasAlpha(img) {
+		if err := png.Encode(&buf, dst); err != nil {
+			return data
+		}
+	} else {
+		if err := jpeg.Encode(&buf, dst, &jpeg.Options{Quality: 90}); err != nil {
+			return data
+		}
+	}
+	return buf.Bytes()
+}
+
+func imageHasAlpha(img image.Image) bool {
+	type opaquer interface {
+		Opaque() bool
+	}
+	if o, ok := img.(opaquer); ok {
+		return !o.Opaque()
+	}
+	return false
+}
+
+func safeCoverContentType(data []byte) string {
+	ct := http.DetectContentType(data)
+	switch ct {
+	case "image/jpeg", "image/png", "image/gif", "image/webp", "image/bmp":
+		return ct
+	default:
+		return "application/octet-stream"
+	}
+}
+
+func writeCoverBytes(w http.ResponseWriter, data []byte, cacheStatus string) {
+	w.Header().Set("Content-Type", safeCoverContentType(data))
+	w.Header().Set("Content-Security-Policy", "sandbox")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", coverCacheControl)
+	w.Header().Set("X-Cache", cacheStatus)
+	_, _ = w.Write(data)
+}
+
 func (s *Server) getCoverArtHandler(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	user := subsonic.UserFromContext(ctx)
 	id := r.Form.Get("id")
-	size := r.Form.Get("size")
+	reqSize, sizeKey := parseCoverSize(r.Form.Get("size"))
 
 	if id == "" {
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrMissingParameter))
 		return
 	}
 
-	cacheKey := fmt.Sprintf("art:%s:%s", id, size)
-	if imgData, ok := s.cache.Images.Get(cacheKey); ok {
-		w.Header().Set("Content-Type", http.DetectContentType(imgData))
-		w.Header().Set("X-Cache", "HIT")
-		_, _ = w.Write(imgData)
+	if strings.HasPrefix(id, "pl-") {
+		s.servePlaylistCover(w, r, ctx, user, strings.TrimPrefix(id, "pl-"), reqSize, sizeKey)
 		return
 	}
 
-	path := s.resolveCoverPath(ctx, user.ID, id, size)
-
+	path := s.resolveCoverPath(ctx, user.ID, id, sizeKey)
 	if path == "" || !s.fileExists(path) {
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
 		return
 	}
 
-	// TODO: Image resizing
+	cacheKey := fmt.Sprintf("art:%s:%s", id, sizeKey)
+	if imgData, ok := s.cache.Images.Get(cacheKey); ok {
+		writeCoverBytes(w, imgData, "HIT")
+		return
+	}
+
 	imgData, err := os.ReadFile(path)
 	if err != nil {
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 		return
 	}
 
+	if reqSize > 0 {
+		imgData = resizeCoverImage(imgData, reqSize)
+	}
+
 	s.cache.Images.Set(cacheKey, imgData)
 
-	w.Header().Set("Content-Type", http.DetectContentType(imgData))
-	w.Header().Set("X-Cache", "MISS")
-	_, _ = w.Write(imgData)
+	writeCoverBytes(w, imgData, "MISS")
 }
 
 func (s *Server) resolveCoverPath(ctx context.Context, userID, id, size string) string {
@@ -185,7 +464,9 @@ func (s *Server) resolveCoverPath(ctx context.Context, userID, id, size string) 
 	} else if m := discCoverID.FindStringSubmatch(id); m != nil {
 		aid := strings.TrimPrefix(m[1], "al-")
 		disc, _ := strconv.Atoi(m[2])
-		path, _ = s.store.Tracks.GetDiscArtPath(ctx, aid, disc)
+		if album, _ := s.store.Albums.GetAlbum(ctx, userID, aid); album != nil {
+			path, _ = s.store.Tracks.GetDiscArtPath(ctx, aid, disc)
+		}
 	} else if strings.HasPrefix(id, "al-") {
 		aid := strings.TrimPrefix(id, "al-")
 		if idx := strings.Index(aid, "_"); idx != -1 {
@@ -210,8 +491,304 @@ func (s *Server) resolveCoverPath(ctx context.Context, userID, id, size string) 
 		if st != nil {
 			path = st.CoverArtPath
 		}
+	} else if strings.HasPrefix(id, "pl-") {
+		plID := strings.TrimPrefix(id, "pl-")
+		if isValidPlaylistCoverID(plID) {
+			pl, _ := s.store.Playlists.GetPlaylist(ctx, plID)
+			if pl != nil && (pl.Public || pl.OwnerID == userID) {
+				if custom := s.customPlaylistCoverPath(plID); custom != "" {
+					path = custom
+				} else if paths := s.gatherPlaylistCoverPaths(ctx, userID, plID, size); len(paths) > 0 {
+					path = paths[0]
+				}
+			}
+		}
 	}
 	return path
+}
+
+func isValidPlaylistCoverID(plID string) bool {
+	if plID == "" || plID == "." || plID == ".." {
+		return false
+	}
+	if strings.ContainsAny(plID, "/\\") || strings.Contains(plID, "..") || strings.ContainsRune(plID, 0) {
+		return false
+	}
+	return true
+}
+
+func (s *Server) customPlaylistCoverPath(plID string) string {
+	if !isValidPlaylistCoverID(plID) {
+		return ""
+	}
+	dir := filepath.Clean(filepath.Join(s.config.DataDir, "covers", "playlists"))
+	for _, ext := range playlistCoverExts {
+		p := filepath.Clean(filepath.Join(dir, "pl-"+plID+ext))
+		rel, err := filepath.Rel(dir, p)
+		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+			continue
+		}
+		if s.fileExists(p) {
+			return p
+		}
+	}
+	return ""
+}
+
+func (s *Server) invalidatePlaylistCoverCache(playlistID string) {
+	prefix := "art:pl-" + playlistID + ":"
+	s.cache.Images.DeleteByFunc(func(key string, _ []byte) bool {
+		return strings.HasPrefix(key, prefix)
+	})
+}
+
+func (s *Server) existingAlbumCoverPath(a *db.AlbumModel, size string) string {
+	if a == nil {
+		return ""
+	}
+	if p := pickAlbumCover(a, size); p != "" && s.fileExists(p) {
+		return p
+	}
+	for _, c := range []string{a.EmbedArtPath, a.LargeImageURL, a.MediumImageURL, a.SmallImageURL} {
+		if c != "" && s.fileExists(c) {
+			return c
+		}
+	}
+	return ""
+}
+
+func (s *Server) gatherPlaylistCoverPaths(ctx context.Context, userID, plID, size string) []string {
+	tracks, err := s.store.Playlists.GetPlaylistTracks(ctx, userID, plID)
+	if err != nil || len(tracks) == 0 {
+		return nil
+	}
+	paths := make([]string, 0, 4)
+	seenAlbums := make(map[string]struct{}, 4)
+	seenPaths := make(map[string]struct{}, 4)
+
+	for _, t := range tracks {
+		var p string
+		if t.AlbumID.Valid && t.AlbumID.String != "" {
+			aid := t.AlbumID.String
+			if _, ok := seenAlbums[aid]; ok {
+				continue
+			}
+			seenAlbums[aid] = struct{}{}
+			if album, _ := s.store.Albums.GetAlbum(ctx, userID, aid); album != nil {
+				p = s.existingAlbumCoverPath(album, size)
+			}
+		}
+		if p == "" {
+			if fullTrack, _ := s.store.Tracks.GetTrack(ctx, userID, t.ID); fullTrack != nil && fullTrack.EmbedArtPath != "" && s.fileExists(fullTrack.EmbedArtPath) {
+				p = fullTrack.EmbedArtPath
+			}
+		}
+		if p == "" {
+			continue
+		}
+		if _, ok := seenPaths[p]; ok {
+			continue
+		}
+		seenPaths[p] = struct{}{}
+		paths = append(paths, p)
+		if len(paths) == 4 {
+			break
+		}
+	}
+	return paths
+}
+
+func hashCoverPaths(paths []string) string {
+	h := sha256.New()
+	for _, p := range paths {
+		_, _ = h.Write([]byte(p))
+		_, _ = h.Write([]byte{0})
+	}
+	return hex.EncodeToString(h.Sum(nil)[:8])
+}
+
+func (s *Server) servePlaylistCover(w http.ResponseWriter, r *http.Request, ctx context.Context, user *types.User, plID string, reqSize int, sizeKey string) {
+	if !isValidPlaylistCoverID(plID) {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
+		return
+	}
+
+	pl, err := s.store.Playlists.GetPlaylist(ctx, plID)
+	if err != nil || pl == nil {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
+		return
+	}
+
+	if !user.AdminRole && !pl.Public && pl.OwnerID != user.ID {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrUnauthorized))
+		return
+	}
+
+	if customPath := s.customPlaylistCoverPath(plID); customPath != "" {
+		fp := filepath.Base(customPath)
+		if info, statErr := os.Stat(customPath); statErr == nil {
+			fp = fmt.Sprintf("%s:%d:%d", fp, info.ModTime().UnixNano(), info.Size())
+		}
+		cacheKey := fmt.Sprintf("art:pl-%s:%s:c:%s", plID, sizeKey, fp)
+		if imgData, ok := s.cache.Images.Get(cacheKey); ok {
+			writeCoverBytes(w, imgData, "HIT")
+			return
+		}
+		imgData, readErr := os.ReadFile(customPath)
+		if readErr != nil {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+			return
+		}
+		if reqSize > 0 {
+			imgData = resizeCoverImage(imgData, reqSize)
+		}
+		s.cache.Images.Set(cacheKey, imgData)
+		writeCoverBytes(w, imgData, "MISS")
+		return
+	}
+
+	paths := s.gatherPlaylistCoverPaths(ctx, user.ID, plID, sizeKey)
+	if len(paths) == 0 {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
+		return
+	}
+
+	cacheKey := fmt.Sprintf("art:pl-%s:%s:%s", plID, sizeKey, hashCoverPaths(paths))
+	if imgData, ok := s.cache.Images.Get(cacheKey); ok {
+		writeCoverBytes(w, imgData, "HIT")
+		return
+	}
+
+	if len(paths) == 1 {
+		imgData, readErr := os.ReadFile(paths[0])
+		if readErr != nil {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+			return
+		}
+		if reqSize > 0 {
+			imgData = resizeCoverImage(imgData, reqSize)
+		}
+		s.cache.Images.Set(cacheKey, imgData)
+		writeCoverBytes(w, imgData, "MISS")
+		return
+	}
+
+	imgs := make([]image.Image, 0, len(paths))
+	var firstValidRaw []byte
+	for _, p := range paths {
+		raw, readErr := os.ReadFile(p)
+		if readErr != nil {
+			continue
+		}
+		if !isSafeCoverDimensions(raw) {
+			continue
+		}
+		img, _, decErr := image.Decode(bytes.NewReader(raw))
+		if decErr != nil || img == nil {
+			continue
+		}
+		if len(imgs) == 0 {
+			firstValidRaw = raw
+		}
+		imgs = append(imgs, img)
+	}
+
+	if len(imgs) == 0 {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
+		return
+	}
+	if len(imgs) == 1 {
+		imgData := firstValidRaw
+		if reqSize > 0 {
+			imgData = resizeCoverImage(imgData, reqSize)
+		}
+		s.cache.Images.Set(cacheKey, imgData)
+		writeCoverBytes(w, imgData, "MISS")
+		return
+	}
+
+	collageSize := reqSize
+	if collageSize <= 0 {
+		collageSize = defaultPlaylistCoverSize
+	}
+	collageBytes, err := composePlaylistCollage(imgs, collageSize)
+	if err != nil {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+		return
+	}
+
+	s.cache.Images.Set(cacheKey, collageBytes)
+	writeCoverBytes(w, collageBytes, "MISS")
+}
+
+func centerCropRect(srcBounds, dstRect image.Rectangle) image.Rectangle {
+	sw, sh := srcBounds.Dx(), srcBounds.Dy()
+	dw, dh := dstRect.Dx(), dstRect.Dy()
+	if sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0 {
+		return srcBounds
+	}
+	if sw*dh > dw*sh {
+		cropW := max(1, (sh*dw)/dh)
+		x0 := srcBounds.Min.X + (sw-cropW)/2
+		return image.Rect(x0, srcBounds.Min.Y, x0+cropW, srcBounds.Max.Y)
+	}
+	if sw*dh < dw*sh {
+		cropH := max(1, (sw*dh)/dw)
+		y0 := srcBounds.Min.Y + (sh-cropH)/2
+		return image.Rect(srcBounds.Min.X, y0, srcBounds.Max.X, y0+cropH)
+	}
+	return srcBounds
+}
+
+func composePlaylistCollage(imgs []image.Image, size int) ([]byte, error) {
+	if size < minCoverSize {
+		size = minCoverSize
+	} else if size > maxCoverSize {
+		size = maxCoverSize
+	}
+
+	dst := image.NewRGBA(image.Rect(0, 0, size, size))
+	halfX := size / 2
+	halfY := size / 2
+
+	type tile struct {
+		rect image.Rectangle
+		img  image.Image
+	}
+
+	var tiles []tile
+	switch len(imgs) {
+	case 2:
+		tiles = []tile{
+			{image.Rect(0, 0, halfX, size), imgs[0]},
+			{image.Rect(halfX, 0, size, size), imgs[1]},
+		}
+	case 3:
+		tiles = []tile{
+			{image.Rect(0, 0, halfX, halfY), imgs[0]},
+			{image.Rect(halfX, 0, size, halfY), imgs[1]},
+			{image.Rect(0, halfY, halfX, size), imgs[2]},
+			{image.Rect(halfX, halfY, size, size), imgs[0]},
+		}
+	default:
+		tiles = []tile{
+			{image.Rect(0, 0, halfX, halfY), imgs[0]},
+			{image.Rect(halfX, 0, size, halfY), imgs[1]},
+			{image.Rect(0, halfY, halfX, size), imgs[2]},
+			{image.Rect(halfX, halfY, size, size), imgs[3]},
+		}
+	}
+
+	for _, t := range tiles {
+		srcRect := centerCropRect(t.img.Bounds(), t.rect)
+		draw.CatmullRom.Scale(dst, t.rect, t.img, srcRect, draw.Src, nil)
+	}
+
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, dst, &jpeg.Options{Quality: 90}); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
 }
 
 func pickAlbumCover(a *db.AlbumModel, size string) string {
@@ -221,12 +798,14 @@ func pickAlbumCover(a *db.AlbumModel, size string) string {
 	}
 	var cands []string
 	switch {
-	case n < 220:
-		cands = []string{a.SmallImageURL}
-	case n < 384:
-		cands = []string{a.MediumImageURL, a.SmallImageURL}
+	case n <= 120:
+		cands = []string{a.SmallImageURL, a.MediumImageURL, a.LargeImageURL}
+	case n <= 220:
+		cands = []string{a.MediumImageURL, a.LargeImageURL, a.EmbedArtPath, a.SmallImageURL}
+	case n <= 384:
+		cands = []string{a.LargeImageURL, a.EmbedArtPath, a.MediumImageURL, a.SmallImageURL}
 	default:
-		cands = []string{a.LargeImageURL, a.MediumImageURL, a.SmallImageURL}
+		cands = []string{a.EmbedArtPath, a.LargeImageURL, a.MediumImageURL, a.SmallImageURL}
 	}
 	for _, c := range cands {
 		if c != "" {
@@ -236,14 +815,35 @@ func pickAlbumCover(a *db.AlbumModel, size string) string {
 	return a.EmbedArtPath
 }
 
+func isValidAvatarUsername(username string) bool {
+	if username == "" || username == "." || username == ".." {
+		return false
+	}
+	if strings.ContainsAny(username, "/\\") || strings.Contains(username, "..") || strings.ContainsRune(username, 0) {
+		return false
+	}
+	return true
+}
+
 func (s *Server) getAvatarHandler(w http.ResponseWriter, r *http.Request) {
 	username := r.Form.Get("username")
 	if username == "" {
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrMissingParameter))
 		return
 	}
+	if !isValidAvatarUsername(username) {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
 
-	avatarPath := filepath.Join(s.config.DataDir, "avatars", username+".png")
+	avatarsDir := filepath.Clean(filepath.Join(s.config.DataDir, "avatars"))
+	avatarPath := filepath.Clean(filepath.Join(avatarsDir, username+".png"))
+	rel, err := filepath.Rel(avatarsDir, avatarPath)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+
 	if !s.fileExists(avatarPath) {
 		w.WriteHeader(http.StatusNotFound)
 		return
@@ -300,7 +900,7 @@ func (s *Server) getCaptionsHandler(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) fileExists(path string) bool {
 	info, err := os.Stat(path)
-	if os.IsNotExist(err) {
+	if err != nil {
 		return false
 	}
 	return !info.IsDir()

@@ -81,12 +81,14 @@ func (m *PlaybackManager) Report(userID, mediaID, mediaType, state string, posMS
 
 	key := playbackKey(userID, mediaID)
 	if state == playbackStateStarting {
-		m.sessions[key] = &playbackSession{
+		sess := &playbackSession{
 			userID: userID, mediaID: mediaID, mediaType: mediaType,
 			state: state, posMS: posMS, rate: rate, lastAt: now,
 			noScrobble: noScrobble, durationMS: durationMS,
 		}
-		return m.sessions[key]
+		m.sessions[key] = sess
+		cp := *sess
+		return &cp
 	}
 	sess := m.sessions[key]
 	if sess == nil {
@@ -108,7 +110,8 @@ func (m *PlaybackManager) Report(userID, mediaID, mediaType, state string, posMS
 	if durationMS > 0 {
 		sess.durationMS = durationMS
 	}
-	return sess
+	cp := *sess
+	return &cp
 }
 
 // Snapshot returns a copy of the live sessions (expired ones dropped).
@@ -119,7 +122,8 @@ func (m *PlaybackManager) Snapshot() map[string]*playbackSession {
 	m.sweepLocked(now)
 	out := make(map[string]*playbackSession, len(m.sessions))
 	for k, v := range m.sessions {
-		out[k] = v
+		cp := *v
+		out[k] = &cp
 	}
 	return out
 }

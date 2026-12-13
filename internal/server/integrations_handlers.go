@@ -87,7 +87,7 @@ func (s *Server) onzokuIntegrationsHandler(w http.ResponseWriter, r *http.Reques
 
 	lb, err := s.store.Integrations.GetListenBrainzLink(ctx, target.ID)
 	if err != nil {
-		s.respondError(w, r, subsonic.NewError(subsonic.ErrUnauthorized))
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 		return
 	}
 
@@ -307,7 +307,7 @@ func (s *Server) listenBrainzUnlinkHandler(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	if err := s.store.Integrations.DeleteListenBrainzLink(ctx, target.ID); err != nil {
-		s.respondError(w, r, subsonic.NewError(subsonic.ErrUnauthorized))
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 		return
 	}
 	_ = s.store.Integrations.DeleteListenBrainzSync(ctx, target.ID)

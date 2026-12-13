@@ -122,6 +122,22 @@ type OnzokuTranscodeProfiles struct {
 	Prefs    *OnzokuTranscodePrefs    `json:"prefs,omitempty" xml:"prefs,omitempty"`
 }
 
+// OnzokuTranscodeStats is the onzoku/transcodeStats payload.
+type OnzokuTranscodeStats struct {
+	FFmpegReady   bool   `json:"ffmpegReady" xml:"ffmpegReady,attr"`
+	FFmpegPath    string `json:"ffmpegPath" xml:"ffmpegPath,attr"`
+	CacheDir      string `json:"cacheDir" xml:"cacheDir,attr"`
+	FileCount     int    `json:"fileCount" xml:"fileCount,attr"`
+	SizeBytes     int64  `json:"sizeBytes" xml:"sizeBytes,attr"`
+	MaxBytes      int64  `json:"maxBytes" xml:"maxBytes,attr"`
+	MaxConcurrent int    `json:"maxConcurrent" xml:"maxConcurrent,attr"`
+}
+
+// OnzokuTranscodeClear is the onzoku/transcodeClear payload.
+type OnzokuTranscodeClear struct {
+	Removed int `json:"removed" xml:"removed,attr"`
+}
+
 // OnzokuLibrary is one music-library row (DB is source of truth).
 type OnzokuLibrary struct {
 	ID       int     `json:"id" xml:"id,attr"`
@@ -181,5 +197,6 @@ type OnzokuLyricProvider struct {
 }
 
 type OnzokuLyricProviders struct {
-	Provider []OnzokuLyricProvider `json:"provider,omitempty" xml:"provider,omitempty"`
+	AllowByModel bool                  `json:"allowByModel" xml:"allowByModel,attr"`
+	Provider     []OnzokuLyricProvider `json:"provider,omitempty" xml:"provider,omitempty"`
 }

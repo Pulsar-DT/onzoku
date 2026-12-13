@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
 )
 
 const (
@@ -58,16 +59,39 @@ func (r *SearchRepo) Copy(db DBExecutor) *SearchRepo {
 	}
 }
 
+// formatFTSQuery sanitizes user input into a safe SQLite FTS5 prefix query.
+// Each whitespace-delimited token has double quotes, wildcards, and NUL bytes
+// stripped and is wrapped as `"token"*` so special characters (e.g. `/`, `-`,
+// `:`, `"`) and FTS5 operators never trigger syntax errors.
+func formatFTSQuery(query string) string {
+	fields := strings.Fields(query)
+	if len(fields) == 0 {
+		return ""
+	}
+	tokens := make([]string, 0, len(fields))
+	for _, f := range fields {
+		cleaned := strings.Map(func(r rune) rune {
+			if r == '"' || r == '*' || r == 0 {
+				return -1
+			}
+			return r
+		}, f)
+		if cleaned == "" {
+			continue
+		}
+		tokens = append(tokens, `"`+cleaned+`"*`)
+	}
+	return strings.Join(tokens, " ")
+}
+
 // Search executes a full-text search across all indexed music entities.
 func (r *SearchRepo) Search(ctx context.Context, query string, limit, offset int) ([]SearchResultModel, error) {
-	if query == "" {
+	formattedQuery := formatFTSQuery(query)
+	if formattedQuery == "" {
 		return nil, nil
 	}
 
 	stmt := ResolveStmt(r.db, r.stmtSearch)
-
-	// SQLite FTS5 MATCH requires a specific format for prefix searching.
-	formattedQuery := fmt.Sprintf("%s*", query)
 
 	rows, err := stmt.QueryContext(ctx, formattedQuery, limit, offset)
 	if err != nil {
@@ -85,13 +109,17 @@ func (r *SearchRepo) Search(ctx context.Context, query string, limit, offset int
 		}
 		results = append(results, res)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("fts5 search rows: %w", err)
+	}
 
 	return results, nil
 }
 
 // SearchByType allows the caller to restrict results to a specific category (artist/album/track).
 func (r *SearchRepo) SearchByType(ctx context.Context, query string, itemType string, limit, offset int) ([]string, error) {
-	if query == "" {
+	formattedQuery := formatFTSQuery(query)
+	if formattedQuery == "" {
 		return nil, nil
 	}
 
@@ -107,7 +135,6 @@ func (r *SearchRepo) SearchByType(ctx context.Context, query string, itemType st
 	}
 
 	stmt := ResolveStmt(r.db, r.stmtSearchByType)
-	formattedQuery := fmt.Sprintf("%s*", query)
 
 	rows, err := stmt.QueryContext(ctx, formattedQuery, itemType, limit, offset)
 	if err != nil {
@@ -125,6 +152,9 @@ func (r *SearchRepo) SearchByType(ctx context.Context, query string, itemType st
 			return nil, err
 		}
 		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("fts5 search by type rows (%s): %w", itemType, err)
 	}
 
 	return ids, nil

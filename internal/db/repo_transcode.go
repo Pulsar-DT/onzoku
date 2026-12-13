@@ -75,6 +75,10 @@ func NewTranscodeRepo(db DBExecutor) (*TranscodeRepo, error) {
 	return &TranscodeRepo{db: db}, nil
 }
 
+func (r *TranscodeRepo) Copy(tx DBExecutor) *TranscodeRepo {
+	return &TranscodeRepo{db: tx}
+}
+
 // ListProfiles returns the enabled profiles, ordered by format then bitrate.
 func (r *TranscodeRepo) ListProfiles(ctx context.Context) ([]TranscodeProfile, error) {
 	rows, err := r.db.QueryContext(ctx, queryListTranscodeProfiles)

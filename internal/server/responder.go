@@ -4,19 +4,26 @@ import (
 	"encoding/json"
 	"encoding/xml"
 	"fmt"
+	"mime"
 	"net/http"
+	"regexp"
 
 	"github.com/rapidfuge/onzoku/internal/subsonic"
 	"github.com/rapidfuge/onzoku/internal/types"
 )
+
+var validJSONPCallback = regexp.MustCompile(`^[A-Za-z_$][0-9A-Za-z_$.]*$`)
 
 func (s *Server) respond(w http.ResponseWriter, r *http.Request, data *types.SubsonicResponse) {
 	params := subsonic.ParamsFromContext(r.Context())
 	format := "xml"
 	if params != nil {
 		format = params.Format
-	} else if f := r.URL.Query().Get("f"); f == "json" || f == "jsonp" {
-		format = f
+	} else {
+		_ = r.ParseForm()
+		if f := r.FormValue("f"); f == "json" || f == "jsonp" {
+			format = f
+		}
 	}
 
 	resp := types.Response{SubsonicResponse: *data}
@@ -28,9 +35,22 @@ func (s *Server) respond(w http.ResponseWriter, r *http.Request, data *types.Sub
 		_ = json.NewEncoder(w).Encode(&resp)
 
 	case "jsonp":
-		callback := r.Form.Get("callback")
+		callback := r.FormValue("callback")
 		if callback == "" {
 			callback = "callback"
+		}
+		if !validJSONPCallback.MatchString(callback) {
+			errResp := types.Response{
+				SubsonicResponse: *subsonic.NewResponse(&types.Error{
+					Code:    subsonic.ErrGeneric,
+					Message: "Invalid callback parameter",
+					HelpURL: subsonic.HelpURL,
+				}),
+			}
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(&errResp)
+			return
 		}
 		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
 		jsonBytes, _ := json.Marshal(resp)
@@ -39,7 +59,7 @@ func (s *Server) respond(w http.ResponseWriter, r *http.Request, data *types.Sub
 	default:
 		w.Header().Set("Content-Type", "text/xml; charset=utf-8")
 		_, _ = w.Write([]byte(xml.Header))
-		_ = xml.NewEncoder(w).Encode(&resp)
+		_ = xml.NewEncoder(w).Encode(data)
 	}
 }
 
@@ -53,7 +73,9 @@ func (s *Server) respondOK(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) serveFile(w http.ResponseWriter, r *http.Request, path string, filename string) {
 	if filename != "" {
-		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"%s\"", filename))
+		if cd := mime.FormatMediaType("attachment", map[string]string{"filename": filename}); cd != "" {
+			w.Header().Set("Content-Disposition", cd)
+		}
 	}
 	http.ServeFile(w, r, path)
 }

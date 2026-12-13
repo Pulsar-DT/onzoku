@@ -197,11 +197,11 @@ func TestListenBrainzClientAndOutbox(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	w := NewOutboxWorker(s.Integrations, lb, func(ctx context.Context, userID, trackID string) (TrackMeta, bool) {
+	w := NewOutboxWorker(s.Integrations, lb, func(ctx context.Context, userID, trackID string) (TrackMeta, bool, error) {
 		return TrackMeta{
 			Track: "Song", Artist: "Artist", Album: "Album", Duration: 180,
 			RecordingMBID: "mb-rec-1", ISRC: "US123",
-		}, true
+		}, true, nil
 	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	w.tickOnceAt(ctx, time.Now().Add(time.Second))
 

@@ -18,6 +18,11 @@ import (
 	"time"
 )
 
+func init() {
+	// Tests spin up local httptest.NewServer instances on 127.0.0.1.
+	allowPrivateURLs = true
+}
+
 func TestFetchFeed(t *testing.T) {
 	feed := `<?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd">

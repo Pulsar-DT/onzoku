@@ -13,12 +13,14 @@ import (
 type QueueManager struct {
 	mu     sync.RWMutex
 	queues map[string]*types.PlayQueue
+	gen    map[string]uint64
 	store  *db.Store
 }
 
 func NewQueueManager() *QueueManager {
 	return &QueueManager{
 		queues: make(map[string]*types.PlayQueue),
+		gen:    make(map[string]uint64),
 	}
 }
 
@@ -34,6 +36,7 @@ func (m *QueueManager) Get(userID string) (*types.PlayQueue, bool) {
 	m.mu.RLock()
 	q, ok := m.queues[userID]
 	store := m.store
+	gen := m.gen[userID]
 	m.mu.RUnlock()
 	if ok {
 		return q, true
@@ -81,6 +84,11 @@ func (m *QueueManager) Get(userID string) (*types.PlayQueue, bool) {
 	}
 
 	m.mu.Lock()
+	if m.gen[userID] != gen {
+		cur, ok := m.queues[userID]
+		m.mu.Unlock()
+		return cur, ok
+	}
 	m.queues[userID] = hydrated
 	m.mu.Unlock()
 	return hydrated, true
@@ -104,6 +112,10 @@ func (m *QueueManager) Save(userID string, q *types.PlayQueue) {
 		return
 	}
 	m.mu.Lock()
+	if m.gen == nil {
+		m.gen = make(map[string]uint64)
+	}
+	m.gen[userID]++
 	m.queues[userID] = q
 	store := m.store
 	m.mu.Unlock()
@@ -136,6 +148,10 @@ func (m *QueueManager) Save(userID string, q *types.PlayQueue) {
 // Clear removes a specific user's queue from memory and the database.
 func (m *QueueManager) Clear(userID string) {
 	m.mu.Lock()
+	if m.gen == nil {
+		m.gen = make(map[string]uint64)
+	}
+	m.gen[userID]++
 	delete(m.queues, userID)
 	store := m.store
 	m.mu.Unlock()

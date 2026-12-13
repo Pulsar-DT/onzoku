@@ -23,6 +23,7 @@ body {
 
 #chrome {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 12px;
   padding: 10px 16px;
@@ -35,11 +36,16 @@ body {
   color: var(--accent);
 }
 #exit {
+  background: transparent;
   color: var(--muted);
-  text-decoration: none;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 3px 10px;
+  margin: 0;
   font-size: 13px;
+  font-weight: 400;
 }
-#exit:hover { color: var(--text); }
+#exit:hover { background: transparent; color: var(--text); border-color: var(--muted); }
 .chip {
   margin-left: auto;
   background: var(--elevated);
@@ -49,12 +55,20 @@ body {
   font-size: 12px;
   color: var(--muted);
 }
+#version-chip {
+  max-width: min(260px, 100%);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 
 #tabs {
   display: flex;
   gap: 4px;
   padding: 8px 16px 0;
   border-bottom: 1px solid var(--border);
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
 }
 #tabs a {
   color: var(--muted);
@@ -62,6 +76,8 @@ body {
   padding: 6px 12px;
   border-radius: 8px 8px 0 0;
   border-bottom: 2px solid transparent;
+  white-space: nowrap;
+  flex: 0 0 auto;
 }
 #tabs a:hover { color: var(--text); }
 #tabs a.active {
@@ -93,7 +109,15 @@ label {
   font-size: 13px;
   color: var(--muted);
 }
-input, select {
+.chk {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 2px 0;
+  color: var(--text);
+  cursor: pointer;
+}
+input:not([type="checkbox"]):not([type="radio"]), select {
   width: 100%;
   background: var(--elevated);
   color: var(--text);
@@ -102,7 +126,15 @@ input, select {
   padding: 7px 9px;
   font: inherit;
 }
-input:focus, select:focus { outline: 1px solid var(--accent-dim); }
+input[type="checkbox"], input[type="radio"] {
+  accent-color: var(--accent);
+  margin: 0;
+  cursor: pointer;
+}
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
 
 button {
   background: var(--accent-dim);
@@ -116,6 +148,7 @@ button {
   margin-top: 12px;
 }
 button:hover { background: var(--accent); }
+button:disabled { opacity: 0.55; cursor: not-allowed; }
 button.ghost {
   background: transparent;
   color: var(--muted);
@@ -127,6 +160,7 @@ button.ghost {
 button.ghost:hover { color: var(--text); border-color: var(--muted); }
 button.danger:hover { color: var(--error); border-color: var(--error); }
 
+.table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; }
 table { width: 100%; border-collapse: collapse; }
 th, td {
   text-align: left;
@@ -164,9 +198,9 @@ td.wrap { white-space: normal; word-break: break-word; }
 .log-line.error .l { color: var(--error); }
 .log-line.warn .l { color: var(--warn); }
 
-.row { display: flex; gap: 8px; align-items: center; }
+.row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .row > * { flex: 0 0 auto; }
-.row .grow { flex: 1 1 auto; }
+.row .grow { flex: 1 1 180px; min-width: 0; }
 
 #toast {
   position: fixed;
@@ -191,4 +225,27 @@ code {
   background: var(--elevated);
   border-radius: 4px;
   padding: 1px 5px;
+}
+
+.log-controls select,
+.log-controls input[type="search"] {
+  width: auto;
+  min-width: 130px;
+  padding: 4px 8px;
+}
+.log-controls input[type="search"] {
+  flex: 1 1 160px;
+}
+
+@media (max-width: 640px) {
+  #chrome { padding: 8px 12px; gap: 8px; }
+  #tabs { padding: 6px 12px 0; }
+  #main { padding: 12px; }
+  .card { padding: 12px; }
+  .login { margin: 4vh 12px; }
+  .grid { grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); }
+  .row .grow { flex: 1 1 100%; }
+  .log-controls select,
+  .log-controls input[type="search"] { width: 100%; }
+  #toast { max-width: calc(100vw - 24px); text-align: center; }
 }

@@ -167,7 +167,8 @@ func TestAlbumAndArtistInfoEmitFetchablePublicCoverURL(t *testing.T) {
 
 func TestTopSongsListenBrainzChain(t *testing.T) {
 	srv := newTestServer(t)
-	_, apiKey, _ := seedLibraryUser(t, srv, "frank", true)
+	u, apiKey, _ := seedLibraryUser(t, srv, "frank", true)
+	grantUploadRole(t, srv, u)
 	for _, f := range []string{"track-a.flac", "track-b.ogg"} {
 		data := readFixture(t, filepath.Join("album1", f))
 		env := postUpload(t, srv, apiKey, "", f, data)

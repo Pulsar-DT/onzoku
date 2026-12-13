@@ -28,15 +28,22 @@ type transcoder struct {
 	log    *slog.Logger
 	sem    chan struct{}
 
-	mu       sync.Mutex
-	inFlight map[string]chan struct{}
+	ffmpegOnce  sync.Once
+	ffmpegFound bool
+
+	evictMu sync.Mutex
+
+	mu         sync.Mutex
+	inFlight   map[string]chan struct{}
+	evicting   bool
+	evictAgain bool
 }
 
 func newTranscoder(ffmpegPath, dir string, budgetMB int64, workers int, log *slog.Logger) *transcoder {
 	if workers < 1 {
 		workers = runtime.NumCPU()
 	}
-	return &transcoder{
+	t := &transcoder{
 		ffmpeg:   ffmpegPath,
 		dir:      dir,
 		budget:   budgetMB * 1024 * 1024,
@@ -44,11 +51,45 @@ func newTranscoder(ffmpegPath, dir string, budgetMB int64, workers int, log *slo
 		sem:      make(chan struct{}, workers),
 		inFlight: map[string]chan struct{}{},
 	}
+	t.sweepStaleTmp(time.Hour)
+	return t
+}
+
+func (t *transcoder) sweepStaleTmp(maxAge time.Duration) {
+	if t.dir == "" {
+		return
+	}
+	entries, err := os.ReadDir(t.dir)
+	if err != nil {
+		return
+	}
+	cutoff := time.Now().Add(-maxAge)
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		if !strings.HasPrefix(name, "t-") || !strings.HasSuffix(name, ".tmp") {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		if info.ModTime().Before(cutoff) {
+			if err := os.Remove(filepath.Join(t.dir, name)); err == nil && t.log != nil {
+				t.log.Debug("transcode cache: removed stale tmp", "name", name)
+			}
+		}
+	}
 }
 
 func (t *transcoder) ffmpegReady() bool {
-	_, err := exec.LookPath(t.ffmpeg)
-	return err == nil
+	t.ffmpegOnce.Do(func() {
+		_, err := exec.LookPath(t.ffmpeg)
+		t.ffmpegFound = err == nil
+	})
+	return t.ffmpegFound
 }
 
 func entryName(trackID string, mtime int64, profileID, suffix string) string {
@@ -61,20 +102,71 @@ func (t *transcoder) InvalidateTracks(trackIDs []string) {
 	if len(trackIDs) == 0 || t.dir == "" {
 		return
 	}
+	entries, err := os.ReadDir(t.dir)
+	if err != nil {
+		return
+	}
+	ids := make(map[string]struct{}, len(trackIDs))
 	for _, id := range trackIDs {
-		matches, _ := filepath.Glob(filepath.Join(t.dir, "t-"+id+"-*"))
-		for _, m := range matches {
-			if err := os.Remove(m); err != nil {
-				t.log.Warn("transcode cache: remove", "path", m, "err", err)
-			}
+		ids[id] = struct{}{}
+	}
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		rest, ok := strings.CutPrefix(e.Name(), "t-")
+		if !ok {
+			continue
+		}
+		idx := strings.LastIndexByte(rest, '-')
+		if idx <= 0 {
+			continue
+		}
+		if _, ok := ids[rest[:idx]]; !ok {
+			continue
+		}
+		path := filepath.Join(t.dir, e.Name())
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) && t.log != nil {
+			t.log.Warn("transcode cache: remove", "path", path, "err", err)
 		}
 	}
+}
+
+func (t *transcoder) evictAsync() {
+	if t.dir == "" {
+		return
+	}
+	t.mu.Lock()
+	if t.evicting {
+		t.evictAgain = true
+		t.mu.Unlock()
+		return
+	}
+	t.evicting = true
+	t.mu.Unlock()
+
+	go func() {
+		for {
+			t.evict()
+			t.mu.Lock()
+			if !t.evictAgain {
+				t.evicting = false
+				t.mu.Unlock()
+				return
+			}
+			t.evictAgain = false
+			t.mu.Unlock()
+		}
+	}()
 }
 
 func (t *transcoder) evict() {
 	if t.dir == "" {
 		return
 	}
+	t.evictMu.Lock()
+	defer t.evictMu.Unlock()
+
 	entries, err := os.ReadDir(t.dir)
 	if err != nil {
 		return
@@ -104,7 +196,9 @@ func (t *transcoder) evict() {
 		}
 		if err := os.Remove(filepath.Join(t.dir, e.name)); err == nil {
 			total -= e.size
-			t.log.Debug("transcode cache: evicted", "name", e.name, "bytes", e.size)
+			if t.log != nil {
+				t.log.Debug("transcode cache: evicted", "name", e.name, "bytes", e.size)
+			}
 		}
 	}
 }

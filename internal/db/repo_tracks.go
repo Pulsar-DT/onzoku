@@ -331,9 +331,8 @@ func (r *TrackRepo) GetTracksByAlbum(ctx context.Context, userID, albumID string
 
 func (r *TrackRepo) GetRandomSongs(ctx context.Context, userID string, size int, genre string, fromYear, toYear int, libraryID int) ([]*TrackModel, error) {
 	query := queryGetTrackBase
-	var whereClauses []string
-	var args []any
-	args = append(args, userID)
+	whereClauses := []string{"t.library_id" + userLibAccess}
+	args := []any{userID, userID}
 
 	if genre != "" {
 		whereClauses = append(whereClauses, "t.genre = ?")
@@ -352,10 +351,7 @@ func (r *TrackRepo) GetRandomSongs(ctx context.Context, userID string, size int,
 		args = append(args, libraryID)
 	}
 
-	if len(whereClauses) > 0 {
-		query += " WHERE " + strings.Join(whereClauses, " AND ")
-	}
-
+	query += " WHERE " + strings.Join(whereClauses, " AND ")
 	query += " ORDER BY RANDOM() LIMIT ?"
 	args = append(args, size)
 
@@ -445,6 +441,19 @@ func (r *TrackRepo) GetArtistTracksAlbumOrder(ctx context.Context, userID, artis
 func (r *TrackRepo) GetVisibleTracks(ctx context.Context, userID string) ([]*TrackModel, error) {
 	query := queryGetTrackBase + ` WHERE t.library_id` + userLibAccess + ` ORDER BY t.sort_title ASC, t.id ASC`
 	return r.scanTracks(ctx, query, userID, userID)
+}
+
+// GetVisibleTracksPage returns a SQL-paginated slice of tracks visible to the user,
+// ordered deterministically by sort_title, id.
+func (r *TrackRepo) GetVisibleTracksPage(ctx context.Context, userID string, limit, offset int) ([]*TrackModel, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	query := queryGetTrackBase + ` WHERE t.library_id` + userLibAccess + ` ORDER BY t.sort_title ASC, t.id ASC LIMIT ? OFFSET ?`
+	return r.scanTracks(ctx, query, userID, userID, limit, offset)
 }
 
 func (r *TrackRepo) GetTracksByGenresExcludingArtist(ctx context.Context, userID string, genres []string, artistID string, limit int) ([]*TrackModel, error) {

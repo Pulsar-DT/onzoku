@@ -6,6 +6,7 @@ import (
 	"crypto/md5"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
@@ -128,7 +129,7 @@ func ValidateCredentials(storedEncryptedPassword string, params *Params) bool {
 		_, _ = io.WriteString(hasher, params.Salt)
 		expectedToken := hex.EncodeToString(hasher.Sum(nil))
 
-		return params.Token == expectedToken
+		return subtle.ConstantTimeCompare([]byte(params.Token), []byte(expectedToken)) == 1
 	}
 
 	inputPass := params.Password
@@ -142,7 +143,7 @@ func ValidateCredentials(storedEncryptedPassword string, params *Params) bool {
 		}
 	}
 
-	return inputPass == plaintext
+	return subtle.ConstantTimeCompare([]byte(inputPass), []byte(plaintext)) == 1
 }
 
 // HashAPIKey generates a hash for an API key using SHA-256.

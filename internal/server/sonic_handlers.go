@@ -298,7 +298,7 @@ func (s *Server) findSonicPathHandler(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		seen[t.ID] = true
-		similarity := 1 - integrations.CosineSimilarity(node.Embedding, startEmb)
+		similarity := integrations.CosineSimilarity(node.Embedding, startEmb)
 		if similarity < 0 {
 			similarity = 0
 		} else if similarity > 1 {

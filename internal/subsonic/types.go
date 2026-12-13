@@ -3,7 +3,7 @@ package subsonic
 import "github.com/rapidfuge/onzoku/internal/types"
 
 var (
-	ServerName = "OnzokuDev"
+	ServerName = "Onzoku"
 	Version    = "dev"
 	ApiVersion = "1.16.1"
 	GitCommit  = "unknown"

@@ -121,7 +121,7 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	view(mux, "/rest/addChatMessage.view", s.authenticated(subsonic.PermComment, s.addChatMessageHandler))
 	view(mux, "/rest/getChatMessages.view", s.authenticated(subsonic.PermComment, s.getChatMessagesHandler))
 
-	view(mux, "/rest/upload.view", s.authenticated(subsonic.PermNone, s.uploadHandler))
+	view(mux, "/rest/upload.view", s.authenticated(subsonic.PermUpload, s.uploadHandler))
 
 	view(mux, "/rest/getUser.view", s.authenticated(subsonic.PermNone, s.getUserHandler))
 	view(mux, "/rest/getUsers.view", s.authenticated(subsonic.PermAdmin, s.getUsersHandler))
@@ -147,9 +147,12 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	view(mux, "/rest/onzoku/logs", s.authenticated(subsonic.PermAdmin, s.onzokuLogsHandler))
 	view(mux, "/rest/onzoku/logs/download", s.authenticated(subsonic.PermAdmin, s.onzokuLogsDownloadHandler))
 	view(mux, "/rest/onzoku/transcodeProfile", s.authenticated(subsonic.PermAdmin, s.onzokuTranscodeProfileHandler))
+	view(mux, "/rest/onzoku/transcodeStats", s.authenticated(subsonic.PermAdmin, s.onzokuTranscodeStatsHandler))
+	view(mux, "/rest/onzoku/transcodeClear", s.authenticated(subsonic.PermAdmin, s.onzokuTranscodeClearHandler))
 	view(mux, "/rest/onzoku/library", s.authenticated(subsonic.PermAdmin, s.onzokuLibraryHandler))
 	view(mux, "/rest/onzoku/lyricsTrace", s.authenticated(subsonic.PermAdmin, s.lyricsTraceHandler))
 	view(mux, "/rest/onzoku/uploadLibrary", s.authenticated(subsonic.PermNone, s.onzokuUploadLibraryHandler))
+	view(mux, "/rest/onzoku/getQuickPicks", s.authenticated(subsonic.PermNone, s.onzokuGetQuickPicksHandler))
 
 	mux.Handle("/admin", http.HandlerFunc(s.adminRedirectHandler))
 	mux.Handle("/admin/", http.StripPrefix("/admin", webadmin.Handler()))

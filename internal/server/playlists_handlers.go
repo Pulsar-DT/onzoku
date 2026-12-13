@@ -10,6 +10,14 @@ import (
 	"github.com/rapidfuge/onzoku/internal/types"
 )
 
+func (s *Server) playlistToAPI(m *db.PlaylistModel) types.Playlist {
+	p := m.ToAPI()
+	if m.SongCount > 0 || s.customPlaylistCoverPath(m.ID) != "" {
+		p.CoverArt = "pl-" + m.ID
+	}
+	return p
+}
+
 func (s *Server) getPlaylistsHandler(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	user := subsonic.UserFromContext(ctx)
@@ -31,14 +39,14 @@ func (s *Server) getPlaylistsHandler(w http.ResponseWriter, r *http.Request) {
 		}
 		models, err = s.store.Playlists.GetPlaylistsByUser(ctx, targetUser.ID)
 		for _, m := range models {
-			playlists = append(playlists, m.ToAPI())
+			playlists = append(playlists, s.playlistToAPI(m))
 		}
 	} else {
 		models, err = s.store.Playlists.GetPlaylists(ctx)
 
 		for _, m := range models {
 			if m.Public || m.OwnerID == user.ID {
-				playlists = append(playlists, m.ToAPI())
+				playlists = append(playlists, s.playlistToAPI(m))
 			}
 		}
 	}
@@ -85,9 +93,14 @@ func (s *Server) getPlaylistHandler(w http.ResponseWriter, r *http.Request) {
 		entries[i] = t.ToAPI()
 	}
 
+	plAPI := s.playlistToAPI(model)
+	if len(tracks) > 0 && plAPI.CoverArt == "" {
+		plAPI.CoverArt = "pl-" + model.ID
+	}
+
 	resp := subsonic.NewResponse(nil)
 	resp.Playlist = &types.PlaylistWithSongs{
-		Playlist: model.ToAPI(),
+		Playlist: plAPI,
 		Entry:    entries,
 	}
 	s.respond(w, r, resp)
@@ -123,6 +136,7 @@ func (s *Server) createPlaylistHandler(w http.ResponseWriter, r *http.Request) {
 			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 			return
 		}
+		s.invalidatePlaylistCoverCache(plID)
 		s.respondOK(w, r)
 		return
 	}
@@ -144,16 +158,27 @@ func (s *Server) createPlaylistHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	model, _ = s.store.Playlists.GetPlaylist(ctx, model.ID)
+	model, err = s.store.Playlists.GetPlaylist(ctx, model.ID)
+	if err != nil || model == nil {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+		return
+	}
 	tracks, _ := s.store.Playlists.GetPlaylistTracks(ctx, user.ID, model.ID)
 	entries := make([]types.Child, len(tracks))
 	for i, t := range tracks {
 		entries[i] = t.ToAPI()
 	}
 
+	s.invalidatePlaylistCoverCache(model.ID)
+
+	plAPI := s.playlistToAPI(model)
+	if len(tracks) > 0 && plAPI.CoverArt == "" {
+		plAPI.CoverArt = "pl-" + model.ID
+	}
+
 	resp := subsonic.NewResponse(nil)
 	resp.Playlist = &types.PlaylistWithSongs{
-		Playlist: model.ToAPI(),
+		Playlist: plAPI,
 		Entry:    entries,
 	}
 	s.respond(w, r, resp)
@@ -218,29 +243,34 @@ func (s *Server) updatePlaylistHandler(w http.ResponseWriter, r *http.Request) {
 			ids[i] = t.ID
 		}
 
-		ids = append(ids, toAdd...)
-
 		if len(toRemove) > 0 {
+			seen := make(map[int]struct{}, len(toRemove))
 			indices := make([]int, 0, len(toRemove))
 			for _, sIdx := range toRemove {
-				var idx int
-				if idx, err = strconv.Atoi(sIdx); err == nil {
-					indices = append(indices, idx)
+				idx, convErr := strconv.Atoi(sIdx)
+				if convErr != nil || idx < 0 || idx >= len(ids) {
+					continue
 				}
+				if _, dup := seen[idx]; dup {
+					continue
+				}
+				seen[idx] = struct{}{}
+				indices = append(indices, idx)
 			}
 			sort.Sort(sort.Reverse(sort.IntSlice(indices)))
 
 			for _, idx := range indices {
-				if idx >= 0 && idx < len(ids) {
-					ids = append(ids[:idx], ids[idx+1:]...)
-				}
+				ids = append(ids[:idx], ids[idx+1:]...)
 			}
 		}
+
+		ids = append(ids, toAdd...)
 
 		if err := s.store.Playlists.UpdatePlaylistTracks(ctx, id, ids); err != nil {
 			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 			return
 		}
+		s.invalidatePlaylistCoverCache(id)
 	}
 
 	s.respondOK(w, r)
@@ -271,6 +301,7 @@ func (s *Server) deletePlaylistHandler(w http.ResponseWriter, r *http.Request) {
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 		return
 	}
+	s.invalidatePlaylistCoverCache(id)
 
 	s.respondOK(w, r)
 }

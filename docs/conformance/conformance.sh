@@ -22,7 +22,8 @@ set -u
 # other's in-flight server (seen 2026-11-13: m5-pass-pg lost 21/47
 # checks after a sibling harness killed its server 23 s in). flock
 # blocks until the previous run has finished.
-exec 200>/tmp/opencode/onzoku-conformance.lock
+LOCK_FILE="${TMPDIR:-/tmp}/onzoku-conformance.lock"
+exec 200>"$LOCK_FILE"
 flock 200
 
 ONZOKU_URL="${ONZOKU_URL:-http://localhost:4100}"
@@ -34,6 +35,8 @@ C="onzoku-conformance"
 
 PASS_COUNT=0
 FAIL_COUNT=0
+NL='
+'
 
 pass() { PASS_COUNT=$((PASS_COUNT + 1)); echo "PASS  $1"; }
 fail() { FAIL_COUNT=$((FAIL_COUNT + 1)); echo "FAIL  $1  $2"; }
@@ -62,33 +65,57 @@ check_envelope() {
 
 	# --- XML
 	out=$(http "${query}&f=xml")
-	code=${out##*$'\n'}
-	body=${out%$'\n'*}
+	code=${out##*"$NL"}
+	body=${out%"$NL"*}
 	if [ "$code" != "200" ]; then
 		fail "$name (xml)" "http $code"
 		return
 	fi
-	case $want in
-	ok)
-		case $body in
-		*'<subsonic-response status="ok"'*) pass "$name (xml)" ;;
-		*) fail "$name (xml)" "expected status=ok: $body" ;;
-		esac
+	case $body in
+	*'<Response>'* | *'<Response '*)
+		fail "$name (xml)" "unexpected <Response> root wrapper: $body"
 		;;
 	*)
-		case $body in
-		*"<subsonic-response status=\"failed\""*">"*"code=\"$want\""*)
-			pass "$name (xml)"
+		xml_root=$body
+		case $xml_root in
+		'<?xml '*'?>'*) xml_root=${xml_root#*"?>"} ;;
+		esac
+		while :; do
+			case $xml_root in
+			' '* | '	'* | "$NL"*) xml_root=${xml_root#?} ;;
+			*) break ;;
+			esac
+		done
+		case $xml_root in
+		'<subsonic-response '*)
+			case $want in
+			ok)
+				case $xml_root in
+				'<subsonic-response '*'status="ok"'*) pass "$name (xml)" ;;
+				*) fail "$name (xml)" "expected status=ok: $body" ;;
+				esac
+				;;
+			*)
+				case $xml_root in
+				'<subsonic-response '*'status="failed"'*'>'*'code="'"$want"'"'*)
+					pass "$name (xml)"
+					;;
+				*) fail "$name (xml)" "expected code=$want: $body" ;;
+				esac
+				;;
+			esac
 			;;
-		*) fail "$name (xml)" "expected code=$want: $body" ;;
+		*)
+			fail "$name (xml)" "expected root <subsonic-response: $body"
+			;;
 		esac
 		;;
 	esac
 
 	# --- JSON
 	out=$(http "${query}&f=json")
-	code=${out##*$'\n'}
-	body=${out%$'\n'*}
+	code=${out##*"$NL"}
+	body=${out%"$NL"*}
 	if [ "$code" != "200" ]; then
 		fail "$name (json)" "http $code"
 		return
@@ -116,14 +143,14 @@ check_jsonp() {
 	name=$1
 	query=$2
 	out=$(http "${query}&f=jsonp&callback=conform")
-	code=${out##*$'\n'}
-	body=${out%$'\n'*}
+	code=${out##*"$NL"}
+	body=${out%"$NL"*}
 	case $body in
 	"conform("*");")
 		inner=${body#conform(}
-		inner=${inner%;}
+		inner=${inner%);}
 		status=$(json_status "$inner")
-		if [ "$code" = "200" ] && [ "$status" != "missing" ]; then
+		if [ "$code" = "200" ] && [ -n "$status" ] && [ "$status" != "missing" ]; then
 			pass "$name (jsonp)"
 		else
 			fail "$name (jsonp)" "wrapper ok but payload not parseable: $body"
@@ -204,6 +231,7 @@ ROUTES='
 /rest/getIndexes.view
 /rest/getInternetRadioStations.view
 /rest/getLicense.view
+/rest/getLyricProviders.view
 /rest/getLyricsBySongId.view
 /rest/getLyrics.view
 /rest/getMusicDirectory.view
@@ -226,12 +254,15 @@ ROUTES='
 /rest/getStarred2.view
 /rest/getStarred.view
 /rest/getTopSongs.view
+/rest/getTranscodeDecision.view
 /rest/getUsers.view
 /rest/getUser.view
 /rest/getVideoInfo.view
 /rest/getVideos.view
 /rest/hls.m3u8
 /rest/jukeboxControl.view
+/rest/onzoku/getQuickPicks
+/rest/onzoku/transcodeStats
 /rest/ping.view
 /rest/refreshPodcasts.view
 /rest/savePlayQueueByIndex.view
@@ -250,6 +281,7 @@ ROUTES='
 /rest/updatePlaylist.view
 /rest/updateShare.view
 /rest/updateUser.view
+/rest/upload.view
 '
 
 # check_route <route> <query> <mode>
@@ -263,8 +295,8 @@ check_route() {
 	name="sweep $route ($mode)"
 
 	out=$(http "${query}&f=json")
-	code=${out##*$'\n'}
-	body=${out%$'\n'*}
+	code=${out##*"$NL"}
+	body=${out%"$NL"*}
 	if [ "$code" != "200" ]; then
 		fail "$name" "http $code"
 		return

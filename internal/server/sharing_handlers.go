@@ -2,15 +2,107 @@ package server
 
 import (
 	"crypto/sha256"
+	"crypto/subtle"
 	"fmt"
+	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/rapidfuge/onzoku/internal/subsonic"
 	"github.com/rapidfuge/onzoku/internal/types"
+	"golang.org/x/crypto/bcrypt"
 )
+
+const (
+	sharePassMaxFailures = 10
+	sharePassWindow      = 5 * time.Minute
+	shareVisitTTL        = 60 * time.Second
+)
+
+type sharePassLimitEntry struct {
+	failures    int
+	windowStart time.Time
+}
+
+type sharePassRateLimiter struct {
+	mu          sync.Mutex
+	entries     map[string]sharePassLimitEntry
+	lastCleanup time.Time
+	maxFailures int
+	window      time.Duration
+}
+
+func newSharePassRateLimiter(maxFailures int, window time.Duration) *sharePassRateLimiter {
+	return &sharePassRateLimiter{
+		entries:     make(map[string]sharePassLimitEntry),
+		maxFailures: maxFailures,
+		window:      window,
+	}
+}
+
+func (l *sharePassRateLimiter) cleanupLocked(now time.Time) {
+	if !l.lastCleanup.IsZero() && now.Sub(l.lastCleanup) < l.window && len(l.entries) <= 1024 {
+		return
+	}
+	for k, e := range l.entries {
+		if now.Sub(e.windowStart) >= l.window {
+			delete(l.entries, k)
+		}
+	}
+	l.lastCleanup = now
+}
+
+func (l *sharePassRateLimiter) allow(key string, now time.Time) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.cleanupLocked(now)
+	e, ok := l.entries[key]
+	if !ok {
+		return true
+	}
+	if now.Sub(e.windowStart) >= l.window {
+		delete(l.entries, key)
+		return true
+	}
+	return e.failures < l.maxFailures
+}
+
+func (l *sharePassRateLimiter) recordFailure(key string, now time.Time) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.cleanupLocked(now)
+	e, ok := l.entries[key]
+	if !ok || now.Sub(e.windowStart) >= l.window {
+		l.entries[key] = sharePassLimitEntry{failures: 1, windowStart: now}
+		return
+	}
+	e.failures++
+	l.entries[key] = e
+}
+
+func (l *sharePassRateLimiter) reset(key string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	delete(l.entries, key)
+}
+
+var sharePassLimiter = newSharePassRateLimiter(sharePassMaxFailures, sharePassWindow)
+
+func sharePassRateKey(r *http.Request, shareID string) string {
+	ip := ""
+	if r != nil && r.RemoteAddr != "" {
+		if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+			ip = host
+		} else {
+			ip = r.RemoteAddr
+		}
+	}
+	return ip + "|" + shareID
+}
 
 // HashSharePassword returns the sha256-hex of the plaintext share password; "" in → "" out (no password).
 func HashSharePassword(pw string) string {
@@ -21,24 +113,84 @@ func HashSharePassword(pw string) string {
 	return fmt.Sprintf("%x", sum)
 }
 
+func hashSharePasswordBcrypt(pw string) (string, error) {
+	if pw == "" {
+		return "", nil
+	}
+	h, err := bcrypt.GenerateFromPassword([]byte(pw), bcrypt.DefaultCost)
+	if err != nil {
+		return "", err
+	}
+	return string(h), nil
+}
+
+func isBcryptHash(s string) bool {
+	return strings.HasPrefix(s, "$2a$") || strings.HasPrefix(s, "$2b$") || strings.HasPrefix(s, "$2y$")
+}
+
+func isHex(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
 func verifySharePassword(storedHash, provided string) bool {
 	if storedHash == "" {
 		return provided == ""
 	}
-	return HashSharePassword(provided) == storedHash
+	if provided == "" {
+		return false
+	}
+	if isBcryptHash(storedHash) {
+		return bcrypt.CompareHashAndPassword([]byte(storedHash), []byte(provided)) == nil
+	}
+	if len(storedHash) == 64 && isHex(storedHash) {
+		got := HashSharePassword(provided)
+		return subtle.ConstantTimeCompare([]byte(got), []byte(strings.ToLower(storedHash))) == 1
+	}
+	return subtle.ConstantTimeCompare([]byte(provided), []byte(storedHash)) == 1
 }
 
 func (s *Server) sharePublicURL(shareID string) string {
 	return s.config.PublicURLBase() + "/share/" + shareID
 }
 
+func isValidRequestHost(host string) bool {
+	if host == "" || len(host) > 255 {
+		return false
+	}
+	for i := 0; i < len(host); i++ {
+		c := host[i]
+		if c <= 0x20 || c >= 0x7f || c == '/' || c == '\\' || c == '@' || c == '?' || c == '#' {
+			return false
+		}
+	}
+	u, err := url.Parse("http://" + host)
+	if err != nil || u.Host != host || u.Hostname() == "" {
+		return false
+	}
+	return true
+}
+
 func (s *Server) requestPublicBase(r *http.Request) string {
 	if s.config.PublicURL != "" || r == nil {
 		return s.config.PublicURLBase()
 	}
-	host := strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Host"), ",")[0])
+	host := ""
+	if xfh := strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Host"), ",")[0]); isValidRequestHost(xfh) {
+		host = xfh
+	}
 	if host == "" {
-		host = strings.TrimSpace(r.Host)
+		if rh := strings.TrimSpace(r.Host); isValidRequestHost(rh) {
+			host = rh
+		}
 	}
 	if host == "" {
 		return s.config.PublicURLBase()
@@ -57,13 +209,21 @@ func (s *Server) sharePublicURLForRequest(r *http.Request, shareID string) strin
 }
 
 func (s *Server) noteShareVisit(shareID string) bool {
-	now := time.Now()
+	return s.noteShareVisitAt(shareID, time.Now())
+}
+
+func (s *Server) noteShareVisitAt(shareID string, now time.Time) bool {
 	s.shareVisitMu.Lock()
 	defer s.shareVisitMu.Unlock()
 	if s.shareVisits == nil {
 		s.shareVisits = make(map[string]time.Time)
 	}
-	if last, ok := s.shareVisits[shareID]; ok && now.Sub(last) < 60*time.Second {
+	for id, last := range s.shareVisits {
+		if now.Sub(last) >= shareVisitTTL {
+			delete(s.shareVisits, id)
+		}
+	}
+	if last, ok := s.shareVisits[shareID]; ok && now.Sub(last) < shareVisitTTL {
 		return false
 	}
 	s.shareVisits[shareID] = now
@@ -131,8 +291,13 @@ func (s *Server) createShareHandler(w http.ResponseWriter, r *http.Request) {
 		expires = &t
 	}
 
+	pwHash, err := hashSharePasswordBcrypt(q.Get("password"))
+	if err != nil {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+		return
+	}
 	id := subsonic.GenerateID()
-	err := s.store.Interactions.CreateShare(ctx, user.ID, id, desc, HashSharePassword(q.Get("password")), expires, ids)
+	err = s.store.Interactions.CreateShare(ctx, user.ID, id, desc, pwHash, expires, ids)
 	if err != nil {
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 		return
@@ -201,7 +366,11 @@ func (s *Server) updateShareHandler(w http.ResponseWriter, r *http.Request) {
 
 	var pwHash *string
 	if q.Has("password") {
-		h := HashSharePassword(q.Get("password"))
+		h, err := hashSharePasswordBcrypt(q.Get("password"))
+		if err != nil {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+			return
+		}
 		pwHash = &h
 	}
 

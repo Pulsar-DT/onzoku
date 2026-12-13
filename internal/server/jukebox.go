@@ -56,6 +56,9 @@ func (j *jukeboxState) setQueue(queue []types.Child) {
 	j.queue = queue
 	j.current = 0
 	j.position = 0
+	if len(queue) == 0 {
+		j.playing = false
+	}
 }
 
 func (j *jukeboxState) addQueue(queue []types.Child) {
@@ -108,13 +111,20 @@ func (j *jukeboxState) remove(index int) error {
 		return errJukeboxOutOfRange
 	}
 	j.queue = append(j.queue[:index], j.queue[index+1:]...)
-	if j.current >= len(j.queue) {
-		j.current = len(j.queue) - 1
-	}
 	if len(j.queue) == 0 {
 		j.current = 0
 		j.playing = false
 		j.position = 0
+		return nil
+	}
+	switch {
+	case index < j.current:
+		j.current--
+	case index == j.current:
+		j.position = 0
+		if j.current >= len(j.queue) {
+			j.current = len(j.queue) - 1
+		}
 	}
 	return nil
 }
@@ -133,6 +143,9 @@ func (j *jukeboxState) shuffle() {
 	defer j.mu.Unlock()
 	if len(j.queue) < 2 {
 		return
+	}
+	if j.current < 0 || j.current >= len(j.queue) {
+		j.current = 0
 	}
 	cur := j.queue[j.current]
 	rest := append(append([]types.Child{}, j.queue[:j.current]...), j.queue[j.current+1:]...)

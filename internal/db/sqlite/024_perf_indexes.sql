@@ -1,0 +1,13 @@
+CREATE INDEX IF NOT EXISTS idx_media_file_library_id ON media_file(library_id);
+CREATE INDEX IF NOT EXISTS idx_media_file_folder_id ON media_file(folder_id);
+CREATE INDEX IF NOT EXISTS idx_media_file_artist ON media_file(artist);
+CREATE INDEX IF NOT EXISTS idx_media_file_year ON media_file(year);
+CREATE INDEX IF NOT EXISTS idx_media_file_mbz_recording_id ON media_file(mbz_recording_id);
+CREATE INDEX IF NOT EXISTS idx_media_file_artists_media_file_id ON media_file_artists(media_file_id);
+CREATE INDEX IF NOT EXISTS idx_album_library_id ON album(library_id);
+CREATE INDEX IF NOT EXISTS idx_album_library_created_at ON album(library_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_album_artists_artist_id ON album_artists(artist_id);
+CREATE INDEX IF NOT EXISTS idx_library_artist_artist_id ON library_artist(artist_id);
+CREATE INDEX IF NOT EXISTS idx_playlist_tracks_media_file_id ON playlist_tracks(media_file_id);
+CREATE INDEX IF NOT EXISTS idx_track_stats_user_plays ON track_stats(user_id, play_count DESC, play_date DESC);
+CREATE INDEX IF NOT EXISTS idx_scrobbles_user_time ON scrobbles(user_id, submission_time);

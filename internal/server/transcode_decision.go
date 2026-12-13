@@ -1,8 +1,10 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -41,11 +43,17 @@ func (s *Server) getTranscodeDecisionHandler(w http.ResponseWriter, r *http.Requ
 	}
 
 	var info *types.ClientInfo
-	if r.ContentLength > 0 {
-		info = &types.ClientInfo{}
-		if err := json.NewDecoder(r.Body).Decode(info); err != nil {
-			s.log.Warn("getTranscodeDecision: bad client info body", "err", err)
-			info = nil
+	if r.Body != nil {
+		raw, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+		if err != nil {
+			s.log.Warn("getTranscodeDecision: read client info body", "err", err)
+		} else if trimmed := bytes.TrimSpace(raw); len(trimmed) > 0 {
+			var parsed types.ClientInfo
+			if err := json.Unmarshal(trimmed, &parsed); err != nil {
+				s.log.Warn("getTranscodeDecision: bad client info body", "err", err)
+			} else {
+				info = &parsed
+			}
 		}
 	}
 
@@ -96,10 +104,15 @@ func (s *Server) decideTranscode(r *http.Request, track *db.TrackModel, info *ty
 			d.ErrorReason = "ffmpeg unavailable"
 			return d
 		}
+		tok := s.mintTranscodeParams(r.Form.Get("mediaType"), track, dec.Profile)
+		if tok == "" {
+			d.ErrorReason = "failed to mint transcode params"
+			return d
+		}
 		d.CanTranscode = true
 		d.TranscodeReason = []string{dec.Reason}
 		d.TranscodeStream = streamDetailsForProfile(dec.Profile)
-		d.TranscodeParams = s.mintTranscodeParams(r.Form.Get("mediaType"), track, dec.Profile)
+		d.TranscodeParams = tok
 		return d
 	}
 
@@ -110,21 +123,49 @@ func (s *Server) decideTranscode(r *http.Request, track *db.TrackModel, info *ty
 		if err == nil {
 			enabled := make([]transcode.Profile, 0, len(profiles))
 			for _, p := range profiles {
-				enabled = append(enabled, transcode.Profile{ID: p.ID, Format: p.Format, BitRate: p.BitRate})
+				tp := transcode.Profile{ID: p.ID, Format: p.Format, BitRate: p.BitRate}
+				if matchesClientTranscodingProfiles(info.TranscodingProfiles, &tp) {
+					enabled = append(enabled, tp)
+				}
 			}
 			budget := info.MaxTranscodingAudioBitrate / 1000
 			if budget <= 0 {
 				budget = 100000
 			}
 			if p := transcode.PickBest(enabled, budget); p != nil {
-				d.CanTranscode = true
-				d.TranscodeReason = []string{"client transcoding profiles"}
-				d.TranscodeStream = streamDetailsForProfile(p)
-				d.TranscodeParams = s.mintTranscodeParams(r.Form.Get("mediaType"), track, p)
+				tok := s.mintTranscodeParams(r.Form.Get("mediaType"), track, p)
+				if tok == "" {
+					d.CanTranscode = false
+					d.ErrorReason = "failed to mint transcode params"
+				} else {
+					d.CanTranscode = true
+					d.TranscodeReason = []string{"client transcoding profiles"}
+					d.TranscodeStream = streamDetailsForProfile(p)
+					d.TranscodeParams = tok
+				}
 			}
 		}
 	}
 	return d
+}
+
+func matchesClientTranscodingProfiles(clientProfiles []types.TranscodingProfile, p *transcode.Profile) bool {
+	sd := streamDetailsForProfile(p)
+	for _, cp := range clientProfiles {
+		if cp.Protocol != "" && !strings.EqualFold(cp.Protocol, sd.Protocol) {
+			continue
+		}
+		if cp.Container != "" && !strings.EqualFold(cp.Container, sd.Container) &&
+			!strings.EqualFold(sourceContainer(strings.ToLower(cp.Container)), sd.Container) {
+			continue
+		}
+		if cp.AudioCodec != "" && !strings.EqualFold(cp.AudioCodec, sd.Codec) &&
+			!strings.EqualFold(cp.AudioCodec, p.Format) {
+			continue
+		}
+		return true
+	}
+	return false
 }
 
 func (s *Server) clientCanDirectPlay(info *types.ClientInfo, container, codec string, bitrateBps int) bool {
@@ -156,8 +197,11 @@ func (s *Server) clientCanDirectPlay(info *types.ClientInfo, container, codec st
 			if !strings.EqualFold(l.Name, "audioBitrate") {
 				continue
 			}
+			if len(l.Values) == 0 {
+				continue
+			}
 			v, err := strconv.Atoi(strings.TrimSpace(l.Values[0]))
-			if err != nil || len(l.Values) == 0 {
+			if err != nil {
 				continue
 			}
 			switch strings.ToLower(l.Comparison) {

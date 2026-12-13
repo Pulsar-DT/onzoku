@@ -23,14 +23,14 @@ func (s *Server) starHandler(w http.ResponseWriter, r *http.Request) {
 	for _, id := range ids {
 		isTrack, err := s.store.Tracks.IsTrackID(ctx, id)
 		if err != nil {
-			s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 			return
 		}
 		if isTrack {
 			var stats *db.TrackStatsModel
 			stats, err = s.store.Interactions.GetTrackStats(ctx, user.ID, id)
 			if err != nil {
-				s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
+				s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 				return
 			}
 
@@ -56,14 +56,14 @@ func (s *Server) starHandler(w http.ResponseWriter, r *http.Request) {
 			var isAlbum bool
 			isAlbum, err = s.store.Albums.IsAlbumID(ctx, id)
 			if err != nil {
-				s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
+				s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 				return
 			}
 			if isAlbum {
 				var stats *db.AlbumStatsModel
 				stats, err = s.store.Interactions.GetAlbumStats(ctx, user.ID, id)
 				if err != nil {
-					s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
+					s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 					return
 				}
 
@@ -86,14 +86,14 @@ func (s *Server) starHandler(w http.ResponseWriter, r *http.Request) {
 				var isArtist bool
 				isArtist, err = s.store.Artists.IsArtistID(ctx, id)
 				if err != nil {
-					s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
+					s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 					return
 				}
 				if isArtist {
 					var stats *db.ArtistStatsModel
 					stats, err = s.store.Interactions.GetArtistStats(ctx, user.ID, id)
 					if err != nil {
-						s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
+						s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 						return
 					}
 
@@ -124,7 +124,7 @@ func (s *Server) starHandler(w http.ResponseWriter, r *http.Request) {
 	for _, albumId := range albumIds {
 		stats, err := s.store.Interactions.GetAlbumStats(ctx, user.ID, albumId)
 		if err != nil {
-			s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 			return
 		}
 
@@ -150,7 +150,7 @@ func (s *Server) starHandler(w http.ResponseWriter, r *http.Request) {
 	for _, artistId := range artistIds {
 		stats, err := s.store.Interactions.GetArtistStats(ctx, user.ID, artistId)
 		if err != nil {
-			s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 			return
 		}
 
@@ -185,14 +185,14 @@ func (s *Server) unstarHandler(w http.ResponseWriter, r *http.Request) {
 	for _, id := range ids {
 		isTrack, err := s.store.Tracks.IsTrackID(ctx, id)
 		if err != nil {
-			s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 			return
 		}
 		if isTrack {
 			var stats *db.TrackStatsModel
 			stats, err = s.store.Interactions.GetTrackStats(ctx, user.ID, id)
 			if err != nil {
-				s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
+				s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 				return
 			}
 
@@ -211,14 +211,14 @@ func (s *Server) unstarHandler(w http.ResponseWriter, r *http.Request) {
 			var isAlbum bool
 			isAlbum, err = s.store.Albums.IsAlbumID(ctx, id)
 			if err != nil {
-				s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
+				s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 				return
 			}
 			if isAlbum {
 				var stats *db.AlbumStatsModel
 				stats, err = s.store.Interactions.GetAlbumStats(ctx, user.ID, id)
 				if err != nil {
-					s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
+					s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 					return
 				}
 
@@ -236,14 +236,14 @@ func (s *Server) unstarHandler(w http.ResponseWriter, r *http.Request) {
 				var isArtist bool
 				isArtist, err = s.store.Artists.IsArtistID(ctx, id)
 				if err != nil {
-					s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
+					s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 					return
 				}
 				if isArtist {
 					var stats *db.ArtistStatsModel
 					stats, err = s.store.Interactions.GetArtistStats(ctx, user.ID, id)
 					if err != nil {
-						s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
+						s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 						return
 					}
 
@@ -268,7 +268,7 @@ func (s *Server) unstarHandler(w http.ResponseWriter, r *http.Request) {
 	for _, albumId := range albumIds {
 		stats, err := s.store.Interactions.GetAlbumStats(ctx, user.ID, albumId)
 		if err != nil {
-			s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 			return
 		}
 
@@ -288,7 +288,7 @@ func (s *Server) unstarHandler(w http.ResponseWriter, r *http.Request) {
 	for _, artistId := range artistIds {
 		stats, err := s.store.Interactions.GetArtistStats(ctx, user.ID, artistId)
 		if err != nil {
-			s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 			return
 		}
 
@@ -330,14 +330,14 @@ func (s *Server) setRatingHandler(w http.ResponseWriter, r *http.Request) {
 
 	isTrack, err := s.store.Tracks.IsTrackID(ctx, id)
 	if err != nil {
-		s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 		return
 	}
 	if isTrack {
 		var stats *db.TrackStatsModel
 		stats, err = s.store.Interactions.GetTrackStats(ctx, user.ID, id)
 		if err != nil {
-			s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 			return
 		}
 
@@ -360,7 +360,7 @@ func (s *Server) setRatingHandler(w http.ResponseWriter, r *http.Request) {
 		var isAlbum bool
 		isAlbum, err = s.store.Albums.IsAlbumID(ctx, id)
 		if err != nil {
-			s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 			return
 		}
 
@@ -368,7 +368,7 @@ func (s *Server) setRatingHandler(w http.ResponseWriter, r *http.Request) {
 			var stats *db.AlbumStatsModel
 			stats, err = s.store.Interactions.GetAlbumStats(ctx, user.ID, id)
 			if err != nil {
-				s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
+				s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 				return
 			}
 
@@ -390,7 +390,7 @@ func (s *Server) setRatingHandler(w http.ResponseWriter, r *http.Request) {
 			var isArtist bool
 			isArtist, err = s.store.Artists.IsArtistID(ctx, id)
 			if err != nil {
-				s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
+				s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 				return
 			}
 
@@ -398,7 +398,7 @@ func (s *Server) setRatingHandler(w http.ResponseWriter, r *http.Request) {
 				var stats *db.ArtistStatsModel
 				stats, err = s.store.Interactions.GetArtistStats(ctx, user.ID, id)
 				if err != nil {
-					s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
+					s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 					return
 				}
 

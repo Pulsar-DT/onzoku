@@ -29,17 +29,23 @@ var errNoFrontCover = errors.New("caa: release has no front cover")
 
 // StartCAAFill launches the background fill phase.
 func (e *Engine) StartCAAFill() {
+	baseCtx := e.baseCtx()
+	if baseCtx.Err() != nil {
+		return
+	}
 	e.caaMu.Lock()
 	defer e.caaMu.Unlock()
 	if e.caaRunning {
 		return
 	}
 	e.caaRunning = true
-	go e.caaFill()
+	e.bgWG.Add(1)
+	go e.caaFill(baseCtx)
 }
 
-func (e *Engine) caaFill() {
-	ctx, cancel := context.WithTimeout(context.Background(), caaFillMax)
+func (e *Engine) caaFill(parent context.Context) {
+	defer e.bgWG.Done()
+	ctx, cancel := context.WithTimeout(parent, caaFillMax)
 	defer cancel()
 	defer func() {
 		e.caaMu.Lock()
@@ -56,7 +62,7 @@ func (e *Engine) caaFill() {
 	client := &http.Client{Timeout: caaTimeout}
 	var rlMu sync.Mutex
 	var last time.Time
-	throttle := func() {
+	throttle := func() bool {
 		rlMu.Lock()
 		now := time.Now()
 		wait := last.Add(caaRate).Sub(now)
@@ -66,8 +72,15 @@ func (e *Engine) caaFill() {
 		last = now.Add(wait)
 		rlMu.Unlock()
 		if wait > 0 {
-			time.Sleep(wait)
+			timer := time.NewTimer(wait)
+			defer timer.Stop()
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				return false
+			}
 		}
+		return ctx.Err() == nil
 	}
 
 	jobs := make(chan db.CAACandidate, caaWorkers)
@@ -81,8 +94,13 @@ func (e *Engine) caaFill() {
 		go func() {
 			defer wg.Done()
 			for c := range jobs {
-				throttle()
+				if !throttle() {
+					return
+				}
 				if err := e.caaFetchAlbum(ctx, client, c); err != nil {
+					if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+						return
+					}
 					if errors.Is(err, errNoFrontCover) {
 						e.log.Debug("caa fill: no front cover", "album", c.AlbumID, "mbid", c.MbzAlbumID)
 					} else {
@@ -96,8 +114,13 @@ func (e *Engine) caaFill() {
 			}
 		}()
 	}
+feedLoop:
 	for _, c := range cands {
-		jobs <- c
+		select {
+		case jobs <- c:
+		case <-ctx.Done():
+			break feedLoop
+		}
 	}
 	close(jobs)
 	wg.Wait()
@@ -107,17 +130,21 @@ func (e *Engine) caaFill() {
 func (e *Engine) caaFetchAlbum(ctx context.Context, client *http.Client, c db.CAACandidate) error {
 	var urls []string
 	base := strings.TrimSuffix(e.caaBase, "/")
+	if base == "" {
+		base = strings.TrimSuffix(defaultCAABaseURL, "/")
+	}
 	if c.MbzAlbumID != "" {
 		urls = append(urls, base+"/"+c.MbzAlbumID+"/front")
 	}
 	if c.MbzReleaseGroupID != "" {
-		rgBase := base
-		if strings.HasSuffix(rgBase, "/release") {
-			rgBase = strings.TrimSuffix(rgBase, "/release") + "/release-group"
-		} else if rgBase != base {
-			rgBase = rgBase + "/release-group"
-		} else {
-			rgBase = "https://coverartarchive.org/release-group"
+		var rgBase string
+		switch {
+		case strings.HasSuffix(base, "/release"):
+			rgBase = strings.TrimSuffix(base, "/release") + "/release-group"
+		case strings.HasSuffix(base, "/release-group"):
+			rgBase = base
+		default:
+			rgBase = base + "/release-group"
 		}
 		urls = append(urls, rgBase+"/"+c.MbzReleaseGroupID+"/front")
 	}

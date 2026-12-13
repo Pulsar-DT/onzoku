@@ -23,18 +23,21 @@ func (s *Server) getOpenSubsonicExtensionsHandler(w http.ResponseWriter, r *http
 	response.Extensions = []types.OpenSubsonicExtension{
 		{Name: "apiKeyAuthentication", Versions: []int{1}},
 		{Name: "formPost", Versions: []int{1}},
+		{Name: "getQuickPicks", Versions: []int{1}},
 		{Name: "indexBasedQueue", Versions: []int{1}},
+		{Name: "lyricsTrace", Versions: []int{1}},
 		{Name: "playbackReport", Versions: []int{1}},
 		{Name: "songLyrics", Versions: []int{1, 2}},
 		{Name: "transcodeOffset", Versions: []int{1}},
 		{Name: "transcoding", Versions: []int{1}},
+		{Name: "uploadLibrary", Versions: []int{1}},
 		{
 			Name:          "onzoku",
 			Versions:      []int{1},
 			ServerVersion: subsonic.Version,
 			Capabilities: []string{
 				"apiKey", "integrations", "library", "logs",
-				"scan", "server", "transcodeProfile",
+				"scan", "server", "transcodeProfile", "transcodeStats",
 			},
 		},
 	}

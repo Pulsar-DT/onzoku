@@ -1,5 +1,7 @@
 package types
 
+import "encoding/xml"
+
 // Response is the top-level Subsonic response wrapper.
 type Response struct {
 	SubsonicResponse SubsonicResponse `json:"subsonic-response" xml:"subsonic-response"`
@@ -7,11 +9,12 @@ type Response struct {
 
 // SubsonicResponse contains the actual response data.
 type SubsonicResponse struct {
-	Status        string `json:"status" xml:"status,attr"`
-	Version       string `json:"version" xml:"version,attr"`
-	Type          string `json:"type,omitempty" xml:"type,attr,omitempty"`
-	ServerVersion string `json:"serverVersion,omitempty" xml:"serverVersion,attr,omitempty"`
-	OpenSubsonic  bool   `json:"openSubsonic,omitempty" xml:"openSubsonic,attr,omitempty"`
+	XMLName       xml.Name `json:"-" xml:"subsonic-response"`
+	Status        string   `json:"status" xml:"status,attr"`
+	Version       string   `json:"version" xml:"version,attr"`
+	Type          string   `json:"type,omitempty" xml:"type,attr,omitempty"`
+	ServerVersion string   `json:"serverVersion,omitempty" xml:"serverVersion,attr,omitempty"`
+	OpenSubsonic  bool     `json:"openSubsonic,omitempty" xml:"openSubsonic,attr,omitempty"`
 
 	Error *Error `json:"error,omitempty" xml:"error,omitempty"`
 
@@ -41,6 +44,8 @@ type SubsonicResponse struct {
 	OnzokuServerInfo        *OnzokuServerInfo        `json:"onzokuServerInfo,omitempty" xml:"onzokuServerInfo,omitempty"`
 	OnzokuLogEntries        *OnzokuLogEntries        `json:"onzokuLogEntries,omitempty" xml:"onzokuLogEntries,omitempty"`
 	OnzokuTranscodeProfiles *OnzokuTranscodeProfiles `json:"onzokuTranscodeProfiles,omitempty" xml:"onzokuTranscodeProfiles,omitempty"`
+	OnzokuTranscodeStats    *OnzokuTranscodeStats    `json:"onzokuTranscodeStats,omitempty" xml:"onzokuTranscodeStats,omitempty"`
+	OnzokuTranscodeClear    *OnzokuTranscodeClear    `json:"onzokuTranscodeClear,omitempty" xml:"onzokuTranscodeClear,omitempty"`
 	OnzokuLibraries         *OnzokuLibraries         `json:"onzokuLibraries,omitempty" xml:"onzokuLibraries,omitempty"`
 	OnzokuLyricsTrace       *OnzokuLyricsTrace       `json:"onzokuLyricsTrace,omitempty" xml:"onzokuLyricsTrace,omitempty"`
 	OnzokuLyricProviders    *OnzokuLyricProviders    `json:"onzokuLyricProviders,omitempty" xml:"onzokuLyricProviders,omitempty"`

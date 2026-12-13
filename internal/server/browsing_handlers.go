@@ -186,7 +186,12 @@ func (s *Server) getArtistsHandler(w http.ResponseWriter, r *http.Request) {
 
 	var artists []*db.ArtistModel
 	if libID == 0 || hasLibraryAccess(user, libID) {
-		artists, _ = s.store.Artists.GetArtists(ctx, user.ID, libID, "name")
+		var err error
+		artists, err = s.store.Artists.GetArtists(ctx, user.ID, libID, "name")
+		if err != nil {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+			return
+		}
 	}
 
 	indicesMap := make(map[string][]types.ArtistID3)
@@ -354,6 +359,8 @@ func (s *Server) getTopSongsHandler(w http.ResponseWriter, r *http.Request) {
 	count, _ := strconv.Atoi(q.Get("count"))
 	if count <= 0 {
 		count = 50
+	} else if count > maxListSize {
+		count = maxListSize
 	}
 
 	var (
@@ -476,19 +483,29 @@ func (s *Server) getSimilarSongsHandler(w http.ResponseWriter, r *http.Request) 
 	n, _ := strconv.Atoi(count)
 	if n <= 0 {
 		n = 50
+	} else if n > maxListSize {
+		n = maxListSize
 	}
 
 	anchor, err := s.store.Tracks.GetTrack(ctx, user.ID, id)
-	if err != nil || anchor == nil {
+	if err != nil {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+		return
+	}
+	if anchor == nil {
 		artist, aerr := s.store.Artists.GetArtist(ctx, user.ID, id)
-		if aerr != nil || artist == nil {
-			s.log.Debug("getSimilarSongs: unknown song/artist id", "id", id, "user", user.ID, "err", err)
+		if aerr != nil {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+			return
+		}
+		if artist == nil {
+			s.log.Debug("getSimilarSongs: unknown song/artist id", "id", id, "user", user.ID)
 			s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
 			return
 		}
 		songs, serr := s.similarForArtist(ctx, user, id, n, "")
 		if serr != nil {
-			s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 			return
 		}
 		resp := subsonic.NewResponse(nil)
@@ -499,7 +516,7 @@ func (s *Server) getSimilarSongsHandler(w http.ResponseWriter, r *http.Request) 
 
 	songs, err := s.similarSongsForTrack(ctx, user, anchor, n)
 	if err != nil {
-		s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 		return
 	}
 
@@ -523,19 +540,29 @@ func (s *Server) getSimilarSongs2Handler(w http.ResponseWriter, r *http.Request)
 	n, _ := strconv.Atoi(count)
 	if n <= 0 {
 		n = 50
+	} else if n > maxListSize {
+		n = maxListSize
 	}
 
 	artist, err := s.store.Artists.GetArtist(ctx, user.ID, id)
-	if err != nil || artist == nil {
+	if err != nil {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+		return
+	}
+	if artist == nil {
 		anchor, terr := s.store.Tracks.GetTrack(ctx, user.ID, id)
-		if terr != nil || anchor == nil {
-			s.log.Debug("getSimilarSongs2: unknown artist/song id", "id", id, "user", user.ID, "err", err)
+		if terr != nil {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+			return
+		}
+		if anchor == nil {
+			s.log.Debug("getSimilarSongs2: unknown artist/song id", "id", id, "user", user.ID)
 			s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
 			return
 		}
 		songs, serr := s.similarSongsForTrack(ctx, user, anchor, n)
 		if serr != nil {
-			s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 			return
 		}
 		resp := subsonic.NewResponse(nil)
@@ -546,7 +573,7 @@ func (s *Server) getSimilarSongs2Handler(w http.ResponseWriter, r *http.Request)
 
 	songs, err := s.similarForArtist(ctx, user, id, n, "")
 	if err != nil {
-		s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 		return
 	}
 
@@ -638,12 +665,14 @@ func (s *Server) similarSongsForTrack(ctx context.Context, user *types.User, anc
 		}
 	}
 
+	baseGenre := normTitle(anchor.Genre)
+	baseArtists := artistSet(anchor)
 	scored := make([]similarScored, 0, len(pool))
 	for _, t := range pool {
 		if t.ID == anchor.ID {
 			continue
 		}
-		scored = append(scored, similarScored{t, trackSimilarity(anchor, t) + boosts[t.ID]})
+		scored = append(scored, similarScored{t, trackSimilarityPrecomputed(anchor, baseGenre, baseArtists, t) + boosts[t.ID]})
 	}
 
 	mixed := buildSimilarMix(scored, user.ID+"|"+anchor.ID, count)
@@ -655,9 +684,13 @@ func (s *Server) similarSongsForTrack(ctx context.Context, user *types.User, anc
 }
 
 func trackSimilarity(base, cand *db.TrackModel) float64 {
+	return trackSimilarityPrecomputed(base, normTitle(base.Genre), artistSet(base), cand)
+}
+
+func trackSimilarityPrecomputed(base *db.TrackModel, baseGenre string, baseSet map[string]bool, cand *db.TrackModel) float64 {
 	var score float64
 
-	if bg := normTitle(base.Genre); bg != "" && bg == normTitle(cand.Genre) {
+	if baseGenre != "" && baseGenre == normTitle(cand.Genre) {
 		score += 20
 	} else if len(base.GenresJSON) > 0 && len(cand.GenresJSON) > 0 {
 	outer:
@@ -671,7 +704,7 @@ func trackSimilarity(base, cand *db.TrackModel) float64 {
 		}
 	}
 
-	baseSet, candSet := artistSet(base), artistSet(cand)
+	candSet := artistSet(cand)
 	common := 0
 	for id := range baseSet {
 		if candSet[id] {

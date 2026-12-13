@@ -53,10 +53,25 @@ func postUpload(t *testing.T, srv *Server, apiKey, sid, filename string, data []
 	return env
 }
 
+func grantUploadRole(t *testing.T, srv *Server, userID string) {
+	t.Helper()
+	ctx := context.Background()
+	u, err := srv.store.Users.GetUser(ctx, userID)
+	if err != nil {
+		t.Fatalf("get user %s: %v", userID, err)
+	}
+	u.RoleUpload = true
+	if err := srv.store.Users.UpdateUser(ctx, u); err != nil {
+		t.Fatalf("grant upload role %s: %v", userID, err)
+	}
+}
+
 func TestUploadReuploadDoesNotDouble(t *testing.T) {
 	srv := newTestServer(t)
 	user1ID, key1, _ := seedLibraryUser(t, srv, "uone", true)
-	_, key2, _ := seedLibraryUser(t, srv, "utwo", false)
+	user2ID, key2, _ := seedLibraryUser(t, srv, "utwo", false)
+	grantUploadRole(t, srv, user1ID)
+	grantUploadRole(t, srv, user2ID)
 
 	dataA := readFixture(t, filepath.Join("album1", "track-a.flac"))
 
@@ -112,7 +127,8 @@ func TestArchiveUploadAndIntegrationsSurface(t *testing.T) {
 		t.Fatalf("alice musicBrainz/artistInfo = %+v, want 60", r)
 	}
 
-	_, adminKey, _ := seedLibraryUser(t, srv, "adminup", true)
+	adminID, adminKey, _ := seedLibraryUser(t, srv, "adminup", true)
+	grantUploadRole(t, srv, adminID)
 	dataA := readFixture(t, filepath.Join("album1", "track-a.flac"))
 	var zbuf bytes.Buffer
 	zw := zip.NewWriter(&zbuf)
@@ -126,5 +142,15 @@ func TestArchiveUploadAndIntegrationsSurface(t *testing.T) {
 	res := postUpload(t, srv, adminKey, "", "release.zip", zbuf.Bytes())
 	if res.Status != "ok" || res.Upload == nil || len(res.Upload.Uploads) != 1 {
 		t.Fatalf("zip upload = %+v", res)
+	}
+}
+
+func TestUploadRequiresUploadRole(t *testing.T) {
+	srv := newTestServer(t)
+	_, key, _ := seedLibraryUser(t, srv, "noupload", false)
+
+	res := postUpload(t, srv, key, "", "track.flac", []byte("not-a-real-flac"))
+	if res.Status != "failed" || res.Error == nil || res.Error.Code != subsonic.ErrUnauthorized {
+		t.Fatalf("upload without UploadRole = %+v, want failed/%d", res, subsonic.ErrUnauthorized)
 	}
 }

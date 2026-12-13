@@ -270,10 +270,14 @@ func (p *lyricsProvider) fetchWithStored(ctx context.Context, artist, title, alb
 		return 0, false
 	}
 
+	allowByModel := lyricAllowByModelFrom(ctx)
 	var cached cacheEnvelope
 	sig := ""
 	if tiered {
 		sig = "\x00" + lyricPrefSignature(prefs)
+	}
+	if allowByModel {
+		sig += "\x00bymodel=1"
 	}
 	key := sha256.Sum256([]byte(artist + "\x00" + title + "\x00" + album + sig))
 	path := filepath.Join(p.cacheDir, hex.EncodeToString(key[:])+".txt")
@@ -319,6 +323,7 @@ func (p *lyricsProvider) fetchWithStored(ctx context.Context, artist, title, alb
 				if !cacheEnabled {
 					add(providerStep{Provider: "cache", Consulted: true, Outcome: "miss", Rank: cachedTier, Detail: "ignored cache (provider " + env.Source + " disabled)"})
 				} else if wantWords && !env.Words && hasWordBefore {
+					cached = env
 					add(providerStep{Provider: "cache", Consulted: true, Outcome: "miss", Rank: cachedTier, Detail: "ignored non-word cache (enhanced request)"})
 				} else {
 					// Before serving cached network lyrics, let any earlier enabled embedded tier win.
@@ -521,11 +526,9 @@ func (p *lyricsProvider) fetchWithStored(ctx context.Context, artist, title, alb
 	if text != "" {
 		words := file != "" && lyricFileHasWords(file)
 		if !traceOpts.SkipCache && !strings.HasPrefix(src, "stored:") {
-			if err := os.MkdirAll(p.cacheDir, 0o755); err == nil {
-				out, _ := json.Marshal(cacheEnvelope{Text: text, LyricFile: file, TTML: ttml, Source: src, Synced: synced, Words: words, Link: link, Instrumental: instr})
-				if werr := os.WriteFile(path, out, 0o644); werr != nil {
-					p.log.Warn("write lyrics cache", "path", path, "err", werr)
-				}
+			out, _ := json.Marshal(cacheEnvelope{Text: text, LyricFile: file, TTML: ttml, Source: src, Synced: synced, Words: words, Link: link, Instrumental: instr})
+			if werr := writeLyricsCacheAtomic(path, out); werr != nil {
+				p.log.Warn("write lyrics cache", "path", path, "err", werr)
 			}
 		}
 		return text, file, ttml, lyricsSource{Source: src, WordSync: words, LineSync: synced, Cached: false, Ref: link, Instrumental: instr, Steps: steps}
@@ -535,13 +538,47 @@ func (p *lyricsProvider) fetchWithStored(ctx context.Context, artist, title, alb
 		return t, f, tt, withSteps(sr, steps)
 	}
 	if !traceOpts.SkipCache {
-		if err := os.MkdirAll(p.cacheDir, 0o755); err == nil {
-			if werr := os.WriteFile(path, nil, 0o644); werr != nil {
-				p.log.Warn("write lyrics cache", "path", path, "err", werr)
-			}
+		if werr := writeLyricsCacheAtomic(path, nil); werr != nil {
+			p.log.Warn("write lyrics cache", "path", path, "err", werr)
 		}
 	}
 	return "", "", "", lyricsSource{Steps: steps}
+}
+
+func writeLyricsCacheAtomic(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, ".lrc-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if len(data) > 0 {
+		if _, err := f.Write(data); err != nil {
+			_ = f.Close()
+			return err
+		}
+	}
+	if err := f.Chmod(0o644); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 func cacheServe(env cacheEnvelope) (string, string, string, lyricsSource) {
@@ -789,7 +826,9 @@ func (p *lyricsProvider) lrcredRecord(ctx context.Context, isrc string) (lrcredT
 	if t.Sync != "word" && t.Sync != "line" {
 		return lrcredTrack{}, "untimed (no timed record for this ISRC)", nil
 	}
-	// TODO: ADD TOGGLE FOR BYMODEL RESULTS ON LRC.RED
+	if !lyricAllowByModelFrom(ctx) && p.lrcredByModel(ctx, isrc) {
+		return lrcredTrack{}, "model-generated (byModel disabled)", nil
+	}
 	return t, "", nil
 }
 

@@ -132,8 +132,8 @@ func (r *ArtistRepo) GetArtists(ctx context.Context, userID string, libraryID in
 	args = append(args, userID)
 
 	if libraryID > 0 {
-		query += ` JOIN media_file_artists mfa ON mfa.artist_id = a.id JOIN media_file mf ON mf.id = mfa.media_file_id WHERE mf.library_id = ? AND ` + artistVisible
-		args = append(args, libraryID, userID, userID)
+		query += ` WHERE a.id IN (SELECT mfa.artist_id FROM media_file_artists mfa JOIN media_file mf ON mf.id = mfa.media_file_id WHERE mf.library_id = ? UNION SELECT album_artist_id FROM album WHERE library_id = ?) AND ` + artistVisible
+		args = append(args, libraryID, libraryID, userID, userID)
 	} else {
 		query += ` WHERE ` + artistVisible
 		args = append(args, userID, userID)
@@ -163,6 +163,47 @@ func (r *ArtistRepo) GetArtists(ctx context.Context, userID string, libraryID in
 		artists = append(artists, a)
 	}
 	return artists, nil
+}
+
+// GetArtistsPage returns a SQL-paginated slice of artists visible to the user,
+// optionally filtered by libraryID, ordered deterministically by sort_artist_name, id.
+func (r *ArtistRepo) GetArtistsPage(ctx context.Context, userID string, libraryID int64, limit, offset int) ([]*ArtistModel, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	if offset < 0 {
+		offset = 0
+	}
+
+	query := queryGetArtistsWithStats
+	args := []any{userID}
+	if libraryID > 0 {
+		query += ` WHERE a.id IN (SELECT mfa.artist_id FROM media_file_artists mfa JOIN media_file mf ON mf.id = mfa.media_file_id WHERE mf.library_id = ? UNION SELECT album_artist_id FROM album WHERE library_id = ?) AND ` + artistVisible
+		args = append(args, libraryID, libraryID, userID, userID)
+	} else {
+		query += ` WHERE ` + artistVisible
+		args = append(args, userID, userID)
+	}
+	query += ` ORDER BY a.sort_artist_name ASC, a.id ASC LIMIT ? OFFSET ?`
+	args = append(args, limit, offset)
+
+	rows, err := r.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func(rows *sql.Rows) {
+		_ = rows.Close()
+	}(rows)
+
+	var artists []*ArtistModel
+	for rows.Next() {
+		a, err := r.scanArtist(rows)
+		if err != nil {
+			return nil, err
+		}
+		artists = append(artists, a)
+	}
+	return artists, rows.Err()
 }
 
 // GetStarredArtists returns all artists starred by a specific user.

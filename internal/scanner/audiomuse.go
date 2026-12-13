@@ -12,18 +12,24 @@ const audioMuseMoodsTimeout = 10 * time.Minute
 
 // StartAudioMuseMoods launches the background mood pass (idempotent: only when not already running).
 func (e *Engine) StartAudioMuseMoods() {
+	baseCtx := e.baseCtx()
+	if baseCtx.Err() != nil {
+		return
+	}
 	e.moodsMu.Lock()
 	if e.moodsRunning {
 		e.moodsMu.Unlock()
 		return
 	}
 	e.moodsRunning = true
+	e.bgWG.Add(1)
 	e.moodsMu.Unlock()
-	go e.audioMuseMoods()
+	go e.audioMuseMoods(baseCtx)
 }
 
-func (e *Engine) audioMuseMoods() {
-	ctx, cancel := context.WithTimeout(context.Background(), audioMuseMoodsTimeout)
+func (e *Engine) audioMuseMoods(parent context.Context) {
+	defer e.bgWG.Done()
+	ctx, cancel := context.WithTimeout(parent, audioMuseMoodsTimeout)
 	defer cancel()
 	defer func() {
 		e.moodsMu.Lock()
@@ -61,6 +67,9 @@ func (e *Engine) audioMuseMoods() {
 	affected := map[string]bool{}
 	var updated, matched int
 	for _, row := range rows {
+		if ctx.Err() != nil {
+			return
+		}
 		label, ok := index[normTag(row.Artist)+"|"+normTag(row.Title)]
 		if !ok {
 			continue
@@ -84,6 +93,9 @@ func (e *Engine) audioMuseMoods() {
 	}
 
 	for albumID := range affected {
+		if ctx.Err() != nil {
+			return
+		}
 		moods, err := e.store.Scanner.AlbumMoodsForAlbum(ctx, albumID)
 		if err != nil {
 			e.log.Warn("audiomuse mood enrichment: album", "album", albumID, "err", err)

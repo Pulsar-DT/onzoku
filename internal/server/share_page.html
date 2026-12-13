@@ -13,25 +13,21 @@
   audio { width: 100%; }
   .entry img { float: left; margin-right: .6rem; border-radius: 4px; }
   form { margin: 1rem 0; }
-  .bad { color: #b00020; font-size: .9rem; }
+  .bad { color: #f87171; font-size: .9rem; }
 </style>
 </head>
 <body>
 <h1>Onzoku share</h1>
 {{if .Description}}<p>{{.Description}}</p>{{end}}
 <p class="meta">by {{.Owner}}{{if .Expires}} &middot; expires {{.Expires}}{{end}}</p>
-{{if .HasPassword}}{{if not .PasswordBad}}
-<form method="get" action="/share/{{.ShareID}}">
+{{if and .HasPassword (not .Unlocked)}}
+{{if .PasswordBad}}<p class="bad">Wrong password.</p>{{end}}
+<form method="post" action="/share/{{.ShareID}}">
   <label>Password <input type="password" name="pass" autofocus></label>
-  <button type="submit">Open</button>
+  <button type="submit">{{if .PasswordBad}}Retry{{else}}Open{{end}}</button>
 </form>
-{{else}}
-<p class="bad">Wrong password.</p>
-<form method="get" action="/share/{{.ShareID}}">
-  <label>Password <input type="password" name="pass" autofocus></label>
-  <button type="submit">Retry</button>
-</form>
-{{end}}{{end}}
+{{end}}
+{{if .Unlocked}}
 {{if .Entries}}
 <ul>
 {{range .Entries}}
@@ -41,8 +37,9 @@
   </li>
 {{end}}
 </ul>
-{{else if not .PasswordBad}}
+{{else}}
 <p class="meta">No entries.</p>
+{{end}}
 {{end}}
 </body>
 </html>

@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/rapidfuge/onzoku/internal/subsonic"
 	"github.com/rapidfuge/onzoku/internal/types"
@@ -130,8 +129,7 @@ func (s *Server) fetchRadioCover(ctx context.Context, id, rawURL string) (string
 		return "", err
 	}
 	req.Header.Set("User-Agent", "Onzoku")
-	client := &http.Client{Timeout: 15 * time.Second}
-	resp, err := client.Do(req)
+	resp, err := getRadioCoverHTTPClient().Do(req)
 	if err != nil {
 		return "", err
 	}

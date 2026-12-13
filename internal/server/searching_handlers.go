@@ -10,6 +10,30 @@ import (
 	"github.com/rapidfuge/onzoku/internal/types"
 )
 
+const (
+	defaultSearchCount = 20
+	maxSearchCount     = 500
+)
+
+func parseSearchCount(raw string) int {
+	n, err := strconv.Atoi(raw)
+	if err != nil || n <= 0 {
+		return defaultSearchCount
+	}
+	if n > maxSearchCount {
+		return maxSearchCount
+	}
+	return n
+}
+
+func parseSearchOffset(raw string) int {
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 0 {
+		return 0
+	}
+	return n
+}
+
 func (s *Server) searchHandler(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	user := subsonic.UserFromContext(ctx)
@@ -29,11 +53,8 @@ func (s *Server) searchHandler(w http.ResponseWriter, r *http.Request) {
 		titleQ = anyQ
 	}
 
-	count, _ := strconv.Atoi(q.Get("count"))
-	if count <= 0 {
-		count = 20
-	}
-	offset, _ := strconv.Atoi(q.Get("offset"))
+	count := parseSearchCount(q.Get("count"))
+	offset := parseSearchOffset(q.Get("offset"))
 
 	artists, err := s.hydrateSearchArtists(ctx, user, artistQ, count, offset)
 	if err != nil {
@@ -80,17 +101,11 @@ func (s *Server) hydrateSearchArtists(ctx context.Context, user *types.User, que
 			}
 		}
 
-		if m, _ := s.store.Artists.GetArtist(ctx, user.ID, id); m != nil {
-			alb, _ := s.store.Albums.GetAlbumsByArtist(ctx, user.ID, id)
-			apiAlbums := make([]types.AlbumID3, len(alb))
-			for i, al := range alb {
-				apiAlbums[i] = al.ToAPI()
-			}
-			s.cache.Metadata.Set(cacheKey, &types.ArtistWithAlbumsID3{
-				ArtistID3: m.ToAPI(),
-				Album:     apiAlbums,
-			})
-
+		m, err := s.store.Artists.GetArtist(ctx, user.ID, id)
+		if err != nil {
+			return nil, err
+		}
+		if m != nil {
 			api := m.ToAPI()
 			artists = append(artists, types.Artist{
 				ID: api.ID, Name: api.Name, CoverArt: api.CoverArt,
@@ -125,17 +140,11 @@ func (s *Server) hydrateSearchAlbums(ctx context.Context, user *types.User, quer
 			}
 		}
 
-		if m, err := s.store.Albums.GetAlbum(ctx, user.ID, id); err == nil && m != nil && (libID == 0 || m.LibraryID == libID) {
-			tr, _ := s.store.Tracks.GetTracksByAlbum(ctx, user.ID, id)
-			apiTracks := make([]types.Child, len(tr))
-			for i, t := range tr {
-				apiTracks[i] = t.ToAPI()
-			}
-			s.cache.Metadata.Set(cacheKey, &types.AlbumID3WithSongs{
-				AlbumID3: m.ToAPI(),
-				Song:     apiTracks,
-			})
-
+		m, err := s.store.Albums.GetAlbum(ctx, user.ID, id)
+		if err != nil {
+			return nil, err
+		}
+		if m != nil && (libID == 0 || m.LibraryID == libID) {
 			api := m.ToAPI()
 			albums = append(albums, types.Child{
 				ID: api.ID, IsDir: true, Title: api.Name, Artist: api.Artist,
@@ -163,7 +172,11 @@ func (s *Server) hydrateSearchSongs(ctx context.Context, user *types.User, query
 			}
 		}
 
-		if m, _ := s.store.Tracks.GetTrack(ctx, user.ID, id); m != nil {
+		m, err := s.store.Tracks.GetTrack(ctx, user.ID, id)
+		if err != nil {
+			return nil, err
+		}
+		if m != nil {
 			api := m.ToAPI()
 			s.cache.Metadata.Set(cacheKey, &api)
 			songs = append(songs, api)
@@ -185,23 +198,14 @@ func (s *Server) search2Handler(w http.ResponseWriter, r *http.Request) {
 		query = q.Get("q")
 	}
 
-	aCount, _ := strconv.Atoi(q.Get("artistCount"))
-	if aCount <= 0 {
-		aCount = 20
-	}
-	aOffset, _ := strconv.Atoi(q.Get("artistOffset"))
+	aCount := parseSearchCount(q.Get("artistCount"))
+	aOffset := parseSearchOffset(q.Get("artistOffset"))
 
-	alCount, _ := strconv.Atoi(q.Get("albumCount"))
-	if alCount <= 0 {
-		alCount = 20
-	}
-	alOffset, _ := strconv.Atoi(q.Get("albumOffset"))
+	alCount := parseSearchCount(q.Get("albumCount"))
+	alOffset := parseSearchOffset(q.Get("albumOffset"))
 
-	sCount, _ := strconv.Atoi(q.Get("songCount"))
-	if sCount <= 0 {
-		sCount = 20
-	}
-	sOffset, _ := strconv.Atoi(q.Get("songOffset"))
+	sCount := parseSearchCount(q.Get("songCount"))
+	sOffset := parseSearchOffset(q.Get("songOffset"))
 	libID, _ := strconv.Atoi(q.Get("musicFolderId"))
 	if libID > 0 && !hasLibraryAccess(user, libID) {
 		libID = 0
@@ -249,36 +253,27 @@ func (s *Server) search3Handler(w http.ResponseWriter, r *http.Request) {
 		libID = 0
 	}
 
-	aCount, _ := strconv.Atoi(q.Get("artistCount"))
-	if aCount <= 0 {
-		aCount = 20
-	}
-	aOffset, _ := strconv.Atoi(q.Get("artistOffset"))
+	aCount := parseSearchCount(q.Get("artistCount"))
+	aOffset := parseSearchOffset(q.Get("artistOffset"))
 
-	alCount, _ := strconv.Atoi(q.Get("albumCount"))
-	if alCount <= 0 {
-		alCount = 20
-	}
-	alOffset, _ := strconv.Atoi(q.Get("albumOffset"))
+	alCount := parseSearchCount(q.Get("albumCount"))
+	alOffset := parseSearchOffset(q.Get("albumOffset"))
 
-	sCount, _ := strconv.Atoi(q.Get("songCount"))
-	if sCount <= 0 {
-		sCount = 20
-	}
-	sOffset, _ := strconv.Atoi(q.Get("songOffset"))
+	sCount := parseSearchCount(q.Get("songCount"))
+	sOffset := parseSearchOffset(q.Get("songOffset"))
 
 	var artists []types.ArtistID3
 	var albums []types.AlbumID3
 	var songs []types.Child
 
 	if query == "" {
-		aModels, err := s.store.Artists.GetArtists(ctx, user.ID, 0, "name")
+		aModels, err := s.store.Artists.GetArtistsPage(ctx, user.ID, int64(libID), aCount, aOffset)
 		if err != nil {
 			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 			return
 		}
-		for i := aOffset; i < len(aModels) && len(artists) < aCount; i++ {
-			artists = append(artists, aModels[i].ToAPI())
+		for _, m := range aModels {
+			artists = append(artists, m.ToAPI())
 		}
 
 		alModels, err := s.store.Albums.GetAlbumList(ctx, user.ID, "alphabeticalByName", alCount, alOffset, 0, 0, "", libID)
@@ -290,13 +285,13 @@ func (s *Server) search3Handler(w http.ResponseWriter, r *http.Request) {
 			albums = append(albums, m.ToAPI())
 		}
 
-		tModels, err := s.store.Tracks.GetVisibleTracks(ctx, user.ID)
+		tModels, err := s.store.Tracks.GetVisibleTracksPage(ctx, user.ID, sCount, sOffset)
 		if err != nil {
 			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 			return
 		}
-		for i := sOffset; i < len(tModels) && len(songs) < sCount; i++ {
-			songs = append(songs, tModels[i].ToAPI())
+		for _, m := range tModels {
+			songs = append(songs, m.ToAPI())
 		}
 	} else {
 		aIds, err := s.store.Search.SearchByType(ctx, query, "artist", aCount, aOffset)
@@ -313,17 +308,12 @@ func (s *Server) search3Handler(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 
-			if m, _ := s.store.Artists.GetArtist(ctx, user.ID, id); m != nil {
-				alb, _ := s.store.Albums.GetAlbumsByArtist(ctx, user.ID, id)
-				apiAlbums := make([]types.AlbumID3, len(alb))
-				for i, al := range alb {
-					apiAlbums[i] = al.ToAPI()
-				}
-				artistData := &types.ArtistWithAlbumsID3{
-					ArtistID3: m.ToAPI(),
-					Album:     apiAlbums,
-				}
-				s.cache.Metadata.Set(cacheKey, artistData)
+			m, err := s.store.Artists.GetArtist(ctx, user.ID, id)
+			if err != nil {
+				s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+				return
+			}
+			if m != nil {
 				artists = append(artists, m.ToAPI())
 			}
 		}
@@ -344,17 +334,12 @@ func (s *Server) search3Handler(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 
-			if m, err := s.store.Albums.GetAlbum(ctx, user.ID, id); err == nil && m != nil && (libID == 0 || m.LibraryID == libID) {
-				tr, _ := s.store.Tracks.GetTracksByAlbum(ctx, user.ID, id)
-				apiTracks := make([]types.Child, len(tr))
-				for i, t := range tr {
-					apiTracks[i] = t.ToAPI()
-				}
-				albumData := &types.AlbumID3WithSongs{
-					AlbumID3: m.ToAPI(),
-					Song:     apiTracks,
-				}
-				s.cache.Metadata.Set(cacheKey, albumData)
+			m, err := s.store.Albums.GetAlbum(ctx, user.ID, id)
+			if err != nil {
+				s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+				return
+			}
+			if m != nil && (libID == 0 || m.LibraryID == libID) {
 				albums = append(albums, m.ToAPI())
 			}
 		}
@@ -373,7 +358,12 @@ func (s *Server) search3Handler(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 
-			if m, _ := s.store.Tracks.GetTrack(ctx, user.ID, id); m != nil {
+			m, err := s.store.Tracks.GetTrack(ctx, user.ID, id)
+			if err != nil {
+				s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+				return
+			}
+			if m != nil {
 				api := m.ToAPI()
 				s.cache.Metadata.Set(cacheKey, &api)
 				songs = append(songs, api)

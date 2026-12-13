@@ -37,6 +37,8 @@ type ArtistInfoEngine struct {
 	mu          sync.Mutex
 	inFlight    map[string]bool
 	passRunning bool
+	bgCtx       context.Context
+	wg          sync.WaitGroup
 }
 
 func NewArtistInfoEngine(artists *db.ArtistRepo, repo *db.IntegrationsRepo,
@@ -50,7 +52,33 @@ func NewArtistInfoEngine(artists *db.ArtistRepo, repo *db.IntegrationsRepo,
 		log:          log,
 		http:         &http.Client{Timeout: imageHTTPTimeout},
 		inFlight:     map[string]bool{},
+		bgCtx:        context.Background(),
 	}
+}
+
+func (e *ArtistInfoEngine) SetContext(ctx context.Context) {
+	if e == nil || ctx == nil {
+		return
+	}
+	e.mu.Lock()
+	e.bgCtx = ctx
+	e.mu.Unlock()
+}
+
+func (e *ArtistInfoEngine) baseCtxLocked() context.Context {
+	if e.bgCtx != nil {
+		return e.bgCtx
+	}
+	return context.Background()
+}
+
+func (e *ArtistInfoEngine) Wait() {
+	if e == nil {
+		return
+	}
+	e.mu.Lock()
+	e.mu.Unlock()
+	e.wg.Wait()
 }
 
 func (e *ArtistInfoEngine) Enabled() bool { return e != nil && e.mb.Enabled() }
@@ -66,19 +94,22 @@ func (e *ArtistInfoEngine) StartPass(ctx context.Context) {
 		return
 	}
 	e.mu.Lock()
-	if e.passRunning {
+	baseCtx := e.baseCtxLocked()
+	if e.passRunning || baseCtx.Err() != nil {
 		e.mu.Unlock()
 		return
 	}
 	e.passRunning = true
+	e.wg.Add(1)
 	e.mu.Unlock()
 	go func() {
+		defer e.wg.Done()
 		defer func() {
 			e.mu.Lock()
 			e.passRunning = false
 			e.mu.Unlock()
 		}()
-		runCtx, cancel := context.WithTimeout(context.Background(), SyncRunTimeout)
+		runCtx, cancel := context.WithTimeout(baseCtx, SyncRunTimeout)
 		defer cancel()
 		if n, err := e.runPass(runCtx); err != nil {
 			e.log.Warn("artist-info pass", "processed", n, "err", err)
@@ -120,19 +151,22 @@ func (e *ArtistInfoEngine) Enqueue(ctx context.Context, artistID string) {
 		return
 	}
 	e.mu.Lock()
-	if e.inFlight[artistID] {
+	baseCtx := e.baseCtxLocked()
+	if e.inFlight[artistID] || baseCtx.Err() != nil {
 		e.mu.Unlock()
 		return
 	}
 	e.inFlight[artistID] = true
+	e.wg.Add(1)
 	e.mu.Unlock()
 	go func() {
+		defer e.wg.Done()
 		defer func() {
 			e.mu.Lock()
 			delete(e.inFlight, artistID)
 			e.mu.Unlock()
 		}()
-		runCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		runCtx, cancel := context.WithTimeout(baseCtx, 30*time.Second)
 		defer cancel()
 		_ = e.enrichOne(runCtx, a)
 	}()
@@ -212,6 +246,8 @@ type AlbumInfoEngine struct {
 	mu          sync.Mutex
 	inFlight    map[string]bool
 	passRunning bool
+	bgCtx       context.Context
+	wg          sync.WaitGroup
 }
 
 func NewAlbumInfoEngine(albums *db.AlbumRepo, repo *db.IntegrationsRepo,
@@ -222,7 +258,33 @@ func NewAlbumInfoEngine(albums *db.AlbumRepo, repo *db.IntegrationsRepo,
 		mb:       mb,
 		log:      log,
 		inFlight: map[string]bool{},
+		bgCtx:    context.Background(),
 	}
+}
+
+func (e *AlbumInfoEngine) SetContext(ctx context.Context) {
+	if e == nil || ctx == nil {
+		return
+	}
+	e.mu.Lock()
+	e.bgCtx = ctx
+	e.mu.Unlock()
+}
+
+func (e *AlbumInfoEngine) baseCtxLocked() context.Context {
+	if e.bgCtx != nil {
+		return e.bgCtx
+	}
+	return context.Background()
+}
+
+func (e *AlbumInfoEngine) Wait() {
+	if e == nil {
+		return
+	}
+	e.mu.Lock()
+	e.mu.Unlock()
+	e.wg.Wait()
 }
 
 func (e *AlbumInfoEngine) Enabled() bool { return e != nil && e.mb.Enabled() }
@@ -238,19 +300,22 @@ func (e *AlbumInfoEngine) StartPass(ctx context.Context) {
 		return
 	}
 	e.mu.Lock()
-	if e.passRunning {
+	baseCtx := e.baseCtxLocked()
+	if e.passRunning || baseCtx.Err() != nil {
 		e.mu.Unlock()
 		return
 	}
 	e.passRunning = true
+	e.wg.Add(1)
 	e.mu.Unlock()
 	go func() {
+		defer e.wg.Done()
 		defer func() {
 			e.mu.Lock()
 			e.passRunning = false
 			e.mu.Unlock()
 		}()
-		runCtx, cancel := context.WithTimeout(context.Background(), SyncRunTimeout)
+		runCtx, cancel := context.WithTimeout(baseCtx, SyncRunTimeout)
 		defer cancel()
 		n, err := e.runPass(runCtx)
 		if err != nil {
@@ -296,19 +361,22 @@ func (e *AlbumInfoEngine) Enqueue(ctx context.Context, albumID string) {
 		return
 	}
 	e.mu.Lock()
-	if e.inFlight[albumID] {
+	baseCtx := e.baseCtxLocked()
+	if e.inFlight[albumID] || baseCtx.Err() != nil {
 		e.mu.Unlock()
 		return
 	}
 	e.inFlight[albumID] = true
+	e.wg.Add(1)
 	e.mu.Unlock()
 	go func() {
+		defer e.wg.Done()
 		defer func() {
 			e.mu.Lock()
 			delete(e.inFlight, albumID)
 			e.mu.Unlock()
 		}()
-		runCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		runCtx, cancel := context.WithTimeout(baseCtx, 30*time.Second)
 		defer cancel()
 		if err := e.enrichOne(runCtx, a); err == nil && e.OnAlbumEnriched != nil {
 			e.OnAlbumEnriched()

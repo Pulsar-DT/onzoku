@@ -34,16 +34,16 @@ run-full: build-full
 	./$(BIN)
 
 test:
-	go test -tags $(GO_TAGS) ./...
+	go test -race -tags $(GO_TAGS) ./...
 
 test-full: frontend
-	go test -tags "$(GO_TAGS) embed_web" ./...
+	go test -race -tags "$(GO_TAGS) embed_web" ./...
 
 vet:
 	go vet -tags $(GO_TAGS) ./...
 
 lint:
-	golangci-lint run ./...
+	golangci-lint run --build-tags "$(GO_TAGS)" ./...
 
 # Run conformance checks against ONZOKU_URL (default http://localhost:4100).
 conformance:
@@ -69,16 +69,19 @@ docker-debug:
 		--build-arg ONZOKU_BUILDDATE=$(BUILDDATE) .
 
 smoke: docker
-	docker run -d --name onzoku-smoke -p 4100:4100 $(IMAGE)
-	@for i in $$(seq 1 50); do \
+	@set -e; \
+	trap 'docker rm -f onzoku-smoke >/dev/null 2>&1 || true' EXIT; \
+	docker rm -f onzoku-smoke >/dev/null 2>&1 || true; \
+	docker run -d --name onzoku-smoke -e ONZOKU_DB=sqlite -p 4100:4100 $(IMAGE); \
+	for i in $$(seq 1 50); do \
 		if curl -sf -o /dev/null "http://localhost:4100/rest/ping.view?c=smoke&v=1.16.1&u=admin&p=password&f=json"; then break; fi; \
 		sleep 0.5; \
-	done
-	@curl -sf -o /dev/null "http://localhost:4100/rest/ping.view?c=smoke&v=1.16.1&u=admin&p=password&f=json"
-	docker stop onzoku-smoke
-	code=$$(docker wait onzoku-smoke); docker rm -f onzoku-smoke >/dev/null
-	@echo "container exit code: $$code"
-	@test "$$code" = "0"
+	done; \
+	curl -sf -o /dev/null "http://localhost:4100/rest/ping.view?c=smoke&v=1.16.1&u=admin&p=password&f=json"; \
+	docker stop onzoku-smoke; \
+	code=$$(docker wait onzoku-smoke); \
+	echo "container exit code: $$code"; \
+	test "$$code" = "0"
 
 ci: vet lint test smoke
 

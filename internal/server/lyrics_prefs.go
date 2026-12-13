@@ -10,8 +10,12 @@ import (
 )
 
 type lyricPrefKey struct{}
+type lyricAllowByModelKey struct{}
 
-const lyricPropKey = "lyric_providers"
+const (
+	lyricPropKey             = "lyric_providers"
+	lyricAllowByModelPropKey = "lrared_allow_by_model"
+)
 
 var lyricPrefCatalog = []types.OnzokuLyricProvider{
 	{Provider: "lrclib", Quality: "word"},
@@ -195,6 +199,38 @@ func lyricPrefFrom(ctx context.Context) []types.OnzokuLyricProvider {
 		return rows
 	}
 	return nil
+}
+
+func ctxWithLyricAllowByModel(ctx context.Context, allow bool) context.Context {
+	return context.WithValue(ctx, lyricAllowByModelKey{}, allow)
+}
+
+func lyricAllowByModelFrom(ctx context.Context) bool {
+	if allow, ok := ctx.Value(lyricAllowByModelKey{}).(bool); ok {
+		return allow
+	}
+	return false
+}
+
+func parseAllowByModel(raw string) bool {
+	v := strings.TrimSpace(strings.ToLower(raw))
+	return v == "true" || v == "1"
+}
+
+func (s *Server) getUserAllowByModel(ctx context.Context, userID string) (bool, error) {
+	raw, err := s.store.Users.GetUserProp(ctx, userID, lyricAllowByModelPropKey)
+	if err != nil {
+		return false, err
+	}
+	return parseAllowByModel(raw), nil
+}
+
+func (s *Server) setUserAllowByModel(ctx context.Context, userID string, allow bool) error {
+	val := "false"
+	if allow {
+		val = "true"
+	}
+	return s.store.Users.SetUserProp(ctx, userID, lyricAllowByModelPropKey, val)
 }
 
 type lyricTraceOptions struct {

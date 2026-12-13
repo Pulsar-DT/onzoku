@@ -50,25 +50,31 @@ func rtResolveAlbum(ctx context.Context, c db.ReleaseTypeCandidate) (string, str
 
 // StartReleaseTypeEnrich launches the background pass, at most one at a time (mirror of StartCAAFill).
 func (e *Engine) StartReleaseTypeEnrich() {
+	baseCtx := e.baseCtx()
+	if baseCtx.Err() != nil {
+		return
+	}
 	e.rtMu.Lock()
 	if e.rtRunning {
 		e.rtMu.Unlock()
 		return
 	}
 	e.rtRunning = true
+	e.bgWG.Add(1)
 	e.rtMu.Unlock()
 	go func() {
+		defer e.bgWG.Done()
 		defer func() {
 			e.rtMu.Lock()
 			e.rtRunning = false
 			e.rtMu.Unlock()
 		}()
-		e.releaseTypeFill()
+		e.releaseTypeFill(baseCtx)
 	}()
 }
 
-func (e *Engine) releaseTypeFill() {
-	ctx, cancel := context.WithTimeout(context.Background(), rtPassMax)
+func (e *Engine) releaseTypeFill(parent context.Context) {
+	ctx, cancel := context.WithTimeout(parent, rtPassMax)
 	defer cancel()
 	cands, err := e.store.Scanner.ReleaseTypeCandidates(ctx)
 	if err != nil {

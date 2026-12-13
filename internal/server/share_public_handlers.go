@@ -1,17 +1,24 @@
 package server
 
 import (
+	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
 	_ "embed"
+	"encoding/hex"
 	"fmt"
 	"html/template"
+	"image"
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/rapidfuge/onzoku/internal/db"
@@ -19,6 +26,78 @@ import (
 	"github.com/rapidfuge/onzoku/internal/types"
 	"github.com/rapidfuge/onzoku/internal/webclient"
 )
+
+const (
+	maxPublicCoverDim    = 8192
+	maxPublicCoverPixels = 64_000_000
+)
+
+var (
+	fallbackShareSecretOnce sync.Once
+	fallbackShareSecret     []byte
+)
+
+func (s *Server) shareCookieSecret() []byte {
+	if s != nil && s.config != nil && s.config.MasterKey != "" {
+		sum := sha256.Sum256([]byte("onzoku-share-cookie:" + s.config.MasterKey))
+		return sum[:]
+	}
+	fallbackShareSecretOnce.Do(func() {
+		b := make([]byte, 32)
+		_, _ = rand.Read(b)
+		fallbackShareSecret = b
+	})
+	return fallbackShareSecret
+}
+
+func shareCookieName(shareID string) string {
+	return "onzoku_share_" + shareID
+}
+
+func (s *Server) shareCookieToken(sh *db.ShareModel) string {
+	mac := hmac.New(sha256.New, s.shareCookieSecret())
+	_, _ = mac.Write([]byte(sh.ID))
+	_, _ = mac.Write([]byte{0})
+	_, _ = mac.Write([]byte(sh.Password))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func (s *Server) hasValidShareCookie(r *http.Request, sh *db.ShareModel) bool {
+	if r == nil || sh == nil || sh.Password == "" {
+		return false
+	}
+	c, err := r.Cookie(shareCookieName(sh.ID))
+	if err != nil || c == nil || c.Value == "" {
+		return false
+	}
+	want := s.shareCookieToken(sh)
+	return subtle.ConstantTimeCompare([]byte(c.Value), []byte(want)) == 1
+}
+
+func (s *Server) setShareCookie(w http.ResponseWriter, r *http.Request, sh *db.ShareModel) {
+	c := &http.Cookie{
+		Name:     shareCookieName(sh.ID),
+		Value:    s.shareCookieToken(sh),
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   r.TLS != nil || strings.EqualFold(strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Proto"), ",")[0]), "https"),
+	}
+	if sh.Expires.Valid {
+		c.Expires = sh.Expires.Time
+	}
+	http.SetCookie(w, c)
+}
+
+func isValidPublicCoverID(id string) bool {
+	if id == "" || id == "." || id == ".." {
+		return false
+	}
+	if strings.ContainsAny(id, "/\\") || strings.Contains(id, "..") || strings.ContainsRune(id, 0) {
+		return false
+	}
+	return true
+}
 
 //go:embed share_page.html
 var sharePageTmplRaw string
@@ -31,6 +110,7 @@ type sharePageData struct {
 	Owner       string
 	Expires     string
 	HasPassword bool
+	Unlocked    bool
 	PasswordBad bool
 	Entries     []sharePageEntry
 	StreamBase  string
@@ -45,16 +125,22 @@ type sharePageEntry struct {
 }
 
 func (s *Server) sharePageHandler(w http.ResponseWriter, r *http.Request) {
-	shareID := r.URL.Path[len("/share/"):]
+	w.Header().Set("Content-Security-Policy", uiContentSecurityPolicy)
+	w.Header().Set("Referrer-Policy", "no-referrer")
+
+	shareID := strings.TrimPrefix(r.URL.Path, "/share/")
 	if shareID == "" || shareID == "/" {
 		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
 	if (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
 		webclient.ServeShareSPA(w, r, s.config.WebDir) {
 		return
 	}
-	pass := r.FormValue("pass")
 
 	sh, err := s.store.Interactions.GetShare(r.Context(), shareID)
 	if err != nil || sh == nil || (sh.Expires.Valid && sh.Expires.Time.Before(time.Now())) {
@@ -64,49 +150,81 @@ func (s *Server) sharePageHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	unlocked := sh.Password == ""
 	badPass := false
-	if sh.Password != "" && !verifySharePassword(sh.Password, pass) {
-		badPass = true
+
+	if sh.Password != "" {
+		key := sharePassRateKey(r, sh.ID)
+		if r.Method == http.MethodPost {
+			_ = r.ParseForm()
+			pass := r.PostForm.Get("pass")
+			if !sharePassLimiter.allow(key, time.Now()) {
+				w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+				w.Header().Set("Retry-After", strconv.Itoa(int(sharePassWindow.Seconds())))
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = w.Write([]byte("too many password attempts\n"))
+				return
+			}
+			if verifySharePassword(sh.Password, pass) {
+				sharePassLimiter.reset(key)
+				s.setShareCookie(w, r, sh)
+				http.Redirect(w, r, "/share/"+sh.ID, http.StatusSeeOther)
+				return
+			}
+			sharePassLimiter.recordFailure(key, time.Now())
+			badPass = true
+		} else if s.hasValidShareCookie(r, sh) {
+			unlocked = true
+		} else if pass := r.URL.Query().Get("pass"); pass != "" {
+			if !sharePassLimiter.allow(key, time.Now()) {
+				w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+				w.Header().Set("Retry-After", strconv.Itoa(int(sharePassWindow.Seconds())))
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = w.Write([]byte("too many password attempts\n"))
+				return
+			}
+			if verifySharePassword(sh.Password, pass) {
+				sharePassLimiter.reset(key)
+				s.setShareCookie(w, r, sh)
+				http.Redirect(w, r, "/share/"+sh.ID, http.StatusSeeOther)
+				return
+			}
+			sharePassLimiter.recordFailure(key, time.Now())
+			badPass = true
+		}
 	}
 
-	base := s.requestPublicBase(r)
 	data := sharePageData{
 		ShareID:     sh.ID,
 		Description: sh.Description,
 		Owner:       sh.UserName,
 		HasPassword: sh.Password != "",
+		Unlocked:    unlocked,
 		PasswordBad: badPass,
-		StreamBase:  base + "/rest/shareStream.view?shareId=" + sh.ID,
-		CoverBase:   base + "/rest/publicCover.view?share=" + sh.ID,
+		StreamBase:  "/rest/shareStream.view?shareId=" + url.QueryEscape(sh.ID),
+		CoverBase:   "/rest/publicCover.view?share=" + url.QueryEscape(sh.ID),
 	}
 	if sh.Expires.Valid {
 		data.Expires = sh.Expires.Time.Format(time.RFC3339)
 	}
 
-	if !badPass {
+	if unlocked {
 		fIDs, _ := s.store.Interactions.GetShareFiles(r.Context(), sh.ID)
 		data.Entries = make([]sharePageEntry, 0, len(fIDs))
 		for _, id := range fIDs {
 			if t, _ := s.store.Tracks.GetTrack(r.Context(), sh.UserID, id); t != nil {
 				cover := ""
 				if t.EmbedArtPath != "" {
-					cover = data.CoverBase + "&id=mf-" + id
-					if sh.Password != "" && pass != "" {
-						cover += "&pass=" + url.QueryEscape(pass)
-					}
+					cover = data.CoverBase + "&id=mf-" + url.QueryEscape(id)
 				}
 				data.Entries = append(data.Entries, sharePageEntry{
 					Title:    t.Title,
-					Duration: int(t.Duration / 1000),
-					Stream:   data.StreamBase + "&id=" + id,
+					Duration: int(t.Duration),
+					Stream:   data.StreamBase + "&id=" + url.QueryEscape(id),
 					Cover:    cover,
 				})
 			}
 		}
-	}
-
-	if sh.Password != "" && pass != "" {
-		data.StreamBase = data.StreamBase + "&pass=" + url.QueryEscape(pass)
 	}
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -126,9 +244,24 @@ func (s *Server) shareGate(w http.ResponseWriter, r *http.Request, shareID, pass
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
 		return nil, false
 	}
+	if sh.Password != "" && s.hasValidShareCookie(r, sh) {
+		return sh, true
+	}
+	key := sharePassRateKey(r, sh.ID)
+	if sh.Password != "" && !sharePassLimiter.allow(key, time.Now()) {
+		w.Header().Set("Retry-After", strconv.Itoa(int(sharePassWindow.Seconds())))
+		w.WriteHeader(http.StatusTooManyRequests)
+		return nil, false
+	}
 	if !verifySharePassword(sh.Password, pass) {
+		if sh.Password != "" {
+			sharePassLimiter.recordFailure(key, time.Now())
+		}
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrMissingParameter))
 		return nil, false
+	}
+	if sh.Password != "" {
+		sharePassLimiter.reset(key)
 	}
 	return sh, true
 }
@@ -272,7 +405,12 @@ func (s *Server) publicCoverViewHandler(w http.ResponseWriter, r *http.Request) 
 	shareID := r.Form.Get("share")
 	token := r.Form.Get("token")
 	id := r.Form.Get("id")
-	size := r.Form.Get("size")
+	reqSize, sizeKey := parseCoverSize(r.Form.Get("size"))
+
+	if id != "" && !isValidPublicCoverID(id) {
+		s.publicCoverError(w, http.StatusBadRequest, "invalid id\n")
+		return
+	}
 
 	var path string
 	if token != "" && shareID == "" {
@@ -289,7 +427,7 @@ func (s *Server) publicCoverViewHandler(w http.ResponseWriter, r *http.Request) 
 			s.publicCoverError(w, http.StatusNotFound, "cover not found\n")
 			return
 		}
-		path = s.resolveCoverPath(ctx, cs.UserID, id, size)
+		path = s.resolveCoverPath(ctx, cs.UserID, id, sizeKey)
 	} else {
 		if shareID == "" || id == "" {
 			s.publicCoverError(w, http.StatusBadRequest, "missing share or id\n")
@@ -304,11 +442,21 @@ func (s *Server) publicCoverViewHandler(w http.ResponseWriter, r *http.Request) 
 			s.publicCoverError(w, http.StatusNotFound, "share not found or expired\n")
 			return
 		}
-		if !verifySharePassword(sh.Password, r.Form.Get("pass")) {
-			s.publicCoverError(w, http.StatusBadRequest, "wrong password\n")
-			return
+		if sh.Password != "" && !s.hasValidShareCookie(r, sh) {
+			key := sharePassRateKey(r, sh.ID)
+			if !sharePassLimiter.allow(key, time.Now()) {
+				w.Header().Set("Retry-After", strconv.Itoa(int(sharePassWindow.Seconds())))
+				s.publicCoverError(w, http.StatusTooManyRequests, "too many password attempts\n")
+				return
+			}
+			if !verifySharePassword(sh.Password, r.Form.Get("pass")) {
+				sharePassLimiter.recordFailure(key, time.Now())
+				s.publicCoverError(w, http.StatusBadRequest, "wrong password\n")
+				return
+			}
+			sharePassLimiter.reset(key)
 		}
-		path = s.publicCoverPath(ctx, sh, id, size)
+		path = s.publicCoverPath(ctx, sh, id, sizeKey)
 	}
 
 	if path == "" || !s.fileExists(path) {
@@ -316,13 +464,13 @@ func (s *Server) publicCoverViewHandler(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	cacheKey := fmt.Sprintf("pub:%s:%s", id, size)
+	cacheKey := fmt.Sprintf("pub:%s:%s", id, sizeKey)
 	if data, ok := s.cache.Images.Get(cacheKey); ok {
 		s.writePublicCover(w, data)
 		return
 	}
-	if n, err := strconv.Atoi(size); err == nil && n > 0 {
-		if resized, ok := s.resizePublicCover(id, n, path); ok {
+	if reqSize > 0 {
+		if resized, ok := s.resizePublicCover(id, reqSize, path); ok {
 			s.cache.Images.Set(cacheKey, resized)
 			s.writePublicCover(w, resized)
 			return
@@ -338,6 +486,9 @@ func (s *Server) publicCoverViewHandler(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) publicCoverPath(ctx context.Context, sh *db.ShareModel, id, size string) string {
+	if !isValidPublicCoverID(id) {
+		return ""
+	}
 	fIDs, _ := s.store.Interactions.GetShareFiles(ctx, sh.ID)
 	if len(fIDs) == 0 {
 		return ""
@@ -385,7 +536,9 @@ func (s *Server) publicCoverPath(ctx context.Context, sh *db.ShareModel, id, siz
 }
 
 func (s *Server) writePublicCover(w http.ResponseWriter, data []byte) {
-	w.Header().Set("Content-Type", http.DetectContentType(data))
+	w.Header().Set("Content-Type", safeCoverContentType(data))
+	w.Header().Set("Content-Security-Policy", "sandbox")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "public, max-age=86400")
 	_, _ = w.Write(data)
 }
@@ -411,38 +564,47 @@ func publicCoverExt(contentType string) string {
 }
 
 func (s *Server) resizePublicCover(id string, size int, src string) ([]byte, bool) {
-	if !s.transcoder.ffmpegReady() {
-		return nil, false
-	}
-	orig, err := os.ReadFile(src)
-	if err != nil {
-		return nil, false
+	if size < minCoverSize {
+		size = minCoverSize
+	} else if size > maxCoverSize {
+		size = maxCoverSize
 	}
 	dir := filepath.Join(s.config.DataDir, "cache", "public_covers")
-	ext := publicCoverExt(http.DetectContentType(orig))
-	dst := filepath.Join(dir, fmt.Sprintf("%s_%d.%s", id, size, ext))
+	sum := sha256.Sum256([]byte(id + ":" + strconv.Itoa(size)))
+	dst := filepath.Join(dir, hex.EncodeToString(sum[:])+".img")
 	if data, err := os.ReadFile(dst); err == nil && len(data) > 0 {
 		return data, true
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+
+	orig, err := os.ReadFile(src)
+	if err != nil || len(orig) == 0 {
 		return nil, false
 	}
-	tmp := filepath.Join(dir, fmt.Sprintf(".%s_%d.%s", id, size, ext))
-	args := []string{"-hide_banner", "-loglevel", "error", "-i", src,
-		"-vf", fmt.Sprintf("scale=%d:%d", size, size), "-y", tmp}
-	if out, err := exec.Command(s.transcoder.ffmpeg, args...).CombinedOutput(); err != nil {
-		s.log.Warn("public cover: resize", "id", id, "size", size, "err", err,
-			"stderr", strings.TrimSpace(string(out)))
-		_ = os.Remove(tmp)
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(orig))
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 ||
+		cfg.Width > maxPublicCoverDim || cfg.Height > maxPublicCoverDim ||
+		int64(cfg.Width)*int64(cfg.Height) > maxPublicCoverPixels {
 		return nil, false
 	}
-	if err := os.Rename(tmp, dst); err != nil {
-		_ = os.Remove(tmp)
+
+	resized := resizeCoverImage(orig, size)
+	if len(resized) == 0 {
 		return nil, false
 	}
-	data, err := os.ReadFile(dst)
-	if err != nil || len(data) == 0 {
-		return nil, false
+
+	if err := os.MkdirAll(dir, 0o755); err == nil {
+		if f, err := os.CreateTemp(dir, ".pubcover-*"); err == nil {
+			tmpName := f.Name()
+			_, werr := f.Write(resized)
+			cerr := f.Close()
+			if werr == nil && cerr == nil {
+				if rerr := os.Rename(tmpName, dst); rerr != nil {
+					_ = os.Remove(tmpName)
+				}
+			} else {
+				_ = os.Remove(tmpName)
+			}
+		}
 	}
-	return data, true
+	return resized, true
 }

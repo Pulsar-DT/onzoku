@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"github.com/rapidfuge/onzoku/internal/db"
+	"github.com/rapidfuge/onzoku/internal/subsonic"
 	"github.com/rapidfuge/onzoku/internal/types"
 	"io"
 	"log/slog"
@@ -572,8 +573,8 @@ func TestFetchWordPreference(t *testing.T) {
 	if !hasLRC(text) || strings.Contains(text, "<") {
 		t.Errorf("lrc word markers not stripped: %q", text)
 	}
-	if lrcHits.Load() != 2 || redHits.Load() != 4 {
-		t.Errorf("enhanced walk hits = lrc %d red %d, want 2/4", lrcHits.Load(), redHits.Load())
+	if lrcHits.Load() != 2 || redHits.Load() != 5 {
+		t.Errorf("enhanced walk hits = lrc %d red %d, want 2/5", lrcHits.Load(), redHits.Load())
 	}
 
 	pref := ctxWithLyricPref(ctx, []types.OnzokuLyricProvider{
@@ -625,8 +626,8 @@ func TestFetchFirstHitWins(t *testing.T) {
 	if text != "[00:00.50] t line red" || file != "" || src.Source != "lrc.red" || src.WordSync || !src.LineSync || src.Cached {
 		t.Fatalf("pref = %q, %q, %+v", text, file, src)
 	}
-	if redHits.Load() != 3 {
-		t.Errorf("red hits = %d, want 3", redHits.Load())
+	if redHits.Load() != 4 {
+		t.Errorf("red hits = %d, want 4", redHits.Load())
 	}
 
 	p3 := newTestLyricsProvider(base, t.TempDir())
@@ -635,8 +636,8 @@ func TestFetchFirstHitWins(t *testing.T) {
 	if text != "[00:00.50] t line" || file != "" || src.Source != "lrclib" || src.WordSync || !src.LineSync || src.Cached {
 		t.Fatalf("enhanced no-word = %q, %q, %+v", text, file, src)
 	}
-	if redHits.Load() != redBefore+3 {
-		t.Errorf("enhanced red hits = %d, want %d", redHits.Load(), redBefore+3)
+	if redHits.Load() != redBefore+4 {
+		t.Errorf("enhanced red hits = %d, want %d", redHits.Load(), redBefore+4)
 	}
 }
 
@@ -658,8 +659,8 @@ func TestFetchISRCFirst(t *testing.T) {
 	if src.Ref != base+"/s/TESTWORD0001" {
 		t.Errorf("direct ref = %q, want %q", src.Ref, base+"/s/TESTWORD0001")
 	}
-	if redHits.Load() != 3 {
-		t.Errorf("direct red hits = %d, want 3 (no search)", redHits.Load())
+	if redHits.Load() != 4 {
+		t.Errorf("direct red hits = %d, want 4 (no search)", redHits.Load())
 	}
 
 	p2 := newTestLyricsProvider(base, t.TempDir())
@@ -668,8 +669,8 @@ func TestFetchISRCFirst(t *testing.T) {
 	if text == "" || file == "" || !lyricFileHasWords(file) || src.Source != "lrc.red" || !src.WordSync || src.Cached {
 		t.Fatalf("fallback = %q, %q, %+v", text, file, src)
 	}
-	if redHits.Load() != 8 {
-		t.Errorf("fallback red hits = %d, want 8", redHits.Load())
+	if redHits.Load() != 11 {
+		t.Errorf("fallback red hits = %d, want 11", redHits.Load())
 	}
 
 	p3 := newTestLyricsProvider(base, t.TempDir())
@@ -678,8 +679,8 @@ func TestFetchISRCFirst(t *testing.T) {
 	if text == "" || file == "" || !lyricFileHasWords(file) || src.Source != "lrc.red" || !src.WordSync || src.Cached {
 		t.Fatalf("catalog = %q, %q, %+v", text, file, src)
 	}
-	if redHits.Load() != 13 {
-		t.Errorf("catalog red hits = %d, want 13", redHits.Load())
+	if redHits.Load() != 17 {
+		t.Errorf("catalog red hits = %d, want 17", redHits.Load())
 	}
 
 	p4 := newTestLyricsProvider(base, t.TempDir())
@@ -691,8 +692,8 @@ func TestFetchISRCFirst(t *testing.T) {
 	if src.Ref != base+"/s/TESTBRACKET1" {
 		t.Errorf("bracket ref = %q, want %q", src.Ref, base+"/s/TESTBRACKET1")
 	}
-	if redHits.Load() != 16 {
-		t.Errorf("bracket red hits = %d, want 16", redHits.Load())
+	if redHits.Load() != 21 {
+		t.Errorf("bracket red hits = %d, want 21", redHits.Load())
 	}
 }
 
@@ -1204,15 +1205,16 @@ func TestEnhancedIgnoresNonWordCache(t *testing.T) {
 		t.Fatalf("seed classic = %+v", csrc)
 	}
 
-	// On an enhanced request where providers are unavailable (empty base) AND cooldown/miss happens,
-	// the non-word cache entry must NOT be served as a fallback.
+	// On an enhanced request where providers are unavailable, the non-word cache entry
+	// is skipped initially (so enhanced providers are attempted) and then used as a
+	// fallback rather than returning empty or overwriting the valid cache with a miss marker.
 	deadMux := http.NewServeMux()
 	deadSrv := httptest.NewServer(deadMux)
 	defer deadSrv.Close()
 	dead := newTestLyricsProvider(deadSrv.URL, cacheDir)
 	text, _, _, esrc := dead.fetch(ctx, "Test Artist", "Track E", "Album One", nil, 2, true)
-	if text != "" || esrc.Cached {
-		t.Fatalf("expected non-word cache ignored on enhanced miss, got text=%q src=%+v", text, esrc)
+	if text == "" || !esrc.Cached || esrc.WordSync {
+		t.Fatalf("expected non-word cache fallback on enhanced miss, got text=%q src=%+v", text, esrc)
 	}
 	if len(esrc.Steps) == 0 || esrc.Steps[0].Provider != "cache" || esrc.Steps[0].Detail != "ignored non-word cache (enhanced request)" {
 		t.Fatalf("cache step = %+v", esrc.Steps)
@@ -1336,5 +1338,165 @@ func TestLyricsPacedConcurrencyPrefersProviders(t *testing.T) {
 		if !s.WordSync || strings.HasPrefix(s.Source, "stored:") {
 			t.Fatalf("concurrent request %d dropped to non-word/stored: %+v", i, s)
 		}
+	}
+}
+
+func TestLyricProvidersAllowByModelAPI(t *testing.T) {
+	srv := newTestServer(t)
+	h := srv.Router()
+
+	doJSON := func(path string) (string, *types.OnzokuLyricProviders) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, path+"&u=alice&p=wonderland&v=1.16.1&c=test&f=json", nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s status = %d body=%s", path, rec.Code, rec.Body.String())
+		}
+		var env struct {
+			Subsonic struct {
+				Status               string                      `json:"status"`
+				OnzokuLyricProviders *types.OnzokuLyricProviders `json:"onzokuLyricProviders"`
+			} `json:"subsonic-response"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+			t.Fatalf("decode %s: %v body=%s", path, err, rec.Body.String())
+		}
+		return env.Subsonic.Status, env.Subsonic.OnzokuLyricProviders
+	}
+
+	// Default is allowByModel=false (and serialized explicitly in JSON).
+	status, lp := doJSON("/rest/getLyricProviders.view?x=1")
+	if status != "ok" || lp == nil || lp.AllowByModel {
+		t.Fatalf("default getLyricProviders = %q, %+v; want ok with allowByModel=false", status, lp)
+	}
+
+	// XML response includes allowByModel="false".
+	xmlReq := httptest.NewRequest(http.MethodGet, "/rest/getLyricProviders.view?u=alice&p=wonderland&v=1.16.1&c=test", nil)
+	xmlRec := httptest.NewRecorder()
+	h.ServeHTTP(xmlRec, xmlReq)
+	if !strings.Contains(xmlRec.Body.String(), `allowByModel="false"`) {
+		t.Fatalf("xml default missing allowByModel=\"false\": %s", xmlRec.Body.String())
+	}
+
+	// Enable allowByModel via setLyricProviders.
+	status, lp = doJSON("/rest/setLyricProviders.view?providers=lrc.red:word,lrclib:line&allowByModel=true")
+	if status != "ok" || lp == nil || !lp.AllowByModel {
+		t.Fatalf("set allowByModel=true = %q, %+v; want ok with allowByModel=true", status, lp)
+	}
+
+	// Read back via getLyricProviders.
+	status, lp = doJSON("/rest/getLyricProviders.view?x=1")
+	if status != "ok" || lp == nil || !lp.AllowByModel {
+		t.Fatalf("get after set true = %q, %+v; want ok with allowByModel=true", status, lp)
+	}
+
+	// Omitting allowByModel on setLyricProviders preserves true.
+	status, lp = doJSON("/rest/setLyricProviders.view?providers=lrclib:word,lrc.red:word")
+	if status != "ok" || lp == nil || !lp.AllowByModel {
+		t.Fatalf("set omitting allowByModel = %q, %+v; want preserved allowByModel=true", status, lp)
+	}
+
+	// Updating allowByModel=false (even without providers) persists false.
+	status, lp = doJSON("/rest/setLyricProviders.view?allowByModel=false")
+	if status != "ok" || lp == nil || lp.AllowByModel {
+		t.Fatalf("set allowByModel=false = %q, %+v; want ok with allowByModel=false", status, lp)
+	}
+	status, lp = doJSON("/rest/getLyricProviders.view?x=1")
+	if status != "ok" || lp == nil || lp.AllowByModel {
+		t.Fatalf("get after set false = %q, %+v; want ok with allowByModel=false", status, lp)
+	}
+
+	// Invalid allowByModel value returns failed status.
+	status, _ = doJSON("/rest/setLyricProviders.view?allowByModel=maybe")
+	if status != "failed" {
+		t.Fatalf("invalid allowByModel status = %q; want failed", status)
+	}
+}
+
+func TestLRcRedByModelToggle(t *testing.T) {
+	var songJSONHits atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/get", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	})
+	mux.HandleFunc("/search.json", func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"hits":[{"isrc":"TESTBYMODEL1","title":"Model Track","artist":"Model Artist","duration":2.0}],"next":null}`))
+	})
+	mux.HandleFunc("/s/TESTBYMODEL1.json", func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"isrc":"TESTBYMODEL1","title":"Model Track","artist":"Model Artist","duration":2.0,"sync":"line","page":"/s/TESTBYMODEL1","files":{"lrc":"/s/TESTBYMODEL1.lrc"}}`))
+	})
+	mux.HandleFunc("/s/TESTBYMODEL1.song.json", func(w http.ResponseWriter, r *http.Request) {
+		songJSONHits.Add(1)
+		w.Write([]byte(`{"isrc":"TESTBYMODEL1","byModel":true}`))
+	})
+	mux.HandleFunc("/s/TESTBYMODEL1.lrc", func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("[00:00.50] model line\n"))
+	})
+	mux.HandleFunc("/eapi/", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	})
+	ts := httptest.NewServer(mux)
+	t.Cleanup(ts.Close)
+
+	pref := []types.OnzokuLyricProvider{
+		{Provider: "lrc.red", Enabled: true, Order: 0, Quality: "line"},
+	}
+
+	// Default (allowByModel=false): lrcredByModel is consulted and byModel record is rejected.
+	p1 := newTestLyricsProvider(ts.URL, t.TempDir())
+	ctxOff := ctxWithLyricPref(context.Background(), pref)
+	text, _, _, src := p1.fetch(ctxOff, "Model Artist", "Model Track", "Model Album", []string{"TESTBYMODEL1"}, 2, false)
+	if text != "" || src.Source != "" {
+		t.Fatalf("allowByModel=false: got text=%q src=%+v; want rejected empty", text, src)
+	}
+	if songJSONHits.Load() == 0 {
+		t.Fatalf("allowByModel=false: expected .song.json check to run")
+	}
+
+	// Opt-in (allowByModel=true): lrcredByModel check is skipped and byModel record is accepted.
+	hitsBefore := songJSONHits.Load()
+	p2 := newTestLyricsProvider(ts.URL, t.TempDir())
+	ctxOn := ctxWithLyricAllowByModel(ctxWithLyricPref(context.Background(), pref), true)
+	text, _, _, src = p2.fetch(ctxOn, "Model Artist", "Model Track", "Model Album", []string{"TESTBYMODEL1"}, 2, false)
+	if !strings.Contains(text, "model line") || src.Source != "lrc.red" {
+		t.Fatalf("allowByModel=true: got text=%q src=%+v; want lrc.red model line", text, src)
+	}
+	if songJSONHits.Load() != hitsBefore {
+		t.Fatalf("allowByModel=true: expected .song.json to be skipped, hits %d -> %d", hitsBefore, songJSONHits.Load())
+	}
+
+	// End-to-end via Server.resolveLyrics + per-user preference with shared cacheDir.
+	srv := newTestServer(t)
+	srv.lyricProv = newTestLyricsProvider(ts.URL, t.TempDir())
+	alice, err := srv.store.Users.GetUserByUsername(context.Background(), "alice")
+	if err != nil || alice == nil {
+		t.Fatalf("GetUserByUsername alice: %v", err)
+	}
+	userCtx := subsonic.NewContext(context.Background(), &types.User{ID: alice.ID, Username: alice.UserName}, nil)
+	track := &db.TrackModel{
+		Artist:   "Model Artist",
+		Title:    "Model Track",
+		Album:    "Model Album",
+		Duration: 2,
+		ISRCJSON: []string{"TESTBYMODEL1"},
+	}
+
+	// Default user pref (allowByModel=false) -> rejected.
+	text, _, _, src = srv.resolveLyrics(userCtx, track.Artist, track.Title, track.Album, track, false, false)
+	if text != "" || src.Source != "none" {
+		t.Fatalf("user default allowByModel=false: text=%q src=%+v; want empty/none", text, src)
+	}
+
+	// Enable for user -> accepted (not blocked by cached miss from allowByModel=false).
+	if err := srv.setUserAllowByModel(context.Background(), alice.ID, true); err != nil {
+		t.Fatalf("setUserAllowByModel true: %v", err)
+	}
+	srv.lyricProv.mu.Lock()
+	srv.lyricProv.lastAt = time.Time{}
+	srv.lyricProv.mu.Unlock()
+	text, _, _, src = srv.resolveLyrics(userCtx, track.Artist, track.Title, track.Album, track, false, false)
+	if !strings.Contains(text, "model line") || src.Source != "lrc.red" {
+		t.Fatalf("user allowByModel=true: text=%q src=%+v; want lrc.red model line", text, src)
 	}
 }

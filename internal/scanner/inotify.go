@@ -26,6 +26,7 @@ type FSWatcher struct {
 	timer   *time.Timer
 	stopped bool
 	stopCh  chan struct{}
+	wg      sync.WaitGroup
 }
 
 // NewFSWatcher creates a watcher over the given library roots.
@@ -57,22 +58,37 @@ func (w *FSWatcher) Start() error {
 		}
 	}
 	w.w = watch
-	w.stopCh = make(chan struct{})
-	go w.loop()
+	w.stopped = false
+	stopCh := make(chan struct{})
+	w.stopCh = stopCh
+	w.wg.Add(1)
+	go func() {
+		defer w.wg.Done()
+		w.loop(watch.Events, watch.Errors, stopCh)
+	}()
 	return nil
 }
 
-// Stop closes the watcher.
+// Stop closes the watcher and waits for the event loop and any pending callback to finish.
 func (w *FSWatcher) Stop() {
 	w.mu.Lock()
-	defer w.mu.Unlock()
 	if w.w == nil {
+		w.mu.Unlock()
 		return
+	}
+	w.stopped = true
+	if w.timer != nil {
+		if w.timer.Stop() {
+			w.wg.Done()
+		}
+		w.timer = nil
 	}
 	close(w.stopCh)
 	_ = w.w.Close()
 	w.w = nil
-	w.stopped = true
+	w.mu.Unlock()
+
+	w.wg.Wait()
 }
 
 func (w *FSWatcher) watchTree(watch *fsnotify.Watcher, root string) error {
@@ -96,17 +112,17 @@ func (w *FSWatcher) watchTree(watch *fsnotify.Watcher, root string) error {
 	})
 }
 
-func (w *FSWatcher) loop() {
+func (w *FSWatcher) loop(events <-chan fsnotify.Event, errs <-chan error, stopCh <-chan struct{}) {
 	for {
 		select {
-		case <-w.stopCh:
+		case <-stopCh:
 			return
-		case ev, ok := <-w.w.Events:
+		case ev, ok := <-events:
 			if !ok {
 				return
 			}
 			w.handle(ev)
-		case err, ok := <-w.w.Errors:
+		case err, ok := <-errs:
 			if !ok {
 				return
 			}
@@ -127,8 +143,10 @@ func (w *FSWatcher) handle(ev fsnotify.Event) {
 	switch {
 	case ev.Op&fsnotify.Create != 0:
 		if fi, err := os.Stat(ev.Name); err == nil && fi.IsDir() {
-			if err := watch.Add(ev.Name); err != nil {
-				w.log.Debug("fs watch: add dir", "path", ev.Name, "err", err)
+			if !strings.HasPrefix(filepath.Base(ev.Name), ".") {
+				if err := w.watchTree(watch, ev.Name); err != nil {
+					w.log.Debug("fs watch: add dir", "path", ev.Name, "err", err)
+				}
 			}
 		}
 	case ev.Op&fsnotify.Remove != 0 || ev.Op&fsnotify.Rename != 0:
@@ -144,9 +162,19 @@ func (w *FSWatcher) schedule() {
 		return
 	}
 	if w.timer != nil {
-		w.timer.Stop()
+		if w.timer.Stop() {
+			w.wg.Done()
+		}
 	}
+	w.wg.Add(1)
 	w.timer = time.AfterFunc(w.debounce, func() {
+		defer w.wg.Done()
+		w.mu.Lock()
+		if w.stopped {
+			w.mu.Unlock()
+			return
+		}
+		w.mu.Unlock()
 		w.log.Debug("fs change detected; rescan triggered")
 		w.onEvent()
 	})

@@ -14,7 +14,7 @@ CREATE TABLE IF NOT EXISTS library (
     created_at timestamptz default current_timestamp not null,
     updated_at timestamptz default current_timestamp not null
 );
-INSERT INTO library(id, name, path) VALUES (1, 'Music Library', '/music') ON CONFLICT (id) DO NOTHING;
+INSERT INTO library(id, name, path) VALUES (1, 'Music Library', '/music') ON CONFLICT DO NOTHING;
 SELECT setval(pg_get_serial_sequence('library', 'id'), GREATEST((SELECT MAX(id) FROM library), 1));
 CREATE TABLE IF NOT EXISTS folder (
     id varchar not null primary key,
@@ -32,12 +32,12 @@ CREATE INDEX IF NOT EXISTS idx_folder_library on folder(library_id);
 CREATE TABLE IF NOT EXISTS artist (
     id varchar(255) not null primary key,
     name varchar(255) DEFAULT '' not null,
-    full_text varchar(255) DEFAULT '',
-    biography varchar(255) DEFAULT '' not null,
-    small_image_url varchar(255) DEFAULT '' not null,
-    medium_image_url varchar(255) DEFAULT '' not null,
-    large_image_url varchar(255) DEFAULT '' not null,
-    external_url varchar(255) DEFAULT '' not null,
+    full_text text DEFAULT '',
+    biography text DEFAULT '' not null,
+    small_image_url text DEFAULT '' not null,
+    medium_image_url text DEFAULT '' not null,
+    large_image_url text DEFAULT '' not null,
+    external_url text DEFAULT '' not null,
     order_artist_name varchar DEFAULT '' not null,
     sort_artist_name varchar DEFAULT '' not null,
     mbz_artist_id varchar DEFAULT '' not null,
@@ -77,7 +77,7 @@ CREATE TABLE IF NOT EXISTS album (
     created_at timestamptz,
     updated_at timestamptz,
     played_at timestamptz,
-    embed_art_path varchar(255) default '' not null,
+    embed_art_path text default '' not null,
     cover_source varchar default '' not null,
     compilation bool default FALSE not null,
     genre varchar(255) default '' not null,
@@ -85,10 +85,10 @@ CREATE TABLE IF NOT EXISTS album (
     moods_json jsonb default '[]' not null,
     record_labels_json jsonb default '[]' not null,
     release_types_json jsonb default '[]' not null,
-    description varchar(255) default '' not null,
-    small_image_url varchar(255) default '' not null,
-    medium_image_url varchar(255) default '' not null,
-    large_image_url varchar(255) default '' not null,
+    description text default '' not null,
+    small_image_url text default '' not null,
+    medium_image_url text default '' not null,
+    large_image_url text default '' not null,
     song_count int default 0 not null,
     duration double precision default 0 not null,
     size bigint default 0 not null,
@@ -119,8 +119,8 @@ CREATE TABLE IF NOT EXISTS media_file (
     id varchar(255) not null primary key,
     library_id bigint references library(id),
     folder_id varchar default '' not null,
-    path varchar(255) default '' not null,
-    embed_art_path varchar(255) default '' not null,
+    path text default '' not null,
+    embed_art_path text default '' not null,
     size bigint default 0 not null,
     suffix varchar(255) default '' not null,
     birth_time timestamptz default current_timestamp,
@@ -177,7 +177,7 @@ CREATE TABLE IF NOT EXISTS media_file (
     movement_number bigint default 0 not null,
     movement_count bigint default 0 not null,
     disc_subtitle varchar(255) default '' not null,
-    disc_art_path varchar(255) default '' not null,
+    disc_art_path text default '' not null,
     disambiguation varchar(255) default '' not null,
     created_at timestamptz,
     updated_at timestamptz,
@@ -253,7 +253,7 @@ CREATE TABLE IF NOT EXISTS playlist(
     id varchar(255) not null primary key,
     owner_id varchar(255) not null references "user"(id) on update cascade on delete cascade,
     name varchar(255) default '' not null,
-    comment varchar(255) default '' not null,
+    comment text default '' not null,
     public bool default FALSE not null,
     path text default '' not null,
     sync bool default false not null,
@@ -307,7 +307,7 @@ CREATE TABLE IF NOT EXISTS bookmark (
     user_id varchar(255) not null references "user"(id) on delete cascade,
     media_file_id varchar(255) not null references media_file(id) on delete cascade,
     position double precision default 0 not null,
-    comment varchar(255) default '' not null,
+    comment text default '' not null,
     created_at timestamptz default current_timestamp not null,
     updated_at timestamptz default current_timestamp not null,
     primary key (user_id, media_file_id)
@@ -321,7 +321,7 @@ CREATE TABLE IF NOT EXISTS chat_message (
 CREATE TABLE IF NOT EXISTS share (
     id varchar(255) not null primary key,
     user_id varchar(255) not null references "user"(id) on delete cascade,
-    description varchar(255) default '' not null,
+    description text default '' not null,
     password varchar(64) default '' not null,
     visit_count bigint default 0 not null,
     expires timestamptz,
@@ -349,15 +349,12 @@ CREATE INDEX IF NOT EXISTS idx_search_tv ON search_index USING gin (tv);
 
 CREATE OR REPLACE FUNCTION fts_sync_artist() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
-    UPDATE search_index
-       SET text_content = NEW.name || ' ' || NEW.biography,
-           tv = to_tsvector('english', NEW.name || ' ' || NEW.biography)
-     WHERE item_id = NEW.id AND item_type = 'artist';
-    IF NOT FOUND THEN
-        INSERT INTO search_index(item_id, item_type, text_content, tv)
-        VALUES (NEW.id, 'artist', NEW.name || ' ' || NEW.biography,
-                to_tsvector('english', NEW.name || ' ' || NEW.biography));
-    END IF;
+    INSERT INTO search_index(item_id, item_type, text_content, tv)
+    VALUES (NEW.id, 'artist', NEW.name || ' ' || NEW.biography,
+            to_tsvector('english', NEW.name || ' ' || NEW.biography))
+    ON CONFLICT (item_id, item_type) DO UPDATE
+        SET text_content = EXCLUDED.text_content,
+            tv = EXCLUDED.tv;
     RETURN NEW;
 END $$;
 CREATE OR REPLACE TRIGGER trg_search_artist AFTER INSERT OR UPDATE ON artist
@@ -372,15 +369,12 @@ CREATE OR REPLACE TRIGGER trg_search_artist_del AFTER DELETE ON artist
 
 CREATE OR REPLACE FUNCTION fts_sync_album() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
-    UPDATE search_index
-       SET text_content = NEW.name || ' ' || NEW.album_artist || ' ' || NEW.description,
-           tv = to_tsvector('english', NEW.name || ' ' || NEW.album_artist || ' ' || NEW.description)
-     WHERE item_id = NEW.id AND item_type = 'album';
-    IF NOT FOUND THEN
-        INSERT INTO search_index(item_id, item_type, text_content, tv)
-        VALUES (NEW.id, 'album', NEW.name || ' ' || NEW.album_artist || ' ' || NEW.description,
-                to_tsvector('english', NEW.name || ' ' || NEW.album_artist || ' ' || NEW.description));
-    END IF;
+    INSERT INTO search_index(item_id, item_type, text_content, tv)
+    VALUES (NEW.id, 'album', NEW.name || ' ' || NEW.album_artist || ' ' || NEW.description,
+            to_tsvector('english', NEW.name || ' ' || NEW.album_artist || ' ' || NEW.description))
+    ON CONFLICT (item_id, item_type) DO UPDATE
+        SET text_content = EXCLUDED.text_content,
+            tv = EXCLUDED.tv;
     RETURN NEW;
 END $$;
 CREATE OR REPLACE TRIGGER trg_search_album AFTER INSERT OR UPDATE ON album
@@ -395,15 +389,12 @@ CREATE OR REPLACE TRIGGER trg_search_album_del AFTER DELETE ON album
 
 CREATE OR REPLACE FUNCTION fts_sync_track() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
-    UPDATE search_index
-       SET text_content = NEW.title || ' ' || NEW.artist || ' ' || NEW.album || ' ' || NEW.genre,
-           tv = to_tsvector('english', NEW.title || ' ' || NEW.artist || ' ' || NEW.album || ' ' || NEW.genre)
-     WHERE item_id = NEW.id AND item_type = 'track';
-    IF NOT FOUND THEN
-        INSERT INTO search_index(item_id, item_type, text_content, tv)
-        VALUES (NEW.id, 'track', NEW.title || ' ' || NEW.artist || ' ' || NEW.album || ' ' || NEW.genre,
-                to_tsvector('english', NEW.title || ' ' || NEW.artist || ' ' || NEW.album || ' ' || NEW.genre));
-    END IF;
+    INSERT INTO search_index(item_id, item_type, text_content, tv)
+    VALUES (NEW.id, 'track', NEW.title || ' ' || NEW.artist || ' ' || NEW.album || ' ' || NEW.genre,
+            to_tsvector('english', NEW.title || ' ' || NEW.artist || ' ' || NEW.album || ' ' || NEW.genre))
+    ON CONFLICT (item_id, item_type) DO UPDATE
+        SET text_content = EXCLUDED.text_content,
+            tv = EXCLUDED.tv;
     RETURN NEW;
 END $$;
 CREATE OR REPLACE TRIGGER trg_search_track AFTER INSERT OR UPDATE ON media_file
@@ -420,19 +411,19 @@ CREATE OR REPLACE TRIGGER trg_search_track_del AFTER DELETE ON media_file
 CREATE TABLE IF NOT EXISTS internet_radio (
     id varchar(255) not null primary key,
     name varchar(255) default '' not null,
-    stream_url varchar(255) default '' not null,
-    homepage_url varchar(255) default '' not null,
-    cover_art varchar(255) default '' not null,
+    stream_url text default '' not null,
+    homepage_url text default '' not null,
+    cover_art text default '' not null,
     created_at timestamptz default current_timestamp not null,
     updated_at timestamptz default current_timestamp not null
 );
 CREATE TABLE IF NOT EXISTS podcast_channel (
     id varchar(255) not null primary key,
-    url varchar(255) not null unique,
+    url text not null unique,
     title varchar(255) default '' not null,
     description text default '' not null,
-    cover_art varchar(255) default '' not null,
-    original_image_url varchar(255) default '' not null,
+    cover_art text default '' not null,
+    original_image_url text default '' not null,
     status varchar(50) default 'new' not null,
     error_message text default '' not null,
     added_at timestamptz default current_timestamp not null,
@@ -450,7 +441,7 @@ CREATE TABLE IF NOT EXISTS podcast_episode (
     duration bigint default 0 not null,
     file_size bigint default 0 not null,
     created_at timestamptz default current_timestamp not null,
-    enclosure varchar(512) default '' not null
+    enclosure text default '' not null
 );
 CREATE INDEX IF NOT EXISTS idx_podcast_channel on podcast_episode(channel_id);
 
@@ -481,7 +472,7 @@ ALTER TABLE scan ADD COLUMN IF NOT EXISTS library_id bigint not null default 0;
 ALTER TABLE album ADD COLUMN IF NOT EXISTS cover_source varchar default '' not null;
 ALTER TABLE media_file ADD COLUMN IF NOT EXISTS mbz_album_release_id varchar default '' not null;
 ALTER TABLE share ADD COLUMN IF NOT EXISTS password varchar(64) default '' not null;
-ALTER TABLE podcast_episode ADD COLUMN IF NOT EXISTS enclosure varchar(512) default '' not null;
+ALTER TABLE podcast_episode ADD COLUMN IF NOT EXISTS enclosure text default '' not null;
 ALTER TABLE media_file ADD COLUMN IF NOT EXISTS groupings_json jsonb default '[]' not null;
 ALTER TABLE media_file ADD COLUMN IF NOT EXISTS work varchar(255) default '' not null;
 ALTER TABLE media_file ADD COLUMN IF NOT EXISTS mbz_work_id varchar default '' not null;
@@ -489,10 +480,10 @@ ALTER TABLE media_file ADD COLUMN IF NOT EXISTS movement_name varchar(255) defau
 ALTER TABLE media_file ADD COLUMN IF NOT EXISTS movement_number bigint default 0 not null;
 ALTER TABLE media_file ADD COLUMN IF NOT EXISTS movement_count bigint default 0 not null;
 ALTER TABLE media_file ADD COLUMN IF NOT EXISTS disc_subtitle varchar(255) default '' not null;
-ALTER TABLE media_file ADD COLUMN IF NOT EXISTS disc_art_path varchar(255) default '' not null;
+ALTER TABLE media_file ADD COLUMN IF NOT EXISTS disc_art_path text default '' not null;
 ALTER TABLE media_file ADD COLUMN IF NOT EXISTS disambiguation varchar(255) default '' not null;
 ALTER TABLE artist ADD COLUMN IF NOT EXISTS disambiguation varchar default '' not null;
-ALTER TABLE internet_radio ADD COLUMN IF NOT EXISTS cover_art varchar(255) default '' not null;
+ALTER TABLE internet_radio ADD COLUMN IF NOT EXISTS cover_art text default '' not null;
 ALTER TABLE library ADD COLUMN IF NOT EXISTS user_id varchar default '' not null;
 
 CREATE TABLE IF NOT EXISTS transcode_profile (
@@ -548,7 +539,7 @@ DELETE FROM scrobble_outbox WHERE service = 'lastfm';
 
 CREATE TABLE IF NOT EXISTS audio_muse_link (
     id integer primary key check (id = 1),
-    url varchar(512) not null,
+    url text not null,
     api_token varchar(255) not null default '',
     linked_at timestamptz default current_timestamp not null
 );
@@ -588,7 +579,7 @@ CREATE TABLE IF NOT EXISTS mb_album_info (
     updated_at timestamptz default current_timestamp not null
 );
 
-ALTER TABLE album ADD COLUMN IF NOT EXISTS external_url varchar(255) default '' not null;
+ALTER TABLE album ADD COLUMN IF NOT EXISTS external_url text default '' not null;
 
 ALTER TABLE media_file ADD COLUMN IF NOT EXISTS release_date varchar(10) default '' not null;
 ALTER TABLE media_file ADD COLUMN IF NOT EXISTS original_release_date varchar(10) default '' not null;
@@ -609,3 +600,18 @@ CREATE TABLE IF NOT EXISTS play_queue (
     entry_ids_json text not null default '[]',
     changed_at timestamptz default current_timestamp not null
 );
+
+-- 024 perf indexes
+CREATE INDEX IF NOT EXISTS idx_media_file_library_id ON media_file(library_id);
+CREATE INDEX IF NOT EXISTS idx_media_file_folder_id ON media_file(folder_id);
+CREATE INDEX IF NOT EXISTS idx_media_file_artist ON media_file(artist);
+CREATE INDEX IF NOT EXISTS idx_media_file_year ON media_file(year);
+CREATE INDEX IF NOT EXISTS idx_media_file_mbz_recording_id ON media_file(mbz_recording_id);
+CREATE INDEX IF NOT EXISTS idx_media_file_artists_media_file_id ON media_file_artists(media_file_id);
+CREATE INDEX IF NOT EXISTS idx_album_library_id ON album(library_id);
+CREATE INDEX IF NOT EXISTS idx_album_library_created_at ON album(library_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_album_artists_artist_id ON album_artists(artist_id);
+CREATE INDEX IF NOT EXISTS idx_library_artist_artist_id ON library_artist(artist_id);
+CREATE INDEX IF NOT EXISTS idx_playlist_tracks_media_file_id ON playlist_tracks(media_file_id);
+CREATE INDEX IF NOT EXISTS idx_track_stats_user_plays ON track_stats(user_id, play_count DESC, play_date DESC);
+CREATE INDEX IF NOT EXISTS idx_scrobbles_user_time ON scrobbles(user_id, submission_time);

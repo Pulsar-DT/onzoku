@@ -13,6 +13,8 @@ import (
 	"github.com/rapidfuge/onzoku/internal/types"
 )
 
+const maxListSize = 500
+
 func validateAlbumListType(listType, fromYear, toYear, genre string) error {
 	t := strings.ToLower(strings.TrimSpace(listType))
 	if t == "" {
@@ -56,6 +58,8 @@ func (s *Server) getAlbumListHandler(w http.ResponseWriter, r *http.Request) {
 	size, _ := strconv.Atoi(q.Get("size"))
 	if size <= 0 {
 		size = 10
+	} else if size > maxListSize {
+		size = maxListSize
 	}
 	offset, _ := strconv.Atoi(q.Get("offset"))
 	fromYear, _ := strconv.Atoi(q.Get("fromYear"))
@@ -100,6 +104,8 @@ func (s *Server) getAlbumList2Handler(w http.ResponseWriter, r *http.Request) {
 	size, _ := strconv.Atoi(q.Get("size"))
 	if size <= 0 {
 		size = 10
+	} else if size > maxListSize {
+		size = maxListSize
 	}
 	offset, _ := strconv.Atoi(q.Get("offset"))
 	fromYear, _ := strconv.Atoi(q.Get("fromYear"))
@@ -140,13 +146,23 @@ func (s *Server) getRandomSongsHandler(w http.ResponseWriter, r *http.Request) {
 	size, _ := strconv.Atoi(q.Get("size"))
 	if size <= 0 {
 		size = 10
+	} else if size > maxListSize {
+		size = maxListSize
 	}
 	fromYear, _ := strconv.Atoi(q.Get("fromYear"))
 	toYear, _ := strconv.Atoi(q.Get("toYear"))
 	genre := q.Get("genre")
 	libID, _ := strconv.Atoi(q.Get("musicFolderId"))
 
-	models, _ := s.store.Tracks.GetRandomSongs(ctx, user.ID, size, genre, fromYear, toYear, libID)
+	var models []*db.TrackModel
+	if libID == 0 || hasLibraryAccess(user, libID) {
+		var err error
+		models, err = s.store.Tracks.GetRandomSongs(ctx, user.ID, size, genre, fromYear, toYear, libID)
+		if err != nil {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+			return
+		}
+	}
 	songs := make([]types.Child, len(models))
 	for i, m := range models {
 		songs[i] = m.ToAPI()
@@ -166,6 +182,8 @@ func (s *Server) getSongsByGenreHandler(w http.ResponseWriter, r *http.Request) 
 	count, _ := strconv.Atoi(q.Get("count"))
 	if count <= 0 {
 		count = 10
+	} else if count > maxListSize {
+		count = maxListSize
 	}
 	offset, _ := strconv.Atoi(q.Get("offset"))
 
@@ -190,6 +208,8 @@ func (s *Server) getSongsByGenreHandler(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) getNowPlayingHandler(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	user := subsonic.UserFromContext(ctx)
 	allQueues := s.queue.GetAll()
 	sessions := s.playback.Snapshot()
 	now := time.Now()
@@ -211,6 +231,9 @@ func (s *Server) getNowPlayingHandler(w http.ResponseWriter, r *http.Request) {
 
 		for _, entry := range q.Entry {
 			if entry.ID == q.Current {
+				if t, err := s.store.Tracks.GetTrack(ctx, user.ID, entry.ID); err != nil || t == nil {
+					break
+				}
 				e := types.NowPlayingEntry{
 					Child:      entry,
 					Username:   q.Username,
@@ -330,13 +353,15 @@ func (s *Server) getStarred2Handler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	alIDs, _ := s.store.Interactions.GetStarredAlbumIDs(ctx, user.ID)
-	albums := make([]types.AlbumID3, 0)
+	albums := make([]types.AlbumID3, 0, len(alIDs))
 	for _, id := range alIDs {
-		cacheKey := fmt.Sprintf("album:%s:%s", user.ID, id)
-		if cached, ok := s.cache.Metadata.Get(cacheKey); ok {
-			if data, ok := cached.(*types.AlbumID3WithSongs); ok {
-				albums = append(albums, data.AlbumID3)
-				continue
+		if libID == 0 {
+			cacheKey := fmt.Sprintf("album:%s:%s", user.ID, id)
+			if cached, ok := s.cache.Metadata.Get(cacheKey); ok {
+				if data, ok := cached.(*types.AlbumID3WithSongs); ok {
+					albums = append(albums, data.AlbumID3)
+					continue
+				}
 			}
 		}
 
@@ -344,16 +369,6 @@ func (s *Server) getStarred2Handler(w http.ResponseWriter, r *http.Request) {
 			if libID > 0 && m.LibraryID != libID {
 				continue
 			}
-			tr, _ := s.store.Tracks.GetTracksByAlbum(ctx, user.ID, id)
-			apiTracks := make([]types.Child, len(tr))
-			for i, t := range tr {
-				apiTracks[i] = t.ToAPI()
-			}
-			albumData := &types.AlbumID3WithSongs{
-				AlbumID3: m.ToAPI(),
-				Song:     apiTracks,
-			}
-			s.cache.Metadata.Set(cacheKey, albumData)
 			albums = append(albums, m.ToAPI())
 		}
 	}

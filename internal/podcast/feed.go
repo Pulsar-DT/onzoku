@@ -4,13 +4,17 @@ package podcast
 import (
 	"context"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -19,6 +23,124 @@ const (
 	maxFeedSize  = 5 << 20
 	maxEpisodes  = 100
 )
+
+// allowPrivateURLs is an internal test hook allowing loopback/private IPs in unit tests.
+var allowPrivateURLs = false
+
+var (
+	blockedPrefixes = []netip.Prefix{
+		netip.MustParsePrefix("0.0.0.0/8"),
+		netip.MustParsePrefix("10.0.0.0/8"),
+		netip.MustParsePrefix("100.64.0.0/10"),
+		netip.MustParsePrefix("127.0.0.0/8"),
+		netip.MustParsePrefix("169.254.0.0/16"),
+		netip.MustParsePrefix("172.16.0.0/12"),
+		netip.MustParsePrefix("192.168.0.0/16"),
+		netip.MustParsePrefix("::/128"),
+		netip.MustParsePrefix("::1/128"),
+		netip.MustParsePrefix("fc00::/7"),
+		netip.MustParsePrefix("fe80::/10"),
+	}
+
+	feedHTTPClientOnce sync.Once
+	feedHTTPClient     *http.Client
+)
+
+func isPrivateOrBlockedIP(ip net.IP) bool {
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return true
+	}
+	addr = addr.Unmap()
+	if addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() || addr.IsUnspecified() || addr.IsMulticast() {
+		return true
+	}
+	for _, p := range blockedPrefixes {
+		if p.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+func safeDialContext(dialer *net.Dialer) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if allowPrivateURLs {
+			return dialer.DialContext(ctx, network, addr)
+		}
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, fmt.Errorf("ssrf: invalid address %q: %w", addr, err)
+		}
+		if ip := net.ParseIP(host); ip != nil {
+			if isPrivateOrBlockedIP(ip) {
+				return nil, fmt.Errorf("ssrf: blocked private/local IP %s", ip)
+			}
+			return dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+		}
+		ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+		if err != nil {
+			return nil, err
+		}
+		if len(ips) == 0 {
+			return nil, fmt.Errorf("ssrf: host %q resolved to no addresses", host)
+		}
+		for _, ipAddr := range ips {
+			if isPrivateOrBlockedIP(ipAddr.IP) {
+				return nil, fmt.Errorf("ssrf: host %q resolved to blocked IP %s", host, ipAddr.IP)
+			}
+		}
+		var lastErr error
+		for _, ipAddr := range ips {
+			conn, derr := dialer.DialContext(ctx, network, net.JoinHostPort(ipAddr.IP.String(), port))
+			if derr == nil {
+				return conn, nil
+			}
+			lastErr = derr
+		}
+		return nil, lastErr
+	}
+}
+
+func safeCheckRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
+		return fmt.Errorf("ssrf: disallowed redirect scheme %q", req.URL.Scheme)
+	}
+	if !allowPrivateURLs {
+		host := req.URL.Hostname()
+		if ip := net.ParseIP(host); ip != nil && isPrivateOrBlockedIP(ip) {
+			return fmt.Errorf("ssrf: blocked redirect to private IP %s", ip)
+		}
+	}
+	return nil
+}
+
+func newSafeHTTPClient(timeout, responseHeaderTimeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout:       timeout,
+		CheckRedirect: safeCheckRedirect,
+		Transport: &http.Transport{
+			Proxy:                 http.ProxyFromEnvironment,
+			DialContext:           safeDialContext(&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}),
+			ResponseHeaderTimeout: responseHeaderTimeout,
+			MaxIdleConns:          16,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+		},
+	}
+}
+
+func getFeedHTTPClient() *http.Client {
+	feedHTTPClientOnce.Do(func() {
+		feedHTTPClient = newSafeHTTPClient(fetchTimeout, fetchTimeout)
+	})
+	return feedHTTPClient
+}
 
 // Feed is the parsed channel-level feed data.
 type Feed struct {
@@ -76,15 +198,14 @@ type xmlEnclosure struct {
 // Fetch downloads and parses the feed at feedURL.
 func Fetch(ctx context.Context, feedURL string) (*Feed, error) {
 	u, err := url.Parse(feedURL)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return nil, fmt.Errorf("feed url must be http(s): %q", feedURL)
 	}
-	client := &http.Client{Timeout: fetchTimeout}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, feedURL, nil)
 	if err != nil {
 		return nil, err
 	}
-	resp, err := client.Do(req)
+	resp, err := getFeedHTTPClient().Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("fetch feed: %w", err)
 	}

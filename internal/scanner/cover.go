@@ -3,6 +3,7 @@ package scanner
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"image"
 	"image/gif"
@@ -13,6 +14,7 @@ import (
 	"sort"
 	"strings"
 
+	_ "golang.org/x/image/bmp"
 	"golang.org/x/image/draw"
 	_ "golang.org/x/image/webp"
 )
@@ -21,7 +23,33 @@ const (
 	coverTierSmall  = 120
 	coverTierMedium = 220
 	coverTierLarge  = 384
+
+	maxCoverBytes  = 25 << 20 // 25 MiB
+	maxCoverDim    = 8192
+	maxCoverPixels = 64_000_000
 )
+
+var errInvalidCover = errors.New("invalid cover image")
+
+func validateCoverImage(data []byte) error {
+	if len(data) == 0 {
+		return fmt.Errorf("%w: empty", errInvalidCover)
+	}
+	if len(data) > maxCoverBytes {
+		return fmt.Errorf("%w: %d bytes exceeds max %d", errInvalidCover, len(data), maxCoverBytes)
+	}
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil {
+		return fmt.Errorf("%w: %v", errInvalidCover, err)
+	}
+	if cfg.Width <= 0 || cfg.Height <= 0 {
+		return fmt.Errorf("%w: invalid dimensions %dx%d", errInvalidCover, cfg.Width, cfg.Height)
+	}
+	if cfg.Width > maxCoverDim || cfg.Height > maxCoverDim || int64(cfg.Width)*int64(cfg.Height) > maxCoverPixels {
+		return fmt.Errorf("%w: dimensions %dx%d exceed limit", errInvalidCover, cfg.Width, cfg.Height)
+	}
+	return nil
+}
 
 func isCoverName(name string) bool {
 	b := strings.ToLower(strings.TrimSuffix(name, filepath.Ext(name)))
@@ -149,15 +177,26 @@ func (e *Engine) materializeCover(albumID, srcPath string) (canonical, small, me
 	if ext == "jpeg" {
 		ext = "jpg"
 	}
+	fi, err := os.Stat(srcPath)
+	if err != nil {
+		return "", "", "", "", fmt.Errorf("stat %q: %w", srcPath, err)
+	}
+	if fi.Size() > maxCoverBytes {
+		return "", "", "", "", fmt.Errorf("%w: %q size %d exceeds max %d", errInvalidCover, srcPath, fi.Size(), maxCoverBytes)
+	}
+	data, err := os.ReadFile(srcPath)
+	if err != nil {
+		return "", "", "", "", fmt.Errorf("read %q: %w", srcPath, err)
+	}
+	if err := validateCoverImage(data); err != nil {
+		return "", "", "", "", fmt.Errorf("validate %q: %w", srcPath, err)
+	}
+
 	dir := filepath.Join(e.dataDir, artDirName, "album")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", "", "", "", err
 	}
 	canonical = filepath.Join(dir, albumID+"."+ext)
-	data, err := os.ReadFile(srcPath)
-	if err != nil {
-		return "", "", "", "", fmt.Errorf("read %q: %w", srcPath, err)
-	}
 	if err := os.WriteFile(canonical, data, 0o644); err != nil {
 		return "", "", "", "", err
 	}

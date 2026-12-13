@@ -35,8 +35,19 @@ func sanitizeUploadName(raw string) string {
 	return b.String()
 }
 
+func splitUploadExt(name string) (base, ext string) {
+	lower := strings.ToLower(name)
+	for _, compound := range []string{".tar.gz", ".tar.bz2", ".tar.xz"} {
+		if strings.HasSuffix(lower, compound) {
+			return name[:len(name)-len(compound)], name[len(name)-len(compound):]
+		}
+	}
+	ext = filepath.Ext(name)
+	return name[:len(name)-len(ext)], ext
+}
+
 func uniqueUploadPath(dir, name string) string {
-	base, ext := name[:len(name)-len(filepath.Ext(name))], filepath.Ext(name)
+	base, ext := splitUploadExt(name)
 	candidate := filepath.Join(dir, name)
 	for n := 1; ; n++ {
 		if _, err := os.Stat(candidate); os.IsNotExist(err) {
@@ -44,6 +55,19 @@ func uniqueUploadPath(dir, name string) string {
 		}
 		candidate = filepath.Join(dir, fmt.Sprintf("%s (%d)%s", base, n, ext))
 	}
+}
+
+func isWithinDir(parent, child string) bool {
+	cleanParent := filepath.Clean(parent)
+	cleanChild := filepath.Clean(child)
+	if cleanParent == cleanChild {
+		return true
+	}
+	rel, err := filepath.Rel(cleanParent, cleanChild)
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
 }
 
 func (s *Server) resolveUploadFolder(ctx context.Context, user *types.User, sid string) (string, int, error) {
@@ -73,6 +97,18 @@ func (s *Server) resolveUploadFolder(ctx context.Context, user *types.User, sid 
 		if f.ID == lib.Path {
 			return s.uploadLibraryRoot(ctx, user, lib)
 		}
+		if !user.AdminRole {
+			if lib.UserID != "" {
+				if lib.UserID != user.ID {
+					return "", 0, fmt.Errorf("upload to folder %q is not permitted", sid)
+				}
+			} else {
+				userSubfolder := filepath.Join(lib.Path, s.config.UploadFolder, user.Username)
+				if !isWithinDir(userSubfolder, f.ID) {
+					return "", 0, fmt.Errorf("upload to folder %q is not permitted", sid)
+				}
+			}
+		}
 		return f.ID, f.LibraryID, nil
 	}
 
@@ -92,6 +128,9 @@ func (s *Server) resolveUploadFolder(ctx context.Context, user *types.User, sid 
 // per-user subfolder so uploaders never collide.
 func (s *Server) uploadLibraryRoot(ctx context.Context, user *types.User, lib *db.LibraryModel) (string, int, error) {
 	if lib.UserID != "" {
+		if !user.AdminRole && lib.UserID != user.ID {
+			return "", 0, fmt.Errorf("upload to library %d is not permitted", lib.ID)
+		}
 		return lib.Path, lib.ID, nil
 	}
 	folderPath := filepath.Join(lib.Path, s.config.UploadFolder, user.Username)
@@ -102,14 +141,21 @@ func (s *Server) uploadLibraryRoot(ctx context.Context, user *types.User, lib *d
 }
 
 func (s *Server) ensureUploadSubfolder(ctx context.Context, libID int, root, abs string) error {
-	if err := os.MkdirAll(abs, 0o755); err != nil {
+	cleanRoot := filepath.Clean(root)
+	cleanAbs := filepath.Clean(abs)
+	rel, err := filepath.Rel(cleanRoot, cleanAbs)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("upload subfolder %q is outside library root %q", abs, root)
+	}
+	if err := os.MkdirAll(cleanAbs, 0o755); err != nil {
 		return err
 	}
-	for dir := abs; ; dir = filepath.Dir(dir) {
-		if err := s.store.Scanner.UpsertFolder(ctx, dir, libID, filepath.Dir(dir), filepath.Base(dir)); err != nil {
+	for dir := cleanAbs; ; dir = filepath.Dir(dir) {
+		parent := filepath.Dir(dir)
+		if err := s.store.Scanner.UpsertFolder(ctx, dir, libID, parent, filepath.Base(dir)); err != nil {
 			return err
 		}
-		if filepath.Dir(dir) == root {
+		if parent == cleanRoot || parent == dir {
 			return nil
 		}
 	}
@@ -168,13 +214,14 @@ func (s *Server) uploadHandler(w http.ResponseWriter, r *http.Request) {
 
 	name := sanitizeUploadName(hdr.Filename)
 	ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(name)), ".")
-	archive := archiveExts[ext]
+	archExt := uploadArchiveExt(name)
+	archive := archExt != ""
 	if name == "" || (!scanner.IsAudioExt(ext) && !archive) {
-		s.uploadError(w, r, subsonic.ErrMissingParameter, "not a supported upload (audio: .flac .mp3 .ogg .opus .m4a .aac .wav .aiff .ape .wv .dsf · archives: .zip .tar .tgz .tbz2)")
+		s.uploadError(w, r, subsonic.ErrMissingParameter, "not a supported upload (audio: .flac .mp3 .ogg .opus .m4a .aac .wav .aiff .ape .wv .dsf · archives: .zip .tar .tar.gz .tgz .tar.bz2 .tbz2)")
 		return
 	}
-	if ext == "txz" {
-		s.uploadError(w, r, subsonic.ErrMissingParameter, ".txz (xz) archives are not supported in this build — repack as .tgz or .tbz2")
+	if archExt == "txz" {
+		s.uploadError(w, r, subsonic.ErrMissingParameter, ".txz/.tar.xz (xz) archives are not supported in this build — repack as .tar.gz/.tgz or .tar.bz2/.tbz2")
 		return
 	}
 
@@ -311,6 +358,23 @@ var archiveExts = map[string]bool{
 	"zip": true, "tar": true, "tgz": true, "tbz2": true, "txz": true,
 }
 
+func uploadArchiveExt(name string) string {
+	lower := strings.ToLower(name)
+	switch {
+	case strings.HasSuffix(lower, ".tar.gz"):
+		return "tar.gz"
+	case strings.HasSuffix(lower, ".tar.bz2"):
+		return "tar.bz2"
+	case strings.HasSuffix(lower, ".tar.xz"):
+		return "txz"
+	}
+	ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(name)), ".")
+	if archiveExts[ext] {
+		return ext
+	}
+	return ""
+}
+
 const (
 	archiveMaxFiles   = 500
 	archiveMaxEntries = 10000
@@ -350,26 +414,21 @@ func (a *archiveWalk) entry(name string, size int64, r io.Reader, isDir bool) er
 	cls := scanner.Classify(ext)
 	if cls == "other" {
 		reason := "not audio (kept: audio files, art, .lrc sidecars)"
-		if archiveExts[ext] {
+		if uploadArchiveExt(dest) != "" {
 			reason = "nested archive (not unpacked)"
 		}
 		a.skipped = append(a.skipped, types.UploadSkipped{Name: name, Reason: reason})
-		if size > 0 {
-			_, _ = io.CopyN(io.Discard, r, size)
-		}
 		return nil
 	}
 	if size > a.maxFile {
 		a.skipped = append(a.skipped, types.UploadSkipped{Name: name, Reason: fmt.Sprintf("exceeds ONZOKU_UPLOAD_MAX_MB (%d MB) per file", a.maxFile>>20)})
-		if size > 0 {
-			_, _ = io.CopyN(io.Discard, r, size)
-		}
 		return nil
 	}
 	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
 		return err
 	}
-	out, err := os.Create(dest)
+	dest = uniqueUploadPath(filepath.Dir(dest), filepath.Base(dest))
+	out, err := os.OpenFile(dest, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
 	if err != nil {
 		return err
 	}
@@ -412,34 +471,44 @@ func (s *Server) extractArchive(dst, destDir string, maxFile, maxTotal int64) ([
 			return nil, nil, fmt.Errorf("corrupt zip: %w", err)
 		}
 		for _, h := range zr.File {
-			var r io.Reader
-			if !h.FileInfo().IsDir() {
-				er, err := h.Open()
-				if err != nil {
-					return nil, nil, fmt.Errorf("corrupt zip entry %q: %w", h.Name, err)
+			err := func() error {
+				var r io.Reader
+				if !h.FileInfo().IsDir() {
+					er, err := h.Open()
+					if err != nil {
+						return fmt.Errorf("corrupt zip entry %q: %w", h.Name, err)
+					}
+					defer er.Close()
+					r = er
 				}
-				defer er.Close()
-				r = er
-			}
-			if err := a.entry(h.Name, int64(h.UncompressedSize64), r, h.FileInfo().IsDir()); err != nil {
+				return a.entry(h.Name, int64(h.UncompressedSize64), r, h.FileInfo().IsDir())
+			}()
+			if err != nil {
 				return nil, nil, err
 			}
 		}
 	default:
 		var zr io.Reader = f
-		if strings.HasSuffix(strings.ToLower(dst), ".tgz") || strings.HasSuffix(strings.ToLower(dst), ".tar.gz") {
+		var limited *io.LimitedReader
+		lowerDst := strings.ToLower(dst)
+		if strings.HasSuffix(lowerDst, ".tgz") || strings.HasSuffix(lowerDst, ".tar.gz") {
 			gz, err := gzip.NewReader(f)
 			if err != nil {
 				return nil, nil, fmt.Errorf("corrupt gzip: %w", err)
 			}
 			defer gz.Close()
-			zr = gz
-		} else if strings.HasSuffix(strings.ToLower(dst), ".tbz2") || strings.HasSuffix(strings.ToLower(dst), ".tar.bz2") {
-			zr = bzip2.NewReader(f)
+			limited = &io.LimitedReader{R: gz, N: maxTotal + 1}
+			zr = limited
+		} else if strings.HasSuffix(lowerDst, ".tbz2") || strings.HasSuffix(lowerDst, ".tar.bz2") {
+			limited = &io.LimitedReader{R: bzip2.NewReader(f), N: maxTotal + 1}
+			zr = limited
 		}
 		tr := tar.NewReader(zr)
 		for {
 			h, err := tr.Next()
+			if limited != nil && limited.N == 0 {
+				return nil, nil, fmt.Errorf("archive unpacks to more than ONZOKU_UPLOAD_MAX_UNPACKED_MB (%d MB)", maxTotal>>20)
+			}
 			if err == io.EOF {
 				break
 			}
@@ -453,7 +522,13 @@ func (s *Server) extractArchive(dst, destDir string, maxFile, maxTotal int64) ([
 				}
 			case tar.TypeReg, 0:
 				if err := a.entry(h.Name, h.Size, tr, false); err != nil {
+					if limited != nil && limited.N == 0 {
+						return nil, nil, fmt.Errorf("archive unpacks to more than ONZOKU_UPLOAD_MAX_UNPACKED_MB (%d MB)", maxTotal>>20)
+					}
 					return nil, nil, err
+				}
+				if limited != nil && limited.N == 0 {
+					return nil, nil, fmt.Errorf("archive unpacks to more than ONZOKU_UPLOAD_MAX_UNPACKED_MB (%d MB)", maxTotal>>20)
 				}
 			case tar.TypeSymlink, tar.TypeLink:
 				a.entries++
@@ -472,14 +547,67 @@ func (s *Server) extractArchive(dst, destDir string, maxFile, maxTotal int64) ([
 	return a.audio, a.skipped, nil
 }
 
+func moveStagedFiles(stageDir, folderPath string, stagedAudio []string) ([]string, error) {
+	audioSet := make(map[string]bool, len(stagedAudio))
+	for _, p := range stagedAudio {
+		audioSet[p] = true
+	}
+	movedAudio := make([]string, 0, len(stagedAudio))
+	err := filepath.WalkDir(stageDir, func(path string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			return nil
+		}
+		rel, err := filepath.Rel(stageDir, path)
+		if err != nil {
+			return err
+		}
+		targetDir := filepath.Join(folderPath, filepath.Dir(rel))
+		if err := os.MkdirAll(targetDir, 0o755); err != nil {
+			return err
+		}
+		target := uniqueUploadPath(targetDir, filepath.Base(rel))
+		if err := os.Rename(path, target); err != nil {
+			return err
+		}
+		if audioSet[path] {
+			movedAudio = append(movedAudio, target)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return movedAudio, nil
+}
+
 func (s *Server) finishArchiveUpload(w http.ResponseWriter, r *http.Request, ctx context.Context, dst, folderPath string, libID int) {
 	maxFile := int64(s.config.UploadMaxMB) << 20
 	maxTotal := int64(s.config.UploadMaxUnpackedMB) << 20
 
-	audio, skipped, err := s.extractArchive(dst, folderPath, maxFile, maxTotal)
+	stageDir, err := os.MkdirTemp(folderPath, ".upload-stage-*")
 	if err != nil {
+		_ = os.Remove(dst)
+		s.uploadError(w, r, subsonic.ErrGeneric, "cannot create archive staging folder")
+		return
+	}
+	defer os.RemoveAll(stageDir)
+
+	stagedAudio, skipped, err := s.extractArchive(dst, stageDir, maxFile, maxTotal)
+	if err != nil {
+		_ = os.Remove(dst)
 		s.log.Warn("upload: archive extract", "path", dst, "err", err)
 		s.uploadError(w, r, subsonic.ErrMissingParameter, "archive: "+err.Error())
+		return
+	}
+
+	audio, err := moveStagedFiles(stageDir, folderPath, stagedAudio)
+	if err != nil {
+		_ = os.Remove(dst)
+		s.log.Warn("upload: move staged archive files", "path", dst, "err", err)
+		s.uploadError(w, r, subsonic.ErrGeneric, "cannot finalize extracted archive files")
 		return
 	}
 
@@ -569,7 +697,7 @@ func (s *Server) onzokuUploadLibraryHandler(w http.ResponseWriter, r *http.Reque
 	}
 	libID, err := s.store.Core.GetLibraryOwnedBy(ctx, user.ID)
 	if err != nil {
-		s.respondError(w, r, subsonic.NewError(subsonic.ErrUnauthorized))
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 		return
 	}
 	if libID == 0 {
@@ -583,7 +711,7 @@ func (s *Server) onzokuUploadLibraryHandler(w http.ResponseWriter, r *http.Reque
 	switch action {
 	case "share", "unshare":
 		if err := s.setLibraryGlobal(ctx, libID, user.ID, action == "share"); err != nil {
-			s.respondError(w, r, subsonic.NewError(subsonic.ErrUnauthorized))
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 			return
 		}
 		s.respondOK(w, r)
@@ -595,12 +723,12 @@ func (s *Server) onzokuUploadLibraryHandler(w http.ResponseWriter, r *http.Reque
 		}
 		accessCount, err := s.store.Users.CountLibraryAccess(ctx, libID)
 		if err != nil {
-			s.respondError(w, r, subsonic.NewError(subsonic.ErrUnauthorized))
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 			return
 		}
 		users, err := s.store.Users.GetAllUsers(ctx)
 		if err != nil {
-			s.respondError(w, r, subsonic.NewError(subsonic.ErrUnauthorized))
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 			return
 		}
 		resp := subsonic.NewResponse(nil)

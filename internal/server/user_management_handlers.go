@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/rapidfuge/onzoku/internal/db"
 	"github.com/rapidfuge/onzoku/internal/subsonic"
@@ -22,7 +23,7 @@ func (s *Server) getUserHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !me.AdminRole && username != me.Username {
-		s.respondError(w, r, subsonic.NewError(subsonic.ErrUnauthorized))
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrForbidden))
 		return
 	}
 
@@ -75,7 +76,7 @@ func (s *Server) createUserHandler(w http.ResponseWriter, r *http.Request) {
 	password := q.Get("password")
 	email := q.Get("email")
 
-	if username == "" || password == "" {
+	if !isValidUsername(username) || password == "" {
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrMissingParameter))
 		return
 	}
@@ -184,6 +185,18 @@ func parseUserRoles(q url.Values, ldapDefault bool) (bool, map[string]bool, erro
 	return ldap, vals, nil
 }
 
+func isValidUsername(u string) bool {
+	if u == "" || u == "." || strings.Contains(u, "..") {
+		return false
+	}
+	for _, r := range u {
+		if r == '/' || r == '\\' || unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
+}
+
 func parseRoleBool(q url.Values, key string, def bool) (bool, error) {
 	if !q.Has(key) {
 		return def, nil
@@ -193,6 +206,46 @@ func parseRoleBool(q url.Values, key string, def bool) (bool, error) {
 		return false, fmt.Errorf("%s: %q", key, q.Get(key))
 	}
 	return val, nil
+}
+
+func applyUserRoleUpdates(q url.Values, user *db.UserModel) error {
+	fields := []struct {
+		key string
+		dst *bool
+	}{
+		{"ldapAuthenticated", &user.LdapAuthenticated},
+		{"adminRole", &user.RoleAdmin},
+		{"settingsRole", &user.RoleSettings},
+		{"streamRole", &user.RoleStream},
+		{"jukeboxRole", &user.RoleJukebox},
+		{"downloadRole", &user.RoleDownload},
+		{"uploadRole", &user.RoleUpload},
+		{"playlistRole", &user.RolePlaylist},
+		{"coverArtRole", &user.RoleCoverArt},
+		{"commentRole", &user.RoleComment},
+		{"podcastRole", &user.RolePodcast},
+		{"shareRole", &user.RoleShare},
+		{"videoConversionRole", &user.RoleVideoConversion},
+	}
+	type update struct {
+		dst *bool
+		val bool
+	}
+	updates := make([]update, 0, len(fields))
+	for _, f := range fields {
+		if !q.Has(f.key) {
+			continue
+		}
+		v, err := strconv.ParseBool(q.Get(f.key))
+		if err != nil {
+			return fmt.Errorf("%s: %q", f.key, q.Get(f.key))
+		}
+		updates = append(updates, update{f.dst, v})
+	}
+	for _, u := range updates {
+		*u.dst = u.val
+	}
+	return nil
 }
 
 func (s *Server) updateUserHandler(w http.ResponseWriter, r *http.Request) {
@@ -206,7 +259,7 @@ func (s *Server) updateUserHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !me.AdminRole && username != me.Username {
-		s.respondError(w, r, subsonic.NewError(subsonic.ErrUnauthorized))
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrForbidden))
 		return
 	}
 
@@ -237,24 +290,10 @@ func (s *Server) updateUserHandler(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	ldap, roleVals, roleErr := parseUserRoles(q, user.LdapAuthenticated)
-	if roleErr != nil {
+	if err := applyUserRoleUpdates(q, user); err != nil {
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrMissingParameter))
 		return
 	}
-	user.LdapAuthenticated = ldap
-	user.RoleAdmin = roleVals["adminRole"]
-	user.RoleSettings = roleVals["settingsRole"]
-	user.RoleStream = roleVals["streamRole"]
-	user.RoleJukebox = roleVals["jukeboxRole"]
-	user.RoleDownload = roleVals["downloadRole"]
-	user.RoleUpload = roleVals["uploadRole"]
-	user.RolePlaylist = roleVals["playlistRole"]
-	user.RoleCoverArt = roleVals["coverArtRole"]
-	user.RoleComment = roleVals["commentRole"]
-	user.RolePodcast = roleVals["podcastRole"]
-	user.RoleShare = roleVals["shareRole"]
-	user.RoleVideoConversion = roleVals["videoConversionRole"]
 
 	if q.Has("maxBitRate") {
 		bitrate, _ := strconv.Atoi(q.Get("maxBitRate"))
@@ -297,10 +336,10 @@ func (s *Server) updateUserHandler(w http.ResponseWriter, r *http.Request) {
 			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 			return
 		}
+		s.cache.Metadata.Clear()
 	}
 
-	s.cache.Auth.Delete("auth:user:" + user.UserName)
-	s.cache.Auth.Delete("api_user:" + user.UserName)
+	s.clearAuthCache()
 	s.respondOK(w, r)
 }
 
@@ -330,8 +369,7 @@ func (s *Server) deleteUserHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.cache.Auth.Delete("auth:user:" + user.UserName)
-	s.cache.Auth.Delete("api_user:" + user.UserName)
+	s.clearAuthCache()
 	s.respondOK(w, r)
 }
 
@@ -346,7 +384,7 @@ func (s *Server) changePasswordHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !me.AdminRole && username != me.Username {
-		s.respondError(w, r, subsonic.NewError(subsonic.ErrUnauthorized))
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrForbidden))
 		return
 	}
 
@@ -373,8 +411,7 @@ func (s *Server) changePasswordHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.cache.Auth.Delete("auth:user:" + user.UserName)
-	s.cache.Auth.Delete("api_user:" + user.UserName)
+	s.clearAuthCache()
 
 	s.respondOK(w, r)
 }

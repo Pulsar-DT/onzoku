@@ -28,6 +28,8 @@ type ListenBrainzSyncEngine struct {
 
 	mu       sync.Mutex
 	inFlight map[string]bool
+	bgCtx    context.Context
+	wg       sync.WaitGroup
 }
 
 func NewListenBrainzSyncEngine(repo *db.IntegrationsRepo, tracks *db.TrackRepo, interactions *db.InteractionRepo,
@@ -40,7 +42,33 @@ func NewListenBrainzSyncEngine(repo *db.IntegrationsRepo, tracks *db.TrackRepo, 
 		mirror:       mirror,
 		log:          log,
 		inFlight:     map[string]bool{},
+		bgCtx:        context.Background(),
 	}
+}
+
+func (e *ListenBrainzSyncEngine) SetContext(ctx context.Context) {
+	if e == nil || ctx == nil {
+		return
+	}
+	e.mu.Lock()
+	e.bgCtx = ctx
+	e.mu.Unlock()
+}
+
+func (e *ListenBrainzSyncEngine) baseCtxLocked() context.Context {
+	if e.bgCtx != nil {
+		return e.bgCtx
+	}
+	return context.Background()
+}
+
+func (e *ListenBrainzSyncEngine) Wait() {
+	if e == nil {
+		return
+	}
+	e.mu.Lock()
+	e.mu.Unlock()
+	e.wg.Wait()
 }
 
 func (e *ListenBrainzSyncEngine) StartUserSync(ctx context.Context, userID string) {
@@ -48,19 +76,22 @@ func (e *ListenBrainzSyncEngine) StartUserSync(ctx context.Context, userID strin
 		return
 	}
 	e.mu.Lock()
-	if e.inFlight[userID] {
+	baseCtx := e.baseCtxLocked()
+	if e.inFlight[userID] || baseCtx.Err() != nil {
 		e.mu.Unlock()
 		return
 	}
 	e.inFlight[userID] = true
+	e.wg.Add(1)
 	e.mu.Unlock()
 	go func() {
+		defer e.wg.Done()
 		defer func() {
 			e.mu.Lock()
 			delete(e.inFlight, userID)
 			e.mu.Unlock()
 		}()
-		runCtx, cancel := context.WithTimeout(context.Background(), SyncRunTimeout)
+		runCtx, cancel := context.WithTimeout(baseCtx, SyncRunTimeout)
 		defer cancel()
 		if _, err := e.SyncUser(runCtx, userID); err != nil {
 			e.log.Warn("listenbrainz sync", "user", userID, "err", err)
@@ -112,6 +143,7 @@ func (e *ListenBrainzSyncEngine) SyncUser(ctx context.Context, userID string) (S
 
 	matched := map[string]bool{}
 	offset := st.NextOffset
+	fullPass := offset == 0
 	totalRemote := 0
 	for {
 		items, total, err := e.lb.GetUserFeedback(ctx, link.Username, offset, lbFeedbackLimit)
@@ -163,7 +195,7 @@ func (e *ListenBrainzSyncEngine) SyncUser(ctx context.Context, userID string) (S
 		}
 	}
 
-	if e.mirror {
+	if e.mirror && fullPass {
 		managed, err := e.repo.ListListenBrainzSyncTracks(ctx, userID)
 		if err != nil {
 			return stats, err

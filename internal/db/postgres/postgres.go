@@ -39,7 +39,9 @@ func Open(dsn string) (*sql.DB, error) {
 		return nil
 	}))
 	db := sql.OpenDB(&rewritingConnector{base: connector})
-	db.SetMaxOpenConns(1)
+	db.SetMaxOpenConns(25)
+	db.SetMaxIdleConns(10)
+	db.SetConnMaxLifetime(5 * time.Minute)
 	return db, nil
 }
 

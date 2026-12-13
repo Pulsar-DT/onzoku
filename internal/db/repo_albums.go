@@ -54,7 +54,36 @@ const (
 			GROUP BY m.album_id
 		) ps ON ps.album_id = al.id`
 
-	queryGetAlbumByID = queryGetAlbumBase + ` WHERE al.id = ? AND al.library_id` + userLibAccess
+	queryGetAlbumByID = `
+		SELECT ` + albumCols + `, s.starred_at
+		FROM album al
+		LEFT JOIN album_stats s ON s.album_id = al.id AND s.user_id = ?
+		LEFT JOIN (
+			SELECT m.album_id AS album_id,
+				SUM(ts.play_count) AS play_count,
+				MAX(ts.play_date) AS last_play
+			FROM track_stats ts
+			JOIN media_file m ON m.id = ts.media_file_id
+			WHERE ts.user_id = ? AND m.album_id = ?
+			GROUP BY m.album_id
+		) ps ON ps.album_id = al.id
+		WHERE al.id = ? AND al.library_id` + userLibAccess
+
+	queryGetAlbumRow = `
+		SELECT
+			al.id, al.library_id, al.name, al.version, al.mbz_album_id, al.mbz_release_group_id,
+			al.album_artist, al.album_artist_id, al.artists_json, al.display_artist,
+			al.min_year, al.max_year, al.original_release_date, al.release_date,
+			al.created_at, al.updated_at, NULL,
+			al.embed_art_path, al.compilation, al.genre, al.genres_json, al.moods_json, al.record_labels_json, al.release_types_json,
+			al.description, al.small_image_url, al.medium_image_url, al.large_image_url, al.external_url,
+			al.song_count, al.duration, al.size, 0, 0,
+			al.order_album_name, al.order_album_artist_name, al.sort_album_name, al.sort_album_artist_name,
+			al.explicit_status, al.disc_titles_json,
+			al.enriched_release_type, al.enriched_release_type_source,
+			NULL
+		FROM album al
+		WHERE al.id = ?`
 
 	queryGetAlbumsByArtist = queryGetAlbumBase + ` 
 		WHERE al.album_artist_id = ? AND al.library_id` + userLibAccess + `
@@ -112,7 +141,7 @@ func (r *AlbumRepo) scanAlbum(row Scannable) (*AlbumModel, error) {
 
 func (r *AlbumRepo) GetAlbum(ctx context.Context, userID, id string) (*AlbumModel, error) {
 	stmt := ResolveStmt(r.db, r.stmtGetAlbumByID)
-	al, err := r.scanAlbum(stmt.QueryRowContext(ctx, userID, userID, id, userID))
+	al, err := r.scanAlbum(stmt.QueryRowContext(ctx, userID, userID, id, id, userID))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -121,7 +150,7 @@ func (r *AlbumRepo) GetAlbum(ctx context.Context, userID, id string) (*AlbumMode
 
 // GetAlbumRow fetches the album row by id without a user-visibility filter; (nil, nil) when absent.
 func (r *AlbumRepo) GetAlbumRow(ctx context.Context, id string) (*AlbumModel, error) {
-	row := r.db.QueryRowContext(ctx, queryGetAlbumBase+` WHERE al.id = ?`, "", "", id)
+	row := r.db.QueryRowContext(ctx, queryGetAlbumRow, id)
 	al, err := r.scanAlbum(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil

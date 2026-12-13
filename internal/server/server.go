@@ -78,7 +78,10 @@ type Server struct {
 
 	startedAt time.Time
 
-	bgWG sync.WaitGroup
+	bgCtx        context.Context
+	bgCancel     context.CancelFunc
+	bgWG         sync.WaitGroup
+	shutdownOnce sync.Once
 }
 
 func NewServer(conf *config.Config, logger *logging.Logger) (*Server, error) {
@@ -86,6 +89,7 @@ func NewServer(conf *config.Config, logger *logging.Logger) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	bgCtx, bgCancel := context.WithCancel(context.Background())
 	s := &Server{
 		cache:     cach,
 		config:    conf,
@@ -95,6 +99,8 @@ func NewServer(conf *config.Config, logger *logging.Logger) (*Server, error) {
 		log:       logger.With("server"),
 		logger:    logger,
 		startedAt: time.Now(),
+		bgCtx:     bgCtx,
+		bgCancel:  bgCancel,
 		lyricProv: newLyricsProvider(logger.With("lyrics"), conf.DataDir),
 		transcoder: newTranscoder(conf.FFmpegPath, conf.TranscodeDir, conf.Cache.TranscodeMB,
 			conf.TranscodeWork, logger.With("transcode")),
@@ -105,7 +111,7 @@ func NewServer(conf *config.Config, logger *logging.Logger) (*Server, error) {
 
 func (s *Server) Config() *config.Config { return s.config }
 
-func (s *Server) Init() error {
+func (s *Server) Init() (err error) {
 	conn, err := s.openDB()
 	if err != nil {
 		return err
@@ -195,6 +201,7 @@ func (s *Server) Init() error {
 		}
 	}
 	s.scanner = scanner.New(s.store, s.config.Libraries, s.config.ScanWorkers, batch, s.config.DataDir, s.log)
+	s.scanner.SetContext(s.bgCtx)
 	s.scanner.SetCAABase(s.config.CAABase)
 	s.scanner.SetAudioMuse(s.config.AudioMuseURL, s.config.AudioMuseToken)
 	s.scanner.OnTracksCommitted = s.transcoder.InvalidateTracks
@@ -231,6 +238,7 @@ func (s *Server) startIntegrations() {
 	s.listenBzSync = integrations.NewListenBrainzSyncEngine(
 		s.store.Integrations, s.store.Tracks, s.store.Interactions,
 		s.listenBz, s.config.ListenBrainzSyncMirror, s.log.With("scope", "listenbrainz-sync"))
+	s.listenBzSync.SetContext(s.bgCtx)
 	if s.config.ListenBrainzSyncAfterScan {
 		s.scanner.SetListenBrainzSyncHook(s.resyncListenBrainz)
 	}
@@ -239,6 +247,7 @@ func (s *Server) startIntegrations() {
 		s.store.Artists, s.store.Integrations, s.mb, s.listenBz,
 		filepath.Join(s.config.DataDir, "art", "artist"),
 		s.log.With("scope", "mb-artist-info"))
+	s.artistInfo.SetContext(s.bgCtx)
 	if s.config.MusicBrainzArtistInfoAfterScan {
 		s.scanner.SetArtistInfoHook(func(ctx context.Context) {
 			s.artistInfo.StartPass(ctx)
@@ -248,6 +257,7 @@ func (s *Server) startIntegrations() {
 	s.albumInfo = integrations.NewAlbumInfoEngine(
 		s.store.Albums, s.store.Integrations, s.mb,
 		s.log.With("scope", "mb-album-info"))
+	s.albumInfo.SetContext(s.bgCtx)
 	s.albumInfo.OnAlbumEnriched = s.scanner.StartCAAFill
 	if s.config.MusicBrainzAlbumInfoAfterScan {
 		s.scanner.SetAlbumInfoHook(func(ctx context.Context) {
@@ -255,7 +265,7 @@ func (s *Server) startIntegrations() {
 		})
 	}
 
-	if client, ok := s.audioMuseClient(context.Background()); ok {
+	if client, ok := s.audioMuseClient(s.bgCtx); ok {
 		s.log.Info("audiomuse enabled", "url", client.BaseURL)
 	}
 	s.scanner.StartAudioMuseMoods()
@@ -266,7 +276,7 @@ func (s *Server) startIntegrations() {
 	s.outboxWait.Add(1)
 	go func() {
 		defer s.outboxWait.Done()
-		ctx, cancel := context.WithCancel(context.Background())
+		ctx, cancel := context.WithCancel(s.bgCtx)
 		defer cancel()
 		go func() {
 			<-s.outboxStop
@@ -290,10 +300,13 @@ func (s *Server) stopIntegrations() {
 	}
 }
 
-func (s *Server) resolveTrackMeta(ctx context.Context, userID, trackID string) (integrations.TrackMeta, bool) {
+func (s *Server) resolveTrackMeta(ctx context.Context, userID, trackID string) (integrations.TrackMeta, bool, error) {
 	t, err := s.store.Tracks.GetTrack(ctx, userID, trackID)
-	if err != nil || t == nil {
-		return integrations.TrackMeta{}, false
+	if err != nil {
+		return integrations.TrackMeta{}, false, err
+	}
+	if t == nil {
+		return integrations.TrackMeta{}, false, nil
 	}
 	meta := integrations.TrackMeta{
 		Track:         t.Title,
@@ -311,7 +324,7 @@ func (s *Server) resolveTrackMeta(ctx context.Context, userID, trackID string) (
 			meta.ArtistMBIDs = []string{a.MusicBrainzArtistID}
 		}
 	}
-	return meta, true
+	return meta, true, nil
 }
 
 func (s *Server) startScanTriggers() {
@@ -322,7 +335,9 @@ func (s *Server) startScanTriggers() {
 		s.scanStop = make(chan struct{})
 		interval := time.Duration(s.config.ScanInterval) * time.Second
 		s.log.Info("periodic rescan enabled", "interval", interval)
+		s.bgWG.Add(1)
 		go func() {
+			defer s.bgWG.Done()
 			t := time.NewTicker(interval)
 			defer t.Stop()
 			for {
@@ -330,7 +345,7 @@ func (s *Server) startScanTriggers() {
 				case <-s.scanStop:
 					return
 				case <-t.C:
-					if _, err := s.scanner.Start(context.Background()); err != nil {
+					if _, err := s.scanner.Start(s.bgCtx); err != nil {
 						s.log.Debug("interval rescan", "err", err)
 					}
 				}
@@ -339,7 +354,7 @@ func (s *Server) startScanTriggers() {
 	}
 	if s.config.Inotify {
 		w := scanner.NewFSWatcher(s.config.Libraries, s.log, func() {
-			if _, err := s.scanner.Start(context.Background()); err != nil {
+			if _, err := s.scanner.Start(s.bgCtx); err != nil {
 				s.log.Debug("fs-triggered rescan", "err", err)
 			}
 		})
@@ -372,12 +387,14 @@ func (s *Server) Run() error {
 	addr := fmt.Sprintf("%s:%d", s.config.Host, s.config.Port)
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
+		s.Shutdown()
 		return fmt.Errorf("listening on %s: %w", addr, err)
 	}
 
 	httpServer := &http.Server{
 		Handler:           router,
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
 	s.log.Info("listening", "addr", addr)
 
@@ -396,6 +413,7 @@ func (s *Server) Run() error {
 	case sig = <-stop:
 	case err = <-serveErr:
 		signal.Stop(stop)
+		s.Shutdown()
 		return err
 	}
 	signal.Stop(stop)
@@ -407,19 +425,53 @@ func (s *Server) Run() error {
 		s.log.Error("http shutdown", "error", err)
 	}
 
-	s.log.Info("pause scan")
-	s.stopScanTriggers()
-
-	s.stopIntegrations()
-
-	s.bgWG.Wait()
-
-	if err := s.store.Close(); err != nil {
-		s.log.Error("closing database", "error", err)
-	}
+	s.Shutdown()
 	s.log.Info("shutdown complete")
-	_ = s.logger.Close()
 	return nil
+}
+
+// Shutdown stops background triggers, cancels background enrichers, pauses and waits
+// for active scans, stops integrations, waits for background goroutines, and closes the database.
+func (s *Server) Shutdown() {
+	s.shutdownOnce.Do(func() {
+		s.log.Info("pause scan")
+		s.stopScanTriggers()
+
+		if s.bgCancel != nil {
+			s.bgCancel()
+		}
+
+		if s.scanner != nil {
+			if _, err := s.scanner.Pause(context.Background(), 0); err != nil {
+				s.log.Error("pause scan", "error", err)
+			}
+			s.scanner.Wait()
+		}
+
+		s.stopIntegrations()
+
+		if s.listenBzSync != nil {
+			s.listenBzSync.Wait()
+		}
+		if s.artistInfo != nil {
+			s.artistInfo.Wait()
+		}
+		if s.albumInfo != nil {
+			s.albumInfo.Wait()
+		}
+
+		if s.scanner != nil {
+			s.scanner.WaitBackground()
+		}
+
+		s.bgWG.Wait()
+
+		if s.store != nil {
+			if err := s.store.Close(); err != nil {
+				s.log.Error("closing database", "error", err)
+			}
+		}
+	})
 }
 
 func (s *Server) Router() http.Handler {

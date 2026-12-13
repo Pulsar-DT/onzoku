@@ -85,6 +85,12 @@ func (s *Store) ExecTx(ctx context.Context, fn func(*Store) error) error {
 	if err != nil {
 		return fmt.Errorf("failed to begin transaction: %w", err)
 	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
 
 	txStore := &Store{
 		db:       s.db,
@@ -100,6 +106,7 @@ func (s *Store) ExecTx(ctx context.Context, fn func(*Store) error) error {
 		Users:        s.Users.Copy(tx),
 		Extras:       s.Extras.Copy(tx),
 		Scanner:      s.Scanner.Copy(tx),
+		Transcode:    s.Transcode.Copy(tx),
 		Integrations: s.Integrations.Copy(tx),
 	}
 
@@ -113,6 +120,7 @@ func (s *Store) ExecTx(ctx context.Context, fn func(*Store) error) error {
 	if err = tx.Commit(); err != nil {
 		return fmt.Errorf("failed to commit transaction: %w", err)
 	}
+	committed = true
 
 	return nil
 }

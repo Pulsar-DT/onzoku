@@ -33,7 +33,7 @@ func (s *Server) onzokuAPIKeyHandler(w http.ResponseWriter, r *http.Request) {
 	case "list":
 		keys, err := s.store.Users.ListAllAPIKeys(ctx)
 		if err != nil {
-			s.respondError(w, r, subsonic.NewError(subsonic.ErrUnauthorized))
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 			return
 		}
 		items := make([]types.OnzokuAPIKey, 0, len(keys))
@@ -61,13 +61,14 @@ func (s *Server) onzokuAPIKeyHandler(w http.ResponseWriter, r *http.Request) {
 		}
 		ok, err := s.store.Users.DeleteAPIKey(ctx, id)
 		if err != nil {
-			s.respondError(w, r, subsonic.NewError(subsonic.ErrUnauthorized))
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 			return
 		}
 		if !ok {
 			s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
 			return
 		}
+		s.clearAuthCache()
 		s.respondOK(w, r)
 	}
 }
@@ -90,7 +91,7 @@ func (s *Server) onzokuAPIKeyCreate(w http.ResponseWriter, r *http.Request, ctx 
 	}
 	user, err := s.store.Users.GetUserByUsername(ctx, username)
 	if err != nil {
-		s.respondError(w, r, subsonic.NewError(subsonic.ErrUnauthorized))
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 		return
 	}
 	if user == nil {
@@ -104,7 +105,7 @@ func (s *Server) onzokuAPIKeyCreate(w http.ResponseWriter, r *http.Request, ctx 
 	}
 	plain, err := admin.GenerateKey()
 	if err != nil {
-		s.respondError(w, r, subsonic.NewError(subsonic.ErrUnauthorized))
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 		return
 	}
 	now := time.Now()
@@ -120,7 +121,7 @@ func (s *Server) onzokuAPIKeyCreate(w http.ResponseWriter, r *http.Request, ctx 
 		key.ExpiresAt.Time = expires
 	}
 	if err := s.store.Users.CreateAPIKey(ctx, key); err != nil {
-		s.respondError(w, r, subsonic.NewError(subsonic.ErrUnauthorized))
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 		return
 	}
 	item := types.OnzokuAPIKey{
@@ -177,7 +178,7 @@ func (s *Server) onzokuScanHandler(w http.ResponseWriter, r *http.Request) {
 		if errors.Is(err, scanner.ErrLibraryUnknown) {
 			s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
 		} else {
-			s.respondError(w, r, subsonic.NewError(subsonic.ErrUnauthorized))
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 		}
 		return
 	}
@@ -187,7 +188,7 @@ func (s *Server) onzokuScanHandler(w http.ResponseWriter, r *http.Request) {
 func (s *Server) onzokuScanStatus(w http.ResponseWriter, r *http.Request, ctx context.Context) {
 	libs, err := s.store.Core.GetAllLibraries(ctx)
 	if err != nil {
-		s.respondError(w, r, subsonic.NewError(subsonic.ErrUnauthorized))
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 		return
 	}
 	if c := subsonic.UserFromContext(ctx); c != nil && !c.AdminRole {
@@ -201,7 +202,7 @@ func (s *Server) onzokuScanStatus(w http.ResponseWriter, r *http.Request, ctx co
 	}
 	rows, err := s.store.Scanner.LatestPerLibrary(ctx)
 	if err != nil {
-		s.respondError(w, r, subsonic.NewError(subsonic.ErrUnauthorized))
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 		return
 	}
 	byLibrary := make(map[int]*db.ScanRecord, len(rows))
@@ -281,20 +282,20 @@ func (s *Server) onzokuServerHandler(w http.ResponseWriter, r *http.Request) {
 	case config.DBPostgres:
 		info.DB.Engine = config.DBPostgres
 		if err := q.QueryRowContext(ctx, `SELECT pg_database_size(current_database())`).Scan(&info.DB.SizeBytes); err != nil {
-			s.respondError(w, r, subsonic.NewError(subsonic.ErrUnauthorized))
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 			return
 		}
 		if err := q.QueryRowContext(ctx, `SELECT COUNT(*) FROM search_index WHERE item_type = 'track'`).Scan(&info.DB.FTSRows); err != nil {
-			s.respondError(w, r, subsonic.NewError(subsonic.ErrUnauthorized))
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 			return
 		}
 		if err := q.QueryRowContext(ctx, `SELECT COUNT(*) FROM media_file`).Scan(&info.DB.MediaFiles); err != nil {
-			s.respondError(w, r, subsonic.NewError(subsonic.ErrUnauthorized))
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 			return
 		}
 		var nullVectors int64
 		if err := q.QueryRowContext(ctx, `SELECT COUNT(*) FROM search_index WHERE tv IS NULL`).Scan(&nullVectors); err != nil {
-			s.respondError(w, r, subsonic.NewError(subsonic.ErrUnauthorized))
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 			return
 		}
 		info.DB.FTSHealthy = nullVectors == 0
@@ -304,11 +305,11 @@ func (s *Server) onzokuServerHandler(w http.ResponseWriter, r *http.Request) {
 			info.DB.SizeBytes = fi.Size()
 		}
 		if err := q.QueryRowContext(ctx, `SELECT COUNT(*) FROM search_index WHERE item_type = 'track'`).Scan(&info.DB.FTSRows); err != nil {
-			s.respondError(w, r, subsonic.NewError(subsonic.ErrUnauthorized))
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 			return
 		}
 		if err := q.QueryRowContext(ctx, `SELECT COUNT(*) FROM media_file`).Scan(&info.DB.MediaFiles); err != nil {
-			s.respondError(w, r, subsonic.NewError(subsonic.ErrUnauthorized))
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 			return
 		}
 		info.DB.FTSHealthy = info.DB.FTSRows == info.DB.MediaFiles
@@ -332,7 +333,7 @@ func (s *Server) onzokuServerHandler(w http.ResponseWriter, r *http.Request) {
 
 	libs, err := s.store.Core.GetAllLibraries(ctx)
 	if err != nil {
-		s.respondError(w, r, subsonic.NewError(subsonic.ErrUnauthorized))
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 		return
 	}
 	info.Libraries.Count = len(libs)
@@ -398,12 +399,12 @@ func (s *Server) onzokuTranscodeProfileHandler(w http.ResponseWriter, r *http.Re
 	case "list":
 		profiles, err := s.store.Transcode.ListAllProfiles(ctx)
 		if err != nil {
-			s.respondError(w, r, subsonic.NewError(subsonic.ErrUnauthorized))
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 			return
 		}
 		prefs, err := s.store.Transcode.ListPrefs(ctx)
 		if err != nil {
-			s.respondError(w, r, subsonic.NewError(subsonic.ErrUnauthorized))
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 			return
 		}
 		items := make([]types.OnzokuTranscodeProfile, 0, len(profiles))
@@ -446,12 +447,12 @@ func (s *Server) onzokuTranscodeProfileHandler(w http.ResponseWriter, r *http.Re
 		}
 		id := admin.ProfileID(format, bitrate)
 		if existing, _ := s.store.Transcode.GetProfile(ctx, id); existing != nil {
-			s.respondError(w, r, subsonic.NewError(subsonic.ErrUnauthorized))
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 			return
 		}
 		p := &db.TranscodeProfile{ID: id, Format: format, BitRate: bitrate, Enabled: true, Builtin: false}
 		if err := s.store.Transcode.CreateProfile(ctx, p); err != nil {
-			s.respondError(w, r, subsonic.NewError(subsonic.ErrUnauthorized))
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 			return
 		}
 		resp := subsonic.NewResponse(nil)
@@ -477,7 +478,7 @@ func (s *Server) onzokuTranscodeProfileHandler(w http.ResponseWriter, r *http.Re
 			return
 		}
 		if err := s.store.Transcode.SetProfileEnabled(ctx, id, enabled); err != nil {
-			s.respondError(w, r, subsonic.NewError(subsonic.ErrUnauthorized))
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 			return
 		}
 		s.respondOK(w, r)
@@ -494,11 +495,11 @@ func (s *Server) onzokuTranscodeProfileHandler(w http.ResponseWriter, r *http.Re
 			return
 		}
 		if p.Builtin {
-			s.respondError(w, r, subsonic.NewError(subsonic.ErrUnauthorized))
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 			return
 		}
 		if err := s.store.Transcode.DeleteProfile(ctx, id); err != nil {
-			s.respondError(w, r, subsonic.NewError(subsonic.ErrUnauthorized))
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 			return
 		}
 		s.respondOK(w, r)
@@ -521,7 +522,7 @@ func (s *Server) onzokuTranscodeProfileHandler(w http.ResponseWriter, r *http.Re
 		}
 		pref := &db.TranscodePref{UserID: user.ID, Client: q.Get("client"), Format: format, BitRate: bitrate}
 		if err := s.store.Transcode.UpsertPref(ctx, pref); err != nil {
-			s.respondError(w, r, subsonic.NewError(subsonic.ErrUnauthorized))
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 			return
 		}
 		s.respondOK(w, r)
@@ -533,7 +534,7 @@ func (s *Server) onzokuTranscodeProfileHandler(w http.ResponseWriter, r *http.Re
 			return
 		}
 		if err := s.store.Transcode.DeletePref(ctx, user.ID, q.Get("client")); err != nil {
-			s.respondError(w, r, subsonic.NewError(subsonic.ErrUnauthorized))
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 			return
 		}
 		s.respondOK(w, r)
@@ -550,10 +551,7 @@ func (s *Server) onzokuResolveUser(ctx context.Context, username string) (*db.Us
 		return nil, subsonic.ErrMissingParameter
 	}
 	user, err := s.store.Users.GetUserByUsername(ctx, username)
-	if err != nil {
-		return nil, subsonic.ErrUnauthorized
-	}
-	if user == nil {
+	if err != nil || user == nil {
 		return nil, subsonic.ErrDataNotFound
 	}
 	if c := subsonic.UserFromContext(ctx); c != nil && !c.AdminRole && c.ID != user.ID {
@@ -574,7 +572,7 @@ func (s *Server) onzokuLibraryHandler(w http.ResponseWriter, r *http.Request) {
 	case "list":
 		libs, err := s.store.Core.GetAllLibraries(ctx)
 		if err != nil {
-			s.respondError(w, r, subsonic.NewError(subsonic.ErrUnauthorized))
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 			return
 		}
 		items := make([]types.OnzokuLibrary, 0, len(libs))
@@ -633,7 +631,7 @@ func (s *Server) onzokuLibraryHandler(w http.ResponseWriter, r *http.Request) {
 		}
 		libs, err := s.store.Core.GetAllLibraries(ctx)
 		if err != nil {
-			s.respondError(w, r, subsonic.NewError(subsonic.ErrUnauthorized))
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 			return
 		}
 		for _, l := range libs {
@@ -644,23 +642,23 @@ func (s *Server) onzokuLibraryHandler(w http.ResponseWriter, r *http.Request) {
 		}
 		id, err := s.store.Scanner.UpsertLibrary(ctx, filepath.Base(abs), abs)
 		if err != nil {
-			s.respondError(w, r, subsonic.NewError(subsonic.ErrUnauthorized))
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 			return
 		}
 		users, err := s.store.Users.GetAllUsers(ctx)
 		if err != nil {
-			s.respondError(w, r, subsonic.NewError(subsonic.ErrUnauthorized))
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 			return
 		}
 		for _, u := range users {
 			if err := s.store.Users.GrantLibraryAccess(ctx, u.ID, id); err != nil {
-				s.respondError(w, r, subsonic.NewError(subsonic.ErrUnauthorized))
+				s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 				return
 			}
 		}
 		lib, err := s.store.Core.GetLibrary(ctx, id)
 		if err != nil || lib == nil {
-			s.respondError(w, r, subsonic.NewError(subsonic.ErrUnauthorized))
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 			return
 		}
 		resp := subsonic.NewResponse(nil)
@@ -677,7 +675,7 @@ func (s *Server) onzokuLibraryHandler(w http.ResponseWriter, r *http.Request) {
 		}
 		lib, err := s.store.Core.GetLibrary(ctx, id)
 		if err != nil {
-			s.respondError(w, r, subsonic.NewError(subsonic.ErrUnauthorized))
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 			return
 		}
 		if lib == nil {
@@ -692,7 +690,7 @@ func (s *Server) onzokuLibraryHandler(w http.ResponseWriter, r *http.Request) {
 			return e
 		})
 		if err != nil {
-			s.respondError(w, r, subsonic.NewError(subsonic.ErrUnauthorized))
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 			return
 		}
 		s.respondOK(w, r)
@@ -705,7 +703,7 @@ func (s *Server) onzokuLibraryHandler(w http.ResponseWriter, r *http.Request) {
 		}
 		lib, err := s.store.Core.GetLibrary(ctx, id)
 		if err != nil {
-			s.respondError(w, r, subsonic.NewError(subsonic.ErrUnauthorized))
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 			return
 		}
 		if lib == nil {
@@ -713,7 +711,7 @@ func (s *Server) onzokuLibraryHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err := s.setLibraryGlobal(ctx, id, lib.UserID, action == "share"); err != nil {
-			s.respondError(w, r, subsonic.NewError(subsonic.ErrUnauthorized))
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 			return
 		}
 		s.respondOK(w, r)
@@ -729,7 +727,7 @@ func (s *Server) onzokuLibraryHandler(w http.ResponseWriter, r *http.Request) {
 			if errors.Is(err, scanner.ErrLibraryUnknown) {
 				s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
 			} else {
-				s.respondError(w, r, subsonic.NewError(subsonic.ErrUnauthorized))
+				s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 			}
 			return
 		}
@@ -791,86 +789,194 @@ func (s *Server) getLyricProvidersHandler(w http.ResponseWriter, r *http.Request
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 		return
 	}
-	s.respondLyricProviders(w, r, normalizeLyricPrefs(raw))
+	allowByModel, err := s.getUserAllowByModel(ctx, user.ID)
+	if err != nil {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+		return
+	}
+	s.respondLyricProviders(w, r, normalizeLyricPrefs(raw), allowByModel)
 }
 
 func (s *Server) setLyricProvidersHandler(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	user := subsonic.UserFromContext(ctx)
 	spec := strings.TrimSpace(r.Form.Get("providers"))
-	if spec == "" {
+	rawAllow := strings.TrimSpace(r.Form.Get("allowByModel"))
+	if spec == "" && rawAllow == "" {
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrMissingParameter))
 		return
 	}
-	rows := make([]types.OnzokuLyricProvider, 0, len(lyricPrefCatalog))
-	seen := make(map[string]bool, len(lyricPrefCatalog))
-	for _, tok := range strings.Split(spec, ",") {
-		tok = strings.TrimSpace(tok)
-		if tok == "" {
-			continue
+
+	var (
+		hasAllowByModel bool
+		allowByModel    bool
+	)
+	if rawAllow != "" {
+		switch strings.ToLower(rawAllow) {
+		case "true", "1":
+			allowByModel = true
+		case "false", "0":
+			allowByModel = false
+		default:
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+			return
 		}
-		enabled := true
-		if strings.HasPrefix(tok, "off:") {
-			enabled = false
-			tok = strings.TrimSpace(strings.TrimPrefix(tok, "off:"))
-		}
-		prov := tok
-		qual := ""
-		if idx := strings.LastIndex(tok, ":"); idx > 0 {
-			prov = strings.TrimSpace(tok[:idx])
-			qual = strings.TrimSpace(tok[idx+1:])
-		}
-		if prov == "qq" {
-			prov = "netease"
-		}
-		if qual != "" {
-			key := lyricPrefKeyName(prov, qual)
-			if seen[key] || !isValidLyricPref(prov, qual) {
+		hasAllowByModel = true
+	}
+
+	var rows []types.OnzokuLyricProvider
+	if spec != "" {
+		rows = make([]types.OnzokuLyricProvider, 0, len(lyricPrefCatalog))
+		seen := make(map[string]bool, len(lyricPrefCatalog))
+		for _, tok := range strings.Split(spec, ",") {
+			tok = strings.TrimSpace(tok)
+			if tok == "" {
+				continue
+			}
+			enabled := true
+			if strings.HasPrefix(tok, "off:") {
+				enabled = false
+				tok = strings.TrimSpace(strings.TrimPrefix(tok, "off:"))
+			}
+			prov := tok
+			qual := ""
+			if idx := strings.LastIndex(tok, ":"); idx > 0 {
+				prov = strings.TrimSpace(tok[:idx])
+				qual = strings.TrimSpace(tok[idx+1:])
+			}
+			if prov == "qq" {
+				prov = "netease"
+			}
+			if qual != "" {
+				key := lyricPrefKeyName(prov, qual)
+				if seen[key] || !isValidLyricPref(prov, qual) {
+					s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+					return
+				}
+				seen[key] = true
+				rows = append(rows, types.OnzokuLyricProvider{Provider: prov, Enabled: enabled, Order: len(rows), Quality: qual})
+				continue
+			}
+			tiers := expandLegacyProvider(prov)
+			if len(tiers) == 0 {
 				s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 				return
 			}
-			seen[key] = true
-			rows = append(rows, types.OnzokuLyricProvider{Provider: prov, Enabled: enabled, Order: len(rows), Quality: qual})
-			continue
-		}
-		tiers := expandLegacyProvider(prov)
-		if len(tiers) == 0 {
-			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
-			return
-		}
-		addedAny := false
-		for _, q := range tiers {
-			key := lyricPrefKeyName(prov, q)
-			if seen[key] {
-				continue
+			addedAny := false
+			for _, q := range tiers {
+				key := lyricPrefKeyName(prov, q)
+				if seen[key] {
+					continue
+				}
+				seen[key] = true
+				addedAny = true
+				rows = append(rows, types.OnzokuLyricProvider{Provider: prov, Enabled: enabled, Order: len(rows), Quality: q})
 			}
-			seen[key] = true
-			addedAny = true
-			rows = append(rows, types.OnzokuLyricProvider{Provider: prov, Enabled: enabled, Order: len(rows), Quality: q})
+			if !addedAny {
+				s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+				return
+			}
 		}
-		if !addedAny {
+		if len(rows) == 0 {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrMissingParameter))
+			return
+		}
+		raw, err := json.Marshal(rows)
+		if err != nil {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+			return
+		}
+		if err := s.store.Users.SetUserProp(ctx, user.ID, lyricPropKey, string(raw)); err != nil {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+			return
+		}
+	} else {
+		raw, err := s.store.Users.GetUserProp(ctx, user.ID, lyricPropKey)
+		if err != nil {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+			return
+		}
+		rows = normalizeLyricPrefs(raw)
+	}
+
+	if hasAllowByModel {
+		if err := s.setUserAllowByModel(ctx, user.ID, allowByModel); err != nil {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+			return
+		}
+	} else {
+		var err error
+		allowByModel, err = s.getUserAllowByModel(ctx, user.ID)
+		if err != nil {
 			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 			return
 		}
 	}
-	if len(rows) == 0 {
-		s.respondError(w, r, subsonic.NewError(subsonic.ErrMissingParameter))
-		return
-	}
-	raw, err := json.Marshal(rows)
-	if err != nil {
-		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
-		return
-	}
-	if err := s.store.Users.SetUserProp(ctx, user.ID, lyricPropKey, string(raw)); err != nil {
-		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
-		return
-	}
-	s.respondLyricProviders(w, r, rows)
+	s.respondLyricProviders(w, r, rows, allowByModel)
 }
 
-func (s *Server) respondLyricProviders(w http.ResponseWriter, r *http.Request, rows []types.OnzokuLyricProvider) {
+func (s *Server) respondLyricProviders(w http.ResponseWriter, r *http.Request, rows []types.OnzokuLyricProvider, allowByModel bool) {
 	response := subsonic.NewResponse(nil)
-	response.OnzokuLyricProviders = &types.OnzokuLyricProviders{Provider: rows}
+	response.OnzokuLyricProviders = &types.OnzokuLyricProviders{
+		AllowByModel: allowByModel,
+		Provider:     rows,
+	}
 	s.respond(w, r, response)
+}
+
+func (s *Server) onzokuTranscodeStatsHandler(w http.ResponseWriter, r *http.Request) {
+	stats := &types.OnzokuTranscodeStats{}
+	if t := s.transcoder; t != nil {
+		stats.FFmpegReady = t.ffmpegReady()
+		stats.FFmpegPath = t.ffmpeg
+		stats.CacheDir = t.dir
+		stats.MaxBytes = t.budget
+		stats.MaxConcurrent = cap(t.sem)
+		if t.dir != "" {
+			if entries, err := os.ReadDir(t.dir); err == nil {
+				for _, e := range entries {
+					if e.IsDir() || strings.HasSuffix(e.Name(), ".tmp") {
+						continue
+					}
+					if info, err := e.Info(); err == nil {
+						stats.FileCount++
+						stats.SizeBytes += info.Size()
+					}
+				}
+			}
+		}
+	}
+	resp := subsonic.NewResponse(nil)
+	resp.OnzokuTranscodeStats = stats
+	s.respond(w, r, resp)
+}
+
+func (s *Server) onzokuTranscodeClearHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST")
+		s.respondError(w, r, &types.Error{
+			Code:    subsonic.ErrGeneric,
+			Message: "Method not allowed",
+			HelpURL: subsonic.HelpURL,
+		})
+		return
+	}
+	removed := 0
+	if t := s.transcoder; t != nil && t.dir != "" {
+		t.evictMu.Lock()
+		if entries, err := os.ReadDir(t.dir); err == nil {
+			for _, e := range entries {
+				if e.IsDir() || strings.HasSuffix(e.Name(), ".tmp") {
+					continue
+				}
+				if err := os.Remove(filepath.Join(t.dir, e.Name())); err == nil {
+					removed++
+				}
+			}
+		}
+		t.evictMu.Unlock()
+	}
+	resp := subsonic.NewResponse(nil)
+	resp.OnzokuTranscodeClear = &types.OnzokuTranscodeClear{Removed: removed}
+	s.respond(w, r, resp)
 }

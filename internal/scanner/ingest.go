@@ -40,6 +40,8 @@ func (e *Engine) IngestOneWithID(ctx context.Context, absPath string, libID int,
 	}
 
 	e.writeMu.Lock()
+	var existed int
+	isUpdate := e.store.DB().QueryRowContext(ctx, `SELECT 1 FROM media_file WHERE id = ?`, pf.Track.ID).Scan(&existed) == nil
 	err = e.store.ExecTx(ctx, func(ts *db.Store) error {
 		pf.Track.LibraryID = sql.NullInt64{Int64: int64(libID), Valid: true}
 		seen := map[string]bool{}
@@ -114,11 +116,16 @@ func (e *Engine) IngestOneWithID(ctx context.Context, absPath string, libID int,
 		if dir == parent {
 			parent = dir
 		}
-		return ts.Scanner.UpsertFolder(ctx, dir, libID, parent, name)
+		if err := ts.Scanner.UpsertFolder(ctx, dir, libID, parent, name); err != nil {
+			return err
+		}
+		if isUpdate {
+			_, _ = ts.Scanner.DeleteOrphanAlbums(ctx)
+			_, _ = ts.Scanner.DeleteOrphanArtists(ctx)
+		}
+		return nil
 	})
 	if err == nil {
-		_, _ = e.store.Scanner.DeleteOrphanAlbums(ctx)
-		_, _ = e.store.Scanner.DeleteOrphanArtists(ctx)
 		if ferr := e.finalizeAlbum(ctx, pf.Album.ID, libID, pf); ferr != nil {
 			e.log.Warn("ingest post-scan pass", "album", pf.Album.ID, "err", ferr)
 		}
@@ -195,11 +202,6 @@ func (e *Engine) finalizeAlbum(ctx context.Context, albumID string, libID int, p
 	}
 	if name == "" {
 		name = albumID
-	}
-	for _, p := range parts {
-		if err := e.store.Scanner.UpsertArtist(ctx, artistID(p), p, stripLeadingArticle(p)); err != nil {
-			return err
-		}
 	}
 	agg := db.AlbumAgg{
 		ID:              albumID,
@@ -286,10 +288,11 @@ func (e *Engine) finalizeAlbum(ctx context.Context, albumID string, libID int, p
 			}
 		}
 	}
-	if err := e.store.Scanner.FinalizeAlbum(ctx, &agg); err != nil {
-		return err
+	type artistDisambig struct {
+		artistID string
+		value    string
 	}
-
+	var disambigs []artistDisambig
 	if rows, err := e.store.Scanner.ArtistDisambiguationModesForAlbum(ctx, albumID); err == nil {
 		seen := map[string]bool{}
 		for _, r := range rows {
@@ -297,28 +300,42 @@ func (e *Engine) finalizeAlbum(ctx context.Context, albumID string, libID int, p
 				continue
 			}
 			seen[r.ArtistID] = true
-			_ = e.store.Scanner.SetArtistDisambiguation(ctx, r.ArtistID, r.Value)
+			disambigs = append(disambigs, artistDisambig{artistID: r.ArtistID, value: r.Value})
 		}
 	}
 
 	dir := filepath.Dir(pf.Path)
-	if n, cerr := e.store.Scanner.MediaCountForFolder(ctx, dir); cerr == nil {
-		_ = e.store.Scanner.SetFolderCount(ctx, dir, n)
-	}
+	folderCount, folderCountErr := e.store.Scanner.MediaCountForFolder(ctx, dir)
 
-	songs, size, dur, err := e.store.Scanner.LibraryMediaStats(ctx, libID)
-	if err != nil {
-		return fmt.Errorf("library stats: %w", err)
-	}
-	artists, err := e.store.Scanner.LibraryArtistCount(ctx, libID)
-	if err != nil {
-		return fmt.Errorf("library artists: %w", err)
-	}
-	albums, err := e.store.Scanner.CountAlbumsForLibrary(ctx, libID)
-	if err != nil {
-		return fmt.Errorf("library albums: %w", err)
-	}
-	if err := e.store.Scanner.SetLibraryTotals(ctx, libID, songs, albums, artists, size, dur); err != nil {
+	if err := e.store.ExecTx(ctx, func(ts *db.Store) error {
+		for _, p := range parts {
+			if err := ts.Scanner.UpsertArtist(ctx, artistID(p), p, stripLeadingArticle(p)); err != nil {
+				return err
+			}
+		}
+		if err := ts.Scanner.FinalizeAlbum(ctx, &agg); err != nil {
+			return err
+		}
+		for _, d := range disambigs {
+			_ = ts.Scanner.SetArtistDisambiguation(ctx, d.artistID, d.value)
+		}
+		if folderCountErr == nil {
+			_ = ts.Scanner.SetFolderCount(ctx, dir, folderCount)
+		}
+		songs, size, dur, err := ts.Scanner.LibraryMediaStats(ctx, libID)
+		if err != nil {
+			return fmt.Errorf("library stats: %w", err)
+		}
+		artists, err := ts.Scanner.LibraryArtistCount(ctx, libID)
+		if err != nil {
+			return fmt.Errorf("library artists: %w", err)
+		}
+		albums, err := ts.Scanner.CountAlbumsForLibrary(ctx, libID)
+		if err != nil {
+			return fmt.Errorf("library albums: %w", err)
+		}
+		return ts.Scanner.SetLibraryTotals(ctx, libID, songs, albums, artists, size, dur)
+	}); err != nil {
 		return err
 	}
 
@@ -340,9 +357,23 @@ func (e *Engine) setArtistCoverForAlbum(ctx context.Context, albumID string) {
 			best[r.ArtistID] = r.Cover
 		}
 	}
+	type coverUpdate struct {
+		id    string
+		cover string
+	}
+	var updates []coverUpdate
 	for id, cover := range best {
 		if fileExists(cover) {
-			_ = e.store.Scanner.SetArtistCover(ctx, id, cover)
+			updates = append(updates, coverUpdate{id: id, cover: cover})
 		}
 	}
+	if len(updates) == 0 {
+		return
+	}
+	_ = e.store.ExecTx(ctx, func(ts *db.Store) error {
+		for _, u := range updates {
+			_ = ts.Scanner.SetArtistCover(ctx, u.id, u.cover)
+		}
+		return nil
+	})
 }

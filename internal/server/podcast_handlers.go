@@ -30,12 +30,20 @@ func (s *Server) getPodcastsHandler(w http.ResponseWriter, r *http.Request) {
 
 	var channels []types.PodcastChannel
 	if id != "" {
-		m, _ := s.store.Extras.GetChannel(ctx, id)
+		m, err := s.store.Extras.GetChannel(ctx, id)
+		if err != nil {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+			return
+		}
 		if m != nil {
 			channels = append(channels, m.ToAPI(nil))
 		}
 	} else {
-		models, _ := s.store.Extras.GetAllChannels(ctx)
+		models, err := s.store.Extras.GetAllChannels(ctx)
+		if err != nil {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+			return
+		}
 		for _, m := range models {
 			channels = append(channels, m.ToAPI(nil))
 		}
@@ -43,7 +51,11 @@ func (s *Server) getPodcastsHandler(w http.ResponseWriter, r *http.Request) {
 
 	if includeEpisodes {
 		for i := range channels {
-			eps, _ := s.store.Extras.GetEpisodesByChannel(ctx, channels[i].ID)
+			eps, err := s.store.Extras.GetEpisodesByChannel(ctx, channels[i].ID)
+			if err != nil {
+				s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+				return
+			}
 			apiEps := make([]types.PodcastEpisode, len(eps))
 			for j, e := range eps {
 				apiEps[j] = e.ToAPI()
@@ -63,7 +75,11 @@ func (s *Server) getNewestPodcastsHandler(w http.ResponseWriter, r *http.Request
 		count = 20
 	}
 
-	models, _ := s.store.Extras.GetNewestEpisodes(r.Context(), count)
+	models, err := s.store.Extras.GetNewestEpisodes(r.Context(), count)
+	if err != nil {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+		return
+	}
 	eps := make([]types.PodcastEpisode, len(models))
 	for i, m := range models {
 		eps[i] = m.ToAPI()

@@ -39,18 +39,18 @@ const (
 	queryUpdatePlaylist = `
 		UPDATE playlist SET
 			name = ?, comment = ?, public = ?, updated_at = ?,
-			duration = (SELECT IFNULL(SUM(duration), 0) FROM media_file WHERE id IN (SELECT media_file_id FROM playlist_tracks WHERE playlist_id = ?)),
+			duration = (SELECT IFNULL(SUM(m.duration), 0) FROM playlist_tracks pt JOIN media_file m ON m.id = pt.media_file_id WHERE pt.playlist_id = ?),
 			song_count = (SELECT COUNT(*) FROM playlist_tracks WHERE playlist_id = ?),
-			size = (SELECT IFNULL(SUM(size), 0) FROM media_file WHERE id IN (SELECT media_file_id FROM playlist_tracks WHERE playlist_id = ?))
+			size = (SELECT IFNULL(SUM(m.size), 0) FROM playlist_tracks pt JOIN media_file m ON m.id = pt.media_file_id WHERE pt.playlist_id = ?)
 		WHERE id = ?`
 
 	// stats-only update for track-list mutations.
 	queryUpdatePlaylistStats = `
 		UPDATE playlist SET
 			updated_at = ?,
-			duration = (SELECT IFNULL(SUM(duration), 0) FROM media_file WHERE id IN (SELECT media_file_id FROM playlist_tracks WHERE playlist_id = ?)),
+			duration = (SELECT IFNULL(SUM(m.duration), 0) FROM playlist_tracks pt JOIN media_file m ON m.id = pt.media_file_id WHERE pt.playlist_id = ?),
 			song_count = (SELECT COUNT(*) FROM playlist_tracks WHERE playlist_id = ?),
-			size = (SELECT IFNULL(SUM(size), 0) FROM media_file WHERE id IN (SELECT media_file_id FROM playlist_tracks WHERE playlist_id = ?))
+			size = (SELECT IFNULL(SUM(m.size), 0) FROM playlist_tracks pt JOIN media_file m ON m.id = pt.media_file_id WHERE pt.playlist_id = ?)
 		WHERE id = ?`
 
 	queryDeletePlaylist = `DELETE FROM playlist WHERE id = ?`
@@ -162,6 +162,9 @@ func (r *PlaylistRepo) GetPlaylists(ctx context.Context) ([]*PlaylistModel, erro
 		}
 		playlists = append(playlists, p)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 	return playlists, nil
 }
 
@@ -183,48 +186,86 @@ func (r *PlaylistRepo) GetPlaylistsByUser(ctx context.Context, ownerID string) (
 		}
 		playlists = append(playlists, p)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 	return playlists, nil
 }
 
-func (r *PlaylistRepo) CreatePlaylist(ctx context.Context, p *PlaylistModel, trackIDs []string) error {
-	stmtCreate := ResolveStmt(r.db, r.stmtCreatePlaylist)
-	stmtAdd := ResolveStmt(r.db, r.stmtAddPlaylistTrack)
-
-	now := time.Now()
-	_, err := stmtCreate.ExecContext(ctx,
-		p.ID, p.OwnerID, p.Name, p.Comment, p.Public, p.Path, p.Sync,
-		p.Duration, len(trackIDs), p.Size, now, now,
-	)
+func (r *PlaylistRepo) withTx(ctx context.Context, fn func(exec DBExecutor) error) error {
+	sqlDB, ok := r.db.(*sql.DB)
+	if !ok {
+		return fn(r.db)
+	}
+	tx, err := sqlDB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
-
-	for i, trackID := range trackIDs {
-		_, err = stmtAdd.ExecContext(ctx, i, p.ID, trackID)
-		if err != nil {
-			return err
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
 		}
+	}()
+	if err := fn(tx); err != nil {
+		return err
 	}
-
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	committed = true
 	return nil
 }
 
-func (r *PlaylistRepo) UpdatePlaylistTracks(ctx context.Context, playlistID string, trackIDs []string) error {
-	stmtClear := ResolveStmt(r.db, r.stmtClearPlaylistTracks)
-	stmtAdd := ResolveStmt(r.db, r.stmtAddPlaylistTrack)
+func (r *PlaylistRepo) CreatePlaylist(ctx context.Context, p *PlaylistModel, trackIDs []string) error {
+	return r.withTx(ctx, func(exec DBExecutor) error {
+		stmtCreate := ResolveStmt(exec, r.stmtCreatePlaylist)
+		stmtAdd := ResolveStmt(exec, r.stmtAddPlaylistTrack)
 
-	if _, err := stmtClear.ExecContext(ctx, playlistID); err != nil {
-		return err
-	}
-
-	for i, trackID := range trackIDs {
-		if _, err := stmtAdd.ExecContext(ctx, i, playlistID, trackID); err != nil {
+		now := time.Now()
+		_, err := stmtCreate.ExecContext(ctx,
+			p.ID, p.OwnerID, p.Name, p.Comment, p.Public, p.Path, p.Sync,
+			p.Duration, len(trackIDs), p.Size, now, now,
+		)
+		if err != nil {
 			return err
 		}
-	}
 
-	_, err := r.db.ExecContext(ctx, queryUpdatePlaylistStats, time.Now(), playlistID, playlistID, playlistID, playlistID)
-	return err
+		for i, trackID := range trackIDs {
+			_, err = stmtAdd.ExecContext(ctx, i, p.ID, trackID)
+			if err != nil {
+				return err
+			}
+		}
+
+		if len(trackIDs) > 0 {
+			if _, err := exec.ExecContext(ctx, queryUpdatePlaylistStats, now, p.ID, p.ID, p.ID, p.ID); err != nil {
+				return err
+			}
+		}
+
+		return nil
+	})
+}
+
+func (r *PlaylistRepo) UpdatePlaylistTracks(ctx context.Context, playlistID string, trackIDs []string) error {
+	return r.withTx(ctx, func(exec DBExecutor) error {
+		stmtClear := ResolveStmt(exec, r.stmtClearPlaylistTracks)
+		stmtAdd := ResolveStmt(exec, r.stmtAddPlaylistTrack)
+
+		if _, err := stmtClear.ExecContext(ctx, playlistID); err != nil {
+			return err
+		}
+
+		for i, trackID := range trackIDs {
+			if _, err := stmtAdd.ExecContext(ctx, i, playlistID, trackID); err != nil {
+				return err
+			}
+		}
+
+		_, err := exec.ExecContext(ctx, queryUpdatePlaylistStats, time.Now(), playlistID, playlistID, playlistID, playlistID)
+		return err
+	})
 }
 
 func (r *PlaylistRepo) UpdatePlaylistMetadata(ctx context.Context, id, name, comment string, public bool) error {
@@ -267,6 +308,9 @@ func (r *PlaylistRepo) GetPlaylistTracks(ctx context.Context, userID, playlistID
 			return nil, err
 		}
 		tracks = append(tracks, t)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 	return tracks, nil
 }

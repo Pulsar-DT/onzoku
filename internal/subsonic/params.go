@@ -23,10 +23,22 @@ type Params struct {
 
 func ParseParams(r *http.Request) (*Params, *types.Error) {
 
-	if err := r.ParseMultipartForm(32 << 20); err != nil && !errors.Is(err, http.ErrNotMultipart) {
+	if err := r.ParseMultipartForm(4 << 20); err != nil && !errors.Is(err, http.ErrNotMultipart) {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			e := NewError(ErrGeneric)
+			e.Message = "Request body too large"
+			return nil, e
+		}
 		return nil, NewError(ErrGeneric)
 	}
 	if err := r.ParseForm(); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			e := NewError(ErrGeneric)
+			e.Message = "Request body too large"
+			return nil, e
+		}
 		return nil, NewError(ErrGeneric)
 	}
 	q := r.Form

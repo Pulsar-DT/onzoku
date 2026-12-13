@@ -6,8 +6,8 @@ import (
 	"io"
 	"log/slog"
 	"mime"
-	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -17,12 +17,18 @@ import (
 	"github.com/rapidfuge/onzoku/internal/scanner"
 )
 
+const (
+	downloadHeaderTimeout = 30 * time.Second
+	downloadTimeout       = 10 * time.Minute
+)
+
 type Worker struct {
 	store   *db.Store
 	engine  *scanner.Engine
 	dataDir string
 	maxMB   int
 	log     *slog.Logger
+	client  *http.Client
 	stop    chan struct{}
 	done    chan struct{}
 }
@@ -34,6 +40,7 @@ func NewWorker(store *db.Store, engine *scanner.Engine, dataDir string, maxMB in
 		dataDir: dataDir,
 		maxMB:   maxMB,
 		log:     log,
+		client:  newSafeHTTPClient(0, downloadHeaderTimeout),
 		stop:    make(chan struct{}),
 		done:    make(chan struct{}),
 	}
@@ -132,13 +139,18 @@ func (w *Worker) processEpisode(ctx context.Context, ep *db.PodcastEpisodeModel)
 	return w.store.Extras.UpdateEpisodeDownload(ctx, ep.ID, pf.Track.ID, pf.Track.ID, pf.Track.Size)
 }
 
-func (w *Worker) download(ctx context.Context, url, dstNoExt string, limit int64) (string, error) {
-	client := &http.Client{
-		Transport: &http.Transport{
-			DialContext: (&net.Dialer{Timeout: 15 * time.Second}).DialContext,
-		},
+func (w *Worker) download(ctx context.Context, rawURL, dstNoExt string, limit int64) (string, error) {
+	u, err := url.Parse(rawURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return "", fmt.Errorf("enclosure url must be http(s): %q", rawURL)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	client := w.client
+	if client == nil {
+		client = newSafeHTTPClient(0, downloadHeaderTimeout)
+	}
+	dlCtx, cancel := context.WithTimeout(ctx, downloadTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(dlCtx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return "", err
 	}

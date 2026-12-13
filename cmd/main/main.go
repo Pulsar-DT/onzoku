@@ -38,6 +38,7 @@ func main() {
 		fmt.Fprintf(os.Stderr, "onzoku: %v\n", err)
 		os.Exit(1)
 	}
+	defer logger.Close()
 	log := logger.With("main")
 
 	if err := subsonic.InitMasterKey(conf.MasterKey); err != nil {

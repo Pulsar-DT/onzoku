@@ -36,15 +36,18 @@ func rewriteFTS(q string) string {
 	}
 	n := countPlaceholders(q[:i]) + 1
 	tsq := "websearch_to_tsquery('english', " + dollar(n) + ")"
-	// The handler pads the query with spaces, so trim both spaces and the FTS5 prefix star for the LIKE match.
-	like := "text_content ILIKE '%' || btrim(" + dollar(n) + ", ' *') || '%'"
+	// Strip FTS5 quotes/prefix stars and surrounding spaces, then escape ILIKE metacharacters.
+	term := `btrim(translate(` + dollar(n) + `, '"*', ''), ' ')`
+	escaped := `replace(replace(replace(` + term + `, '\', '\\'), '%', '\%'), '_', '\_')`
+	like := `text_content ILIKE '%' || ` + escaped + ` || '%' ESCAPE '\'`
 	q = strings.Replace(q, match, "WHERE (tv @@ "+tsq+" OR "+like+")", 1)
 	q = strings.Replace(q, "ORDER BY rank", "ORDER BY ts_rank(tv, "+tsq+") DESC", 1)
 	return q
 }
 
 func numbered(q string) string {
-	n, inStr := maxOrdinal(q), false
+	used := existingOrdinals(q)
+	n, inStr := 0, false
 	var b strings.Builder
 	for i := 0; i < len(q); i++ {
 		c := q[i]
@@ -66,6 +69,9 @@ func numbered(q string) string {
 			b.WriteByte(c)
 		case '?':
 			n++
+			for used[n] {
+				n++
+			}
 			b.WriteString(dollar(n))
 		default:
 			b.WriteByte(c)
@@ -74,8 +80,9 @@ func numbered(q string) string {
 	return b.String()
 }
 
-func maxOrdinal(q string) int {
-	max, inStr := 0, false
+func existingOrdinals(q string) map[int]bool {
+	used := make(map[int]bool)
+	inStr := false
 	for i := 0; i < len(q); i++ {
 		switch c := q[i]; {
 		case inStr:
@@ -94,14 +101,14 @@ func maxOrdinal(q string) int {
 				for j < len(q) && q[j] >= '0' && q[j] <= '9' {
 					j++
 				}
-				if v, err := strconv.Atoi(q[i+1 : j]); err == nil && v > max {
-					max = v
+				if v, err := strconv.Atoi(q[i+1 : j]); err == nil && v > 0 {
+					used[v] = true
 				}
 				i = j - 1
 			}
 		}
 	}
-	return max
+	return used
 }
 
 func countPlaceholders(q string) int {
@@ -163,18 +170,26 @@ func translateUpsert(q string) (string, error) {
 	}
 	suffix := "ON CONFLICT (" + strings.Join(pk, ", ") + ") "
 	if replace {
-		set := make([]string, 0, len(cols))
+		var set []string
 		for _, c := range strings.Split(cols, ",") {
 			c = strings.TrimSpace(c)
-			if !slices.Contains(pk, c) {
+			if c != "" && !slices.Contains(pk, c) {
 				set = append(set, c+" = excluded."+c)
 			}
 		}
-		suffix += "DO UPDATE SET " + strings.Join(set, ", ")
+		if len(set) == 0 {
+			suffix += "DO NOTHING"
+		} else {
+			suffix += "DO UPDATE SET " + strings.Join(set, ", ")
+		}
 	} else {
 		suffix += "DO NOTHING"
 	}
-	return "INSERT INTO " + table + " (" + cols + ")" + q[strings.Index(q, "VALUES"):] + " " + suffix, nil
+	idx := strings.Index(strings.ToUpper(q), "VALUES")
+	if idx < 0 {
+		return "", fmt.Errorf("upsert: missing VALUES clause in query for table %q", table)
+	}
+	return "INSERT INTO " + table + " (" + cols + ") " + q[idx:] + " " + suffix, nil
 }
 
 func parseUpsertCols(s string) (table, cols string) {

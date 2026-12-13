@@ -19,6 +19,7 @@ jobs:
         uses: golangci/golangci-lint-action@v8
         with:
           version: v2.15
+          args: --build-tags sqlite_fts5
       - name: unit tests
         run: make test
 
@@ -67,7 +68,7 @@ jobs:
             --build-arg ONZOKU_BUILDDATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)" .
       - name: boot, ping, assert version, SIGTERM, assert clean exit
         run: |
-          docker run -d --name onzoku -p 4100:4100 onzoku:ci
+          docker run -d --name onzoku -e ONZOKU_DB=sqlite -p 4100:4100 onzoku:ci
           for i in $(seq 1 50); do
             if curl -sf -o /dev/null "http://localhost:4100/rest/ping.view?c=ci&v=1.16.1&u=admin&p=password&f=json"; then
               break
@@ -76,6 +77,9 @@ jobs:
           done
           # M7: the ldflags-injected build version must be live.
           curl -sf "http://localhost:4100/rest/ping.view?c=ci&v=1.16.1&u=admin&p=password&f=json" | grep -o '"serverVersion":"[^"]*"'
+          admin_status=$(curl -s -o /dev/null -w "%{http_code}" "http://localhost:4100/admin/")
+          echo "admin status: $admin_status"
+          [ "$admin_status" = "200" ]
           docker stop onzoku
           code=$(docker wait onzoku)
           echo "container exit code: $code"
