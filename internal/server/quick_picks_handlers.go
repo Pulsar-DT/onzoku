@@ -110,7 +110,7 @@ func (s *Server) onzokuGetQuickPicksHandler(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	picks := s.buildQuickPicks(ctx, visible, now, count, tracksPerPick, rng)
+	picks := s.buildQuickPicks(ctx, user.ID, visible, now, count, tracksPerPick, rng)
 	if useCache && s.cache != nil {
 		s.cache.Metadata.Set(cacheKey, picks)
 	}
@@ -236,6 +236,7 @@ func (s *Server) respondQuickPicks(w http.ResponseWriter, r *http.Request, picks
 
 func (s *Server) buildQuickPicks(
 	ctx context.Context,
+	userID string,
 	visible []*db.TrackModel,
 	now time.Time,
 	count int,
@@ -312,8 +313,8 @@ func (s *Server) buildQuickPicks(
 
 	var candidates []quickPickCard
 
-	// 1. AudioMuse sonic mixes (optional; gracefully skipped if not configured or unavailable).
-	if sonicCards := s.buildSonicQuickPicks(ctx, visible, starred, played, tracksPerPick, rng); len(sonicCards) > 0 {
+	// 1. Sonic mixes (local sonic embeddings first, falling back to AudioMuse-AI).
+	if sonicCards := s.buildSonicQuickPicks(ctx, userID, visible, starred, played, tracksPerPick, rng); len(sonicCards) > 0 {
 		candidates = append(candidates, sonicCards...)
 	}
 
@@ -495,19 +496,33 @@ func (s *Server) buildQuickPicks(
 
 func (s *Server) buildSonicQuickPicks(
 	ctx context.Context,
+	userID string,
 	visible []*db.TrackModel,
 	starred []*db.TrackModel,
 	played []*db.TrackModel,
 	tracksPerPick int,
 	rng *mathRand.Rand,
 ) []quickPickCard {
-	client, ok := s.audioMuseClient(ctx)
-	if !ok {
+	client, hasAudioMuse := s.audioMuseClient(ctx)
+	hasLocalSonic := s.store != nil && s.store.Sonic != nil
+	if !hasLocalSonic && !hasAudioMuse {
 		return nil
 	}
 
-	amCtx, cancel := context.WithTimeout(ctx, quickPicksAudioMuseTimeout)
-	defer cancel()
+	var (
+		amCtx           context.Context
+		amCancel        context.CancelFunc
+		local           map[string]*db.TrackModel
+		audioMuseBroken bool
+	)
+	if hasAudioMuse {
+		amCtx, amCancel = context.WithTimeout(ctx, quickPicksAudioMuseTimeout)
+		defer amCancel()
+		local = make(map[string]*db.TrackModel, len(visible))
+		for _, t := range visible {
+			local[normTitle(t.Artist)+"|"+normTitle(t.Title)] = t
+		}
+	}
 
 	// Build anchor pool preferring starred + played tracks, falling back to visible.
 	anchorPool := make([]*db.TrackModel, 0, len(starred)+len(played))
@@ -529,11 +544,6 @@ func (s *Server) buildSonicQuickPicks(
 	sort.Slice(anchorPool, func(i, j int) bool { return anchorPool[i].ID < anchorPool[j].ID })
 	rng.Shuffle(len(anchorPool), func(i, j int) { anchorPool[i], anchorPool[j] = anchorPool[j], anchorPool[i] })
 
-	local := make(map[string]*db.TrackModel, len(visible))
-	for _, t := range visible {
-		local[normTitle(t.Artist)+"|"+normTitle(t.Title)] = t
-	}
-
 	var out []quickPickCard
 	const maxSonicCards = 2
 	const maxAnchorAttempts = 4
@@ -548,31 +558,39 @@ func (s *Server) buildSonicQuickPicks(
 			}
 		}
 
-		itemID, err := s.resolveAudioMuseItem(amCtx, client, anchor)
-		if err != nil {
-			continue
-		}
-		pool, err := s.sonicOverscanPool(amCtx, client, itemID, tracksPerPick)
-		if err != nil {
-			// If AudioMuse is unreachable, stop trying further anchors.
-			break
-		}
+		var cands []sonicCandidate
+		if localCands, ok := s.localSonicSimilar(ctx, userID, anchor.ID, tracksPerPick); ok {
+			cands = localCands
+		} else if hasAudioMuse && !audioMuseBroken {
+			itemID, err := s.resolveAudioMuseItem(amCtx, client, anchor)
+			if err != nil {
+				continue
+			}
+			pool, err := s.sonicOverscanPool(amCtx, client, itemID, tracksPerPick)
+			if err != nil {
+				// If AudioMuse is unreachable, stop trying AudioMuse for further anchors.
+				audioMuseBroken = true
+				continue
+			}
 
-		cands := make([]sonicCandidate, 0, len(pool))
-		seenTrack := map[string]struct{}{anchor.ID: {}}
-		for _, sim := range pool {
-			if sim.ItemID == itemID {
-				continue
+			cands = make([]sonicCandidate, 0, len(pool))
+			seenTrack := map[string]struct{}{anchor.ID: {}}
+			for _, sim := range pool {
+				if sim.ItemID == itemID {
+					continue
+				}
+				t, found := local[normTitle(sim.Author)+"|"+normTitle(sim.Title)]
+				if !found {
+					continue
+				}
+				if _, dup := seenTrack[t.ID]; dup {
+					continue
+				}
+				seenTrack[t.ID] = struct{}{}
+				cands = append(cands, sonicCandidate{t: t, distance: sim.Distance})
 			}
-			t, found := local[normTitle(sim.Author)+"|"+normTitle(sim.Title)]
-			if !found {
-				continue
-			}
-			if _, dup := seenTrack[t.ID]; dup {
-				continue
-			}
-			seenTrack[t.ID] = struct{}{}
-			cands = append(cands, sonicCandidate{t: t, distance: sim.Distance})
+		} else {
+			continue
 		}
 		if len(cands) == 0 {
 			continue

@@ -642,3 +642,15 @@ CREATE INDEX IF NOT EXISTS idx_track_stats_user_starred_at ON track_stats(user_i
 CREATE INDEX IF NOT EXISTS idx_album_stats_user_starred_at ON album_stats(user_id, starred, starred_at DESC);
 CREATE INDEX IF NOT EXISTS idx_artist_stats_user_starred_at ON artist_stats(user_id, starred, starred_at DESC);
 CREATE INDEX IF NOT EXISTS idx_scrobbles_user_time_track ON scrobbles(user_id, submission_time, media_file_id);
+
+-- 027 sonic embeddings
+CREATE TABLE IF NOT EXISTS sonic_embedding (
+    media_file_id TEXT PRIMARY KEY REFERENCES media_file(id) ON DELETE CASCADE,
+    embedding     BYTEA NOT NULL,
+    dims          INTEGER NOT NULL,
+    mood          TEXT NOT NULL DEFAULT '',
+    energy        DOUBLE PRECISION NOT NULL DEFAULT 0,
+    brightness    DOUBLE PRECISION NOT NULL DEFAULT 0,
+    bpm           DOUBLE PRECISION NOT NULL DEFAULT 0,
+    analyzed_at   TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+);

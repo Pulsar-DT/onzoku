@@ -200,3 +200,19 @@ type OnzokuLyricProviders struct {
 	AllowByModel bool                  `json:"allowByModel" xml:"allowByModel,attr"`
 	Provider     []OnzokuLyricProvider `json:"provider,omitempty" xml:"provider,omitempty"`
 }
+
+// SonicStatus describes the built-in Sonic Analyzer installation, configuration, and analysis state.
+type SonicStatus struct {
+	Installed       bool   `json:"installed" xml:"installed,attr"`
+	Installing      bool   `json:"installing" xml:"installing,attr"`
+	PythonAvailable bool   `json:"pythonAvailable" xml:"pythonAvailable,attr"`
+	FFmpegAvailable bool   `json:"ffmpegAvailable" xml:"ffmpegAvailable,attr"`
+	Enabled         bool   `json:"enabled" xml:"enabled,attr"`
+	AutoAnalyze     bool   `json:"autoAnalyze" xml:"autoAnalyze,attr"`
+	Running         bool   `json:"running" xml:"running,attr"`
+	Analyzed        int    `json:"analyzed" xml:"analyzed,attr"`
+	Total           int    `json:"total" xml:"total,attr"`
+	CurrentTrack    string `json:"currentTrack,omitempty" xml:"currentTrack,attr,omitempty"`
+	LastError       string `json:"lastError,omitempty" xml:"lastError,attr,omitempty"`
+	InstallLog      string `json:"installLog,omitempty" xml:"installLog,omitempty"`
+}

@@ -24,6 +24,7 @@ import (
 	"github.com/rapidfuge/onzoku/internal/logging"
 	"github.com/rapidfuge/onzoku/internal/podcast"
 	"github.com/rapidfuge/onzoku/internal/scanner"
+	"github.com/rapidfuge/onzoku/internal/sonic"
 	"github.com/rapidfuge/onzoku/internal/subsonic"
 	"github.com/rapidfuge/onzoku/internal/tagger"
 )
@@ -75,6 +76,7 @@ type Server struct {
 
 	podcastWorker *podcast.Worker
 	tagger        *tagger.Manager
+	sonic         *sonic.Manager
 
 	uploadBatchMu sync.Mutex
 	uploadBatches map[string]*uploadBatch
@@ -218,9 +220,17 @@ func (s *Server) Init() (err error) {
 	s.scanner.SetCAABase(s.config.CAABase)
 	s.scanner.SetAudioMuse(s.config.AudioMuseURL, s.config.AudioMuseToken)
 	s.scanner.SetReplayGain(s.config.ComputeReplayGain, s.config.FFmpegPath)
+	s.sonic = sonic.NewManager(s.config.DataDir, s.store, s.log.With("scope", "sonic"))
 	s.scanner.OnTracksCommitted = s.transcoder.InvalidateTracks
 	s.scanner.OnIngest = s.invalidateIngested
-	s.scanner.OnScanComplete = s.invalidateScanCache
+	s.scanner.OnScanComplete = func() {
+		s.invalidateScanCache()
+		if s.sonic != nil && s.sonic.AutoAnalyzeEnabled() {
+			if err := s.sonic.StartAnalysis(s.bgCtx, false); err != nil {
+				s.log.Debug("post-scan sonic analysis start skipped", "err", err)
+			}
+		}
+	}
 	if err := os.MkdirAll(s.config.TranscodeDir, 0o755); err != nil {
 		return fmt.Errorf("transcode dir: %w", err)
 	}
@@ -547,6 +557,10 @@ func (s *Server) Shutdown() {
 
 		if s.tagger != nil {
 			s.tagger.Wait()
+		}
+		if s.sonic != nil {
+			s.sonic.StopAnalysis()
+			s.sonic.Wait()
 		}
 
 		s.bgWG.Wait()

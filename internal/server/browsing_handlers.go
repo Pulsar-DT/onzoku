@@ -633,6 +633,18 @@ type similarScored struct {
 }
 
 func (s *Server) similarSongsForTrack(ctx context.Context, user *types.User, anchor *db.TrackModel, count int) ([]types.Child, error) {
+	if cands, ok := s.localSonicSimilar(ctx, user.ID, anchor.ID, count); ok {
+		limit := count
+		if len(cands) < limit {
+			limit = len(cands)
+		}
+		out := make([]types.Child, 0, limit)
+		for _, c := range cands[:limit] {
+			out = append(out, c.t.ToAPI())
+		}
+		return out, nil
+	}
+
 	pool, err := s.store.Tracks.GetVisibleTracks(ctx, user.ID)
 	if err != nil {
 		return nil, err

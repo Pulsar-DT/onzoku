@@ -50,6 +50,7 @@ type SubsonicResponse struct {
 	OnzokuLyricsTrace       *OnzokuLyricsTrace       `json:"onzokuLyricsTrace,omitempty" xml:"onzokuLyricsTrace,omitempty"`
 	OnzokuLyricProviders    *OnzokuLyricProviders    `json:"onzokuLyricProviders,omitempty" xml:"onzokuLyricProviders,omitempty"`
 	OnzokuUploadLibrary     *OnzokuUploadLibrary     `json:"onzokuUploadLibrary,omitempty" xml:"onzokuUploadLibrary,omitempty"`
+	SonicStatus             *SonicStatus             `json:"sonicStatus,omitempty" xml:"sonicStatus,omitempty"`
 
 	AlbumList     *AlbumList     `json:"albumList,omitempty" xml:"albumList,omitempty"`
 	AlbumList2    *AlbumList2    `json:"albumList2,omitempty" xml:"albumList2,omitempty"`

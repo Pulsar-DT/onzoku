@@ -25,6 +25,7 @@ type Store struct {
 	Integrations   *IntegrationsRepo
 	Stats          *StatsRepo
 	SmartPlaylists *SmartPlaylistRepo
+	Sonic          *SonicRepository
 }
 
 // NewStore creates a new Store backed by a DB connection pool.
@@ -77,6 +78,9 @@ func NewStore(db *sql.DB) (*Store, error) {
 	if s.SmartPlaylists, err = NewSmartPlaylistRepo(db); err != nil {
 		return nil, fmt.Errorf("failed to init SmartPlaylistRepo: %w", err)
 	}
+	if s.Sonic, err = NewSonicRepository(db); err != nil {
+		return nil, fmt.Errorf("failed to init SonicRepository: %w", err)
+	}
 
 	return s, nil
 }
@@ -118,6 +122,7 @@ func (s *Store) ExecTx(ctx context.Context, fn func(*Store) error) error {
 		Integrations:   s.Integrations.Copy(tx),
 		Stats:          s.Stats.Copy(tx),
 		SmartPlaylists: s.SmartPlaylists.Copy(tx),
+		Sonic:          s.Sonic.Copy(tx),
 	}
 
 	if err = fn(txStore); err != nil {

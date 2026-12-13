@@ -1,0 +1,286 @@
+package db
+
+import (
+	"context"
+	"database/sql"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"math"
+	"time"
+)
+
+// SonicEmbedding stores the acoustic embedding vector and derived audio features for a track.
+type SonicEmbedding struct {
+	MediaFileID string    `json:"mediaFileId"`
+	Embedding   []float32 `json:"embedding"`
+	Mood        string    `json:"mood"`
+	Energy      float64   `json:"energy"`
+	Brightness  float64   `json:"brightness"`
+	BPM         float64   `json:"bpm"`
+	AnalyzedAt  time.Time `json:"analyzedAt"`
+}
+
+// TrackPathRow is a lightweight track record used by the sonic analyzer.
+type TrackPathRow struct {
+	ID       string
+	Path     string
+	Title    string
+	Artist   string
+	AlbumID  string
+	Duration float64
+	Moods    JSONSlice[string]
+}
+
+// PackEmbedding serializes a float32 slice as little-endian IEEE 754 bytes.
+func PackEmbedding(vec []float32) []byte {
+	buf := make([]byte, len(vec)*4)
+	for i, v := range vec {
+		binary.LittleEndian.PutUint32(buf[i*4:], math.Float32bits(v))
+	}
+	return buf
+}
+
+// UnpackEmbedding deserializes little-endian IEEE 754 bytes into a float32 slice.
+// If dims > 0, it verifies that the byte slice length matches dims*4.
+func UnpackEmbedding(data []byte, dims int) ([]float32, error) {
+	if len(data)%4 != 0 {
+		return nil, fmt.Errorf("invalid embedding byte length %d: not a multiple of 4", len(data))
+	}
+	count := len(data) / 4
+	if dims > 0 && count != dims {
+		return nil, fmt.Errorf("embedding length mismatch: got %d floats, want %d", count, dims)
+	}
+	vec := make([]float32, count)
+	for i := 0; i < count; i++ {
+		vec[i] = math.Float32frombits(binary.LittleEndian.Uint32(data[i*4:]))
+	}
+	return vec, nil
+}
+
+// SonicRepository manages sonic_embedding rows.
+type SonicRepository struct {
+	db DBExecutor
+}
+
+// NewSonicRepository creates a SonicRepository backed by db.
+func NewSonicRepository(db DBExecutor) (*SonicRepository, error) {
+	return &SonicRepository{db: db}, nil
+}
+
+// Copy returns a transaction-scoped copy of SonicRepository.
+func (r *SonicRepository) Copy(db DBExecutor) *SonicRepository {
+	return &SonicRepository{db: db}
+}
+
+const (
+	querySonicUpsert = `
+		INSERT INTO sonic_embedding (
+			media_file_id, embedding, dims, mood, energy, brightness, bpm, analyzed_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT (media_file_id) DO UPDATE SET
+			embedding   = excluded.embedding,
+			dims        = excluded.dims,
+			mood        = excluded.mood,
+			energy      = excluded.energy,
+			brightness  = excluded.brightness,
+			bpm         = excluded.bpm,
+			analyzed_at = excluded.analyzed_at`
+
+	querySonicGet = `
+		SELECT media_file_id, embedding, dims, mood, energy, brightness, bpm, analyzed_at
+		FROM sonic_embedding
+		WHERE media_file_id = ?`
+
+	querySonicListAll = `
+		SELECT media_file_id, embedding, dims, mood, energy, brightness, bpm, analyzed_at
+		FROM sonic_embedding
+		ORDER BY media_file_id ASC`
+
+	querySonicListForUser = `
+		SELECT se.media_file_id, se.embedding, se.dims, se.mood, se.energy, se.brightness, se.bpm, se.analyzed_at
+		FROM sonic_embedding se
+		JOIN media_file t ON t.id = se.media_file_id
+		WHERE t.library_id` + userLibAccess + `
+		ORDER BY se.media_file_id ASC`
+
+	querySonicCountAnalyzed = `SELECT COUNT(*) FROM sonic_embedding`
+	querySonicCountTotal    = `SELECT COUNT(*) FROM media_file`
+
+	querySonicUnanalyzedBase = `
+		SELECT t.id, t.path, t.title, t.artist, COALESCE(t.album_id, ''), t.duration, t.moods_json
+		FROM media_file t
+		LEFT JOIN sonic_embedding se ON se.media_file_id = t.id
+		WHERE se.media_file_id IS NULL
+		ORDER BY t.id ASC`
+
+	querySonicAllTracksBase = `
+		SELECT t.id, t.path, t.title, t.artist, COALESCE(t.album_id, ''), t.duration, t.moods_json
+		FROM media_file t
+		ORDER BY t.id ASC`
+
+	querySonicDeleteAll = `DELETE FROM sonic_embedding`
+)
+
+// Upsert inserts or replaces a track's sonic embedding.
+func (r *SonicRepository) Upsert(ctx context.Context, emb *SonicEmbedding) error {
+	if emb == nil {
+		return errors.New("sonic embedding is nil")
+	}
+	if emb.MediaFileID == "" {
+		return errors.New("sonic embedding media_file_id is required")
+	}
+	analyzedAt := emb.AnalyzedAt
+	if analyzedAt.IsZero() {
+		analyzedAt = time.Now().UTC()
+	}
+	blob := PackEmbedding(emb.Embedding)
+	_, err := r.db.ExecContext(ctx, querySonicUpsert,
+		emb.MediaFileID,
+		blob,
+		len(emb.Embedding),
+		emb.Mood,
+		emb.Energy,
+		emb.Brightness,
+		emb.BPM,
+		analyzedAt.UTC(),
+	)
+	if err != nil {
+		return fmt.Errorf("upsert sonic embedding %s: %w", emb.MediaFileID, err)
+	}
+	return nil
+}
+
+// Get fetches a single track's sonic embedding. Returns (nil, nil) if not found.
+func (r *SonicRepository) Get(ctx context.Context, mediaFileID string) (*SonicEmbedding, error) {
+	row := r.db.QueryRowContext(ctx, querySonicGet, mediaFileID)
+	emb, err := scanSonicEmbedding(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get sonic embedding %s: %w", mediaFileID, err)
+	}
+	return emb, nil
+}
+
+// ListAll returns all stored sonic embeddings.
+func (r *SonicRepository) ListAll(ctx context.Context) ([]SonicEmbedding, error) {
+	rows, err := r.db.QueryContext(ctx, querySonicListAll)
+	if err != nil {
+		return nil, fmt.Errorf("list sonic embeddings: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	return scanSonicEmbeddings(rows)
+}
+
+// ListForUser returns sonic embeddings restricted to libraries accessible by userID.
+// If userID is empty, it falls back to ListAll.
+func (r *SonicRepository) ListForUser(ctx context.Context, userID string) ([]SonicEmbedding, error) {
+	if userID == "" {
+		return r.ListAll(ctx)
+	}
+	rows, err := r.db.QueryContext(ctx, querySonicListForUser, userID)
+	if err != nil {
+		return nil, fmt.Errorf("list sonic embeddings for user %s: %w", userID, err)
+	}
+	defer func() { _ = rows.Close() }()
+	return scanSonicEmbeddings(rows)
+}
+
+// CountStats returns the count of analyzed tracks and total tracks in media_file.
+func (r *SonicRepository) CountStats(ctx context.Context) (analyzed int, total int, err error) {
+	if err = r.db.QueryRowContext(ctx, querySonicCountAnalyzed).Scan(&analyzed); err != nil {
+		return 0, 0, fmt.Errorf("count analyzed sonic embeddings: %w", err)
+	}
+	if err = r.db.QueryRowContext(ctx, querySonicCountTotal).Scan(&total); err != nil {
+		return 0, 0, fmt.Errorf("count total media files: %w", err)
+	}
+	return analyzed, total, nil
+}
+
+// ListUnanalyzed returns tracks that have not yet been analyzed, or all tracks when force is true.
+// If limit > 0, at most limit rows are returned.
+func (r *SonicRepository) ListUnanalyzed(ctx context.Context, force bool, limit int) ([]TrackPathRow, error) {
+	query := querySonicUnanalyzedBase
+	if force {
+		query = querySonicAllTracksBase
+	}
+	var args []any
+	if limit > 0 {
+		query += " LIMIT ?"
+		args = append(args, limit)
+	}
+
+	rows, err := r.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list unanalyzed tracks: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var out []TrackPathRow
+	for rows.Next() {
+		var tr TrackPathRow
+		if err := rows.Scan(&tr.ID, &tr.Path, &tr.Title, &tr.Artist, &tr.AlbumID, &tr.Duration, &tr.Moods); err != nil {
+			return nil, fmt.Errorf("scan unanalyzed track: %w", err)
+		}
+		out = append(out, tr)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// DeleteAll removes all rows from sonic_embedding.
+func (r *SonicRepository) DeleteAll(ctx context.Context) error {
+	if _, err := r.db.ExecContext(ctx, querySonicDeleteAll); err != nil {
+		return fmt.Errorf("delete all sonic embeddings: %w", err)
+	}
+	return nil
+}
+
+func scanSonicEmbedding(s Scannable) (*SonicEmbedding, error) {
+	var (
+		emb      SonicEmbedding
+		rawBlob  []byte
+		dims     int
+		rawTime  any
+	)
+	if err := s.Scan(
+		&emb.MediaFileID,
+		&rawBlob,
+		&dims,
+		&emb.Mood,
+		&emb.Energy,
+		&emb.Brightness,
+		&emb.BPM,
+		&rawTime,
+	); err != nil {
+		return nil, err
+	}
+	vec, err := UnpackEmbedding(rawBlob, dims)
+	if err != nil {
+		return nil, fmt.Errorf("unpack embedding for %s: %w", emb.MediaFileID, err)
+	}
+	emb.Embedding = vec
+	if ts := FlexTime(rawTime); ts.Valid {
+		emb.AnalyzedAt = ts.Time
+	}
+	return &emb, nil
+}
+
+func scanSonicEmbeddings(rows *sql.Rows) ([]SonicEmbedding, error) {
+	var out []SonicEmbedding
+	for rows.Next() {
+		emb, err := scanSonicEmbedding(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *emb)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}

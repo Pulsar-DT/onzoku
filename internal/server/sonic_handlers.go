@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"io"
 	"math/rand"
 	"net/http"
 	"sort"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/rapidfuge/onzoku/internal/db"
 	"github.com/rapidfuge/onzoku/internal/integrations"
+	"github.com/rapidfuge/onzoku/internal/sonic"
 	"github.com/rapidfuge/onzoku/internal/subsonic"
 	"github.com/rapidfuge/onzoku/internal/types"
 )
@@ -125,6 +127,65 @@ func buildSonicMix(cands []sonicCandidate, count int) []sonicCandidate {
 	return final
 }
 
+func (s *Server) localSonicSimilar(ctx context.Context, userID, anchorID string, count int) ([]sonicCandidate, bool) {
+	if s.store == nil || s.store.Sonic == nil {
+		return nil, false
+	}
+	anchor, err := s.store.Sonic.Get(ctx, anchorID)
+	if err != nil || anchor == nil || len(anchor.Embedding) == 0 {
+		return nil, false
+	}
+	all, err := s.store.Sonic.ListForUser(ctx, userID)
+	if err != nil || len(all) == 0 {
+		return nil, false
+	}
+	others := make([]db.SonicEmbedding, 0, len(all))
+	for _, emb := range all {
+		if emb.MediaFileID == anchorID {
+			continue
+		}
+		others = append(others, emb)
+	}
+	if len(others) == 0 {
+		return nil, false
+	}
+
+	overscan := count * 3
+	if overscan < sonicOverscanMin {
+		overscan = sonicOverscanMin
+	}
+	hits := sonic.FindSimilar(anchor.Embedding, others, overscan)
+	if len(hits) == 0 {
+		return nil, false
+	}
+
+	ids := make([]string, 0, len(hits))
+	for _, h := range hits {
+		ids = append(ids, h.MediaFileID)
+	}
+	tracksByID, err := s.store.Tracks.GetTracksByIDs(ctx, userID, ids)
+	if err != nil {
+		return nil, false
+	}
+
+	cands := make([]sonicCandidate, 0, len(hits))
+	for _, h := range hits {
+		t := tracksByID[h.MediaFileID]
+		if t == nil {
+			continue
+		}
+		dist := 1 - h.Score
+		if dist < 0 {
+			dist = 0
+		}
+		cands = append(cands, sonicCandidate{t: t, distance: dist})
+	}
+	if len(cands) == 0 {
+		return nil, false
+	}
+	return cands, true
+}
+
 func (s *Server) getSonicSimilarTracksHandler(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	user := subsonic.UserFromContext(ctx)
@@ -141,14 +202,34 @@ func (s *Server) getSonicSimilarTracksHandler(w http.ResponseWriter, r *http.Req
 		}
 	}
 
+	anchor, anchorErr := s.store.Tracks.GetTrack(ctx, user.ID, id)
+	if anchorErr == nil && anchor != nil {
+		if cands, ok := s.localSonicSimilar(ctx, user.ID, anchor.ID, count); ok {
+			mix := buildSonicMix(cands, count)
+			out := make([]types.SonicMatch, 0, len(mix))
+			for _, c := range mix {
+				similarity := 1 - c.distance
+				if similarity < 0 {
+					similarity = 0
+				} else if similarity > 1 {
+					similarity = 1
+				}
+				out = append(out, types.SonicMatch{Entry: c.t.ToAPI(), Similarity: similarity})
+			}
+			resp := subsonic.NewResponse(nil)
+			resp.SonicMatch = out
+			s.respond(w, r, resp)
+			return
+		}
+	}
+
 	client, ok := s.audioMuseClient(ctx)
 	if !ok {
 		s.respondNotLinked(w, r)
 		return
 	}
 
-	anchor, err := s.store.Tracks.GetTrack(ctx, user.ID, id)
-	if err != nil || anchor == nil {
+	if anchorErr != nil || anchor == nil {
 		s.log.Debug("getSonicSimilarTracks: unknown track id", "id", id, "user", user.ID)
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
 		return
@@ -226,19 +307,59 @@ func (s *Server) findSonicPathHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	start, startErr := s.store.Tracks.GetTrack(ctx, user.ID, startID)
+	end, endErr := s.store.Tracks.GetTrack(ctx, user.ID, endID)
+
+	if startErr == nil && start != nil && endErr == nil && end != nil && s.store.Sonic != nil {
+		startEmb, sErr := s.store.Sonic.Get(ctx, start.ID)
+		endEmb, eErr := s.store.Sonic.Get(ctx, end.ID)
+		if sErr == nil && eErr == nil && startEmb != nil && endEmb != nil &&
+			len(startEmb.Embedding) > 0 && len(startEmb.Embedding) == len(endEmb.Embedding) {
+			if all, lErr := s.store.Sonic.ListForUser(ctx, user.ID); lErr == nil && len(all) > 0 {
+				hits := sonic.FindPath(startEmb.Embedding, endEmb.Embedding, all, count)
+				if len(hits) > 0 {
+					ids := make([]string, 0, len(hits))
+					for _, h := range hits {
+						ids = append(ids, h.MediaFileID)
+					}
+					if tracksByID, tErr := s.store.Tracks.GetTracksByIDs(ctx, user.ID, ids); tErr == nil {
+						out := make([]types.SonicMatch, 0, len(hits))
+						for _, h := range hits {
+							t := tracksByID[h.MediaFileID]
+							if t == nil {
+								continue
+							}
+							similarity := h.Score
+							if similarity < 0 {
+								similarity = 0
+							} else if similarity > 1 {
+								similarity = 1
+							}
+							out = append(out, types.SonicMatch{Entry: t.ToAPI(), Similarity: similarity})
+						}
+						if len(out) >= 2 {
+							resp := subsonic.NewResponse(nil)
+							resp.SonicMatch = out
+							s.respond(w, r, resp)
+							return
+						}
+					}
+				}
+			}
+		}
+	}
+
 	client, ok := s.audioMuseClient(ctx)
 	if !ok {
 		s.respondNotLinked(w, r)
 		return
 	}
 
-	start, err := s.store.Tracks.GetTrack(ctx, user.ID, startID)
-	if err != nil || start == nil {
+	if startErr != nil || start == nil {
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
 		return
 	}
-	end, err := s.store.Tracks.GetTrack(ctx, user.ID, endID)
-	if err != nil || end == nil {
+	if endErr != nil || end == nil {
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
 		return
 	}
@@ -362,4 +483,147 @@ func (s *Server) onzokuAudioMuseUnlinkHandler(w http.ResponseWriter, r *http.Req
 		AudioMuse: &types.AudioMuseStatus{Linked: false},
 	}
 	s.respond(w, r, resp)
+}
+
+func sonicStatusToAPI(st sonic.Status) *types.SonicStatus {
+	return &types.SonicStatus{
+		Installed:       st.Installed,
+		Installing:      st.Installing,
+		PythonAvailable: st.PythonAvailable,
+		FFmpegAvailable: st.FFmpegAvailable,
+		Enabled:         st.Enabled,
+		AutoAnalyze:     st.AutoAnalyze,
+		Running:         st.Running,
+		Analyzed:        st.Analyzed,
+		Total:           st.Total,
+		CurrentTrack:    st.CurrentTrack,
+		LastError:       st.LastError,
+		InstallLog:      st.InstallLog,
+	}
+}
+
+func (s *Server) respondSonicStatus(w http.ResponseWriter, r *http.Request) {
+	resp := subsonic.NewResponse(nil)
+	resp.SonicStatus = sonicStatusToAPI(s.sonic.Status(r.Context()))
+	s.respond(w, r, resp)
+}
+
+func (s *Server) ensureSonicReady(w http.ResponseWriter, r *http.Request) bool {
+	if s.sonic == nil {
+		s.respondError(w, r, &types.Error{
+			Code:    subsonic.ErrGeneric,
+			Message: "sonic analyzer is not initialized",
+		})
+		return false
+	}
+	return true
+}
+
+func (s *Server) sonicStatusHandler(w http.ResponseWriter, r *http.Request) {
+	if !s.ensureSonicReady(w, r) {
+		return
+	}
+	s.respondSonicStatus(w, r)
+}
+
+func (s *Server) sonicInstallHandler(w http.ResponseWriter, r *http.Request) {
+	if !s.ensureSonicReady(w, r) {
+		return
+	}
+	if err := s.sonic.Install(s.bgCtx); err != nil {
+		s.respondError(w, r, &types.Error{
+			Code:    subsonic.ErrGeneric,
+			Message: err.Error(),
+		})
+		return
+	}
+	s.respondSonicStatus(w, r)
+}
+
+func (s *Server) sonicUninstallHandler(w http.ResponseWriter, r *http.Request) {
+	if !s.ensureSonicReady(w, r) {
+		return
+	}
+	if err := s.sonic.Uninstall(); err != nil {
+		s.respondError(w, r, &types.Error{
+			Code:    subsonic.ErrGeneric,
+			Message: err.Error(),
+		})
+		return
+	}
+	s.respondSonicStatus(w, r)
+}
+
+func (s *Server) sonicConfigHandler(w http.ResponseWriter, r *http.Request) {
+	if !s.ensureSonicReady(w, r) {
+		return
+	}
+	var body struct {
+		Enabled     *bool `json:"enabled"`
+		AutoAnalyze *bool `json:"autoAnalyze"`
+	}
+	if err := decodeJSONBody(r, &body); err != nil {
+		s.respondError(w, r, &types.Error{
+			Code:    subsonic.ErrGeneric,
+			Message: "invalid JSON body: " + err.Error(),
+		})
+		return
+	}
+	cfg := s.sonic.Config()
+	if body.Enabled != nil {
+		cfg.Enabled = *body.Enabled
+	}
+	if body.AutoAnalyze != nil {
+		cfg.AutoAnalyze = *body.AutoAnalyze
+	}
+	if _, err := s.sonic.UpdateConfig(cfg); err != nil {
+		s.respondError(w, r, &types.Error{
+			Code:    subsonic.ErrGeneric,
+			Message: err.Error(),
+		})
+		return
+	}
+	s.respondSonicStatus(w, r)
+}
+
+func (s *Server) sonicAnalyzeHandler(w http.ResponseWriter, r *http.Request) {
+	if !s.ensureSonicReady(w, r) {
+		return
+	}
+	force := isTruthyParam(r.URL.Query().Get("force"))
+	if !force && r.Form != nil {
+		force = isTruthyParam(r.Form.Get("force"))
+	}
+	if r.Body != nil {
+		var body struct {
+			Force bool `json:"force"`
+		}
+		if err := decodeJSONBody(r, &body); err == nil {
+			if body.Force {
+				force = true
+			}
+		} else if !errors.Is(err, io.EOF) {
+			s.respondError(w, r, &types.Error{
+				Code:    subsonic.ErrGeneric,
+				Message: "invalid JSON body: " + err.Error(),
+			})
+			return
+		}
+	}
+	if err := s.sonic.StartAnalysis(s.bgCtx, force); err != nil {
+		s.respondError(w, r, &types.Error{
+			Code:    subsonic.ErrGeneric,
+			Message: err.Error(),
+		})
+		return
+	}
+	s.respondSonicStatus(w, r)
+}
+
+func (s *Server) sonicStopHandler(w http.ResponseWriter, r *http.Request) {
+	if !s.ensureSonicReady(w, r) {
+		return
+	}
+	s.sonic.StopAnalysis()
+	s.respondSonicStatus(w, r)
 }

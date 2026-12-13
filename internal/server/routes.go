@@ -166,5 +166,12 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	view(mux, "/rest/onzoku/tagger/skip", s.authenticated(subsonic.PermAdmin, s.taggerSkipHandler))
 	view(mux, "/rest/onzoku/tagger/delete", s.authenticated(subsonic.PermAdmin, s.taggerDeleteHandler))
 
+	view(mux, "/rest/onzoku/sonic/status", s.authenticated(subsonic.PermAdmin, s.sonicStatusHandler))
+	view(mux, "/rest/onzoku/sonic/install", s.authenticated(subsonic.PermAdmin, s.sonicInstallHandler))
+	view(mux, "/rest/onzoku/sonic/uninstall", s.authenticated(subsonic.PermAdmin, s.sonicUninstallHandler))
+	view(mux, "/rest/onzoku/sonic/config", s.authenticated(subsonic.PermAdmin, s.sonicConfigHandler))
+	view(mux, "/rest/onzoku/sonic/analyze", s.authenticated(subsonic.PermAdmin, s.sonicAnalyzeHandler))
+	view(mux, "/rest/onzoku/sonic/stop", s.authenticated(subsonic.PermAdmin, s.sonicStopHandler))
+
 	mux.Handle("/", webclient.Handler(s.config.WebDir, "Onzoku"))
 }
