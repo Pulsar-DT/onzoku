@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"strings"
 	"sync"
 	"time"
 )
@@ -108,25 +109,34 @@ func (c *capture) Handle(ctx context.Context, r slog.Record) error {
 // Logger bundles the root slog.Logger with its ring buffer and file.
 type Logger struct {
 	*slog.Logger
-	ring *Ring
-	file *os.File
+	level *slog.LevelVar
+	ring  *Ring
+	file  *os.File
+}
+
+func parseLevel(level string) (slog.Level, error) {
+	switch strings.ToLower(strings.TrimSpace(level)) {
+	case "debug":
+		return slog.LevelDebug, nil
+	case "info":
+		return slog.LevelInfo, nil
+	case "warn":
+		return slog.LevelWarn, nil
+	case "error":
+		return slog.LevelError, nil
+	default:
+		return slog.LevelInfo, fmt.Errorf("unknown log level %q", level)
+	}
 }
 
 // New builds the logger: the given level, stdout + $DATA/logs/onzoku.log sinks, and a ring of the given capacity.
 func New(level string, logFile string, ringCapacity int) (*Logger, error) {
-	var lvl slog.Level
-	switch level {
-	case "debug":
-		lvl = slog.LevelDebug
-	case "info":
-		lvl = slog.LevelInfo
-	case "warn":
-		lvl = slog.LevelWarn
-	case "error":
-		lvl = slog.LevelError
-	default:
-		return nil, fmt.Errorf("unknown log level %q", level)
+	lvl, err := parseLevel(level)
+	if err != nil {
+		return nil, err
 	}
+	levelVar := &slog.LevelVar{}
+	levelVar.Set(lvl)
 
 	f, err := os.OpenFile(logFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
@@ -135,7 +145,7 @@ func New(level string, logFile string, ringCapacity int) (*Logger, error) {
 
 	ring := NewRing(ringCapacity)
 	buf := &bytes.Buffer{}
-	inner := slog.NewTextHandler(buf, &slog.HandlerOptions{Level: lvl})
+	inner := slog.NewTextHandler(buf, &slog.HandlerOptions{Level: levelVar})
 	handler := &capture{
 		mu:    &sync.Mutex{},
 		buf:   buf,
@@ -143,7 +153,36 @@ func New(level string, logFile string, ringCapacity int) (*Logger, error) {
 		w:     io.MultiWriter(os.Stdout, f),
 		ring:  ring,
 	}
-	return &Logger{Logger: slog.New(handler), ring: ring, file: f}, nil
+	return &Logger{Logger: slog.New(handler), level: levelVar, ring: ring, file: f}, nil
+}
+
+// SetLevel updates the active log level dynamically across this logger and all derived component loggers.
+func (l *Logger) SetLevel(level string) error {
+	lvl, err := parseLevel(level)
+	if err != nil {
+		return err
+	}
+	if l.level != nil {
+		l.level.Set(lvl)
+	}
+	return nil
+}
+
+// Level returns the current log level name ("debug", "info", "warn", or "error").
+func (l *Logger) Level() string {
+	if l.level == nil {
+		return "info"
+	}
+	switch l.level.Level() {
+	case slog.LevelDebug:
+		return "debug"
+	case slog.LevelWarn:
+		return "warn"
+	case slog.LevelError:
+		return "error"
+	default:
+		return "info"
+	}
 }
 
 // With returns a logger carrying a component tag for all subsequent records (slog With semantics).

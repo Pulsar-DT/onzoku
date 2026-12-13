@@ -41,7 +41,7 @@ func main() {
 	defer func() { _ = logger.Close() }()
 	log := logger.With("main")
 
-	if err := subsonic.InitMasterKey(conf.MasterKey); err != nil {
+	if err := subsonic.InitOrLoadMasterKey(conf.MasterKey, conf.DataDir, log); err != nil {
 		log.Error("master key", "error", err)
 		os.Exit(1)
 	}

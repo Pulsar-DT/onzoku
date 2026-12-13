@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -149,5 +150,84 @@ func TestValidateCredentialsEdgeCases(t *testing.T) {
 	}
 	if ValidateCredentials(stored, &Params{Token: "short", Salt: "abc123"}) {
 		t.Error("expected false for short token")
+	}
+}
+
+func TestInitOrLoadMasterKeyPersistence(t *testing.T) {
+	dir := t.TempDir()
+
+	// First boot: generates and persists master.key.
+	if err := InitOrLoadMasterKey("", dir, nil); err != nil {
+		t.Fatalf("first boot InitOrLoadMasterKey: %v", err)
+	}
+	if MasterKeyEphemeral() {
+		t.Fatal("expected persistent master key on first boot, got ephemeral")
+	}
+	firstKey := append([]byte(nil), MasterKey()...)
+	if len(firstKey) != 32 {
+		t.Fatalf("first key len = %d, want 32", len(firstKey))
+	}
+
+	keyPath := filepath.Join(dir, "master.key")
+	info, err := os.Stat(keyPath)
+	if err != nil {
+		t.Fatalf("stat master.key: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("master.key perm = %#o, want 0600", perm)
+	}
+	raw, err := os.ReadFile(keyPath)
+	if err != nil {
+		t.Fatalf("read master.key: %v", err)
+	}
+	if trimmed := strings.TrimSpace(string(raw)); len(trimmed) != 64 {
+		t.Fatalf("persisted key hex len = %d, want 64", len(trimmed))
+	}
+
+	// Encrypt something with first boot key.
+	enc, err := EncryptPassword("survives-restart")
+	if err != nil {
+		t.Fatalf("EncryptPassword: %v", err)
+	}
+
+	// Second boot: reloads the exact same key from master.key.
+	if err := InitMasterKey(""); err != nil { // clobber active key to simulate fresh boot
+		t.Fatalf("reset key: %v", err)
+	}
+	if err := InitOrLoadMasterKey("", dir, nil); err != nil {
+		t.Fatalf("second boot InitOrLoadMasterKey: %v", err)
+	}
+	if MasterKeyEphemeral() {
+		t.Fatal("expected persistent master key on second boot, got ephemeral")
+	}
+	if !bytes.Equal(firstKey, MasterKey()) {
+		t.Fatal("second boot loaded a different master key")
+	}
+	if dec, err := DecryptPassword(enc); err != nil || dec != "survives-restart" {
+		t.Fatalf("DecryptPassword after reload = %q, err=%v", dec, err)
+	}
+
+	// Explicit configuredKey always takes precedence over master.key.
+	explicit := "0123456789abcdef0123456789abcdef"
+	if err := InitOrLoadMasterKey(explicit, dir, nil); err != nil {
+		t.Fatalf("explicit InitOrLoadMasterKey: %v", err)
+	}
+	if MasterKeyEphemeral() {
+		t.Fatal("expected non-ephemeral key when explicit key provided")
+	}
+	if !bytes.Equal([]byte(explicit), MasterKey()) {
+		t.Fatal("explicit configuredKey did not take precedence over master.key")
+	}
+
+	// Unwritable dataDir (file blocking directory creation) falls back to ephemeral.
+	blockingFile := filepath.Join(dir, "not-a-dir")
+	if err := os.WriteFile(blockingFile, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := InitOrLoadMasterKey("", blockingFile, nil); err != nil {
+		t.Fatalf("fallback InitOrLoadMasterKey: %v", err)
+	}
+	if !MasterKeyEphemeral() {
+		t.Fatal("expected ephemeral fallback when master.key cannot be persisted")
 	}
 }

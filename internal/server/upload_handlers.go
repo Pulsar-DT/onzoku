@@ -150,7 +150,9 @@ func isWithinDir(parent, child string) bool {
 }
 
 func (s *Server) uploadLandingDir(libPath string) string {
+	s.settingsMu.RLock()
 	folder := strings.TrimSpace(s.config.UploadFolder)
+	s.settingsMu.RUnlock()
 	if folder == "" {
 		folder = "Uploads"
 	}

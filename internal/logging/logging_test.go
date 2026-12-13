@@ -90,3 +90,34 @@ func TestLoggerComponent(t *testing.T) {
 		t.Errorf("component missing: %q", entry.Line)
 	}
 }
+
+func TestLoggerDynamicSetLevel(t *testing.T) {
+	dir := t.TempDir()
+	l, err := New("warn", filepath.Join(dir, "onzoku.log"), 100)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = l.Close() }()
+
+	comp := l.With("server")
+	comp.Debug("ignored-debug")
+	comp.Info("ignored-info")
+	if got := len(l.Ring().Entries()); got != 0 {
+		t.Fatalf("ring len = %d, want 0", got)
+	}
+
+	if err := l.SetLevel("debug"); err != nil {
+		t.Fatalf("SetLevel(debug): %v", err)
+	}
+	if l.Level() != "debug" {
+		t.Fatalf("Level() = %q, want debug", l.Level())
+	}
+	comp.Debug("visible-debug")
+	if got := len(l.Ring().Entries()); got != 1 {
+		t.Fatalf("ring len after SetLevel(debug) = %d, want 1", got)
+	}
+
+	if err := l.SetLevel("invalid"); err == nil {
+		t.Fatal("expected error for invalid log level")
+	}
+}

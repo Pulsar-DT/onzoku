@@ -278,13 +278,48 @@ func (m *FederatedSessionManager) Init() error {
 	return nil
 }
 
+// Enabled reports whether federated sessions are currently enabled.
+func (m *FederatedSessionManager) Enabled() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.enabled
+}
+
+// Reconfigure updates federation runtime settings live without restarting the server.
+func (m *FederatedSessionManager) Reconfigure(enabled, allowPrivate bool, cacheMB int) {
+	if cacheMB < 1 {
+		cacheMB = federatedDefaultCacheMB
+	}
+	newMax := int64(cacheMB) * 1024 * 1024
+	m.mu.Lock()
+	allowChanged := m.allowPrivate != allowPrivate
+	m.enabled = enabled
+	m.allowPrivate = allowPrivate
+	m.maxCacheBytes = newMax
+	if allowChanged {
+		m.httpClient = newFederatedHTTPClient(allowPrivate)
+	}
+	m.mu.Unlock()
+	m.evictCacheIfNeeded("", "")
+}
+
+func (m *FederatedSessionManager) getHTTPClient() *http.Client {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.httpClient
+}
+
 // JoinRemote joins a remote Onzoku server's shared session as a federated peer,
 // mirrors it locally in SharedSessionHub, opens ONE upstream SSE stream, and starts lookahead prefetch.
 func (m *FederatedSessionManager) JoinRemote(ctx context.Context, remoteServerURL, joinCode, localUser string, deviceReq JoinSessionRequest) (SharedSession, int64, error) {
-	if !m.enabled {
+	m.mu.Lock()
+	enabled := m.enabled
+	allowPrivate := m.allowPrivate
+	m.mu.Unlock()
+	if !enabled {
 		return SharedSession{}, 0, fmt.Errorf("%w: federated sessions are disabled", errSessionForbidden)
 	}
-	remoteBase, err := validateFederatedURL(remoteServerURL, m.allowPrivate)
+	remoteBase, err := validateFederatedURL(remoteServerURL, allowPrivate)
 	if err != nil {
 		return SharedSession{}, 0, err
 	}
@@ -578,7 +613,7 @@ func (m *FederatedSessionManager) consumeUpstreamSSE(fs *federatedSession) (clos
 	}
 	req.Header.Set("Accept", "text/event-stream")
 
-	resp, err := m.httpClient.Do(req)
+	resp, err := m.getHTTPClient().Do(req)
 	if err != nil {
 		return false, err
 	}
@@ -813,7 +848,7 @@ func (m *FederatedSessionManager) downloadTrackFile(ctx context.Context, fs *fed
 		return nil, err
 	}
 
-	resp, err := m.httpClient.Do(req)
+	resp, err := m.getHTTPClient().Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -887,6 +922,7 @@ type evictionCandidate struct {
 
 func (m *FederatedSessionManager) evictCacheIfNeeded(keepSessionID, keepTrackID string) {
 	m.mu.Lock()
+	maxCacheBytes := m.maxCacheBytes
 	sessions := make([]*federatedSession, 0, len(m.sessions))
 	for _, fs := range m.sessions {
 		sessions = append(sessions, fs)
@@ -928,7 +964,7 @@ func (m *FederatedSessionManager) evictCacheIfNeeded(keepSessionID, keepTrackID 
 		fs.mu.Unlock()
 	}
 
-	if total <= m.maxCacheBytes {
+	if total <= maxCacheBytes {
 		return
 	}
 
@@ -944,7 +980,7 @@ func (m *FederatedSessionManager) evictCacheIfNeeded(keepSessionID, keepTrackID 
 	})
 
 	for _, c := range candidates {
-		if total <= m.maxCacheBytes {
+		if total <= maxCacheBytes {
 			break
 		}
 		c.fs.mu.Lock()
@@ -975,7 +1011,7 @@ func (m *FederatedSessionManager) doJSONRequest(ctx context.Context, method, tar
 	}
 	req.Header.Set("Accept", "application/json")
 
-	resp, err := m.httpClient.Do(req)
+	resp, err := m.getHTTPClient().Do(req)
 	if err != nil {
 		return err
 	}

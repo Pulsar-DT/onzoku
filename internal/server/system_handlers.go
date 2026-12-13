@@ -22,9 +22,10 @@ func (s *Server) getOpenSubsonicExtensionsHandler(w http.ResponseWriter, r *http
 	response := subsonic.NewResponse(nil)
 	caps := []string{
 		"apiKey", "integrations", "library", "logs",
-		"scan", "server", "sharedSessions", "transcodeProfile", "transcodeStats",
+		"scan", "server", "settings", "sharedSessions", "transcodeProfile", "transcodeStats",
 	}
-	if s.config != nil && s.config.Federation {
+	fedEnabled := s.isFederationEnabled()
+	if fedEnabled {
 		caps = append(caps, "federatedSessions")
 	}
 	response.Extensions = []types.OpenSubsonicExtension{
@@ -46,7 +47,7 @@ func (s *Server) getOpenSubsonicExtensionsHandler(w http.ResponseWriter, r *http
 			Capabilities:  caps,
 		},
 	}
-	if s.config != nil && s.config.Federation {
+	if fedEnabled {
 		response.Extensions = append(response.Extensions,
 			types.OpenSubsonicExtension{Name: "federatedSessions", Versions: []int{1}})
 	}

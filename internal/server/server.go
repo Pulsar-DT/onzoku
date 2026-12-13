@@ -58,11 +58,15 @@ type Server struct {
 	logger    *logging.Logger
 	lyricProv *lyricsProvider
 
+	scanTrigMu   sync.Mutex
 	fsWatcher    *scanner.FSWatcher
 	watcher      *scanner.Watcher
 	scanStop     chan struct{}
-	scanStopOnce sync.Once
+	scanTickerWG sync.WaitGroup
 	transcoder   *transcoder
+
+	settingsMu      sync.RWMutex
+	settingsWriteMu sync.Mutex
 
 	mb           *integrations.MusicBrainzClient
 	listenBz     *integrations.ListenBrainzClient
@@ -132,6 +136,26 @@ func NewServer(conf *config.Config, logger *logging.Logger) (*Server, error) {
 
 func (s *Server) Config() *config.Config { return s.config }
 
+func (s *Server) isFederationEnabled() bool {
+	if s.federatedSessions != nil {
+		return s.federatedSessions.Enabled()
+	}
+	s.settingsMu.RLock()
+	defer s.settingsMu.RUnlock()
+	return s.config != nil && s.config.Federation
+}
+
+func (s *Server) addWatchTarget(libID int, absPath string) {
+	s.scanTrigMu.Lock()
+	w := s.watcher
+	s.scanTrigMu.Unlock()
+	if w != nil {
+		if werr := w.AddTarget(libID, absPath); werr != nil {
+			s.log.Warn("watcher: add target", "libraryId", libID, "path", absPath, "err", werr)
+		}
+	}
+}
+
 func (s *Server) invalidateScanCache() {
 	if s.cache != nil {
 		s.cache.ClearMetadata()
@@ -139,6 +163,8 @@ func (s *Server) invalidateScanCache() {
 }
 
 func (s *Server) Init() (err error) {
+	s.loadRuntimeSettings()
+
 	conn, err := s.openDB()
 	if err != nil {
 		return err
@@ -379,49 +405,22 @@ func (s *Server) resolveTrackMeta(ctx context.Context, userID, trackID string) (
 }
 
 func (s *Server) startScanTriggers() {
-	if s.config.Watch {
-		targets := s.collectWatchTargets()
-		w := scanner.NewWatcher(targets, s.config.WatchDebounce, s.log.With("scope", "watcher"), func(libraryID int) {
-			if s.scanner == nil {
-				return
-			}
-			if _, _, err := s.scanner.Trigger(s.bgCtx, libraryID); err != nil {
-				s.log.Debug("watch-triggered rescan", "libraryId", libraryID, "err", err)
-			}
-		})
-		if err := w.Start(); err != nil {
-			s.log.Warn("realtime watcher start", "err", err)
-		} else {
-			s.watcher = w
-			s.log.Info("realtime filesystem watcher enabled", "targets", len(targets), "debounce", s.config.WatchDebounce)
-		}
+	s.settingsMu.RLock()
+	watchEnabled := s.config.Watch
+	watchDebounce := s.config.WatchDebounce
+	scanInterval := s.config.ScanInterval
+	inotify := s.config.Inotify
+	libs := append([]string(nil), s.config.Libraries...)
+	s.settingsMu.RUnlock()
+
+	if watchEnabled {
+		s.reconfigureWatcher(true, watchDebounce)
 	}
-	if len(s.config.Libraries) == 0 {
-		return
+	if scanInterval > 0 {
+		s.reconfigureScanTicker(scanInterval)
 	}
-	if s.config.ScanInterval > 0 {
-		s.scanStop = make(chan struct{})
-		interval := time.Duration(s.config.ScanInterval) * time.Second
-		s.log.Info("periodic rescan enabled", "interval", interval)
-		s.bgWG.Add(1)
-		go func() {
-			defer s.bgWG.Done()
-			t := time.NewTicker(interval)
-			defer t.Stop()
-			for {
-				select {
-				case <-s.scanStop:
-					return
-				case <-t.C:
-					if _, err := s.scanner.Start(s.bgCtx); err != nil {
-						s.log.Debug("interval rescan", "err", err)
-					}
-				}
-			}
-		}()
-	}
-	if s.config.Inotify {
-		w := scanner.NewFSWatcher(s.config.Libraries, s.log, func() {
+	if len(libs) > 0 && inotify {
+		w := scanner.NewFSWatcher(libs, s.log, func() {
 			if _, err := s.scanner.Start(s.bgCtx); err != nil {
 				s.log.Debug("fs-triggered rescan", "err", err)
 			}
@@ -430,9 +429,81 @@ func (s *Server) startScanTriggers() {
 			s.log.Warn("inotify watcher start", "err", err)
 			return
 		}
+		s.scanTrigMu.Lock()
 		s.fsWatcher = w
-		s.log.Info("filesystem watcher enabled", "libraries", s.config.Libraries)
+		s.scanTrigMu.Unlock()
+		s.log.Info("filesystem watcher enabled", "libraries", libs)
 	}
+}
+
+func (s *Server) reconfigureWatcher(enabled bool, debounce time.Duration) {
+	s.scanTrigMu.Lock()
+	defer s.scanTrigMu.Unlock()
+
+	if s.watcher != nil {
+		s.watcher.Stop()
+		s.watcher = nil
+	}
+	if !enabled {
+		return
+	}
+	if s.bgCtx != nil && s.bgCtx.Err() != nil {
+		return
+	}
+	targets := s.collectWatchTargets()
+	w := scanner.NewWatcher(targets, debounce, s.log.With("scope", "watcher"), func(libraryID int) {
+		if s.scanner == nil {
+			return
+		}
+		if _, _, err := s.scanner.Trigger(s.bgCtx, libraryID); err != nil {
+			s.log.Debug("watch-triggered rescan", "libraryId", libraryID, "err", err)
+		}
+	})
+	if err := w.Start(); err != nil {
+		s.log.Warn("realtime watcher start", "err", err)
+		return
+	}
+	s.watcher = w
+	s.log.Info("realtime filesystem watcher enabled", "targets", len(targets), "debounce", debounce)
+}
+
+func (s *Server) reconfigureScanTicker(intervalSec int) {
+	s.scanTrigMu.Lock()
+	defer s.scanTrigMu.Unlock()
+
+	if s.scanStop != nil {
+		close(s.scanStop)
+		s.scanStop = nil
+		s.scanTickerWG.Wait()
+	}
+	if intervalSec <= 0 || s.scanner == nil {
+		return
+	}
+	if s.bgCtx != nil && s.bgCtx.Err() != nil {
+		return
+	}
+	stop := make(chan struct{})
+	s.scanStop = stop
+	interval := time.Duration(intervalSec) * time.Second
+	s.log.Info("periodic rescan enabled", "interval", interval)
+	s.scanTickerWG.Add(1)
+	go func() {
+		defer s.scanTickerWG.Done()
+		t := time.NewTicker(interval)
+		defer t.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-s.bgCtx.Done():
+				return
+			case <-t.C:
+				if _, err := s.scanner.Start(s.bgCtx); err != nil {
+					s.log.Debug("interval rescan", "err", err)
+				}
+			}
+		}
+	}()
 }
 
 func (s *Server) collectWatchTargets() []scanner.LibraryWatchTarget {
@@ -474,17 +545,21 @@ func (s *Server) collectWatchTargets() []scanner.LibraryWatchTarget {
 }
 
 func (s *Server) stopScanTriggers() {
-	s.scanStopOnce.Do(func() {
-		if s.watcher != nil {
-			s.watcher.Stop()
-		}
-		if s.fsWatcher != nil {
-			s.fsWatcher.Stop()
-		}
-		if s.scanStop != nil {
-			close(s.scanStop)
-		}
-	})
+	s.scanTrigMu.Lock()
+	defer s.scanTrigMu.Unlock()
+	if s.watcher != nil {
+		s.watcher.Stop()
+		s.watcher = nil
+	}
+	if s.fsWatcher != nil {
+		s.fsWatcher.Stop()
+		s.fsWatcher = nil
+	}
+	if s.scanStop != nil {
+		close(s.scanStop)
+		s.scanStop = nil
+		s.scanTickerWG.Wait()
+	}
 }
 
 // Run starts the HTTP server and blocks until SIGINT/SIGTERM, then performs the locked graceful-shutdown sequence.
