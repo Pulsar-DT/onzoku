@@ -154,3 +154,50 @@ func TestUploadRequiresUploadRole(t *testing.T) {
 		t.Fatalf("upload without UploadRole = %+v, want failed/%d", res, subsonic.ErrUnauthorized)
 	}
 }
+
+func TestUploadHonorsUploadFolder(t *testing.T) {
+	dataA := readFixture(t, filepath.Join("album1", "track-a.flac"))
+
+	t.Run("absolute UploadFolder", func(t *testing.T) {
+		srv := newTestServer(t)
+		customRoot := filepath.Join(t.TempDir(), "custom-uploads")
+		srv.config.UploadFolder = customRoot
+
+		userID, key, _ := seedLibraryUser(t, srv, "absuser", false)
+		grantUploadRole(t, srv, userID)
+
+		res := postUpload(t, srv, key, "", "01 Track A.flac", dataA)
+		if res.Status != "ok" || res.Upload == nil || len(res.Upload.Uploads) != 1 {
+			t.Fatalf("upload = %+v", res)
+		}
+
+		wantDir := filepath.Join(customRoot, "absuser")
+		entries, err := os.ReadDir(wantDir)
+		if err != nil || len(entries) == 0 {
+			t.Fatalf("expected uploaded file in %q, err=%v entries=%d", wantDir, err, len(entries))
+		}
+		// Must not have written into DataDir/users/absuser.
+		if _, err := os.Stat(filepath.Join(srv.config.DataDir, "users", "absuser")); err == nil {
+			t.Fatalf("upload unexpectedly wrote to DataDir/users/absuser")
+		}
+	})
+
+	t.Run("relative UploadFolder", func(t *testing.T) {
+		srv := newTestServer(t)
+		srv.config.UploadFolder = "MyUploads"
+
+		userID, key, _ := seedLibraryUser(t, srv, "reluser", false)
+		grantUploadRole(t, srv, userID)
+
+		res := postUpload(t, srv, key, "", "01 Track A.flac", dataA)
+		if res.Status != "ok" || res.Upload == nil || len(res.Upload.Uploads) != 1 {
+			t.Fatalf("upload = %+v", res)
+		}
+
+		wantDir := filepath.Join(srv.config.DataDir, "MyUploads", "reluser")
+		entries, err := os.ReadDir(wantDir)
+		if err != nil || len(entries) == 0 {
+			t.Fatalf("expected uploaded file in %q, err=%v entries=%d", wantDir, err, len(entries))
+		}
+	})
+}

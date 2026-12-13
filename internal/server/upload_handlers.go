@@ -103,7 +103,7 @@ func (s *Server) resolveUploadFolder(ctx context.Context, user *types.User, sid 
 					return "", 0, fmt.Errorf("upload to folder %q is not permitted", sid)
 				}
 			} else {
-				userSubfolder := filepath.Join(lib.Path, s.config.UploadFolder, user.Username)
+				userSubfolder := s.sharedUploadSubfolder(lib.Path, user.Username)
 				if !isWithinDir(userSubfolder, f.ID) {
 					return "", 0, fmt.Errorf("upload to folder %q is not permitted", sid)
 				}
@@ -133,11 +133,25 @@ func (s *Server) uploadLibraryRoot(ctx context.Context, user *types.User, lib *d
 		}
 		return lib.Path, lib.ID, nil
 	}
-	folderPath := filepath.Join(lib.Path, s.config.UploadFolder, user.Username)
+	folderPath := s.sharedUploadSubfolder(lib.Path, user.Username)
 	if err := s.ensureUploadSubfolder(ctx, lib.ID, lib.Path, folderPath); err != nil {
 		return "", 0, err
 	}
 	return folderPath, lib.ID, nil
+}
+
+func (s *Server) sharedUploadSubfolder(libPath, username string) string {
+	folder := strings.TrimSpace(s.config.UploadFolder)
+	if folder == "" {
+		folder = "Uploads"
+	}
+	if filepath.IsAbs(folder) {
+		if isWithinDir(libPath, folder) {
+			return filepath.Join(folder, username)
+		}
+		return filepath.Join(libPath, filepath.Base(folder), username)
+	}
+	return filepath.Join(libPath, folder, username)
 }
 
 func (s *Server) ensureUploadSubfolder(ctx context.Context, libID int, root, abs string) error {
@@ -162,12 +176,16 @@ func (s *Server) ensureUploadSubfolder(ctx context.Context, libID int, root, abs
 }
 
 func (s *Server) ensureUserUploadLibrary(ctx context.Context, user *types.User) (int, error) {
-	if id, err := s.store.Core.GetLibraryOwnedBy(ctx, user.ID); err != nil {
-		return 0, err
-	} else if id > 0 {
-		return id, nil
+	folder := strings.TrimSpace(s.config.UploadFolder)
+	if folder == "" {
+		folder = "Uploads"
 	}
-	path := filepath.Join(s.config.DataDir, "users", user.Username)
+	var path string
+	if filepath.IsAbs(folder) {
+		path = filepath.Join(folder, user.Username)
+	} else {
+		path = filepath.Join(s.config.DataDir, folder, user.Username)
+	}
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		return 0, err
