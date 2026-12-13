@@ -48,9 +48,10 @@ type Server struct {
 	store     *db.Store
 	cache     *cache.Manager
 	config    *config.Config
-	queue     *QueueManager
-	playback  *PlaybackManager
-	jukebox   *jukeboxState
+	queue          *QueueManager
+	playback       *PlaybackManager
+	sharedSessions *SharedSessionHub
+	jukebox        *jukeboxState
 	scanner   *scanner.Engine
 	log       *slog.Logger
 	logger    *logging.Logger
@@ -101,9 +102,10 @@ func NewServer(conf *config.Config, logger *logging.Logger) (*Server, error) {
 	s := &Server{
 		cache:     cach,
 		config:    conf,
-		queue:     NewQueueManager(),
-		playback:  NewPlaybackManager(),
-		jukebox:   newJukeboxState(),
+		queue:          NewQueueManager(),
+		playback:       NewPlaybackManager(),
+		sharedSessions: NewSharedSessionHub(),
+		jukebox:        newJukeboxState(),
 		log:       logger.With("server"),
 		logger:    logger,
 		startedAt:     time.Now(),
@@ -251,6 +253,7 @@ func (s *Server) Init() (err error) {
 	}
 	s.startScanTriggers()
 	s.startIntegrations()
+	s.sharedSessions.StartReaper(s.bgCtx)
 	s.tagger = tagger.NewManager(s.config.DataDir, s.log.With("scope", "tagger"), func(_ context.Context, libraryID int) {
 		if s.scanner == nil {
 			return
@@ -530,6 +533,9 @@ func (s *Server) Shutdown() {
 
 		if s.bgCancel != nil {
 			s.bgCancel()
+		}
+		if s.sharedSessions != nil {
+			s.sharedSessions.Close()
 		}
 
 		if s.scanner != nil {
