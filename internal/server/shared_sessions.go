@@ -72,6 +72,8 @@ type SharedSession struct {
 	Shuffle           bool            `json:"shuffle"`
 	RepeatMode        string          `json:"repeatMode"`
 	Devices           []SessionDevice `json:"devices"`
+	IsFederated       bool            `json:"isFederated,omitempty"`
+	RemoteServer      string          `json:"remoteServer,omitempty"`
 	CreatedAtMs       int64           `json:"createdAtMs"`
 	UpdatedAtMs       int64           `json:"updatedAtMs"`
 }
@@ -120,6 +122,13 @@ func (s *SharedSession) hasUser(username string) bool {
 		}
 	}
 	return false
+}
+
+func (s *SharedSession) hasMember(username string) bool {
+	if s.IsFederated {
+		return s.hasUser(username)
+	}
+	return s.OwnerUsername == username || s.hasUser(username)
 }
 
 func (s *SharedSession) deviceIndex(deviceID string) int {
@@ -255,6 +264,8 @@ type CreateSessionRequest struct {
 type JoinSessionRequest struct {
 	SessionID      string            `json:"sessionId"`
 	JoinCode       string            `json:"joinCode"`
+	Code           string            `json:"code"`
+	RemoteServer   string            `json:"remoteServer"`
 	DeviceID       string            `json:"deviceId"`
 	DeviceName     string            `json:"deviceName"`
 	Platform       string            `json:"platform"`
@@ -330,8 +341,9 @@ type SharedSessionHub struct {
 	mu             sync.Mutex
 	sessions       map[string]*sessionEntry
 	byJoinCode     map[string]string
-	staleTimeoutMs int64
-	now            func() time.Time
+	staleTimeoutMs   int64
+	now              func() time.Time
+	onSessionDeleted func(sessionID string)
 
 	reapStop chan struct{}
 	reapOnce sync.Once
@@ -351,6 +363,13 @@ func NewSharedSessionHub() *SharedSessionHub {
 
 func (h *SharedSessionHub) nowMs() int64 {
 	return h.now().UTC().UnixMilli()
+}
+
+// SetOnSessionDeleted registers a callback invoked (outside the hub lock) when a session is removed.
+func (h *SharedSessionHub) SetOnSessionDeleted(fn func(sessionID string)) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.onSessionDeleted = fn
 }
 
 // StartReaper runs periodic stale-device reaping until ctx is cancelled or Close is called.
@@ -423,7 +442,13 @@ func (h *SharedSessionHub) reapLocked(nowMs int64) {
 		}
 		entry.session.Devices = kept
 		if len(entry.session.Devices) == 0 {
+			isFed := entry.session.IsFederated
 			h.deleteSessionLocked(id, entry)
+			if isFed && h.onSessionDeleted != nil {
+				fn := h.onSessionDeleted
+				sid := id
+				go fn(sid)
+			}
 			continue
 		}
 		entry.session.Revision++
@@ -433,7 +458,9 @@ func (h *SharedSessionHub) reapLocked(nowMs int64) {
 }
 
 func (h *SharedSessionHub) deleteSessionLocked(id string, entry *sessionEntry) {
-	delete(h.byJoinCode, entry.session.JoinCode)
+	if h.byJoinCode[entry.session.JoinCode] == id {
+		delete(h.byJoinCode, entry.session.JoinCode)
+	}
 	delete(h.sessions, id)
 	for sub := range entry.subscribers {
 		if !sub.closed {
@@ -497,7 +524,7 @@ func (h *SharedSessionHub) ListForUser(username string) ([]SharedSession, int64)
 
 	out := make([]SharedSession, 0)
 	for _, entry := range h.sessions {
-		if entry.session.OwnerUsername == username || entry.session.hasUser(username) {
+		if entry.session.hasMember(username) {
 			out = append(out, entry.session.clone())
 		}
 	}
@@ -806,28 +833,38 @@ func (h *SharedSessionHub) Leave(username string, req LeaveSessionRequest) (*Sha
 		return nil, false, 0, fmt.Errorf("%w: sessionId and deviceId are required", errSessionBadRequest)
 	}
 
+	var deletedCallback func(string)
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	nowMs := h.nowMs()
 	h.reapLocked(nowMs)
 
 	entry := h.sessions[sessionID]
 	if entry == nil {
+		h.mu.Unlock()
 		return nil, false, nowMs, errSessionNotFound
 	}
 	sess := entry.session
 	idx := sess.deviceIndex(deviceID)
 	if idx < 0 {
+		h.mu.Unlock()
 		return nil, false, nowMs, errDeviceNotFound
 	}
-	if sess.Devices[idx].Username != username && sess.OwnerUsername != username {
+	if sess.Devices[idx].Username != username && (sess.IsFederated || sess.OwnerUsername != username) {
+		h.mu.Unlock()
 		return nil, false, nowMs, errSessionForbidden
 	}
 
 	sess.Devices = append(sess.Devices[:idx], sess.Devices[idx+1:]...)
 	delete(entry.guestTokens, deviceID)
 	if len(sess.Devices) == 0 {
+		if sess.IsFederated {
+			deletedCallback = h.onSessionDeleted
+		}
 		h.deleteSessionLocked(sessionID, entry)
+		h.mu.Unlock()
+		if deletedCallback != nil {
+			deletedCallback(sessionID)
+		}
 		return nil, true, nowMs, nil
 	}
 
@@ -835,6 +872,7 @@ func (h *SharedSessionHub) Leave(username string, req LeaveSessionRequest) (*Sha
 	sess.UpdatedAtMs = nowMs
 	h.broadcastLocked(entry)
 	snap := sess.clone()
+	h.mu.Unlock()
 	return &snap, false, nowMs, nil
 }
 
@@ -856,7 +894,7 @@ func (h *SharedSessionHub) ExecuteCommand(username string, req SessionCommandReq
 		return SharedSession{}, nowMs, errSessionNotFound
 	}
 	sess := entry.session
-	if sess.OwnerUsername != username && !sess.hasUser(username) {
+	if !sess.hasMember(username) {
 		return SharedSession{}, nowMs, errSessionForbidden
 	}
 
@@ -1192,7 +1230,7 @@ func (h *SharedSessionHub) Subscribe(sessionID, username, deviceID string) (Shar
 		return SharedSession{}, nil, nil, nowMs, errSessionNotFound
 	}
 	sess := entry.session
-	if sess.OwnerUsername != username && !sess.hasUser(username) {
+	if !sess.hasMember(username) {
 		return SharedSession{}, nil, nil, nowMs, errSessionForbidden
 	}
 
@@ -1555,4 +1593,227 @@ func (h *SharedSessionHub) ValidateGuestTrackAccess(sessionID, code, trackID str
 		}
 	}
 	return "", nowMs, errSessionForbidden
+}
+
+func namespaceFederatedQueue(localSessionID string, remoteQueue []string) []string {
+	out := make([]string, len(remoteQueue))
+	for i, tid := range remoteQueue {
+		out[i] = formatFederatedTrackID(localSessionID, tid)
+	}
+	return out
+}
+
+// RegisterFederatedSession creates a mirrored local SharedSession backed by a remote host session.
+func (h *SharedSessionHub) RegisterFederatedSession(localSessionID, remoteServer string, remoteSnap SharedSession, localUsername string, req JoinSessionRequest) (SharedSession, int64) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	nowMs := h.nowMs()
+
+	deviceID := strings.TrimSpace(req.DeviceID)
+	deviceName := strings.TrimSpace(req.DeviceName)
+	if deviceName == "" {
+		deviceName = deviceID
+	}
+	vol := 1.0
+	if req.Volume != nil {
+		vol = clampVolume(*req.Volume)
+	}
+
+	repeatMode := remoteSnap.RepeatMode
+	if repeatMode == "" {
+		repeatMode = "off"
+	}
+	guestAccess := remoteSnap.GuestAccess
+	if guestAccess == "" {
+		guestAccess = GuestAccessListen
+	}
+	posUpdated := remoteSnap.PositionUpdatedAt
+	if posUpdated == 0 {
+		posUpdated = nowMs
+	}
+	createdAt := remoteSnap.CreatedAtMs
+	if createdAt == 0 {
+		createdAt = nowMs
+	}
+
+	sess := &SharedSession{
+		ID:                localSessionID,
+		Name:              remoteSnap.Name,
+		OwnerUsername:     remoteSnap.OwnerUsername,
+		JoinCode:          remoteSnap.JoinCode,
+		AllowOthers:       remoteSnap.AllowOthers,
+		GuestAccess:       guestAccess,
+		Revision:          1,
+		Queue:             namespaceFederatedQueue(localSessionID, remoteSnap.Queue),
+		CurrentIndex:      remoteSnap.CurrentIndex,
+		Playing:           remoteSnap.Playing,
+		PositionMs:        remoteSnap.PositionMs,
+		PositionUpdatedAt: posUpdated,
+		Shuffle:           remoteSnap.Shuffle,
+		RepeatMode:        repeatMode,
+		IsFederated:       true,
+		RemoteServer:      remoteServer,
+		Devices: []SessionDevice{
+			{
+				DeviceID:       deviceID,
+				Name:           deviceName,
+				Platform:       strings.TrimSpace(req.Platform),
+				Username:       localUsername,
+				IsGuest:        false,
+				AudioOutputs:   cloneAudioOutputs(req.AudioOutputs),
+				ActiveOutputID: req.ActiveOutputID,
+				IsOutputActive: true,
+				Volume:         vol,
+				LastSeenMs:     nowMs,
+			},
+		},
+		CreatedAtMs: createdAt,
+		UpdatedAtMs: nowMs,
+	}
+
+	entry := &sessionEntry{
+		session:     sess,
+		subscribers: make(map[*sessionSubscriber]struct{}),
+		guestTokens: make(map[string]string),
+	}
+	h.sessions[localSessionID] = entry
+	return sess.clone(), nowMs
+}
+
+// JoinExistingFederated adds or updates a local device on an already-mirrored federated session.
+func (h *SharedSessionHub) JoinExistingFederated(localSessionID, username string, req JoinSessionRequest) (SharedSession, int64, error) {
+	deviceID := strings.TrimSpace(req.DeviceID)
+	if deviceID == "" {
+		return SharedSession{}, 0, fmt.Errorf("%w: deviceId is required", errSessionBadRequest)
+	}
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	nowMs := h.nowMs()
+	h.reapLocked(nowMs)
+
+	entry := h.sessions[localSessionID]
+	if entry == nil || !entry.session.IsFederated {
+		return SharedSession{}, nowMs, errSessionNotFound
+	}
+	sess := entry.session
+
+	deviceName := strings.TrimSpace(req.DeviceName)
+	if deviceName == "" {
+		deviceName = deviceID
+	}
+
+	if idx := sess.deviceIndex(deviceID); idx >= 0 {
+		d := &sess.Devices[idx]
+		if d.Username != username {
+			return SharedSession{}, nowMs, errSessionForbidden
+		}
+		if strings.TrimSpace(req.DeviceName) != "" {
+			d.Name = deviceName
+		}
+		if p := strings.TrimSpace(req.Platform); p != "" {
+			d.Platform = p
+		}
+		if req.AudioOutputs != nil {
+			d.AudioOutputs = cloneAudioOutputs(req.AudioOutputs)
+		}
+		if req.ActiveOutputID != "" {
+			d.ActiveOutputID = req.ActiveOutputID
+		}
+		if req.Volume != nil {
+			d.Volume = clampVolume(*req.Volume)
+		}
+		d.LastSeenMs = nowMs
+	} else {
+		vol := 1.0
+		if req.Volume != nil {
+			vol = clampVolume(*req.Volume)
+		}
+		sess.Devices = append(sess.Devices, SessionDevice{
+			DeviceID:       deviceID,
+			Name:           deviceName,
+			Platform:       strings.TrimSpace(req.Platform),
+			Username:       username,
+			AudioOutputs:   cloneAudioOutputs(req.AudioOutputs),
+			ActiveOutputID: req.ActiveOutputID,
+			IsOutputActive: false,
+			Volume:         vol,
+			LastSeenMs:     nowMs,
+		})
+	}
+
+	sess.Revision++
+	sess.UpdatedAtMs = nowMs
+	h.broadcastLocked(entry)
+	return sess.clone(), nowMs, nil
+}
+
+// UpdateFederatedState mirrors playback/queue updates from the remote host while preserving local devices.
+func (h *SharedSessionHub) UpdateFederatedState(localSessionID string, remoteSnap SharedSession) (SharedSession, int64, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	nowMs := h.nowMs()
+
+	entry := h.sessions[localSessionID]
+	if entry == nil || !entry.session.IsFederated {
+		return SharedSession{}, nowMs, false
+	}
+	sess := entry.session
+	if remoteSnap.Name != "" {
+		sess.Name = remoteSnap.Name
+	}
+	if remoteSnap.OwnerUsername != "" {
+		sess.OwnerUsername = remoteSnap.OwnerUsername
+	}
+	sess.AllowOthers = remoteSnap.AllowOthers
+	if remoteSnap.GuestAccess != "" {
+		sess.GuestAccess = remoteSnap.GuestAccess
+	}
+	sess.Queue = namespaceFederatedQueue(localSessionID, remoteSnap.Queue)
+	sess.CurrentIndex = remoteSnap.CurrentIndex
+	sess.Playing = remoteSnap.Playing
+	sess.PositionMs = remoteSnap.PositionMs
+	if remoteSnap.PositionUpdatedAt != 0 {
+		sess.PositionUpdatedAt = remoteSnap.PositionUpdatedAt
+	} else {
+		sess.PositionUpdatedAt = nowMs
+	}
+	sess.Shuffle = remoteSnap.Shuffle
+	if remoteSnap.RepeatMode != "" {
+		sess.RepeatMode = remoteSnap.RepeatMode
+	}
+	sess.Revision++
+	sess.UpdatedAtMs = nowMs
+	h.broadcastLocked(entry)
+	return sess.clone(), nowMs, true
+}
+
+// CloseFederatedSession removes a mirrored federated session and closes all local SSE subscribers.
+func (h *SharedSessionHub) CloseFederatedSession(localSessionID string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	entry := h.sessions[localSessionID]
+	if entry == nil || !entry.session.IsFederated {
+		return
+	}
+	h.deleteSessionLocked(localSessionID, entry)
+}
+
+// IsFederatedSession reports whether sessionID is a mirrored federated session.
+func (h *SharedSessionHub) IsFederatedSession(sessionID string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	entry := h.sessions[strings.TrimSpace(sessionID)]
+	return entry != nil && entry.session.IsFederated
+}
+
+// IsUserInSession reports whether username is an active member of sessionID.
+func (h *SharedSessionHub) IsUserInSession(sessionID, username string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	entry := h.sessions[strings.TrimSpace(sessionID)]
+	if entry == nil {
+		return false
+	}
+	return entry.session.hasMember(username)
 }

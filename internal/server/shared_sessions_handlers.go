@@ -93,6 +93,40 @@ func (s *Server) onzokuSessionsJoinHandler(w http.ResponseWriter, r *http.Reques
 		writeSessionError(w, fmt.Errorf("%w: invalid JSON body", errSessionBadRequest))
 		return
 	}
+
+	code := strings.TrimSpace(req.Code)
+	if code == "" {
+		code = strings.TrimSpace(req.JoinCode)
+	}
+	remoteServer := strings.TrimSpace(req.RemoteServer)
+	if remoteServer == "" && strings.Contains(code, "@") {
+		c, host, ok := strings.Cut(code, "@")
+		if ok {
+			code = strings.TrimSpace(c)
+			remoteServer = strings.TrimSpace(host)
+		}
+	}
+
+	if remoteServer != "" {
+		if s.federatedSessions == nil {
+			writeSessionError(w, errSessionForbidden)
+			return
+		}
+		sess, serverNowMs, err := s.federatedSessions.JoinRemote(r.Context(), remoteServer, code, user.Username, req)
+		if err != nil {
+			writeSessionError(w, err)
+			return
+		}
+		writeOnzokuJSON(w, http.StatusOK, map[string]any{
+			"session":     sess,
+			"serverNowMs": serverNowMs,
+		})
+		return
+	}
+
+	if req.JoinCode == "" && code != "" {
+		req.JoinCode = code
+	}
 	sess, serverNowMs, err := s.sharedSessions.Join(user.Username, req)
 	if err != nil {
 		writeSessionError(w, err)
@@ -149,6 +183,32 @@ func (s *Server) onzokuSessionsCommandHandler(w http.ResponseWriter, r *http.Req
 	if err := decodeJSONBody(r, &req); err != nil {
 		writeSessionError(w, fmt.Errorf("%w: invalid JSON body", errSessionBadRequest))
 		return
+	}
+	if s.sharedSessions.IsFederatedSession(req.SessionID) {
+		if !s.sharedSessions.IsUserInSession(req.SessionID, user.Username) {
+			writeSessionError(w, errSessionForbidden)
+			return
+		}
+		if strings.TrimSpace(req.Command) == "setShareable" {
+			writeSessionError(w, errSessionForbidden)
+			return
+		}
+		if isFederatedForwardedCommand(req.Command) {
+			if s.federatedSessions == nil {
+				writeSessionError(w, errSessionForbidden)
+				return
+			}
+			sess, serverNowMs, err := s.federatedSessions.ForwardCommand(r.Context(), req.SessionID, req)
+			if err != nil {
+				writeSessionError(w, err)
+				return
+			}
+			writeOnzokuJSON(w, http.StatusOK, map[string]any{
+				"session":     sess,
+				"serverNowMs": serverNowMs,
+			})
+			return
+		}
 	}
 	sess, serverNowMs, err := s.sharedSessions.ExecuteCommand(user.Username, req)
 	if err != nil {

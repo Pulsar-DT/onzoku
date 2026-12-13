@@ -65,6 +65,10 @@ type Config struct {
 	UploadFolder        string
 	PodcastMaxMB        int
 
+	Federation             bool
+	FederationAllowPrivate bool
+	FederationCacheMB      int
+
 	Cache CacheConfig
 }
 
@@ -113,6 +117,9 @@ func defaults() *Config {
 		UploadMaxUnpackedMB: 4096,
 		UploadFolder:        "Uploads",
 		PodcastMaxMB:        500,
+		Federation:          false,
+		FederationAllowPrivate: false,
+		FederationCacheMB:   500,
 		MusicBrainzRate:     1,
 		Cache: CacheConfig{
 			AuthSize:     1000,
@@ -171,6 +178,11 @@ type fileConfig struct {
 	Podcast struct {
 		MaxMB *int `json:"maxMB"`
 	} `json:"podcast"`
+	Federation struct {
+		Enabled      *bool `json:"enabled"`
+		AllowPrivate *bool `json:"allowPrivate"`
+		CacheMB      *int  `json:"cacheMB"`
+	} `json:"federation"`
 	MusicBrainz struct {
 		Base                *string  `json:"base"`
 		ArtistInfoAfterScan *bool    `json:"artistInfoAfterScan"`
@@ -285,6 +297,15 @@ func (f *fileConfig) apply(cfg *Config) {
 	}
 	if f.Podcast.MaxMB != nil {
 		cfg.PodcastMaxMB = *f.Podcast.MaxMB
+	}
+	if f.Federation.Enabled != nil {
+		cfg.Federation = *f.Federation.Enabled
+	}
+	if f.Federation.AllowPrivate != nil {
+		cfg.FederationAllowPrivate = *f.Federation.AllowPrivate
+	}
+	if f.Federation.CacheMB != nil {
+		cfg.FederationCacheMB = *f.Federation.CacheMB
 	}
 	if f.MusicBrainz.Base != nil {
 		cfg.MusicBrainzBase = *f.MusicBrainz.Base
@@ -593,6 +614,30 @@ func applyEnv(cfg *Config) error {
 		}
 		cfg.PodcastMaxMB = n
 	}
+	if v := os.Getenv("ONZOKU_FEDERATION"); v != "" {
+		on, err := parseBoolEnv(v)
+		if err != nil {
+			return fmt.Errorf("ONZOKU_FEDERATION: %w", err)
+		}
+		cfg.Federation = on
+	}
+	if v := os.Getenv("ONZOKU_FEDERATION_ALLOW_PRIVATE"); v != "" {
+		on, err := parseBoolEnv(v)
+		if err != nil {
+			return fmt.Errorf("ONZOKU_FEDERATION_ALLOW_PRIVATE: %w", err)
+		}
+		cfg.FederationAllowPrivate = on
+	}
+	if v := os.Getenv("ONZOKU_FEDERATION_CACHE_MB"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return fmt.Errorf("ONZOKU_FEDERATION_CACHE_MB: %w", err)
+		}
+		if n < 1 {
+			return fmt.Errorf("ONZOKU_FEDERATION_CACHE_MB: %d below minimum 1", n)
+		}
+		cfg.FederationCacheMB = n
+	}
 	return nil
 }
 
@@ -669,6 +714,9 @@ func validate(cfg *Config) error {
 	}
 	if cfg.Cache.TranscodeMB < 1 {
 		return fmt.Errorf("transcode cache size %d MB below minimum 1", cfg.Cache.TranscodeMB)
+	}
+	if cfg.FederationCacheMB < 1 {
+		return fmt.Errorf("federation cache size %d MB below minimum 1", cfg.FederationCacheMB)
 	}
 	return nil
 }

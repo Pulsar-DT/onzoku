@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"math/rand"
@@ -319,6 +320,26 @@ func (s *Server) getSongHandler(w http.ResponseWriter, r *http.Request) {
 	id := r.Form.Get("id")
 	if id == "" {
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrMissingParameter))
+		return
+	}
+
+	if localSessionID, remoteTrackID, ok := parseFederatedTrackID(id); ok {
+		if s.federatedSessions == nil || !s.sharedSessions.IsUserInSession(localSessionID, user.Username) {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrForbidden))
+			return
+		}
+		child, err := s.federatedSessions.ResolveTrack(ctx, localSessionID, remoteTrackID)
+		if err != nil {
+			if errors.Is(err, errSessionForbidden) {
+				s.respondError(w, r, subsonic.NewError(subsonic.ErrForbidden))
+			} else {
+				s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
+			}
+			return
+		}
+		resp := subsonic.NewResponse(nil)
+		resp.Song = child
+		s.respond(w, r, resp)
 		return
 	}
 

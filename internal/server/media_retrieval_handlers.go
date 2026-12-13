@@ -190,6 +190,26 @@ func (s *Server) streamHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if localSessionID, remoteTrackID, ok := parseFederatedTrackID(id); ok {
+		if s.federatedSessions == nil || !s.sharedSessions.IsUserInSession(localSessionID, user.Username) {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrForbidden))
+			return
+		}
+		localPath, err := s.federatedSessions.EnsureTrackFile(ctx, localSessionID, remoteTrackID)
+		if err != nil {
+			if errors.Is(err, errSessionForbidden) {
+				s.respondError(w, r, subsonic.NewError(subsonic.ErrForbidden))
+			} else {
+				s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
+			}
+			return
+		}
+		meta, _ := s.federatedSessions.ResolveTrack(ctx, localSessionID, remoteTrackID)
+		track := buildFederatedTrackModel(id, localPath, meta)
+		s.serveMedia(w, r, ctx, user, track, false)
+		return
+	}
+
 	track, err := s.store.Tracks.GetTrack(ctx, user.ID, id)
 	if err != nil {
 		s.log.Warn("stream: get track", "id", id, "err", err)

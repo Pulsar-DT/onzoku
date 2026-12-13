@@ -48,10 +48,11 @@ type Server struct {
 	store     *db.Store
 	cache     *cache.Manager
 	config    *config.Config
-	queue          *QueueManager
-	playback       *PlaybackManager
-	sharedSessions *SharedSessionHub
-	jukebox        *jukeboxState
+	queue             *QueueManager
+	playback          *PlaybackManager
+	sharedSessions    *SharedSessionHub
+	federatedSessions *FederatedSessionManager
+	jukebox           *jukeboxState
 	scanner   *scanner.Engine
 	log       *slog.Logger
 	logger    *logging.Logger
@@ -117,6 +118,15 @@ func NewServer(conf *config.Config, logger *logging.Logger) (*Server, error) {
 			conf.TranscodeWork, logger.With("transcode")),
 	}
 	s.lyricProv.SetBases(conf.LRCLibBase, conf.LRAredBase, conf.NeteaseBase)
+	s.federatedSessions = NewFederatedSessionManager(
+		s.sharedSessions,
+		conf.DataDir,
+		conf.Federation,
+		conf.FederationAllowPrivate,
+		conf.FederationCacheMB,
+		logger.With("federation"),
+	)
+	s.sharedSessions.SetOnSessionDeleted(s.federatedSessions.CleanupSession)
 	return s, nil
 }
 
@@ -253,6 +263,11 @@ func (s *Server) Init() (err error) {
 	}
 	s.startScanTriggers()
 	s.startIntegrations()
+	if s.federatedSessions != nil {
+		if err := s.federatedSessions.Init(); err != nil {
+			return fmt.Errorf("federated sessions init: %w", err)
+		}
+	}
 	s.sharedSessions.StartReaper(s.bgCtx)
 	s.tagger = tagger.NewManager(s.config.DataDir, s.log.With("scope", "tagger"), func(_ context.Context, libraryID int) {
 		if s.scanner == nil {
@@ -533,6 +548,9 @@ func (s *Server) Shutdown() {
 
 		if s.bgCancel != nil {
 			s.bgCancel()
+		}
+		if s.federatedSessions != nil {
+			s.federatedSessions.Shutdown()
 		}
 		if s.sharedSessions != nil {
 			s.sharedSessions.Close()

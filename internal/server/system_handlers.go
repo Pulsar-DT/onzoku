@@ -20,6 +20,13 @@ func (s *Server) getLicenseHandler(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) getOpenSubsonicExtensionsHandler(w http.ResponseWriter, r *http.Request) {
 	response := subsonic.NewResponse(nil)
+	caps := []string{
+		"apiKey", "integrations", "library", "logs",
+		"scan", "server", "sharedSessions", "transcodeProfile", "transcodeStats",
+	}
+	if s.config != nil && s.config.Federation {
+		caps = append(caps, "federatedSessions")
+	}
 	response.Extensions = []types.OpenSubsonicExtension{
 		{Name: "apiKeyAuthentication", Versions: []int{1}},
 		{Name: "formPost", Versions: []int{1}},
@@ -36,11 +43,12 @@ func (s *Server) getOpenSubsonicExtensionsHandler(w http.ResponseWriter, r *http
 			Name:          "onzoku",
 			Versions:      []int{1},
 			ServerVersion: subsonic.Version,
-			Capabilities: []string{
-				"apiKey", "integrations", "library", "logs",
-				"scan", "server", "sharedSessions", "transcodeProfile", "transcodeStats",
-			},
+			Capabilities:  caps,
 		},
+	}
+	if s.config != nil && s.config.Federation {
+		response.Extensions = append(response.Extensions,
+			types.OpenSubsonicExtension{Name: "federatedSessions", Versions: []int{1}})
 	}
 	sonicReady := false
 	if client, ok := s.audioMuseClient(r.Context()); ok && client.Enabled() {
