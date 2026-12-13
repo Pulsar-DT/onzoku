@@ -41,6 +41,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Improved bounded LRU/size-evicting cache accounting and concurrency safety (`internal/cache`).
 
 ### Changed
-- Replaced `docker-compose.yml` with `docker-compose.example.yml` bundling both PostgreSQL 16 and `ghcr.io/rapidfuge/onzoku:latest`.
+- Replaced `docker-compose.yml` with `docker-compose.postgres.example.yml` (PostgreSQL 16 + Onzoku) and `docker-compose.sqlite.example.yml` (single-container SQLite) using `ghcr.io/rapidfuge/onzoku:latest`.
 - Updated `Makefile` so `make lint` passes `--build-tags sqlite_fts5` and `make test-full` runs with `-race`.
 - Replaced the hardcoded lockfile path in `docs/conformance/conformance.sh` with a portable `${TMPDIR:-/tmp}/onzoku-conformance.lock` path.

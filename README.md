@@ -49,13 +49,13 @@
 
 ## Quick Start
 
-### Option 1: Docker Compose (Recommended — PostgreSQL + Bundled Kikite Web)
+### Option 1: Docker Compose — PostgreSQL (Recommended)
 
 Multi-arch images (`linux/amd64` and `linux/arm64`) are published to GHCR with `ffmpeg`, `mpv`, `python3`, `chromaprint`, and the Kikite Web SPA pre-bundled:
 
 ```bash
-curl -O https://raw.githubusercontent.com/RapidFuge/onzoku/main/docker-compose.example.yml
-cp docker-compose.example.yml docker-compose.yml
+curl -O https://raw.githubusercontent.com/RapidFuge/onzoku/main/docker-compose.postgres.example.yml
+cp docker-compose.postgres.example.yml docker-compose.yml
 # Edit POSTGRES_PASSWORD, ONZOKU_DB_DSN, and your /music volume path
 docker compose up -d
 ```
@@ -65,19 +65,13 @@ Once running:
 - **Admin Dashboard:** `http://localhost:4100/admin/` (first-run bootstrap creates your admin account)
 - **OpenSubsonic API:** `http://localhost:4100/rest/`
 
-### Option 2: Single Container (SQLite)
+### Option 2: Docker Compose — SQLite (Single Container)
 
 ```bash
-docker run -d \
-  --name onzoku \
-  -p 4100:4100 \
-  -e ONZOKU_DB=sqlite \
-  -e ONZOKU_LIBRARIES=/music \
-  -e ONZOKU_DATA=/data \
-  -e ONZOKU_WATCH=true \
-  -v /path/to/music:/music:ro \
-  -v onzoku_data:/data \
-  ghcr.io/rapidfuge/onzoku:latest
+curl -O https://raw.githubusercontent.com/RapidFuge/onzoku/main/docker-compose.sqlite.example.yml
+cp docker-compose.sqlite.example.yml docker-compose.yml
+# Edit your /music volume path
+docker compose up -d
 ```
 
 ### Option 3: Build from Source

@@ -1,7 +1,7 @@
-# Example Docker Compose stack running both Onzoku and PostgreSQL.
+# Example Docker Compose stack running Onzoku with PostgreSQL 16.
 #
 # Quick start:
-#   cp docker-compose.example.yml docker-compose.yml
+#   cp docker-compose.postgres.example.yml docker-compose.yml
 #   # Edit POSTGRES_PASSWORD, ONZOKU_DB_DSN, and the /music volume path below.
 #   docker compose up -d
 #
@@ -40,10 +40,14 @@ services:
       ONZOKU_DB_DSN: "postgres://onzoku:change-me-in-production@postgres:5432/onzoku?sslmode=disable"
       ONZOKU_LIBRARIES: /music
       ONZOKU_DATA: /data
+      # Optional: enable real-time library watcher
+      # ONZOKU_WATCH: "true"
+      # Optional: customize upload destination
+      # ONZOKU_UPLOAD_FOLDER: Uploads
     volumes:
-      # Mount your music library read-only:
+      # Mount your music library read-only (or :rw if using uploads/tagger):
       - /path/to/your/music:/music:ro
-      # Persistent data (cover cache, transcode cache, logs, jukebox state):
+      # Persistent data (cover cache, transcode cache, tagger venv, logs):
       - onzoku_data:/data
 
 volumes:
