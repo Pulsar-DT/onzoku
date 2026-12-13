@@ -11,7 +11,6 @@ type Store struct {
 	db       *sql.DB
 	executor DBExecutor
 
-	// Repositories
 	Core         *CoreRepo
 	Artists      *ArtistRepo
 	Albums       *AlbumRepo
@@ -22,6 +21,8 @@ type Store struct {
 	Search       *SearchRepo
 	Extras       *ExtrasRepo
 	Scanner      *ScannerRepo
+	Transcode    *TranscodeRepo
+	Integrations *IntegrationsRepo
 }
 
 // NewStore creates a new Store backed by a DB connection pool.
@@ -31,8 +32,6 @@ func NewStore(db *sql.DB) (*Store, error) {
 		executor: db,
 	}
 	var err error
-
-	// Initialize all repositories.
 
 	if s.Albums, err = NewAlbumRepo(db); err != nil {
 		return nil, fmt.Errorf("failed to init AlbumRepo: %w", err)
@@ -64,12 +63,22 @@ func NewStore(db *sql.DB) (*Store, error) {
 	if s.Scanner, err = NewScannerRepo(db); err != nil {
 		return nil, fmt.Errorf("failed to init ScannerRepo: %w", err)
 	}
+	if s.Transcode, err = NewTranscodeRepo(db); err != nil {
+		return nil, fmt.Errorf("failed to init TranscodeRepo: %w", err)
+	}
+	if s.Integrations, err = NewIntegrationsRepo(db); err != nil {
+		return nil, fmt.Errorf("failed to init IntegrationsRepo: %w", err)
+	}
 
 	return s, nil
 }
 
+// DB exposes the underlying connection pool (tests, migrations).
+func (s *Store) DB() *sql.DB {
+	return s.db
+}
+
 // ExecTx executes a function within a database transaction.
-// It creates a new Store instance backed by the transaction.
 func (s *Store) ExecTx(ctx context.Context, fn func(*Store) error) error {
 
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -91,10 +100,10 @@ func (s *Store) ExecTx(ctx context.Context, fn func(*Store) error) error {
 		Users:        s.Users.Copy(tx),
 		Extras:       s.Extras.Copy(tx),
 		Scanner:      s.Scanner.Copy(tx),
+		Integrations: s.Integrations.Copy(tx),
 	}
 
 	if err = fn(txStore); err != nil {
-		// Rollback on error
 		if rbErr := tx.Rollback(); rbErr != nil {
 			return fmt.Errorf("tx failed: %v, rollback failed: %v", err, rbErr)
 		}

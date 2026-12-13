@@ -2,34 +2,37 @@ package types
 
 // AlbumID3 represents an album from ID3 tags.
 type AlbumID3 struct {
-	ID                  string        `json:"id" xml:"id,attr"`
-	Name                string        `json:"name" xml:"name,attr"`
-	Version             string        `json:"version" xml:"version,attr"`
-	Artist              string        `json:"artist" xml:"artist,attr"`
-	ArtistID            string        `json:"artistId" xml:"artistId,attr"`
-	CoverArt            string        `json:"coverArt" xml:"coverArt,attr"`
-	SongCount           int           `json:"songCount" xml:"songCount,attr"`
-	Duration            int           `json:"duration" xml:"duration,attr"`
-	PlayCount           int64         `json:"playCount" xml:"playCount,attr"`
-	Created             string        `json:"created" xml:"created,attr"`
-	Starred             string        `json:"starred,omitempty" xml:"starred,attr,omitempty"`
-	Year                int           `json:"year" xml:"year,attr"`
-	Genre               string        `json:"genre" xml:"genre,attr"`
-	Played              string        `json:"played" xml:"played,attr"`
-	UserRating          int           `json:"userRating" xml:"userRating,attr"`
-	RecordLabels        []RecordLabel `json:"recordLabels" xml:"recordLabels>recordLabel"`
-	MusicBrainzID       string        `json:"musicBrainzId" xml:"musicBrainzId,attr"`
-	Genres              []ItemGenre   `json:"genres" xml:"genres>itemGenre"`
-	Artists             []ArtistID3   `json:"artists" xml:"artists>artist"`
-	DisplayArtist       string        `json:"displayArtist" xml:"displayArtist,attr"`
-	ReleaseTypes        []string      `json:"releaseTypes" xml:"releaseTypes>releaseType"`
-	Moods               []string      `json:"moods" xml:"moods>mood"`
-	SortName            string        `json:"sortName" xml:"sortName,attr"`
-	OriginalReleaseDate *ItemDate     `json:"originalReleaseDate" xml:"originalReleaseDate"`
-	ReleaseDate         *ItemDate     `json:"releaseDate" xml:"releaseDate"`
-	IsCompilation       bool          `json:"isCompilation" xml:"isCompilation,attr"`
-	ExplicitStatus      string        `json:"explicitStatus" xml:"explicitStatus,attr"`
-	DiscTitles          []DiscTitle   `json:"discTitles" xml:"discTitles>discTitle"`
+	ID                        string        `json:"id" xml:"id,attr"`
+	Name                      string        `json:"name" xml:"name,attr"`
+	Version                   string        `json:"version" xml:"version,attr"`
+	Artist                    string        `json:"artist" xml:"artist,attr"`
+	ArtistID                  string        `json:"artistId" xml:"artistId,attr"`
+	CoverArt                  string        `json:"coverArt" xml:"coverArt,attr"`
+	SongCount                 int           `json:"songCount" xml:"songCount,attr"`
+	Duration                  int           `json:"duration" xml:"duration,attr"`
+	PlayCount                 int64         `json:"playCount" xml:"playCount,attr"`
+	Created                   string        `json:"created" xml:"created,attr"`
+	Starred                   string        `json:"starred,omitempty" xml:"starred,attr,omitempty"`
+	Year                      int           `json:"year" xml:"year,attr"`
+	Genre                     string        `json:"genre" xml:"genre,attr"`
+	Played                    string        `json:"played" xml:"played,attr"`
+	UserRating                int           `json:"userRating" xml:"userRating,attr"`
+	RecordLabels              []RecordLabel `json:"recordLabels" xml:"recordLabels>recordLabel"`
+	MusicBrainzID             string        `json:"musicBrainzId" xml:"musicBrainzId,attr"`
+	Genres                    []ItemGenre   `json:"genres" xml:"genres>itemGenre"`
+	Artists                   []ArtistID3   `json:"artists" xml:"artists>artist"`
+	DisplayArtist             string        `json:"displayArtist" xml:"displayArtist,attr"`
+	ReleaseTypes              []string      `json:"releaseTypes" xml:"releaseTypes>releaseType"`
+	Moods                     []string      `json:"moods" xml:"moods>mood"`
+	SortName                  string        `json:"sortName" xml:"sortName,attr"`
+	OriginalReleaseDate       *ItemDate     `json:"originalReleaseDate" xml:"originalReleaseDate"`
+	ReleaseDate               *ItemDate     `json:"releaseDate" xml:"releaseDate"`
+	IsCompilation             bool          `json:"isCompilation" xml:"isCompilation,attr"`
+	ExplicitStatus            string        `json:"explicitStatus" xml:"explicitStatus,attr"`
+	DiscTitles                []DiscTitle   `json:"discTitles" xml:"discTitles>discTitle"`
+	LibraryID                 int           `json:"musicFolderId,omitempty" xml:"musicFolderId,attr,omitempty"`
+	EnrichedReleaseType       string        `json:"enrichedReleaseType,omitempty" xml:"enrichedReleaseType,attr,omitempty"`
+	EnrichedReleaseTypeSource string        `json:"enrichedReleaseTypeSource,omitempty" xml:"enrichedReleaseTypeSource,attr,omitempty"`
 }
 
 // AlbumID3WithSongs extends AlbumID3 with song entries.

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Lyra M0 manual pass — the complete owner checklist in one script.
+# Onzoku M0 manual pass — the complete owner checklist in one script.
 #
 # Covers every item of the locked M0 slice manual checklist
 # (docs/milestones/m0-foundation.md + m0-handoff.md):
@@ -13,7 +13,7 @@
 #   7. SIGKILL recovery (hard kill, DB integrity)
 #   8. CLI edge cases (--help, port already in use)
 #
-# Usage (from the repo root, with dist/lyra built — `make build`):
+# Usage (from the repo root, with dist/onzoku built — `make build`):
 #   sh docs/conformance/manual-pass.sh
 #
 # The script uses its own throwaway data dirs and ports 4100-4960;
@@ -22,13 +22,21 @@
 
 set -u
 
+# Serialize conformance runs: at boot some harnesses kill every `onzoku`
+# process (pkill -x onzoku), so two runs started at once SIGTERM each
+# other's in-flight server (seen 2026-11-13: m5-pass-pg lost 21/47
+# checks after a sibling harness killed its server 23 s in). flock
+# blocks until the previous run has finished.
+exec 200>/tmp/opencode/onzoku-conformance.lock
+flock 200
+
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd)
-BIN="$ROOT/dist/lyra"
+BIN="$ROOT/dist/onzoku"
 KEEP=0
 [ "${1:-}" = "--keep" ] && KEEP=1
 
-TMP=$(mktemp -d /tmp/lyra-manual-XXXXXX)
+TMP=$(mktemp -d /tmp/onzoku-manual-XXXXXX)
 PASS=0
 FAIL=0
 PIDS=""
@@ -87,7 +95,7 @@ expect_boot() {
 	NAME=$1; PORT=$2; DATA=$3; WANT=$4; shift 4
 	if boot "$NAME" "$PORT" "$DATA" "$@"; then
 		pass "$NAME: listening on $PORT"
-		if [ -n "$WANT" ] && ! grep -q "port=$WANT" "$DATA/logs/lyra.log"; then
+		if [ -n "$WANT" ] && ! grep -q "port=$WANT" "$DATA/logs/onzoku.log"; then
 			fail "$NAME: resolved config port" "log lacks port=$WANT"
 		fi
 		return 0
@@ -127,11 +135,11 @@ reap() {
 
 if [ ! -x "$BIN" ]; then
 	echo "binary not found: $BIN"
-	echo "build it first:  make build   (or: go build -tags sqlite_fts5 -o dist/lyra ./cmd/main)"
+	echo "build it first:  make build   (or: go build -tags sqlite_fts5 -o dist/onzoku ./cmd/main)"
 	exit 2
 fi
 
-echo "Lyra M0 manual pass"
+echo "Onzoku M0 manual pass"
 echo "binary: $BIN"
 echo "workdir: $TMP"
 
@@ -140,10 +148,10 @@ section "1. fresh boot (empty data dir, defaults)"
 D1="$TMP/data1"
 expect_boot "fresh-boot" 4100 "$D1" 4100 || exit 1
 
-for f in lyra.db logs/lyra.log transcode; do
+for f in onzoku.db logs/onzoku.log transcode; do
 	if [ -e "$D1/$f" ]; then pass "created data dir: $f"; else fail "data dir layout" "$f missing"; fi
 done
-LOG="$D1/logs/lyra.log"
+LOG="$D1/logs/onzoku.log"
 if grep -q '^time=.*level=INFO msg="opening database" component=server' "$LOG"; then
 	pass "structured log format (time=/level=/component=/msg=) in $LOG"
 else
@@ -164,9 +172,9 @@ section "2. config system (defaults < file < env < flags)"
 
 expect_boot "flags" 4200 "$TMP/data2" 4200 --port 4200
 
-export LYRA_PORT=4300
+export ONZOKU_PORT=4300
 expect_boot "env" 4300 "$TMP/data3" 4300
-unset LYRA_PORT
+unset ONZOKU_PORT
 
 cat > "$TMP/cfg.json" <<'EOF'
 { "server": { "port": 4400 } }
@@ -178,18 +186,18 @@ cat > "$TMP/cfg-warn.json" <<'EOF'
 { "logging": { "level": "warn" } }
 EOF
 expect_boot "file-warn" 4800 "$TMP/data8" "" --config "$TMP/cfg-warn.json" --port 4800
-if grep -q 'level=WARN' "$TMP/data8/logs/lyra.log" && ! grep -q 'level=INFO' "$TMP/data8/logs/lyra.log"; then
+if grep -q 'level=WARN' "$TMP/data8/logs/onzoku.log" && ! grep -q 'level=INFO' "$TMP/data8/logs/onzoku.log"; then
 	pass "file: log level warn applied (INFO lines suppressed)"
 else
 	fail "file log level" "expected warn-only lines in data8 log"
 fi
 
 # precedence: file(4400) < env(4500)
-export LYRA_PORT=4500
+export ONZOKU_PORT=4500
 expect_boot "env-beats-file" 4500 "$TMP/data5" 4500 --config "$TMP/cfg.json"
 # precedence: file(4400) < env(4500) < flag(4600)
 expect_boot "flag-beats-env-beats-file" 4600 "$TMP/data6" 4600 --config "$TMP/cfg.json" --port 4600
-unset LYRA_PORT
+unset ONZOKU_PORT
 
 # implicit config.json in CWD (no --config given), port 4700
 mkdir -p "$TMP/cwdtest"
@@ -217,19 +225,19 @@ vfail() { # name, expected substring, [binary args...]
 		fail "$NAME" "output: $OUT"
 	fi
 }
-export LYRA_PORT=70000
+export ONZOKU_PORT=70000
 vfail "validation: bad port" "port"
-unset LYRA_PORT
-export LYRA_LOG_LEVEL=verbose
+unset ONZOKU_PORT
+export ONZOKU_LOG_LEVEL=verbose
 vfail "validation: bad log level" "log level"
-unset LYRA_LOG_LEVEL
-export LYRA_MASTER_KEY=short-key
+unset ONZOKU_LOG_LEVEL
+export ONZOKU_MASTER_KEY=short-key
 vfail "validation: bad master key size" "master key"
-unset LYRA_MASTER_KEY
-vfail "validation: missing explicit --config" "config file" --config /nonexistent/lyra-config.json
+unset ONZOKU_MASTER_KEY
+vfail "validation: missing explicit --config" "config file" --config /nonexistent/onzoku-config.json
 
 section "3. conformance (core + full route sweep) on port 4100"
-if (cd "$ROOT" && LYRA_URL=http://127.0.0.1:4100 sh docs/conformance/conformance.sh all) > "$TMP/conformance.out" 2>&1; then
+if (cd "$ROOT" && ONZOKU_URL=http://127.0.0.1:4100 sh docs/conformance/conformance.sh all) > "$TMP/conformance.out" 2>&1; then
 	pass "conformance all: $(tail -1 "$TMP/conformance.out")"
 else
 	fail "conformance" "see $TMP/conformance.out (kept even without --keep if it fails)"
@@ -274,7 +282,7 @@ fi
 # ------------------------------------------------ 6. master key
 section "6. master-key persistence semantics"
 MKD="$TMP/data-mk"
-export LYRA_MASTER_KEY=0123456789abcdef0123456789abcdef
+export ONZOKU_MASTER_KEY=0123456789abcdef0123456789abcdef
 if boot "mk-fixed-key" 4900 "$MKD" --port 4900; then
 	pass "mk: boot with fixed master key"
 	OUT=$(curl -s "http://127.0.0.1:4900/rest/changePassword.view?c=mp&v=1.16.1&u=admin&p=password&username=admin&password=newpass&f=json")
@@ -306,7 +314,7 @@ else
 fi
 
 # no key -> random per-boot key -> password must NOT survive
-unset LYRA_MASTER_KEY
+unset ONZOKU_MASTER_KEY
 "$BIN" --data "$MKD" --port 4900 >"$MKD/boot3.log" 2>&1 &
 PID=$!
 PIDS="$PIDS $PID"
@@ -325,13 +333,13 @@ fi
 # ------------------------------------------------ 7. SIGKILL
 section "7. SIGKILL recovery (hard kill, DB integrity)"
 K9D="$TMP/data-k9"
-export LYRA_MASTER_KEY=0123456789abcdef0123456789abcdef
+export ONZOKU_MASTER_KEY=0123456789abcdef0123456789abcdef
 if boot "k9" 4950 "$K9D" --port 4950; then
 	kill -9 "$PID"; wait "$PID" 2>/dev/null; REAPED="$REAPED $PID"
 	pass "k9: SIGKILL sent (no cleanup ran)"
 	if boot "k9-restart" 4950 "$K9D" --port 4950; then
 		pass "k9: restart after SIGKILL, ping OK"
-		if grep -qi 'corrupt' "$K9D/logs/lyra.log"; then
+		if grep -qi 'corrupt' "$K9D/logs/onzoku.log"; then
 			fail "k9: DB integrity" "log mentions corruption"
 		else
 			pass "k9: no corruption in log"
@@ -343,7 +351,7 @@ if boot "k9" 4950 "$K9D" --port 4950; then
 else
 	fail "k9: initial boot"
 fi
-unset LYRA_MASTER_KEY
+unset ONZOKU_MASTER_KEY
 
 # ------------------------------------------------ 8. CLI edges
 section "8. CLI edge cases"

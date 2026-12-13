@@ -1,0 +1,222 @@
+package server
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"log/slog"
+
+	"github.com/rapidfuge/onzoku/internal/transcode"
+)
+
+type transcoder struct {
+	ffmpeg string
+	dir    string
+	budget int64
+	log    *slog.Logger
+	sem    chan struct{}
+
+	mu       sync.Mutex
+	inFlight map[string]chan struct{}
+}
+
+func newTranscoder(ffmpegPath, dir string, budgetMB int64, workers int, log *slog.Logger) *transcoder {
+	if workers < 1 {
+		workers = runtime.NumCPU()
+	}
+	return &transcoder{
+		ffmpeg:   ffmpegPath,
+		dir:      dir,
+		budget:   budgetMB * 1024 * 1024,
+		log:      log,
+		sem:      make(chan struct{}, workers),
+		inFlight: map[string]chan struct{}{},
+	}
+}
+
+func (t *transcoder) ffmpegReady() bool {
+	_, err := exec.LookPath(t.ffmpeg)
+	return err == nil
+}
+
+func entryName(trackID string, mtime int64, profileID, suffix string) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%d\x00%s", trackID, mtime, profileID)))
+	return fmt.Sprintf("t-%s-%s%s", trackID, hex.EncodeToString(sum[:])[:16], suffix)
+}
+
+// InvalidateTracks drops every cache entry for the given track ids (scanner re-parse hook).
+func (t *transcoder) InvalidateTracks(trackIDs []string) {
+	if len(trackIDs) == 0 || t.dir == "" {
+		return
+	}
+	for _, id := range trackIDs {
+		matches, _ := filepath.Glob(filepath.Join(t.dir, "t-"+id+"-*"))
+		for _, m := range matches {
+			if err := os.Remove(m); err != nil {
+				t.log.Warn("transcode cache: remove", "path", m, "err", err)
+			}
+		}
+	}
+}
+
+func (t *transcoder) evict() {
+	if t.dir == "" {
+		return
+	}
+	entries, err := os.ReadDir(t.dir)
+	if err != nil {
+		return
+	}
+	type ent struct {
+		name string
+		at   time.Time
+		size int64
+	}
+	var list []ent
+	var total int64
+	for _, e := range entries {
+		if e.IsDir() || strings.HasSuffix(e.Name(), ".tmp") {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		list = append(list, ent{name: e.Name(), at: info.ModTime(), size: info.Size()})
+		total += info.Size()
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].at.Before(list[j].at) })
+	for _, e := range list {
+		if total <= t.budget {
+			return
+		}
+		if err := os.Remove(filepath.Join(t.dir, e.name)); err == nil {
+			total -= e.size
+			t.log.Debug("transcode cache: evicted", "name", e.name, "bytes", e.size)
+		}
+	}
+}
+
+func (t *transcoder) touch(path string) {
+	now := time.Now()
+	_ = os.Chtimes(path, now, now)
+}
+
+func ffmpegArgs(src string, profileID, format string, bitrateKbps int, srcCodec string, seekSec float64) []string {
+	args := []string{"-hide_banner", "-nostdin", "-loglevel", "error", "-vn"}
+	if seekSec > 0 {
+		args = append(args, "-ss", strconv.FormatFloat(seekSec, 'f', 3, 64))
+	}
+	args = append(args, "-i", src)
+	switch format {
+	case "opus":
+		args = append(args, "-c:a", "libopus", "-b:a", fmt.Sprintf("%dk", bitrateKbps))
+	case "aac":
+		args = append(args, "-c:a", "aac", "-b:a", fmt.Sprintf("%dk", bitrateKbps))
+	case "mp3":
+		args = append(args, "-c:a", "libmp3lame", "-b:a", fmt.Sprintf("%dk", bitrateKbps))
+	case "ogg":
+		args = append(args, "-c:a", "libvorbis", "-b:a", fmt.Sprintf("%dk", bitrateKbps))
+	case "flac":
+		if srcCodec == "flac" {
+			args = append(args, "-c:a", "copy")
+		} else {
+			args = append(args, "-c:a", "flac")
+		}
+	}
+	container, _, _, _ := transcode.ContainerFor(format)
+	if container == "mp4" {
+		args = append(args, "-movflags", "frag_keyframe+empty_moov")
+	}
+	args = append(args, "-f", container, "pipe:1")
+	return args
+}
+
+func (t *transcoder) encode(ctx context.Context, src string, profile *transcode.Profile, seekSec float64, cachePath string, w io.Writer) error {
+	args := ffmpegArgs(src, profile.ID, profile.Format, profile.BitRate, srcCodecFor(src), seekSec)
+	cmd := exec.CommandContext(ctx, t.ffmpeg, args...)
+	cmd.WaitDelay = 2 * time.Second
+	stderr := &errBuf{}
+	cmd.Stderr = stderr
+
+	var tmp *os.File
+	if cachePath != "" {
+		var err error
+		tmp, err = os.CreateTemp(t.dir, "t-*.tmp")
+		if err != nil {
+			return fmt.Errorf("transcode cache tmp: %w", err)
+		}
+		defer func() { _ = tmp.Close() }()
+		w = io.MultiWriter(w, tmp)
+	}
+
+	cmd.Stdout = w
+	if err := cmd.Start(); err != nil {
+		if cachePath != "" {
+			_ = os.Remove(tmp.Name())
+		}
+		return fmt.Errorf("start ffmpeg: %w", err)
+	}
+
+	waitErr := cmd.Wait()
+	if waitErr != nil {
+		if cachePath != "" {
+			_ = os.Remove(tmp.Name())
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return fmt.Errorf("ffmpeg: %v: %s", waitErr, stderr.Tail())
+	}
+	if cachePath != "" {
+		if err := tmp.Close(); err != nil {
+			_ = os.Remove(tmp.Name())
+			return fmt.Errorf("cache finalize: %w", err)
+		}
+		if err := os.Rename(tmp.Name(), cachePath); err != nil {
+			_ = os.Remove(tmp.Name())
+			return fmt.Errorf("cache finalize: %w", err)
+		}
+		t.touch(cachePath)
+	}
+	return nil
+}
+
+func srcCodecFor(path string) string {
+	return transcode.CodecForSuffix(strings.TrimPrefix(filepath.Ext(path), "."))
+}
+
+type errBuf struct {
+	mu   sync.Mutex
+	data []byte
+}
+
+const errBufMax = 4096
+
+func (b *errBuf) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.data = append(b.data, p...)
+	if len(b.data) > errBufMax {
+		b.data = b.data[len(b.data)-errBufMax:]
+	}
+	return len(p), nil
+}
+
+func (b *errBuf) Tail() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return strings.TrimSpace(string(b.data))
+}

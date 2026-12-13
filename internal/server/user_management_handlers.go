@@ -5,15 +5,26 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 
-	"github.com/ctag07/Lyra/internal/db"
-	"github.com/ctag07/Lyra/internal/subsonic"
-	"github.com/ctag07/Lyra/internal/types"
+	"github.com/rapidfuge/onzoku/internal/db"
+	"github.com/rapidfuge/onzoku/internal/subsonic"
+	"github.com/rapidfuge/onzoku/internal/types"
 )
 
 func (s *Server) getUserHandler(w http.ResponseWriter, r *http.Request) {
 	username := r.Form.Get("username")
 	ctx := r.Context()
+	me := subsonic.UserFromContext(ctx)
+
+	if username == "" {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrMissingParameter))
+		return
+	}
+	if !me.AdminRole && username != me.Username {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrUnauthorized))
+		return
+	}
 
 	cacheKey := fmt.Sprintf("api_user:%s", username)
 	if cached, ok := s.cache.Auth.Get(cacheKey); ok {
@@ -68,30 +79,136 @@ func (s *Server) createUserHandler(w http.ResponseWriter, r *http.Request) {
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrMissingParameter))
 		return
 	}
-
-	encPass, _ := subsonic.EncryptPassword(password)
-	user := &db.UserModel{
-		ID:                subsonic.GenerateID(),
-		UserName:          username,
-		Password:          encPass,
-		Email:             email,
-		RoleStream:        true,
-		RoleSettings:      true,
-		LdapAuthenticated: false,
+	if email != "" && !strings.Contains(email, "@") {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrMissingParameter))
+		return
 	}
+
+	plainPass, err := subsonic.DecodePasswordInput(password)
+	if err != nil {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrMissingParameter))
+		return
+	}
+	encPass, err := subsonic.EncryptPassword(plainPass)
+	if err != nil {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+		return
+	}
+
+	ldap, roleVals, roleErr := parseUserRoles(q, false)
+	if roleErr != nil {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrMissingParameter))
+		return
+	}
+
+	user := &db.UserModel{
+		ID:                  subsonic.GenerateID(),
+		UserName:            username,
+		Password:            encPass,
+		Email:               email,
+		RoleAdmin:           roleVals["adminRole"],
+		RoleSettings:        roleVals["settingsRole"],
+		RoleStream:          roleVals["streamRole"],
+		RoleJukebox:         roleVals["jukeboxRole"],
+		RoleDownload:        roleVals["downloadRole"],
+		RoleUpload:          roleVals["uploadRole"],
+		RolePlaylist:        roleVals["playlistRole"],
+		RoleCoverArt:        roleVals["coverArtRole"],
+		RoleComment:         roleVals["commentRole"],
+		RolePodcast:         roleVals["podcastRole"],
+		RoleShare:           roleVals["shareRole"],
+		RoleVideoConversion: roleVals["videoConversionRole"],
+		LdapAuthenticated:   ldap,
+	}
+
+	libs, libsErr := s.store.Core.GetAllLibraries(r.Context())
+	existing, usersErr := s.store.Users.GetAllUsers(r.Context())
 
 	if err := s.store.Users.CreateUser(r.Context(), user); err != nil {
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 		return
 	}
 
+	if libsErr == nil && usersErr == nil {
+		for _, l := range libs {
+			if l.UserID != "" {
+				n, err := s.store.Users.CountLibraryAccess(r.Context(), l.ID)
+				if err != nil || n != len(existing) {
+					continue
+				}
+			}
+			if err := s.store.Users.GrantLibraryAccess(r.Context(), user.ID, l.ID); err != nil {
+				s.log.Warn("createUser: grant library", "lib", l.ID, "err", err)
+			}
+		}
+	}
+
+	s.cache.Auth.Delete("api_user:" + user.UserName)
+
+	if q.Has("musicFolderId") {
+		for _, v := range q["musicFolderId"] {
+			fid, err := strconv.Atoi(v)
+			if err != nil || fid <= 0 {
+				s.respondError(w, r, subsonic.NewError(subsonic.ErrMissingParameter))
+				return
+			}
+			if err := s.store.Users.GrantLibraryAccess(r.Context(), user.ID, fid); err != nil {
+				s.log.Warn("createUser: grant explicit folder", "lib", fid, "err", err)
+			}
+		}
+	}
+
 	s.respondOK(w, r)
+}
+
+var roleParamKeys = []string{
+	"adminRole", "settingsRole", "streamRole", "jukeboxRole",
+	"downloadRole", "uploadRole", "playlistRole", "coverArtRole",
+	"commentRole", "podcastRole", "shareRole", "videoConversionRole",
+}
+
+func parseUserRoles(q url.Values, ldapDefault bool) (bool, map[string]bool, error) {
+	ldap, err := parseRoleBool(q, "ldapAuthenticated", ldapDefault)
+	if err != nil {
+		return false, nil, err
+	}
+	vals := make(map[string]bool, len(roleParamKeys))
+	for _, key := range roleParamKeys {
+		def := key == "streamRole" || key == "settingsRole"
+		v, err := parseRoleBool(q, key, def)
+		if err != nil {
+			return false, nil, err
+		}
+		vals[key] = v
+	}
+	return ldap, vals, nil
+}
+
+func parseRoleBool(q url.Values, key string, def bool) (bool, error) {
+	if !q.Has(key) {
+		return def, nil
+	}
+	val, err := strconv.ParseBool(q.Get(key))
+	if err != nil {
+		return false, fmt.Errorf("%s: %q", key, q.Get(key))
+	}
+	return val, nil
 }
 
 func (s *Server) updateUserHandler(w http.ResponseWriter, r *http.Request) {
 	q := r.Form
 	username := q.Get("username")
 	ctx := r.Context()
+	me := subsonic.UserFromContext(ctx)
+
+	if username == "" {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrMissingParameter))
+		return
+	}
+	if !me.AdminRole && username != me.Username {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrUnauthorized))
+		return
+	}
 
 	user, err := s.store.Users.GetUserByUsername(ctx, username)
 	if err != nil || user == nil {
@@ -99,27 +216,45 @@ func (s *Server) updateUserHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Update fields if provided
 	if q.Has("email") {
-		user.Email = q.Get("email")
+		email := q.Get("email")
+		if email != "" && !strings.Contains(email, "@") {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrMissingParameter))
+			return
+		}
+		user.Email = email
 	}
 	if q.Has("password") {
-		user.Password, _ = subsonic.EncryptPassword(q.Get("password"))
+		plain, err := subsonic.DecodePasswordInput(q.Get("password"))
+		if err != nil {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrMissingParameter))
+			return
+		}
+		user.Password, err = subsonic.EncryptPassword(plain)
+		if err != nil {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+			return
+		}
 	}
 
-	// Roles
-	updateBoolRole(q, "adminRole", &user.RoleAdmin)
-	updateBoolRole(q, "settingsRole", &user.RoleSettings)
-	updateBoolRole(q, "streamRole", &user.RoleStream)
-	updateBoolRole(q, "jukeboxRole", &user.RoleJukebox)
-	updateBoolRole(q, "downloadRole", &user.RoleDownload)
-	updateBoolRole(q, "uploadRole", &user.RoleUpload)
-	updateBoolRole(q, "playlistRole", &user.RolePlaylist)
-	updateBoolRole(q, "coverArtRole", &user.RoleCoverArt)
-	updateBoolRole(q, "commentRole", &user.RoleComment)
-	updateBoolRole(q, "podcastRole", &user.RolePodcast)
-	updateBoolRole(q, "shareRole", &user.RoleShare)
-	updateBoolRole(q, "videoConversionRole", &user.RoleVideoConversion)
+	ldap, roleVals, roleErr := parseUserRoles(q, user.LdapAuthenticated)
+	if roleErr != nil {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrMissingParameter))
+		return
+	}
+	user.LdapAuthenticated = ldap
+	user.RoleAdmin = roleVals["adminRole"]
+	user.RoleSettings = roleVals["settingsRole"]
+	user.RoleStream = roleVals["streamRole"]
+	user.RoleJukebox = roleVals["jukeboxRole"]
+	user.RoleDownload = roleVals["downloadRole"]
+	user.RoleUpload = roleVals["uploadRole"]
+	user.RolePlaylist = roleVals["playlistRole"]
+	user.RoleCoverArt = roleVals["coverArtRole"]
+	user.RoleComment = roleVals["commentRole"]
+	user.RolePodcast = roleVals["podcastRole"]
+	user.RoleShare = roleVals["shareRole"]
+	user.RoleVideoConversion = roleVals["videoConversionRole"]
 
 	if q.Has("maxBitRate") {
 		bitrate, _ := strconv.Atoi(q.Get("maxBitRate"))
@@ -131,17 +266,42 @@ func (s *Server) updateUserHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Invalidate cache
+	if q.Has("id") || q.Has("musicFolderId") {
+		folderVals := q["id"]
+		if len(q["musicFolderId"]) > 0 {
+			folderVals = append(append([]string{}, folderVals...), q["musicFolderId"]...)
+		}
+		ids := make([]int, 0, len(folderVals))
+		for _, v := range folderVals {
+			id, err := strconv.Atoi(v)
+			if err != nil || id <= 0 {
+				s.respondError(w, r, subsonic.NewError(subsonic.ErrMissingParameter))
+				return
+			}
+			ids = append(ids, id)
+		}
+		if own, err := s.store.Core.GetLibraryOwnedBy(ctx, user.ID); err == nil && own > 0 {
+			keep := false
+			for _, id := range ids {
+				if id == own {
+					keep = true
+				}
+			}
+			if !keep {
+				ids = append(ids, own)
+			}
+		}
+		if err := s.store.ExecTx(ctx, func(ts *db.Store) error {
+			return ts.Users.SetUserLibraryAccess(ctx, user.ID, ids)
+		}); err != nil {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+			return
+		}
+	}
+
 	s.cache.Auth.Delete("auth:user:" + user.UserName)
 	s.cache.Auth.Delete("api_user:" + user.UserName)
 	s.respondOK(w, r)
-}
-
-func updateBoolRole(q url.Values, key string, target *bool) {
-	if q.Has(key) {
-		val, _ := strconv.ParseBool(q.Get(key))
-		*target = val
-	}
 }
 
 func (s *Server) deleteUserHandler(w http.ResponseWriter, r *http.Request) {
@@ -152,6 +312,17 @@ func (s *Server) deleteUserHandler(w http.ResponseWriter, r *http.Request) {
 	if user == nil {
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
 		return
+	}
+
+	if own, err := s.store.Core.GetLibraryOwnedBy(ctx, user.ID); err == nil && own > 0 {
+		if err := s.store.ExecTx(ctx, func(ts *db.Store) error {
+			if e := ts.Core.DeleteLibraryContent(ctx, own); e != nil {
+				return e
+			}
+			return ts.Core.DeleteLibrary(ctx, own)
+		}); err != nil {
+			s.log.Warn("deleteUser: drop owned library", "lib", own, "err", err)
+		}
 	}
 
 	if err := s.store.Users.DeleteUser(ctx, user.ID); err != nil {
@@ -168,6 +339,16 @@ func (s *Server) changePasswordHandler(w http.ResponseWriter, r *http.Request) {
 	username := r.Form.Get("username")
 	newPass := r.Form.Get("password")
 	ctx := r.Context()
+	me := subsonic.UserFromContext(ctx)
+
+	if username == "" || newPass == "" {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrMissingParameter))
+		return
+	}
+	if !me.AdminRole && username != me.Username {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrUnauthorized))
+		return
+	}
 
 	user, err := s.store.Users.GetUserByUsername(ctx, username)
 	if err != nil || user == nil {
@@ -175,7 +356,16 @@ func (s *Server) changePasswordHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	encPass, _ := subsonic.EncryptPassword(newPass)
+	plain, err := subsonic.DecodePasswordInput(newPass)
+	if err != nil {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrMissingParameter))
+		return
+	}
+	encPass, err := subsonic.EncryptPassword(plain)
+	if err != nil {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+		return
+	}
 	user.Password = encPass
 
 	if err = s.store.Users.UpdateUser(ctx, user); err != nil {

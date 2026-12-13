@@ -22,25 +22,61 @@ jobs:
       - name: unit tests
         run: make test
 
+  # delta v1.5: Postgres leg of the engine-parity suite. The repo layer is
+  # one code path on both engines; this job proves the PG rewriter + DDL
+  # produce a line-identical fingerprint to the SQLite leg (which also
+  # runs DSN-less in `make test`).
+  db-parity-pg:
+    runs-on: ubuntu-latest
+    needs: test
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: onzoku
+          POSTGRES_PASSWORD: onzoku
+          POSTGRES_DB: onzoku_parity
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U onzoku"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+      - name: engine parity, SQLite + Postgres
+        env:
+          ONZOKU_PARITY_PG_DSN: postgres://onzoku:onzoku@127.0.0.1:5432/onzoku_parity
+        run: go test -race -tags sqlite_fts5 -run TestRepoParity ./internal/db/
+
   # M0 process delta: the container boot/SIGTERM smoke is CI-automated.
   container-smoke:
     runs-on: ubuntu-latest
     needs: test
     steps:
       - uses: actions/checkout@v4
-      - name: build image
-        run: docker build -t lyra:ci .
-      - name: boot, ping, SIGTERM, assert clean exit
+      - name: build image (M7: version ldflags)
         run: |
-          docker run -d --name lyra -p 4100:4100 lyra:ci
+          docker build -t onzoku:ci \
+            --build-arg ONZOKU_VERSION="$(git describe --tags --always --dirty)" \
+            --build-arg ONZOKU_COMMIT="$(git rev-parse --short HEAD)" \
+            --build-arg ONZOKU_BUILDDATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)" .
+      - name: boot, ping, assert version, SIGTERM, assert clean exit
+        run: |
+          docker run -d --name onzoku -p 4100:4100 onzoku:ci
           for i in $(seq 1 50); do
             if curl -sf -o /dev/null "http://localhost:4100/rest/ping.view?c=ci&v=1.16.1&u=admin&p=password&f=json"; then
               break
             fi
             sleep 0.5
           done
-          curl -sf "http://localhost:4100/rest/ping.view?c=ci&v=1.16.1&u=admin&p=password&f=json"
-          docker stop lyra
-          code=$(docker wait lyra)
+          # M7: the ldflags-injected build version must be live.
+          curl -sf "http://localhost:4100/rest/ping.view?c=ci&v=1.16.1&u=admin&p=password&f=json" | grep -o '"serverVersion":"[^"]*"'
+          docker stop onzoku
+          code=$(docker wait onzoku)
           echo "container exit code: $code"
           [ "$code" = "0" ]

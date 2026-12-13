@@ -1,9 +1,3 @@
-// Command fixgen writes the M1 fixture tag sets onto the raw audio files
-// produced by test/data/fixtures/generate.sh. It is a repo tool, not part
-// of the server build; the committed fixtures are the output of
-// `sh test/data/fixtures/generate.sh`.
-//
-// Usage: go run ./test/tools/fixgen <fixtures-dir>
 package main
 
 import (
@@ -32,13 +26,9 @@ func base(artist, album, albumArtist, title, trackNum string) map[string][]strin
 	}
 }
 
-// fixtures is the complete M1 fixture set (11 formats + tag specials).
-// m1-scanner.md §7: per-format tag round-trip with exact values.
 func fixtures() []fixture {
 	a1 := "album1"
 	f := []fixture{
-		// album1/track-a.flac — the "full" file: TMOO, replay gain,
-		// embedded lyrics, ISRC, explicit, BPM, composer, comment, cover.
 		{rel: a1 + "/track-a.flac", cover: true, tags: func() map[string][]string {
 			t := base("Test Artist", "Album One", "Test Artist", "Track A", "1")
 			t["GENRE"] = []string{"Ambient"}
@@ -51,11 +41,10 @@ func fixtures() []fixture {
 			t["ISRC"] = []string{"USX120000001"}
 			t["EXPLICIT"] = []string{"true"}
 			t["BPM"] = []string{"120"}
-			t["COMPOSER"] = []string{"Composer One"}
+			t["COMPOSER"] = []string{"Composer One; Composer Two"}
 			t["DESCRIPTION"] = []string{"fixture comment"}
 			return t
 		}()},
-		// album1/track-b.ogg — genre-only moods (Rock -> energetic).
 		{rel: a1 + "/track-b.ogg", tags: func() map[string][]string {
 			t := base("Test Artist", "Album One", "Test Artist", "Track B", "2")
 			t["GENRE"] = []string{"Rock"}
@@ -69,13 +58,11 @@ func fixtures() []fixture {
 		{rel: a1 + "/track-h.ape", tags: base("Test Artist", "Album One", "Test Artist", "Track H", "8")},
 		{rel: a1 + "/track-i.wv", tags: base("Test Artist", "Album One", "Test Artist", "Track I", "9")},
 		{rel: a1 + "/track-j.dsf", tags: base("Test Artist", "Album One", "Test Artist", "Track J", "10")},
-		// album1/track-k.mp3 — feat. split: main + featured role.
 		{rel: a1 + "/track-k.mp3", tags: func() map[string][]string {
 			t := base("Test Artist", "Album One", "Test Artist", "Track K", "11")
 			t["ARTIST"] = []string{"Test Artist feat. Guest One"}
 			return t
 		}()},
-		// album2.
 		{rel: "album2/track-a.flac", tags: func() map[string][]string {
 			t := base("Test Artist", "Album Two", "Test Artist", "Track A", "1")
 			t["TRACKNUMBER"] = []string{"1/2"}
@@ -88,7 +75,6 @@ func fixtures() []fixture {
 			t["DATE"] = []string{"2021"}
 			return t
 		}()},
-		// compilation — "Various Artists" album artist convention.
 		{rel: "compilation/track-x.flac", tags: func() map[string][]string {
 			t := base("Artist X", "Best Of", "Various Artists", "Track X", "1")
 			t["TRACKNUMBER"] = []string{"1/2"}

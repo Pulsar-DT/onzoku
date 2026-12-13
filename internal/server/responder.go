@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"net/http"
 
-	"github.com/ctag07/Lyra/internal/subsonic"
-	"github.com/ctag07/Lyra/internal/types"
+	"github.com/rapidfuge/onzoku/internal/subsonic"
+	"github.com/rapidfuge/onzoku/internal/types"
 )
 
 func (s *Server) respond(w http.ResponseWriter, r *http.Request, data *types.SubsonicResponse) {
@@ -16,8 +16,6 @@ func (s *Server) respond(w http.ResponseWriter, r *http.Request, data *types.Sub
 	if params != nil {
 		format = params.Format
 	} else if f := r.URL.Query().Get("f"); f == "json" || f == "jsonp" {
-		// Params failed to parse, so honour the requested format from
-		// the raw query so error envelopes match the client's ask.
 		format = f
 	}
 
@@ -38,7 +36,7 @@ func (s *Server) respond(w http.ResponseWriter, r *http.Request, data *types.Sub
 		jsonBytes, _ := json.Marshal(resp)
 		_, _ = fmt.Fprintf(w, "%s(%s);", callback, jsonBytes)
 
-	default: // xml
+	default:
 		w.Header().Set("Content-Type", "text/xml; charset=utf-8")
 		_, _ = w.Write([]byte(xml.Header))
 		_ = xml.NewEncoder(w).Encode(&resp)

@@ -13,12 +13,10 @@ import (
 
 	"go.senan.xyz/taglib"
 
-	"github.com/ctag07/Lyra/internal/db"
-	"github.com/ctag07/Lyra/internal/types"
+	"github.com/rapidfuge/onzoku/internal/db"
+	"github.com/rapidfuge/onzoku/internal/types"
 )
 
-// M1 supported audio formats (m1-scanner.md §4): flac, mp3, ogg, opus,
-// m4a, aac, wav, aiff, ape, wv, dsf.
 var audioExts = map[string]bool{
 	"flac": true, "mp3": true, "ogg": true, "opus": true,
 	"m4a": true, "aac": true, "wav": true, "aiff": true,
@@ -30,8 +28,6 @@ var artExts = map[string]bool{
 	"bmp": true, "webp": true,
 }
 
-// Classify returns the scan_file manifest type for a file extension
-// (lowercase, without dot): 'audio' | 'art' | 'lrc' | 'other'.
 func Classify(ext string) string {
 	switch ext {
 	case "lrc":
@@ -47,12 +43,16 @@ func Classify(ext string) string {
 	}
 }
 
+// IsAudioExt reports whether the extension (lowercase, without dot) is in the scanner audio whitelist.
+func IsAudioExt(ext string) bool { return audioExts[strings.ToLower(ext)] }
+
 // ArtistRef is one artist linked to a file (media_file_artists row).
 type ArtistRef struct {
-	ID       string
-	Name     string
-	SortName string
-	Role     string // '' = main artist, else 'feat' | 'ft' | 'with'
+	ID          string
+	Name        string
+	SortName    string
+	Role        string
+	MBZArtistID string
 }
 
 // AlbumRef identifies an album for (de)duplication at commit time.
@@ -61,17 +61,24 @@ type AlbumRef struct {
 	Name        string
 	SortName    string
 	AlbumArtist string
+	Artists     []ArtistRef
 }
 
-// ParsedFile is the output of parseFile: everything the commit phase
-// needs for one audio file.
+// ParsedFile is the output of parseFile: everything the commit phase needs for one audio file.
 type ParsedFile struct {
 	Path     string
 	Track    *db.TrackModel
-	Artists  []ArtistRef // main + featured, in tag order
+	Artists  []ArtistRef
 	Album    AlbumRef
-	ArtBytes []byte // first embedded picture (may be nil)
-	ArtExt   string // file extension for extracted art, e.g. "jpg"
+	ArtBytes []byte
+	ArtExt   string
+
+	Mtime int64
+
+	DiscArtBytes []byte
+	DiscArtExt   string
+
+	SidecarText string
 }
 
 func stableID(key string) string {
@@ -79,20 +86,60 @@ func stableID(key string) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// StableID is the exported deterministic-id helper.
+func StableID(key string) string { return stableID(key) }
+
 func artistID(name string) string { return stableID("artist|" + strings.ToLower(name)) }
 
-func albumID(albumArtist, album string) string {
-	return stableID("album|" + strings.ToLower(albumArtist) + "|" + strings.ToLower(album))
+// ArtistID is the exported artist-id helper.
+func ArtistID(name string) string { return artistID(name) }
+
+func albumID(albumArtist, album, dir string) string {
+	return stableID("album|" + strings.ToLower(albumArtist) + "|" + strings.ToLower(album) + "|" + dir)
+}
+
+func albumDirFor(path string) string {
+	parent := filepath.Dir(path)
+	if isDiscFolder(filepath.Base(parent)) {
+		return filepath.Dir(parent)
+	}
+	return parent
+}
+
+func isDiscFolder(base string) bool {
+	b := strings.ToLower(strings.TrimSpace(base))
+	if isDigitsOnly(b) {
+		return true
+	}
+	for _, pre := range []string{"cd", "disc", "disk"} {
+		rest, ok := strings.CutPrefix(b, pre)
+		if !ok {
+			continue
+		}
+		rest = strings.TrimLeft(rest, " \t._-")
+		if isDigitsOnly(rest) {
+			return true
+		}
+	}
+	return false
+}
+
+func isDigitsOnly(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func trackID(path string) string { return stableID("track|" + path) }
 
-// leadingArticles are stripped for sort_* fields (m1-scanner.md §4:
-// "sort_* = order value with leading articles stripped").
 var leadingArticles = []string{"the ", "a ", "an ", "el ", "la ", "las ", "los ", "de ", "den ", "der ", "die "}
 
-// stripLeadingArticle moves a leading article to the end for sorting:
-// "The Wire" → "the Wire". No-op when the name is only the article.
 func stripLeadingArticle(s string) string {
 	trimmed := strings.TrimSpace(s)
 	lower := strings.ToLower(trimmed)
@@ -108,7 +155,6 @@ func stripLeadingArticle(s string) string {
 	return trimmed
 }
 
-// featingMarkers: marker text → media_file_artists role.
 var featingMarkers = []struct {
 	marker string
 	role   string
@@ -118,19 +164,35 @@ var featingMarkers = []struct {
 	{" with ", "with"},
 }
 
-// splitArtists splits one ARTIST tag value on feat./ft./with markers.
-// The first segment is the main artist; later segments become
-// media_file_artists roles, not separate combined names
-// (m1-scanner.md §4).
-func splitArtists(value string) []ArtistRef {
-	segments := splitFeaturing(value)
-	out := make([]ArtistRef, 0, len(segments))
-	for _, seg := range segments {
-		name := strings.TrimSpace(seg.text)
-		if name == "" {
-			continue
+var artistSeparators = []string{";", "/"}
+
+var genreSeparators = []string{";", ","}
+
+func splitOnAny(s string, seps []string) []string {
+	out := []string{s}
+	for _, sep := range seps {
+		var next []string
+		for _, p := range out {
+			next = append(next, strings.Split(p, sep)...)
 		}
-		role := seg.role
+		out = next
+	}
+	return out
+}
+
+func splitArtists(value string) []ArtistRef {
+	out := []ArtistRef{}
+	seen := map[string]bool{}
+	add := func(name, role string) {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			return
+		}
+		key := strings.ToLower(name)
+		if seen[key] {
+			return
+		}
+		seen[key] = true
 		out = append(out, ArtistRef{
 			ID:       artistID(name),
 			Name:     name,
@@ -138,21 +200,90 @@ func splitArtists(value string) []ArtistRef {
 			Role:     role,
 		})
 	}
+	for _, part := range splitOnAny(value, artistSeparators) {
+		for _, seg := range splitFeaturing(part) {
+			add(seg.text, seg.role)
+		}
+	}
+	return out
+}
+
+func formatDisplayArtists(names []string) string {
+	if len(names) == 0 {
+		return "Unknown Artist"
+	}
+	return formatDisplayNames(names)
+}
+
+// formatDisplayNames renders a multi-name credit: a single name as-is, otherwise "A, B & C".
+func formatDisplayNames(names []string) string {
+	if len(names) == 1 {
+		return names[0]
+	}
+	if len(names) == 0 {
+		return ""
+	}
+	return strings.Join(names[:len(names)-1], ", ") + " & " + names[len(names)-1]
+}
+
+func splitAlbumArtistParts(credit string) []string {
+	credit = strings.TrimSpace(credit)
+	if credit == "" {
+		return nil
+	}
+	if !strings.Contains(credit, ";") {
+		return []string{credit}
+	}
+	out := []string{}
+	seen := map[string]bool{}
+	for _, p := range strings.Split(credit, ";") {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		key := strings.ToLower(p)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, p)
+	}
+	return out
+}
+
+func isVariousArtists(credit string) bool {
+	return strings.EqualFold(credit, variousArtists)
+}
+
+func composerNames(vals []string) []string {
+	out := []string{}
+	seen := map[string]bool{}
+	for _, v := range vals {
+		for _, p := range splitOnAny(v, artistSeparators) {
+			p = strings.TrimSpace(p)
+			if p == "" {
+				continue
+			}
+			key := strings.ToLower(p)
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			out = append(out, p)
+		}
+	}
 	return out
 }
 
 type splitSeg struct {
 	text string
-	role string // role this segment carries (set for i > 0)
+	role string
 }
 
-// splitFeaturing finds every feat./ft./with marker and slices the value
-// into segments; segments after a marker carry that marker's role.
-// "A feat. B with C" → [A(''), B('feat'), C('with')].
 func splitFeaturing(value string) []splitSeg {
 	type cut struct {
-		start int // marker text begins here
-		end   int // marker text ends here (segment starts here)
+		start int
+		end   int
 		role  string
 	}
 	var cuts []cut
@@ -226,7 +357,37 @@ func parseYear(s string) int {
 	return y
 }
 
-// parseReplayGain parses "-8.5 dB" / "0.95" into a float.
+func parseDateValue(s string) string {
+	s = strings.TrimSpace(s)
+	parts := strings.FieldsFunc(s, func(r rune) bool {
+		return r == '-' || r == '/' || r == '.' || r == ' '
+	})
+	if len(parts) == 0 || len(parts) > 3 {
+		return ""
+	}
+	y, err := strconv.Atoi(parts[0])
+	if err != nil || y < 1000 || y > 9999 {
+		return ""
+	}
+	out := fmt.Sprintf("%04d", y)
+	if len(parts) == 1 {
+		return out
+	}
+	m, err := strconv.Atoi(parts[1])
+	if err != nil || m < 1 || m > 12 {
+		return ""
+	}
+	out += fmt.Sprintf("-%02d", m)
+	if len(parts) == 3 {
+		d, err := strconv.Atoi(parts[2])
+		if err != nil || d < 1 || d > 31 {
+			return ""
+		}
+		out += fmt.Sprintf("-%02d", d)
+	}
+	return out
+}
+
 func parseReplayGain(s string) float64 {
 	s = strings.TrimSpace(s)
 	s = strings.TrimSuffix(s, " dB")
@@ -277,8 +438,9 @@ func nullFloat(f float64) sql.NullFloat64 {
 	return sql.NullFloat64{Float64: f, Valid: true}
 }
 
-// parseFile reads tags + properties for one audio file and maps them to
-// a ParsedFile (m1-scanner.md §4).
+// ParseFile reads tags + properties for one audio file and maps them to a ParsedFile.
+func ParseFile(path string) (*ParsedFile, error) { return parseFile(path) }
+
 func parseFile(path string) (*ParsedFile, error) {
 	tags, err := taglib.ReadTags(path)
 	if err != nil {
@@ -301,12 +463,9 @@ func parseFile(path string) (*ParsedFile, error) {
 		Path:     path,
 		Size:     info.Size(),
 		Suffix:   ext,
-		// media_file.lyrics is NOT NULL default '[]'; a nil []byte would
-		// bind as NULL, so always start empty-JSON.
-		Lyrics: []byte("[]"),
+		Lyrics:   []byte("[]"),
 	}
 
-	// --- identity / naming ---
 	title := first(tags["TITLE"])
 	if title == "" {
 		title = strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
@@ -317,10 +476,15 @@ func parseFile(path string) (*ParsedFile, error) {
 	}
 
 	artistRefs := []ArtistRef{}
+	seenArtist := map[string]bool{}
 	for _, v := range tags["ARTIST"] {
-		refs := splitArtists(v)
-		if len(refs) > 0 {
-			artistRefs = append(artistRefs, refs...)
+		for _, a := range splitArtists(v) {
+			key := strings.ToLower(a.Name)
+			if seenArtist[key] {
+				continue
+			}
+			seenArtist[key] = true
+			artistRefs = append(artistRefs, a)
 		}
 	}
 	if len(artistRefs) == 0 {
@@ -330,52 +494,128 @@ func parseFile(path string) (*ParsedFile, error) {
 	}
 	mainArtist := artistRefs[0]
 
-	albumArtist := first(tags["ALBUMARTIST"])
-	if albumArtist == "" {
-		albumArtist = mainArtist.Name
+	var albumArtistParts []ArtistRef
+	seenAA := map[string]bool{}
+	for _, v := range tags["ALBUMARTIST"] {
+		for _, p := range splitOnAny(v, artistSeparators) {
+			p = strings.TrimSpace(p)
+			if p == "" {
+				continue
+			}
+			key := strings.ToLower(p)
+			if seenAA[key] {
+				continue
+			}
+			seenAA[key] = true
+			albumArtistParts = append(albumArtistParts, ArtistRef{
+				ID:       artistID(p),
+				Name:     p,
+				SortName: stripLeadingArticle(p),
+			})
+		}
+	}
+	albumArtist := mainArtist.Name
+	albumArtistKey := mainArtist.Name
+	if len(albumArtistParts) > 0 {
+		albumArtistKey = albumArtistParts[0].Name
+		albumArtist = strings.Join(tags["ALBUMARTIST"], "; ")
 	}
 
-	albumID := albumID(albumArtist, album)
+	albumID := albumID(albumArtistKey, album, albumDirFor(path))
 	track.AlbumID = nullStr(albumID)
 	track.Title = title
 	track.Album = album
 	track.Artist = mainArtist.Name
 	track.ArtistID = nullStr(mainArtist.ID)
 	track.AlbumArtist = albumArtist
-	track.Genre = first(tags["GENRE"])
-	track.Year = parseYear(first(tags["DATE"]))
-	track.DisplayArtist = mainArtist.Name
-	track.DisplayAlbumArtist = albumArtist
-	track.DisplayComposer = first(tags["COMPOSER"])
+	dateTag := first(tags["DATE"])
+	if dateTag == "" {
+		dateTag = first(tags["YEAR"])
+	}
+	track.Year = parseYear(dateTag)
+	track.ReleaseDate = parseDateValue(dateTag)
+	track.OriginalReleaseDate = parseDateValue(first(tags["ORIGINALDATE"]))
+	track.Version = first(tags["VERSION"])
+	track.MBZReleaseGroupID = first(tags["MUSICBRAINZ_RELEASEGROUPID"])
+	track.Label = first(tags["LABEL"])
+	track.ReleaseType = first(tags["RELEASETYPE"])
+	track.DisplayComposer = formatDisplayNames(composerNames(tags["COMPOSER"]))
 	track.Comment = first(tags["DESCRIPTION"])
 	track.ExplicitStatus = parseExplicit(first(tags["EXPLICIT"]))
 
+	trackArtistNames := make([]string, len(artistRefs))
+	for i, a := range artistRefs {
+		trackArtistNames[i] = a.Name
+	}
+	track.DisplayArtist = formatDisplayArtists(trackArtistNames)
+	albumArtistNames := make([]string, len(albumArtistParts))
+	for i, a := range albumArtistParts {
+		albumArtistNames[i] = a.Name
+	}
+	if len(albumArtistNames) == 0 {
+		albumArtistNames = trackArtistNames
+	}
+	track.DisplayAlbumArtist = formatDisplayArtists(albumArtistNames)
+
 	track.OrderTitle = title
 	track.SortTitle = stripLeadingArticle(title)
-	track.SortName = track.SortTitle // OpenSubsonic sortName = title sans articles
+	track.SortName = track.SortTitle
 
-	// --- structured lists ---
-	for _, g := range tags["GENRE"] {
-		track.GenresJSON = append(track.GenresJSON, types.ItemGenre{Name: g})
+	seenGenre := map[string]bool{}
+	for _, v := range tags["GENRE"] {
+		for _, g := range splitOnAny(v, genreSeparators) {
+			g = strings.TrimSpace(g)
+			if g == "" {
+				continue
+			}
+			key := strings.ToLower(g)
+			if seenGenre[key] {
+				continue
+			}
+			seenGenre[key] = true
+			track.GenresJSON = append(track.GenresJSON, types.ItemGenre{Name: g})
+			if track.Genre == "" {
+				track.Genre = g
+			}
+		}
 	}
 	for _, a := range artistRefs {
 		track.ArtistsJSON = append(track.ArtistsJSON, types.ArtistID3{ID: a.ID, Name: a.Name, SortName: a.SortName})
 	}
-	for _, v := range tags["ALBUMARTIST"] {
-		track.AlbumArtistsJSON = append(track.AlbumArtistsJSON, types.ArtistID3{ID: artistID(v), Name: v, SortName: stripLeadingArticle(v)})
+	for _, a := range albumArtistParts {
+		track.AlbumArtistsJSON = append(track.AlbumArtistsJSON, types.ArtistID3{ID: a.ID, Name: a.Name, SortName: a.SortName})
+	}
+	if len(track.AlbumArtistsJSON) == 0 {
+		track.AlbumArtistsJSON = append(track.AlbumArtistsJSON, types.ArtistID3{ID: mainArtist.ID, Name: mainArtist.Name, SortName: mainArtist.SortName})
 	}
 	if vals := tags["ISRC"]; len(vals) > 0 {
 		track.ISRCJSON = db.JSONSlice[string](vals)
 	}
 
-	// --- moods: TMOO, else genre map (delta v1.1), else [] ---
+	track.MusicBrainzRecordingID = first(tags["MUSICBRAINZ_TRACKID"])
+	track.MusicBrainzTrackID = first(tags["MUSICBRAINZ_RELEASETRACKID"])
+	track.MBZAlbumReleaseID = first(tags["MUSICBRAINZ_ALBUMID"])
+	if mbids := tags["MUSICBRAINZ_ARTISTID"]; len(mbids) > 0 {
+		for i := range artistRefs {
+			if i < len(mbids) {
+				artistRefs[i].MBZArtistID = strings.TrimSpace(mbids[i])
+			}
+		}
+	}
+	if ambids := tags["MUSICBRAINZ_ALBUMARTISTID"]; len(ambids) > 0 {
+		for i := range albumArtistParts {
+			if i < len(ambids) {
+				albumArtistParts[i].MBZArtistID = strings.TrimSpace(ambids[i])
+			}
+		}
+	}
+
 	if vals := tags["TMOO"]; len(vals) > 0 {
 		track.MoodsJSON = db.JSONSlice[string](vals)
 	} else if m := MoodsForGenre(track.Genre); m != "" {
 		track.MoodsJSON = []string{m}
 	}
 
-	// --- sequencing / tempo ---
 	track.TrackNumber = parseTrackNumber(first(tags["TRACKNUMBER"]))
 	track.DiscNumber = parseTrackNumber(first(tags["DISCNUMBER"]))
 	if s := first(tags["BPM"]); s != "" {
@@ -384,16 +624,32 @@ func parseFile(path string) (*ParsedFile, error) {
 		}
 	}
 
-	// --- embedded lyrics (USLT): stored as [{"text","source":"embedded"}] ---
-	// TagLib surfaces unsynced lyrics under LYRICS (FLAC vorbis field) or
-	// USLT (mp3 frame / m4a atom) depending on container.
+	for _, g := range tags["GROUPING"] {
+		if g = strings.TrimSpace(g); g != "" {
+			track.GroupingsJSON = append(track.GroupingsJSON, g)
+		}
+	}
+	if len(track.GroupingsJSON) > 0 {
+		track.GroupingsJSON = db.JSONSlice[string](dedupStrings(track.GroupingsJSON))
+	}
+	track.Work = first(tags["WORK"])
+	track.MBZWorkID = first(tags["MUSICBRAINZ_WORKID"])
+	track.MovementName = first(tags["MOVEMENTNAME"])
+	if s := first(tags["MOVEMENTNUMBER"]); s != "" {
+		track.MovementNumber, _ = strconv.Atoi(strings.TrimSpace(s))
+	}
+	if s := first(tags["MOVEMENTCOUNT"]); s != "" {
+		track.MovementCount, _ = strconv.Atoi(strings.TrimSpace(s))
+	}
+	track.DiscSubtitle = first(tags["DISCSUBTITLE"])
+	track.Disambiguation = first(tags["DISAMBIGUATION"])
+
 	if l := first(append(tags["LYRICS"], tags["USLT"]...)); l != "" {
 		if b, err := json.Marshal([]map[string]string{{"text": l, "source": "embedded"}}); err == nil {
 			track.Lyrics = b
 		}
 	}
 
-	// --- replay gain ---
 	if v := first(tags["REPLAYGAIN_TRACK_GAIN"]); v != "" {
 		track.RGTrackGain = nullFloat(parseReplayGain(v))
 	}
@@ -407,14 +663,12 @@ func parseFile(path string) (*ParsedFile, error) {
 		track.RGAlbumPeak = nullFloat(parseReplayGain(v))
 	}
 
-	// --- probe: duration/bitrate/rate/channels/depth (delta v1.4) ---
 	track.Duration = props.Length.Seconds()
 	track.BitRate = int(props.BitRate)
 	track.SampleRate = int(props.SampleRate)
 	track.Channels = int(props.Channels)
 	track.BitDepth = int(props.BitDepth)
 	if track.Duration <= 0 {
-		// Probe had no duration (rare); fall back to a duration tag.
 		if s := first(tags["DURATION"]); s != "" {
 			if n, err := strconv.ParseFloat(s, 64); err == nil {
 				track.Duration = n
@@ -422,7 +676,6 @@ func parseFile(path string) (*ParsedFile, error) {
 		}
 	}
 
-	// --- embedded art: first picture (front cover when present) ---
 	var artBytes []byte
 	var artExt string
 	if len(props.Images) > 0 {
@@ -432,18 +685,35 @@ func parseFile(path string) (*ParsedFile, error) {
 		}
 	}
 
+	var discArtBytes []byte
+	var discArtExt string
+	for idx, img := range props.Images {
+		if strings.EqualFold(img.Type, "Front Cover") {
+			continue
+		}
+		if b, err := taglib.ReadImageOptions(path, idx); err == nil && len(b) > 0 {
+			discArtBytes = b
+			discArtExt = mimeExt(img.MIMEType)
+			break
+		}
+	}
+
 	return &ParsedFile{
 		Path:    path,
 		Track:   track,
 		Artists: artistRefs,
+		Mtime:   info.ModTime().Unix(),
 		Album: AlbumRef{
 			ID:          albumID,
 			Name:        album,
 			SortName:    stripLeadingArticle(album),
 			AlbumArtist: albumArtist,
+			Artists:     albumArtistParts,
 		},
-		ArtBytes: artBytes,
-		ArtExt:   artExt,
+		ArtBytes:     artBytes,
+		ArtExt:       artExt,
+		DiscArtBytes: discArtBytes,
+		DiscArtExt:   discArtExt,
 	}, nil
 }
 

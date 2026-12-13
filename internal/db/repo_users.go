@@ -34,18 +34,18 @@ const (
 	queryDeleteUser          = `DELETE FROM user WHERE id = ?`
 	queryUpdateUserLastLogin = `UPDATE user SET last_login_at = ?, last_access_at = ? WHERE id = ?`
 
-	// User Props
 	querySetUserProp     = `INSERT OR REPLACE INTO user_props (user_id, key, value) VALUES (?, ?, ?)`
 	queryGetUserProp     = `SELECT value FROM user_props WHERE user_id = ? AND key = ?`
 	queryDeleteUserProp  = `DELETE FROM user_props WHERE user_id = ? AND key = ?`
 	queryGetAllUserProps = `SELECT key, value FROM user_props WHERE user_id = ?`
 
-	// Library Access
-	queryGrantLibraryAccess   = `INSERT OR IGNORE INTO user_library_access (user_id, library_id) VALUES (?, ?)`
-	queryRevokeLibraryAccess  = `DELETE FROM user_library_access WHERE user_id = ? AND library_id = ?`
-	queryGetUserLibraryAccess = `SELECT library_id FROM user_library_access WHERE user_id = ?`
+	queryGrantLibraryAccess        = `INSERT OR IGNORE INTO user_library_access (user_id, library_id) VALUES (?, ?)`
+	queryRevokeLibraryAccess       = `DELETE FROM user_library_access WHERE user_id = ? AND library_id = ?`
+	queryRevokeAllLibraryAccess    = `DELETE FROM user_library_access WHERE user_id = ?`
+	queryRevokeLibraryForAllExcept = `DELETE FROM user_library_access WHERE library_id = ? AND user_id <> ?`
+	queryCountLibraryAccess        = `SELECT COUNT(*) FROM user_library_access WHERE library_id = ?`
+	queryGetUserLibraryAccess      = `SELECT library_id FROM user_library_access WHERE user_id = ?`
 
-	// API Keys
 	apiKeyCols              = `id, user_id, name, api_key_hash, created_at, expires_at`
 	queryCreateAPIKey       = `INSERT INTO user_api_key (id, user_id, name, api_key_hash, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)`
 	queryGetAPIKeyByHash    = `SELECT ` + apiKeyCols + ` FROM user_api_key WHERE api_key_hash = ?`
@@ -83,7 +83,6 @@ func NewUserRepo(db DBExecutor) (*UserRepo, error) {
 	r := &UserRepo{db: db}
 	var err error
 
-	// Preparing every statement
 	stmts := []struct {
 		ptr **sql.Stmt
 		sql string
@@ -118,7 +117,6 @@ func NewUserRepo(db DBExecutor) (*UserRepo, error) {
 }
 
 func (r *UserRepo) Copy(db DBExecutor) *UserRepo {
-	// Standard copy pattern for transactions
 	return &UserRepo{
 		db:          db,
 		stmtGetUser: r.stmtGetUser, stmtGetUserByUsername: r.stmtGetUserByUsername, stmtGetUsers: r.stmtGetUsers,
@@ -187,8 +185,6 @@ func (r *UserRepo) UpdateUserLastLogin(ctx context.Context, id string) error {
 	return err
 }
 
-// --- Props (Settings) ---
-
 func (r *UserRepo) SetUserProp(ctx context.Context, userID, key, value string) error {
 	stmt := ResolveStmt(r.db, r.stmtSetUserProp)
 	_, err := stmt.ExecContext(ctx, userID, key, value)
@@ -204,8 +200,6 @@ func (r *UserRepo) GetUserProp(ctx context.Context, userID, key string) (string,
 	}
 	return val, err
 }
-
-// --- Library Access (Music Folders) ---
 
 func (r *UserRepo) GetUserLibraryAccess(ctx context.Context, userID string) ([]int, error) {
 	stmt := ResolveStmt(r.db, r.stmtGetUserLibraryAccess)
@@ -233,7 +227,31 @@ func (r *UserRepo) GrantLibraryAccess(ctx context.Context, userID string, librar
 	return err
 }
 
-// --- API Keys ---
+// RevokeLibraryAccessForAllExcept drops every user's access row for one library except the owner's.
+func (r *UserRepo) RevokeLibraryAccessForAllExcept(ctx context.Context, libraryID int, ownerID string) error {
+	_, err := r.db.ExecContext(ctx, queryRevokeLibraryForAllExcept, libraryID, ownerID)
+	return err
+}
+
+// CountLibraryAccess returns how many users hold an access row for the library.
+func (r *UserRepo) CountLibraryAccess(ctx context.Context, libraryID int) (int, error) {
+	var n int
+	err := r.db.QueryRowContext(ctx, queryCountLibraryAccess, libraryID).Scan(&n)
+	return n, err
+}
+
+// SetUserLibraryAccess replaces the user's library-access set: delete all rows, insert the given set.
+func (r *UserRepo) SetUserLibraryAccess(ctx context.Context, userID string, libraryIDs []int) error {
+	if _, err := r.db.ExecContext(ctx, queryRevokeAllLibraryAccess, userID); err != nil {
+		return fmt.Errorf("revoke all library access: %w", err)
+	}
+	for _, id := range libraryIDs {
+		if err := r.GrantLibraryAccess(ctx, userID, id); err != nil {
+			return fmt.Errorf("grant library %d: %w", id, err)
+		}
+	}
+	return nil
+}
 
 func (r *UserRepo) GetAPIKeyByHash(ctx context.Context, hash string) (*APIKeyModel, error) {
 	stmt := ResolveStmt(r.db, r.stmtGetAPIKeyByHash)
@@ -251,7 +269,66 @@ func (r *UserRepo) CreateAPIKey(ctx context.Context, k *APIKeyModel) error {
 	return err
 }
 
-// --- User Mutation ---
+func (r *UserRepo) GetAPIKeysByUserID(ctx context.Context, userID string) ([]*APIKeyModel, error) {
+	stmt := ResolveStmt(r.db, r.stmtGetAPIKeysByUID)
+	rows, err := stmt.QueryContext(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var keys []*APIKeyModel
+	for rows.Next() {
+		k := &APIKeyModel{}
+		if err := rows.Scan(&k.ID, &k.UserID, &k.Name, &k.APIKeyHash, &k.CreatedAt, &k.ExpiresAt); err != nil {
+			return nil, err
+		}
+		keys = append(keys, k)
+	}
+	return keys, rows.Err()
+}
+
+// DeleteAPIKey removes a key by id and reports whether a row was deleted.
+func (r *UserRepo) DeleteAPIKey(ctx context.Context, id string) (bool, error) {
+	stmt := ResolveStmt(r.db, r.stmtDeleteAPIKey)
+	res, err := stmt.ExecContext(ctx, id)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
+// APIKeyRecord is an API key + its owner's username.
+type APIKeyRecord struct {
+	APIKeyModel
+	UserName string
+}
+
+// ListAllAPIKeys returns every key with its owner's username.
+func (r *UserRepo) ListAllAPIKeys(ctx context.Context) ([]APIKeyRecord, error) {
+	rows, err := r.db.QueryContext(ctx, `
+		SELECT k.id, k.user_id, COALESCE(u.user_name, ''), k.name,
+		       k.api_key_hash, k.created_at, k.expires_at
+		FROM user_api_key k
+		LEFT JOIN user u ON u.id = k.user_id
+		ORDER BY k.created_at, k.id`)
+	if err != nil {
+		return nil, fmt.Errorf("list api keys: %w", err)
+	}
+	defer rows.Close()
+	var keys []APIKeyRecord
+	for rows.Next() {
+		var k APIKeyRecord
+		if err := rows.Scan(&k.ID, &k.UserID, &k.UserName, &k.Name, &k.APIKeyHash, &k.CreatedAt, &k.ExpiresAt); err != nil {
+			return nil, err
+		}
+		keys = append(keys, k)
+	}
+	return keys, rows.Err()
+}
 
 func (r *UserRepo) CreateUser(ctx context.Context, u *UserModel) error {
 	stmt := ResolveStmt(r.db, r.stmtCreateUser)

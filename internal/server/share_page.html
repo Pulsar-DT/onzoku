@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Onzoku share{{if .Description}} — {{.Description}}{{end}}</title>
+<style>
+  :root { color-scheme: dark light; }
+  body { font-family: system-ui, -apple-system, sans-serif; margin: 2rem auto; max-width: 40rem; padding: 0 1rem; background: #0f0f11; color: #eceef2; }
+  h1 { font-size: 1.4rem; }
+  .meta { color: #9ca3af; font-size: .9rem; }
+  .entry { margin: .5rem 0; }
+  audio { width: 100%; }
+  .entry img { float: left; margin-right: .6rem; border-radius: 4px; }
+  form { margin: 1rem 0; }
+  .bad { color: #b00020; font-size: .9rem; }
+</style>
+</head>
+<body>
+<h1>Onzoku share</h1>
+{{if .Description}}<p>{{.Description}}</p>{{end}}
+<p class="meta">by {{.Owner}}{{if .Expires}} &middot; expires {{.Expires}}{{end}}</p>
+{{if .HasPassword}}{{if not .PasswordBad}}
+<form method="get" action="/share/{{.ShareID}}">
+  <label>Password <input type="password" name="pass" autofocus></label>
+  <button type="submit">Open</button>
+</form>
+{{else}}
+<p class="bad">Wrong password.</p>
+<form method="get" action="/share/{{.ShareID}}">
+  <label>Password <input type="password" name="pass" autofocus></label>
+  <button type="submit">Retry</button>
+</form>
+{{end}}{{end}}
+{{if .Entries}}
+<ul>
+{{range .Entries}}
+  <li class="entry">
+    {{if .Cover}}<img src="{{.Cover}}" alt="" width="40" height="40" loading="lazy"> {{end}}{{.Title}}
+    <audio controls preload="none" src="{{.Stream}}"></audio>
+  </li>
+{{end}}
+</ul>
+{{else if not .PasswordBad}}
+<p class="meta">No entries.</p>
+{{end}}
+</body>
+</html>

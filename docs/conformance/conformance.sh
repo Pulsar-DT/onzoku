@@ -1,5 +1,5 @@
 #!/bin/sh
-# Lyra conformance harness v1 — M0 gate.
+# Onzoku conformance harness v1 — M0 gate.
 #
 # Locked format: docs/milestones/m0-foundation.md §4.
 # Implementation: POSIX shell + curl + jq (JSONP/XML via grep).
@@ -8,21 +8,29 @@
 #   conformance.sh <core|sweep|all>
 #
 # Environment:
-#   LYRA_URL    server base URL            (default http://localhost:4100)
-#   LYRA_USER   username                   (default admin)
-#   LYRA_PASS   password                   (default password)
-#   LYRA_APIKEY api key for tokenInfo      (optional)
+#   ONZOKU_URL    server base URL            (default http://localhost:4100)
+#   ONZOKU_USER   username                   (default admin)
+#   ONZOKU_PASS   password                   (default password)
+#   ONZOKU_APIKEY api key for tokenInfo      (optional)
 #
 # Exit: 0 when every check passed, 1 otherwise.
 
 set -u
 
-LYRA_URL="${LYRA_URL:-http://localhost:4100}"
-LYRA_USER="${LYRA_USER:-admin}"
-LYRA_PASS="${LYRA_PASS:-password}"
-LYRA_APIKEY="${LYRA_APIKEY:-}"
+# Serialize conformance runs: at boot some harnesses kill every `onzoku`
+# process (pkill -x onzoku), so two runs started at once SIGTERM each
+# other's in-flight server (seen 2026-11-13: m5-pass-pg lost 21/47
+# checks after a sibling harness killed its server 23 s in). flock
+# blocks until the previous run has finished.
+exec 200>/tmp/opencode/onzoku-conformance.lock
+flock 200
+
+ONZOKU_URL="${ONZOKU_URL:-http://localhost:4100}"
+ONZOKU_USER="${ONZOKU_USER:-admin}"
+ONZOKU_PASS="${ONZOKU_PASS:-password}"
+ONZOKU_APIKEY="${ONZOKU_APIKEY:-}"
 V="1.16.1"
-C="lyra-conformance"
+C="onzoku-conformance"
 
 PASS_COUNT=0
 FAIL_COUNT=0
@@ -32,7 +40,7 @@ fail() { FAIL_COUNT=$((FAIL_COUNT + 1)); echo "FAIL  $1  $2"; }
 
 # http <query> -> body on stdout, http status on fd 3
 http() {
-	curl -s -w '\n%{http_code}' --get "$LYRA_URL$1"
+	curl -s -w '\n%{http_code}' --get "$ONZOKU_URL$1"
 }
 
 # json_status <body> -> "ok" / "failed" / "missing"
@@ -127,10 +135,10 @@ check_jsonp() {
 	esac
 }
 
-CRED="u=$LYRA_USER&p=$LYRA_PASS"
+CRED="u=$ONZOKU_USER&p=$ONZOKU_PASS"
 
 core() {
-	echo "== conformance core: $LYRA_URL (user=$LYRA_USER) =="
+	echo "== conformance core: $ONZOKU_URL (user=$ONZOKU_USER) =="
 
 	for ep in ping getLicense; do
 		q="/rest/${ep}.view?c=$C&v=$V&$CRED"
@@ -139,18 +147,18 @@ core() {
 	done
 
 	# tokenInfo requires an API key; without one it must return 44.
-	if [ -n "$LYRA_APIKEY" ]; then
-		q="/rest/tokenInfo.view?c=$C&v=$V&apiKey=$LYRA_APIKEY"
+	if [ -n "$ONZOKU_APIKEY" ]; then
+		q="/rest/tokenInfo.view?c=$C&v=$V&apiKey=$ONZOKU_APIKEY"
 		check_envelope "tokenInfo" "$q" ok
 		check_jsonp "tokenInfo" "$q"
 	else
 		q="/rest/tokenInfo.view?c=$C&v=$V&apiKey=no-such-key"
 		check_envelope "tokenInfo (no key -> 44)" "$q" 44
-		echo "NOTE  tokenInfo positive case skipped (set LYRA_APIKEY to enable)"
+		echo "NOTE  tokenInfo positive case skipped (set ONZOKU_APIKEY to enable)"
 	fi
 
 	# Error matrix — each asserted in XML and JSON by check_envelope.
-	check_envelope "wrong password" "/rest/ping.view?c=$C&v=$V&u=$LYRA_USER&p=definitely-wrong" 40
+	check_envelope "wrong password" "/rest/ping.view?c=$C&v=$V&u=$ONZOKU_USER&p=definitely-wrong" 40
 	check_envelope "unknown user" "/rest/ping.view?c=$C&v=$V&u=nobody-here&p=x" 40
 	check_envelope "missing credentials" "/rest/ping.view?c=$C&v=$V" 10
 	check_envelope "unknown api key" "/rest/ping.view?c=$C&v=$V&apiKey=no-such-key" 44
@@ -289,7 +297,7 @@ check_route() {
 }
 
 sweep() {
-	echo "== conformance sweep: $LYRA_URL =="
+	echo "== conformance sweep: $ONZOKU_URL =="
 	for route in $ROUTES; do
 		case $route in
 		/rest/startScan.view | /rest/getScanStatus.view)

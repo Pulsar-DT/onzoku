@@ -19,8 +19,9 @@ type RecordLabel struct {
 
 // DiscTitle represents a disc title for an album.
 type DiscTitle struct {
-	Disc  int    `json:"disc" xml:"disc,attr"`
-	Title string `json:"title" xml:"title,attr"`
+	Disc     int    `json:"disc" xml:"disc,attr"`
+	Title    string `json:"title" xml:"title,attr"`
+	CoverArt string `json:"coverArt,omitempty" xml:"coverArt,attr,omitempty"`
 }
 
 // ReplayGain represents the replay gain data of a song.

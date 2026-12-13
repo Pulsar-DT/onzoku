@@ -4,7 +4,7 @@ package types
 type User struct {
 	ID                  string `json:"id" xml:"id,attr"`
 	Username            string `json:"username" xml:"username,attr"`
-	Password            string `json:"-" xml:"-"` // Never export password
+	Password            string `json:"-" xml:"-"`
 	Email               string `json:"email,omitempty" xml:"email,attr,omitempty"`
 	LDAPAuthenticated   bool   `json:"ldapAuthenticated,omitempty" xml:"ldapAuthenticated,attr,omitempty"`
 	ScrobblingEnabled   bool   `json:"scrobblingEnabled" xml:"scrobblingEnabled,attr"`
@@ -22,6 +22,7 @@ type User struct {
 	ShareRole           bool   `json:"shareRole" xml:"shareRole,attr"`
 	VideoConversionRole bool   `json:"videoConversionRole" xml:"videoConversionRole,attr"`
 	AvatarLastChanged   string `json:"avatarLastChanged,omitempty" xml:"avatarLastChanged,attr,omitempty"`
+	LastLoggedIn        string `json:"lastLoggedIn,omitempty" xml:"lastLoggedIn,attr,omitempty"`
 	Folder              []int  `json:"folder,omitempty" xml:"folder,omitempty"`
 	CreatedAt           string `json:"createdAt,omitempty" xml:"createdAt,attr,omitempty"`
 }

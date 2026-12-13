@@ -1,12 +1,13 @@
 package subsonic
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
 
-	"github.com/ctag07/Lyra/internal/types"
+	"github.com/rapidfuge/onzoku/internal/types"
 )
 
 type Params struct {
@@ -22,12 +23,21 @@ type Params struct {
 
 func ParseParams(r *http.Request) (*Params, *types.Error) {
 
+	if err := r.ParseMultipartForm(32 << 20); err != nil && !errors.Is(err, http.ErrNotMultipart) {
+		return nil, NewError(ErrGeneric)
+	}
 	if err := r.ParseForm(); err != nil {
 		return nil, NewError(ErrGeneric)
 	}
 	q := r.Form
+	if r.MultipartForm != nil {
+		for k, vs := range r.MultipartForm.Value {
+			if _, ok := q[k]; !ok {
+				q[k] = vs
+			}
+		}
+	}
 
-	// Can't have an API key and username
 	if q.Has("apiKey") && q.Has("u") {
 		return nil, NewError(ErrConflictingAuth)
 	}
@@ -43,7 +53,6 @@ func ParseParams(r *http.Request) (*Params, *types.Error) {
 		return nil, NewError(ErrMissingParameter)
 	}
 
-	// Check required params
 	version := q.Get("v")
 	if version == "" {
 		return nil, NewError(ErrMissingParameter)
@@ -59,7 +68,7 @@ func ParseParams(r *http.Request) (*Params, *types.Error) {
 
 	format := q.Get("f")
 	if format == "" {
-		format = "xml" // default
+		format = "xml"
 	}
 	if format != "json" && format != "xml" && format != "jsonp" {
 		err := NewError(ErrGeneric)
@@ -85,11 +94,9 @@ func isVersionCompatible(clientVer, serverVer string) bool {
 	cV := strings.Split(clientVer, ".")
 	sV := strings.Split(serverVer, ".")
 
-	// Compare Major
 	if cV[0] != sV[0] {
 		return false
 	}
-	// Compare Minor
 	if len(cV) > 1 && len(sV) > 1 {
 		cMin, _ := strconv.Atoi(cV[1])
 		sMin, _ := strconv.Atoi(sV[1])

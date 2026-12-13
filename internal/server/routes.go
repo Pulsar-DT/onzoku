@@ -2,119 +2,164 @@ package server
 
 import (
 	"net/http"
+	"strings"
 
-	"github.com/ctag07/Lyra/internal/subsonic"
+	"github.com/rapidfuge/onzoku/internal/subsonic"
+	"github.com/rapidfuge/onzoku/internal/webadmin"
+	"github.com/rapidfuge/onzoku/internal/webclient"
 )
 
+func view(mux *http.ServeMux, path string, h http.Handler) {
+	mux.Handle(path, h)
+	if strings.HasSuffix(path, ".view") {
+		mux.Handle(strings.TrimSuffix(path, ".view"), h)
+	} else {
+		mux.Handle(path+".view", h)
+	}
+}
+
 func (s *Server) registerRoutes(mux *http.ServeMux) {
-	//system_handlers.go
-	mux.Handle("/rest/ping.view", s.authenticated(subsonic.PermNone, s.pingHandler))
-	mux.Handle("/rest/getLicense.view", s.authenticated(subsonic.PermNone, s.getLicenseHandler))
-	mux.Handle("/rest/getOpenSubsonicExtensions.view", http.HandlerFunc(s.getOpenSubsonicExtensionsHandler))
-	mux.Handle("/rest/tokenInfo.view", s.authenticated(subsonic.PermNone, s.tokenInfoHandler))
+	view(mux, "/rest/ping.view", s.authenticated(subsonic.PermNone, s.pingHandler))
+	view(mux, "/rest/getLicense.view", s.authenticated(subsonic.PermNone, s.getLicenseHandler))
+	view(mux, "/rest/getOpenSubsonicExtensions.view", http.HandlerFunc(s.getOpenSubsonicExtensionsHandler))
+	view(mux, "/rest/tokenInfo.view", s.authenticated(subsonic.PermNone, s.tokenInfoHandler))
 
-	//browsing_handlers.go
-	mux.Handle("/rest/getMusicFolders.view", s.authenticated(subsonic.PermNone, s.getMusicFoldersHandler))
-	mux.Handle("/rest/getIndexes.view", s.authenticated(subsonic.PermNone, s.getIndexesHandler))
-	mux.Handle("/rest/getMusicDirectory.view", s.authenticated(subsonic.PermNone, s.getMusicDirectoryHandler))
-	mux.Handle("/rest/getGenres.view", s.authenticated(subsonic.PermNone, s.getGenresHandler))
-	mux.Handle("/rest/getArtists.view", s.authenticated(subsonic.PermNone, s.getArtistsHandler))
-	mux.Handle("/rest/getArtist.view", s.authenticated(subsonic.PermNone, s.getArtistHandler))
-	mux.Handle("/rest/getAlbum.view", s.authenticated(subsonic.PermNone, s.getAlbumHandler))
-	mux.Handle("/rest/getSong.view", s.authenticated(subsonic.PermNone, s.getSongHandler))
-	mux.Handle("/rest/getVideos.view", s.authenticated(subsonic.PermNone, s.getVideosHandler))
-	mux.Handle("/rest/getVideoInfo.view", s.authenticated(subsonic.PermNone, s.getVideoInfoHandler))
-	mux.Handle("/rest/getArtistInfo.view", s.authenticated(subsonic.PermNone, s.getArtistInfoHandler))
-	mux.Handle("/rest/getArtistInfo2.view", s.authenticated(subsonic.PermNone, s.getArtistInfo2Handler))
-	mux.Handle("/rest/getAlbumInfo.view", s.authenticated(subsonic.PermNone, s.getAlbumInfoHandler))
-	mux.Handle("/rest/getAlbumInfo2.view", s.authenticated(subsonic.PermNone, s.getAlbumInfo2Handler))
-	mux.Handle("/rest/getSimilarSongs.view", s.authenticated(subsonic.PermNone, s.getSimilarSongsHandler))
-	mux.Handle("/rest/getSimilarSongs2.view", s.authenticated(subsonic.PermNone, s.getSimilarSongs2Handler))
-	mux.Handle("/rest/getTopSongs.view", s.authenticated(subsonic.PermNone, s.getTopSongsHandler))
+	view(mux, "/rest/getMusicFolders.view", s.authenticated(subsonic.PermNone, s.getMusicFoldersHandler))
+	view(mux, "/rest/getIndexes.view", s.authenticated(subsonic.PermNone, s.getIndexesHandler))
+	view(mux, "/rest/getMusicDirectory.view", s.authenticated(subsonic.PermNone, s.getMusicDirectoryHandler))
+	view(mux, "/rest/getGenres.view", s.authenticated(subsonic.PermNone, s.getGenresHandler))
+	view(mux, "/rest/getArtists.view", s.authenticated(subsonic.PermNone, s.getArtistsHandler))
+	view(mux, "/rest/getArtist.view", s.authenticated(subsonic.PermNone, s.getArtistHandler))
+	view(mux, "/rest/getAlbum.view", s.authenticated(subsonic.PermNone, s.getAlbumHandler))
+	view(mux, "/rest/getSong.view", s.authenticated(subsonic.PermNone, s.getSongHandler))
+	view(mux, "/rest/getVideos.view", s.authenticated(subsonic.PermNone, s.getVideosHandler))
+	view(mux, "/rest/getVideoInfo.view", s.authenticated(subsonic.PermNone, s.getVideoInfoHandler))
+	view(mux, "/rest/getArtistInfo.view", s.authenticated(subsonic.PermNone, s.getArtistInfoHandler))
+	view(mux, "/rest/getArtistInfo2.view", s.authenticated(subsonic.PermNone, s.getArtistInfo2Handler))
+	view(mux, "/rest/getAlbumInfo.view", s.authenticated(subsonic.PermNone, s.getAlbumInfoHandler))
+	view(mux, "/rest/getAlbumInfo2.view", s.authenticated(subsonic.PermNone, s.getAlbumInfo2Handler))
+	view(mux, "/rest/getSimilarSongs.view", s.authenticated(subsonic.PermNone, s.getSimilarSongsHandler))
+	view(mux, "/rest/getSimilarSongs2.view", s.authenticated(subsonic.PermNone, s.getSimilarSongs2Handler))
+	view(mux, "/rest/getTopSongs.view", s.authenticated(subsonic.PermNone, s.getTopSongsHandler))
+	view(mux, "/rest/getSonicSimilarTracks.view", s.authenticated(subsonic.PermNone, s.getSonicSimilarTracksHandler))
+	view(mux, "/rest/findSonicPath.view", s.authenticated(subsonic.PermNone, s.findSonicPathHandler))
 
-	//album_song_lists_handlers.go
-	mux.Handle("/rest/getAlbumList.view", s.authenticated(subsonic.PermNone, s.getAlbumListHandler))
-	mux.Handle("/rest/getAlbumList2.view", s.authenticated(subsonic.PermNone, s.getAlbumList2Handler))
-	mux.Handle("/rest/getRandomSongs.view", s.authenticated(subsonic.PermNone, s.getRandomSongsHandler))
-	mux.Handle("/rest/getSongsByGenre.view", s.authenticated(subsonic.PermNone, s.getSongsByGenreHandler))
-	mux.Handle("/rest/getNowPlaying.view", s.authenticated(subsonic.PermNone, s.getNowPlayingHandler))
-	mux.Handle("/rest/getStarred.view", s.authenticated(subsonic.PermNone, s.getStarredHandler))
-	mux.Handle("/rest/getStarred2.view", s.authenticated(subsonic.PermNone, s.getStarred2Handler))
+	view(mux, "/rest/getAlbumList.view", s.authenticated(subsonic.PermNone, s.getAlbumListHandler))
+	view(mux, "/rest/getAlbumList2.view", s.authenticated(subsonic.PermNone, s.getAlbumList2Handler))
+	view(mux, "/rest/getRandomSongs.view", s.authenticated(subsonic.PermNone, s.getRandomSongsHandler))
+	view(mux, "/rest/getSongsByGenre.view", s.authenticated(subsonic.PermNone, s.getSongsByGenreHandler))
+	view(mux, "/rest/getNowPlaying.view", s.authenticated(subsonic.PermNone, s.getNowPlayingHandler))
+	view(mux, "/rest/getStarred.view", s.authenticated(subsonic.PermNone, s.getStarredHandler))
+	view(mux, "/rest/getStarred2.view", s.authenticated(subsonic.PermNone, s.getStarred2Handler))
 
-	//searching_handlers.go
-	mux.Handle("/rest/search.view", s.authenticated(subsonic.PermNone, s.searchHandler))
-	mux.Handle("/rest/search2.view", s.authenticated(subsonic.PermNone, s.search2Handler))
-	mux.Handle("/rest/search3.view", s.authenticated(subsonic.PermNone, s.search3Handler))
+	view(mux, "/rest/search.view", s.authenticated(subsonic.PermNone, s.searchHandler))
+	view(mux, "/rest/search2.view", s.authenticated(subsonic.PermNone, s.search2Handler))
+	view(mux, "/rest/search3.view", s.authenticated(subsonic.PermNone, s.search3Handler))
 
-	//playlists_handlers.go
-	mux.Handle("/rest/getPlaylists.view", s.authenticated(subsonic.PermPlaylist, s.getPlaylistsHandler))
-	mux.Handle("/rest/getPlaylist.view", s.authenticated(subsonic.PermPlaylist, s.getPlaylistHandler))
-	mux.Handle("/rest/createPlaylist.view", s.authenticated(subsonic.PermPlaylist, s.createPlaylistHandler))
-	mux.Handle("/rest/updatePlaylist.view", s.authenticated(subsonic.PermPlaylist, s.updatePlaylistHandler))
-	mux.Handle("/rest/deletePlaylist.view", s.authenticated(subsonic.PermPlaylist, s.deletePlaylistHandler))
+	view(mux, "/rest/getPlaylists.view", s.authenticated(subsonic.PermPlaylist, s.getPlaylistsHandler))
+	view(mux, "/rest/getPlaylist.view", s.authenticated(subsonic.PermPlaylist, s.getPlaylistHandler))
+	view(mux, "/rest/createPlaylist.view", s.authenticated(subsonic.PermPlaylist, s.createPlaylistHandler))
+	view(mux, "/rest/updatePlaylist.view", s.authenticated(subsonic.PermPlaylist, s.updatePlaylistHandler))
+	view(mux, "/rest/deletePlaylist.view", s.authenticated(subsonic.PermPlaylist, s.deletePlaylistHandler))
 
-	//media_retrieval_handlers.go
-	mux.Handle("/rest/stream.view", s.authenticated(subsonic.PermStream, s.streamHandler))
-	mux.Handle("/rest/download.view", s.authenticated(subsonic.PermDownload, s.downloadHandler))
-	mux.Handle("/rest/hls.m3u8", s.authenticated(subsonic.PermStream, s.hlsHandler))
-	mux.Handle("/rest/getCaptions.view", s.authenticated(subsonic.PermNone, s.getCaptionsHandler))
-	mux.Handle("/rest/getCoverArt.view", s.authenticated(subsonic.PermNone, s.getCoverArtHandler))
-	mux.Handle("/rest/getLyrics.view", s.authenticated(subsonic.PermNone, s.getLyricsHandler))
-	mux.Handle("/rest/getLyricsBySongId.view", s.authenticated(subsonic.PermNone, s.getLyricsBySongIdHandler))
-	mux.Handle("/rest/getAvatar.view", s.authenticated(subsonic.PermNone, s.getAvatarHandler))
+	view(mux, "/rest/stream.view", s.authenticated(subsonic.PermStream, s.streamHandler))
+	view(mux, "/rest/download.view", s.authenticated(subsonic.PermDownload, s.downloadHandler))
+	view(mux, "/rest/getTranscodeDecision.view", s.authenticated(subsonic.PermStream, s.getTranscodeDecisionHandler))
+	view(mux, "/rest/getTranscodeStream.view", s.authenticated(subsonic.PermStream, s.getTranscodeStreamHandler))
+	view(mux, "/rest/hls.m3u8", s.authenticated(subsonic.PermStream, s.hlsHandler))
+	view(mux, "/rest/getCaptions.view", s.authenticated(subsonic.PermNone, s.getCaptionsHandler))
+	view(mux, "/rest/getCoverArt.view", s.authenticated(subsonic.PermNone, s.getCoverArtHandler))
+	view(mux, "/rest/getLyrics.view", s.authenticated(subsonic.PermNone, s.getLyricsHandler))
+	view(mux, "/rest/getLyricsByArtist.view", s.authenticated(subsonic.PermNone, s.getLyricsByArtistHandler))
+	view(mux, "/rest/getLyricsBySongId.view", s.authenticated(subsonic.PermNone, s.getLyricsBySongIdHandler))
+	view(mux, "/rest/getLyricProviders.view", s.authenticated(subsonic.PermNone, s.getLyricProvidersHandler))
+	view(mux, "/rest/setLyricProviders.view", s.authenticated(subsonic.PermNone, s.setLyricProvidersHandler))
+	view(mux, "/rest/getAvatar.view", s.authenticated(subsonic.PermNone, s.getAvatarHandler))
 
-	//media_annotation_handlers.go
-	mux.Handle("/rest/star.view", s.authenticated(subsonic.PermNone, s.starHandler))
-	mux.Handle("/rest/unstar.view", s.authenticated(subsonic.PermNone, s.unstarHandler))
-	mux.Handle("/rest/setRating.view", s.authenticated(subsonic.PermNone, s.setRatingHandler))
-	mux.Handle("/rest/scrobble.view", s.authenticated(subsonic.PermNone, s.scrobbleHandler))
+	view(mux, "/rest/star.view", s.authenticated(subsonic.PermNone, s.starHandler))
+	view(mux, "/rest/unstar.view", s.authenticated(subsonic.PermNone, s.unstarHandler))
+	view(mux, "/rest/setRating.view", s.authenticated(subsonic.PermNone, s.setRatingHandler))
+	view(mux, "/rest/scrobble.view", s.authenticated(subsonic.PermNone, s.scrobbleHandler))
+	view(mux, "/rest/reportPlayback.view", s.authenticated(subsonic.PermNone, s.reportPlaybackHandler))
+	view(mux, "/rest/getScrobbles.view", s.authenticated(subsonic.PermNone, s.getScrobblesHandler))
 
-	//sharing_handlers.go
-	mux.Handle("/rest/getShares.view", s.authenticated(subsonic.PermShare, s.getSharesHandler))
-	mux.Handle("/rest/createShare.view", s.authenticated(subsonic.PermShare, s.createShareHandler))
-	mux.Handle("/rest/updateShare.view", s.authenticated(subsonic.PermShare, s.updateShareHandler))
-	mux.Handle("/rest/deleteShare.view", s.authenticated(subsonic.PermShare, s.deleteShareHandler))
+	view(mux, "/rest/onzoku/integrations", s.authenticated(subsonic.PermNone, s.onzokuIntegrationsHandler))
+	view(mux, "/rest/onzoku/integrations/listenBrainz/link", s.authenticated(subsonic.PermNone, s.listenBrainzLinkHandler))
+	view(mux, "/rest/onzoku/integrations/listenBrainz/unlink", s.authenticated(subsonic.PermNone, s.listenBrainzUnlinkHandler))
+	view(mux, "/rest/onzoku/integrations/listenBrainz/sync", s.authenticated(subsonic.PermNone, s.listenBrainzSyncHandler))
+	view(mux, "/rest/onzoku/integrations/musicBrainz/artistInfo", s.authenticated(subsonic.PermAdmin, s.musicBrainzArtistInfoHandler))
+	view(mux, "/rest/onzoku/integrations/musicBrainz/albumInfo", s.authenticated(subsonic.PermAdmin, s.musicBrainzAlbumInfoHandler))
+	view(mux, "/rest/onzoku/integrations/audiomuse/link", s.authenticated(subsonic.PermAdmin, s.onzokuAudioMuseLinkHandler))
+	view(mux, "/rest/onzoku/integrations/audiomuse/unlink", s.authenticated(subsonic.PermAdmin, s.onzokuAudioMuseUnlinkHandler))
 
-	//podcast_handlers.go
-	mux.Handle("/rest/getPodcasts.view", s.authenticated(subsonic.PermNone, s.getPodcastsHandler))
-	mux.Handle("/rest/getNewestPodcasts.view", s.authenticated(subsonic.PermNone, s.getNewestPodcastsHandler))
-	mux.Handle("/rest/refreshPodcasts.view", s.authenticated(subsonic.PermPodcast, s.refreshPodcastsHandler))
-	mux.Handle("/rest/createPodcastChannel.view", s.authenticated(subsonic.PermPodcast, s.createPodcastChannelHandler))
-	mux.Handle("/rest/deletePodcastChannel.view", s.authenticated(subsonic.PermPodcast, s.deletePodcastChannelHandler))
-	mux.Handle("/rest/deletePodcastEpisode.view", s.authenticated(subsonic.PermPodcast, s.deletePodcastEpisodeHandler))
-	mux.Handle("/rest/downloadPodcastEpisode.view", s.authenticated(subsonic.PermPodcast, s.downloadPodcastEpisodeHandler))
+	view(mux, "/rest/getShares.view", s.authenticated(subsonic.PermShare, s.getSharesHandler))
+	view(mux, "/rest/createShare.view", s.authenticated(subsonic.PermShare, s.createShareHandler))
+	view(mux, "/rest/updateShare.view", s.authenticated(subsonic.PermShare, s.updateShareHandler))
+	view(mux, "/rest/deleteShare.view", s.authenticated(subsonic.PermShare, s.deleteShareHandler))
 
-	//jukebox_handlers.go
-	mux.Handle("/rest/jukeboxControl.view", s.authenticated(subsonic.PermJukebox, s.jukeboxControlHandler))
+	mux.Handle("/share/", http.HandlerFunc(s.sharePageHandler))
+	view(mux, "/rest/getShare.view", http.HandlerFunc(s.getShareViewHandler))
+	view(mux, "/rest/shareStream.view", http.HandlerFunc(s.shareStreamViewHandler))
+	view(mux, "/rest/shareLyrics.view", http.HandlerFunc(s.shareLyricsViewHandler))
+	view(mux, "/rest/publicCover.view", http.HandlerFunc(s.publicCoverViewHandler))
 
-	//internet_radio_handlers.go
-	mux.Handle("/rest/getInternetRadioStations.view", s.authenticated(subsonic.PermNone, s.getInternetRadioStationsHandler))
-	mux.Handle("/rest/createInternetRadioStation.view", s.authenticated(subsonic.PermAdmin, s.createInternetRadioStationHandler))
-	mux.Handle("/rest/updateInternetRadioStation.view", s.authenticated(subsonic.PermAdmin, s.updateInternetRadioStationHandler))
-	mux.Handle("/rest/deleteInternetRadioStation.view", s.authenticated(subsonic.PermAdmin, s.deleteInternetRadioStationHandler))
+	view(mux, "/rest/getPodcasts.view", s.authenticated(subsonic.PermNone, s.getPodcastsHandler))
+	view(mux, "/rest/getNewestPodcasts.view", s.authenticated(subsonic.PermNone, s.getNewestPodcastsHandler))
+	view(mux, "/rest/refreshPodcasts.view", s.authenticated(subsonic.PermPodcast, s.refreshPodcastsHandler))
+	view(mux, "/rest/createPodcastChannel.view", s.authenticated(subsonic.PermPodcast, s.createPodcastChannelHandler))
+	view(mux, "/rest/deletePodcastChannel.view", s.authenticated(subsonic.PermPodcast, s.deletePodcastChannelHandler))
+	view(mux, "/rest/deletePodcastEpisode.view", s.authenticated(subsonic.PermPodcast, s.deletePodcastEpisodeHandler))
+	view(mux, "/rest/downloadPodcastEpisode.view", s.authenticated(subsonic.PermPodcast, s.downloadPodcastEpisodeHandler))
 
-	//chat_handlers.go
-	mux.Handle("/rest/addChatMessage.view", s.authenticated(subsonic.PermComment, s.addChatMessageHandler))
-	mux.Handle("/rest/getChatMessages.view", s.authenticated(subsonic.PermComment, s.getChatMessagesHandler))
+	view(mux, "/rest/jukeboxControl.view", s.authenticated(subsonic.PermJukebox, s.jukeboxControlHandler))
 
-	//user_management_handlers.go
-	mux.Handle("/rest/getUser.view", s.authenticated(subsonic.PermNone, s.getUserHandler))
-	mux.Handle("/rest/getUsers.view", s.authenticated(subsonic.PermAdmin, s.getUsersHandler))
-	mux.Handle("/rest/createUser.view", s.authenticated(subsonic.PermAdmin, s.createUserHandler))
-	mux.Handle("/rest/updateUser.view", s.authenticated(subsonic.PermAdmin, s.updateUserHandler))
-	mux.Handle("/rest/deleteUser.view", s.authenticated(subsonic.PermAdmin, s.deleteUserHandler))
-	mux.Handle("/rest/changePassword.view", s.authenticated(subsonic.PermSettings, s.changePasswordHandler))
+	view(mux, "/rest/getInternetRadioStations.view", s.authenticated(subsonic.PermNone, s.getInternetRadioStationsHandler))
+	view(mux, "/rest/createInternetRadioStation.view", s.authenticated(subsonic.PermAdmin, s.createInternetRadioStationHandler))
+	view(mux, "/rest/updateInternetRadioStation.view", s.authenticated(subsonic.PermAdmin, s.updateInternetRadioStationHandler))
+	view(mux, "/rest/deleteInternetRadioStation.view", s.authenticated(subsonic.PermAdmin, s.deleteInternetRadioStationHandler))
 
-	//bookmarks_handlers.go
-	mux.Handle("/rest/getBookmarks.view", s.authenticated(subsonic.PermNone, s.getBookmarksHandler))
-	mux.Handle("/rest/createBookmark.view", s.authenticated(subsonic.PermNone, s.createBookmarkHandler))
-	mux.Handle("/rest/deleteBookmark.view", s.authenticated(subsonic.PermNone, s.deleteBookmarkHandler))
-	mux.Handle("/rest/getPlayQueue.view", s.authenticated(subsonic.PermNone, s.getPlayQueueHandler))
-	mux.Handle("/rest/savePlayQueue.view", s.authenticated(subsonic.PermNone, s.savePlayQueueHandler))
-	mux.Handle("/rest/getPlayQueueByIndex.view", s.authenticated(subsonic.PermNone, s.getPlayQueueByIndexHandler))
-	mux.Handle("/rest/savePlayQueueByIndex.view", s.authenticated(subsonic.PermNone, s.savePlayQueueByIndexHandler))
+	view(mux, "/rest/addChatMessage.view", s.authenticated(subsonic.PermComment, s.addChatMessageHandler))
+	view(mux, "/rest/getChatMessages.view", s.authenticated(subsonic.PermComment, s.getChatMessagesHandler))
 
-	//media_library_scanning_handlers.go
-	mux.Handle("/rest/getScanStatus.view", s.authenticated(subsonic.PermNone, s.getScanStatusHandler))
-	mux.Handle("/rest/startScan.view", s.authenticated(subsonic.PermAdmin, s.startScanHandler))
+	view(mux, "/rest/upload.view", s.authenticated(subsonic.PermNone, s.uploadHandler))
+
+	view(mux, "/rest/getUser.view", s.authenticated(subsonic.PermNone, s.getUserHandler))
+	view(mux, "/rest/getUsers.view", s.authenticated(subsonic.PermAdmin, s.getUsersHandler))
+	view(mux, "/rest/createUser.view", s.authenticated(subsonic.PermAdmin, s.createUserHandler))
+	view(mux, "/rest/updateUser.view", s.authenticated(subsonic.PermAdmin, s.updateUserHandler))
+	view(mux, "/rest/deleteUser.view", s.authenticated(subsonic.PermAdmin, s.deleteUserHandler))
+	view(mux, "/rest/changePassword.view", s.authenticated(subsonic.PermSettings, s.changePasswordHandler))
+
+	view(mux, "/rest/getBookmarks.view", s.authenticated(subsonic.PermNone, s.getBookmarksHandler))
+	view(mux, "/rest/createBookmark.view", s.authenticated(subsonic.PermNone, s.createBookmarkHandler))
+	view(mux, "/rest/deleteBookmark.view", s.authenticated(subsonic.PermNone, s.deleteBookmarkHandler))
+	view(mux, "/rest/getPlayQueue.view", s.authenticated(subsonic.PermNone, s.getPlayQueueHandler))
+	view(mux, "/rest/savePlayQueue.view", s.authenticated(subsonic.PermNone, s.savePlayQueueHandler))
+	view(mux, "/rest/getPlayQueueByIndex.view", s.authenticated(subsonic.PermNone, s.getPlayQueueByIndexHandler))
+	view(mux, "/rest/savePlayQueueByIndex.view", s.authenticated(subsonic.PermNone, s.savePlayQueueByIndexHandler))
+
+	view(mux, "/rest/getScanStatus.view", s.authenticated(subsonic.PermNone, s.getScanStatusHandler))
+	view(mux, "/rest/startScan.view", s.authenticated(subsonic.PermAdmin, s.startScanHandler))
+
+	view(mux, "/rest/onzoku/apiKey", s.authenticated(subsonic.PermAdmin, s.onzokuAPIKeyHandler))
+	view(mux, "/rest/onzoku/scan", s.authenticated(subsonic.PermNone, s.onzokuScanHandler))
+	view(mux, "/rest/onzoku/server", s.authenticated(subsonic.PermAdmin, s.onzokuServerHandler))
+	view(mux, "/rest/onzoku/logs", s.authenticated(subsonic.PermAdmin, s.onzokuLogsHandler))
+	view(mux, "/rest/onzoku/logs/download", s.authenticated(subsonic.PermAdmin, s.onzokuLogsDownloadHandler))
+	view(mux, "/rest/onzoku/transcodeProfile", s.authenticated(subsonic.PermAdmin, s.onzokuTranscodeProfileHandler))
+	view(mux, "/rest/onzoku/library", s.authenticated(subsonic.PermAdmin, s.onzokuLibraryHandler))
+	view(mux, "/rest/onzoku/lyricsTrace", s.authenticated(subsonic.PermAdmin, s.lyricsTraceHandler))
+	view(mux, "/rest/onzoku/uploadLibrary", s.authenticated(subsonic.PermNone, s.onzokuUploadLibraryHandler))
+
+	mux.Handle("/admin", http.HandlerFunc(s.adminRedirectHandler))
+	mux.Handle("/admin/", http.StripPrefix("/admin", webadmin.Handler()))
+	mux.Handle("/", webclient.Handler(s.config.WebDir, "Onzoku"))
+}
+
+func (s *Server) adminRedirectHandler(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/admin" {
+		http.Redirect(w, r, "/admin/", http.StatusFound)
+		return
+	}
+	http.NotFound(w, r)
 }

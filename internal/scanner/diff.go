@@ -1,0 +1,213 @@
+package scanner
+
+import (
+	"sort"
+	"strings"
+
+	"github.com/rapidfuge/onzoku/internal/db"
+)
+
+// WorkKind is one unit of scanner work.
+type WorkKind int
+
+const (
+	WorkAdd WorkKind = iota
+	WorkReparse
+	WorkMove
+	WorkDelete
+	WorkLyrics
+)
+
+// WorkItem is one unit of work produced by the diff.
+type WorkItem struct {
+	Kind    WorkKind
+	Path    string
+	TrackID string
+	Lrc     string
+	Track   string
+	Present bool
+}
+
+// GoneFile is a manifest row for a file no longer on disk.
+type GoneFile struct {
+	Path    string
+	Hash    string
+	TrackID string
+}
+
+// MoveGroup is one ambiguous (size,mtime) collision bucket: ≥2 gone × ≥2 appeared sharing the pair.
+type MoveGroup struct {
+	Size   int64
+	Mtime  int64
+	Gone   []GoneFile
+	Appear []string
+}
+
+// Plan is the diff output holding work items and skipped unchanged file counts.
+type Plan struct {
+	Add       []string
+	Reparse   []string
+	Move      []WorkItem
+	Delete    []WorkItem
+	Lyrics    []WorkItem
+	Ambiguous []MoveGroup
+	Skipped   int
+}
+
+func (p *Plan) total() int {
+	return len(p.Add) + len(p.Reparse) + len(p.Move) + len(p.Delete) + len(p.Lyrics)
+}
+
+type smtime struct {
+	size  int64
+	mtime int64
+}
+
+func keyOf(r db.ScanFileRow) smtime { return smtime{r.Size, r.Mtime} }
+
+func diff(old, new []db.ScanFileRow, tracks map[string]string) *Plan {
+	oldByPath := make(map[string]db.ScanFileRow, len(old))
+	for _, r := range old {
+		oldByPath[r.Path] = r
+	}
+	newByPath := make(map[string]db.ScanFileRow, len(new))
+	for _, r := range new {
+		newByPath[r.Path] = r
+	}
+
+	plan := &Plan{}
+
+	goneByKey := map[smtime][]GoneFile{}
+	appearByKey := map[smtime][]string{}
+	for path, r := range oldByPath {
+		if r.Type != "audio" {
+			continue
+		}
+		if _, ok := newByPath[path]; ok {
+			continue
+		}
+		g := GoneFile{Path: path, Hash: r.Hash, TrackID: r.MediaFileID}
+		if g.TrackID == "" {
+			g.TrackID = tracks[path]
+		}
+		k := keyOf(r)
+		goneByKey[k] = append(goneByKey[k], g)
+	}
+	for path, trackID := range tracks {
+		if _, ok := newByPath[path]; ok {
+			continue
+		}
+		if _, ok := oldByPath[path]; ok {
+			continue
+		}
+		goneByKey[smtime{}] = append(goneByKey[smtime{}], GoneFile{Path: path, TrackID: trackID})
+	}
+	for path, r := range newByPath {
+		if r.Type != "audio" {
+			continue
+		}
+		if _, ok := oldByPath[path]; ok {
+			continue
+		}
+		k := keyOf(r)
+		appearByKey[k] = append(appearByKey[k], path)
+	}
+
+	keySet := map[smtime]bool{}
+	for k := range goneByKey {
+		keySet[k] = true
+	}
+	for k := range appearByKey {
+		keySet[k] = true
+	}
+	keys := make([]smtime, 0, len(keySet))
+	for k := range keySet {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].size != keys[j].size {
+			return keys[i].size < keys[j].size
+		}
+		return keys[i].mtime < keys[j].mtime
+	})
+
+	for _, k := range keys {
+		gone := goneByKey[k]
+		appear := appearByKey[k]
+		if len(gone) == 0 {
+			plan.Add = append(plan.Add, appear...)
+			continue
+		}
+		if len(appear) == 0 {
+			for _, g := range gone {
+				plan.Delete = append(plan.Delete, WorkItem{Kind: WorkDelete, Path: g.Path, TrackID: g.TrackID})
+			}
+			continue
+		}
+		if len(gone) == 1 && len(appear) == 1 {
+			plan.Move = append(plan.Move, WorkItem{Kind: WorkMove, Path: appear[0], TrackID: gone[0].TrackID})
+			continue
+		}
+		sort.Slice(gone, func(i, j int) bool { return gone[i].Path < gone[j].Path })
+		sort.Strings(appear)
+		plan.Ambiguous = append(plan.Ambiguous, MoveGroup{Size: k.size, Mtime: k.mtime, Gone: gone, Appear: appear})
+	}
+
+	parsed := make(map[string]bool, len(oldByPath))
+	for path, r := range oldByPath {
+		if r.MediaFileID != "" || tracks[path] != "" {
+			parsed[path] = true
+		}
+	}
+	for path, r := range oldByPath {
+		if r.Type != "audio" {
+			continue
+		}
+		nr, ok := newByPath[path]
+		if !ok {
+			continue
+		}
+		if nr.Size != r.Size || nr.Mtime != r.Mtime {
+			plan.Reparse = append(plan.Reparse, path)
+			continue
+		}
+		if parsed[path] {
+			plan.Skipped++
+			continue
+		}
+		plan.Add = append(plan.Add, path)
+	}
+
+	for path, r := range oldByPath {
+		if r.Type != "lrc" {
+			continue
+		}
+		if _, ok := newByPath[path]; ok {
+			continue
+		}
+		track := strings.TrimSuffix(path, ".lrc")
+		if newByPath[track].Type != "audio" {
+			continue
+		}
+		plan.Lyrics = append(plan.Lyrics, WorkItem{Kind: WorkLyrics, Lrc: path, Track: track, Present: false})
+	}
+	for path, r := range newByPath {
+		if r.Type != "lrc" {
+			continue
+		}
+		track := strings.TrimSuffix(path, ".lrc")
+		if newByPath[track].Type != "audio" {
+			continue
+		}
+		or, ok := oldByPath[path]
+		if !ok || or.Size != r.Size || or.Mtime != r.Mtime {
+			plan.Lyrics = append(plan.Lyrics, WorkItem{Kind: WorkLyrics, Lrc: path, Track: track, Present: true})
+		}
+	}
+
+	sort.Strings(plan.Add)
+	sort.Strings(plan.Reparse)
+	sort.Slice(plan.Lyrics, func(i, j int) bool { return plan.Lyrics[i].Lrc < plan.Lyrics[j].Lrc })
+	sort.Slice(plan.Delete, func(i, j int) bool { return plan.Delete[i].Path < plan.Delete[j].Path })
+	return plan
+}

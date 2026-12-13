@@ -1,12 +1,12 @@
 #!/bin/sh
-# Lyra scanner worker-pool benchmark — companion to docs/conformance/
-# m1-pass.sh. Compares scan wall time across LYRA_SCAN_WORKERS values on
+# Onzoku scanner worker-pool benchmark — companion to docs/conformance/
+# m1-pass.sh. Compares scan wall time across ONZOKU_SCAN_WORKERS values on
 # the same library:
 #
 #   sh test/scan-bench.sh [LIBRARY]
 #
 # Method (per worker count, per iteration):
-#   - fresh throwaway data dir (never touches a real $LYRA_DATA)
+#   - fresh throwaway data dir (never touches a real $ONZOKU_DATA)
 #   - boot the server: the first-boot auto-scan runs and is DISCARDED,
 #     but it warms the page cache and the DB for the measured scan
 #   - explicit startScan, timed from the scan row's started_at /
@@ -45,7 +45,7 @@ WARMUP="${BENCH_WARMUP:-2}"
 URL="http://localhost:$PORT"
 MKEY="0123456789abcdef0123456789abcdef"
 V="1.16.1"
-C="lyra-bench"
+C="onzoku-bench"
 U="admin"
 P="password"
 CLK_TCK=$(getconf CLK_TCK 2>/dev/null || echo 100)
@@ -64,7 +64,7 @@ python3 -c 'import sqlite3' 2>/dev/null || die "python3 sqlite3 module missing"
 AUDIO_COUNT=$(find "$LIB" -type f 2>/dev/null | grep -ciE '\.(flac|mp3|ogg|opus|m4a|aac|wav|aiff|ape|wv|dsf)$')
 [ "$AUDIO_COUNT" -gt 0 ] || die "no supported audio files under $LIB"
 
-WORK=$(mktemp -d /tmp/opencode/lyra-scan-bench.XXXXXX)
+WORK=$(mktemp -d /tmp/opencode/onzoku-scan-bench.XXXXXX)
 SRV_PID=""
 
 cleanup() {
@@ -76,8 +76,8 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "building lyra (sqlite_fts5)..."
-(cd "$REPO" && go build -tags sqlite_fts5 -o "$WORK/lyra" ./cmd/main) || die "build failed"
+echo "building onzoku (sqlite_fts5)..."
+(cd "$REPO" && go build -tags sqlite_fts5 -o "$WORK/onzoku" ./cmd/main) || die "build failed"
 
 # --- preflight: port free ---
 if curl -s --max-time 1 --get "$URL/rest/ping.view" -d "c=$C" -d "v=$V" -d "f=json" 2>/dev/null | grep -q 'subsonic-response'; then
@@ -86,8 +86,8 @@ fi
 
 # --- server lifecycle ---
 start_server() { # $1 data-dir $2 logfile $3 workers
-	LYRA_PORT="$PORT" LYRA_MASTER_KEY="$MKEY" LYRA_DATA="$1" LYRA_LIBRARIES="$LIB" \
-		LYRA_SCAN_WORKERS="$3" "$WORK/lyra" >>"$2" 2>&1 &
+	ONZOKU_PORT="$PORT" ONZOKU_MASTER_KEY="$MKEY" ONZOKU_DATA="$1" ONZOKU_LIBRARIES="$LIB" \
+		ONZOKU_SCAN_WORKERS="$3" "$WORK/onzoku" >>"$2" 2>&1 &
 	SRV_PID=$!
 }
 
@@ -130,7 +130,7 @@ wait_done() {
 	return 1
 }
 
-# cpu_ticks <pid> — utime+stime in clock ticks (comm is "lyra", no spaces)
+# cpu_ticks <pid> — utime+stime in clock ticks (comm is "onzoku", no spaces)
 cpu_ticks() {
 	awk '{print $14 + $15}' "/proc/$1/stat" 2>/dev/null || echo 0
 }
@@ -196,7 +196,7 @@ for w in $WORKERS; do
 				api startScan >/dev/null 2>&1
 				if wait_done 300; then
 					t1=$(cpu_ticks "$SRV_PID")
-					wall=$(scan_wall_ms "$DATA/lyra.db")
+					wall=$(scan_wall_ms "$DATA/onzoku.db")
 					if [ "${wall:-0}" -gt 0 ] 2>/dev/null; then
 						cpu=$(( (t1 - t0) * 1000 / CLK_TCK ))
 						walls="$walls

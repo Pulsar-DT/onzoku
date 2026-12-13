@@ -1,14 +1,16 @@
 #!/bin/sh
-# Lyra M1 scanner conformance harness — the self-test proof for
+# Onzoku M1 scanner conformance harness — the self-test proof for
 # docs/milestones/m1-scanner.md §7. One command:
 #
 #   sh docs/conformance/m1-pass.sh
 #
 # Phases:
 #   A. big library (300 copies of album1, 3300 tracks): boot -> auto-scan
-#      -> getScanStatus mid-scan shows the REAL total (walk-before-parse)
-#      with processed<total -> kill -9 mid-scan -> reboot -> orphan scan
-#      row 'interrupted' -> startScan -> completes at the true count.
+#      -> getScanStatus mid-scan shows the REAL total (work items) with
+#      processed<total -> kill -9 mid-scan -> reboot -> the orphan scan
+#      row RESUMES (M2, m2-scanner.md §2.5: no 'interrupted' row, no new
+#      row) and completes on its own -> a fresh startScan inserts a
+#      second per-library row that completes with zero work.
 #   B. committed fixture library (15 tracks, 20 files incl. hidden dir,
 #      .lrc sidecar, folder art, junk): scan -> manifest + exact counts +
 #      exact tag values (moods, replay gain, lyrics, ISRC, explicit, BPM,
@@ -25,10 +27,21 @@
 #   M1_PORT       server port               (default 4200)
 #   M1_BIG_COPIES album1 copies for phase A (default 300)
 #
+# This leg pins ONZOKU_DB=sqlite (the zero-dependency fallback engine);
+# the Postgres leg is m1-pass-pg.sh.
+#
 # Exit: 0 when every check passed, 1 otherwise. On failure the scratch
 # workdir (DB + logs) is kept and its path is printed.
 
 set -u
+
+# Serialize conformance runs: at boot some harnesses kill every `onzoku`
+# process (pkill -x onzoku), so two runs started at once SIGTERM each
+# other's in-flight server (seen 2026-11-13: m5-pass-pg lost 21/47
+# checks after a sibling harness killed its server 23 s in). flock
+# blocks until the previous run has finished.
+exec 200>/tmp/opencode/onzoku-conformance.lock
+flock 200
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$SCRIPT_DIR/../.." && pwd)
@@ -38,9 +51,10 @@ PORT="${M1_PORT:-4200}"
 URL="http://localhost:$PORT"
 BIG_COPIES="${M1_BIG_COPIES:-300}"
 BIG_TOTAL=$((BIG_COPIES * 11))
+BIG_WORK=$((BIG_COPIES * 12)) # 11 audio adds + 1 lrc sidecar work item per album1 copy
 MKEY="0123456789abcdef0123456789abcdef"
 V="1.16.1"
-C="lyra-m1"
+C="onzoku-m1"
 U="admin"
 P="password"
 
@@ -78,15 +92,15 @@ python3 -c 'import sqlite3' 2>/dev/null || { echo "m1-pass: python3 sqlite3 modu
 [ -d "$FIX" ] || { echo "m1-pass: fixtures missing at $FIX (run test/data/fixtures/generate.sh)" >&2; exit 1; }
 
 # --- scratch space ---
-WORK=$(mktemp -d /tmp/opencode/lyra-m1-pass.XXXXXX)
+WORK=$(mktemp -d /tmp/opencode/onzoku-m1-pass.XXXXXX)
 DA="$WORK/data-a"   # phase A data dir
 DB="$WORK/data-b"   # phase B/C data dir
-DBP="$DB/lyra.db"
+DBP="$DB/onzoku.db"
 
 # --- server lifecycle ---
 start_server() { # $1 data-dir $2 lib-dir $3 logfile
-	LYRA_PORT="$PORT" LYRA_MASTER_KEY="$MKEY" LYRA_DATA="$1" LYRA_LIBRARIES="$2" \
-		"$WORK/lyra" >>"$3" 2>&1 &
+	ONZOKU_DB=sqlite ONZOKU_PORT="$PORT" ONZOKU_MASTER_KEY="$MKEY" ONZOKU_DATA="$1" ONZOKU_LIBRARIES="$2" \
+		"$WORK/onzoku" >>"$3" 2>&1 &
 	SRV_PID=$!
 }
 
@@ -148,8 +162,8 @@ ss_get() { # field of LAST_ST scanStatus (null/missing -> empty)
 }
 
 # --- build ---
-echo "building lyra (sqlite_fts5)..."
-(cd "$REPO" && go build -tags sqlite_fts5 -o "$WORK/lyra" ./cmd/main) || {
+echo "building onzoku (sqlite_fts5)..."
+(cd "$REPO" && go build -tags sqlite_fts5 -o "$WORK/onzoku" ./cmd/main) || {
 	echo "m1-pass: build failed" >&2
 	exit 1
 }
@@ -176,10 +190,18 @@ while [ $i -le $BIG_COPIES ]; do
 done
 
 rm -rf "$DA"
-CURDB="$DA/lyra.db"
+CURDB="$DA/onzoku.db"
 start_server "$DA" "$BIGLIB" "$WORK/srv-a1.log"
 wait_ping || { fail "phase A boot" "ping timeout"; exit 1; }
 pass "phase A boot (auto-scan on first boot)"
+# The scan row is inserted at scan start; poll for it (auto-scan kicks
+# off right after boot).
+i=0
+while [ $i -lt 100 ] && [ -z "$(dbq 'select id from scan limit 1')" ]; do
+	i=$((i + 1)); sleep 0.1
+done
+ROW_ID=$(dbq "select id from scan order by id desc limit 1")
+[ -n "$ROW_ID" ] || { fail "phase A" "no scan row after boot"; exit 1; }
 
 # Poll for the mid-scan window: total already at the real (walked) value
 # while processed is still behind. Kill -9 at the first such sample.
@@ -192,8 +214,8 @@ while [ $i -lt 400 ]; do
 		tot=$(printf '%s' "$st" | jq -r '.["subsonic-response"].scanStatus.total // 0')
 		pco=$(printf '%s' "$st" | jq -r '.["subsonic-response"].scanStatus.processed // 0')
 		phs=$(printf '%s' "$st" | jq -r '.["subsonic-response"].scanStatus.phase // "??"')
-		if [ "$tot" = "$BIG_TOTAL" ] && [ "$pco" -lt "$BIG_TOTAL" ] 2>/dev/null; then
-			pass "mid-scan: real total=$tot (walk before parse), processed=$pco<$tot, phase=$phs"
+		if [ "$tot" = "$BIG_WORK" ] && [ "$pco" -lt "$BIG_WORK" ] 2>/dev/null; then
+			pass "mid-scan: real total=$tot work items (walk before parse), processed=$pco<$tot, phase=$phs"
 			kill -9 "$SRV_PID" 2>/dev/null
 			wait "$SRV_PID" 2>/dev/null
 			SRV_EXIT=$?
@@ -213,45 +235,59 @@ if [ "$killed" != "1" ]; then
 	fail "kill -9 mid-scan" "scan finished before the processed<total window was observed"
 fi
 
-# Reboot: orphan scan row must be marked interrupted.
+# Reboot: the orphan scan row must RESUME (M2, m2-scanner.md §2.5) —
+# no 'interrupted' row, no new row — and complete on its own.
 start_server "$DA" "$BIGLIB" "$WORK/srv-a2.log"
 wait_ping || fail "phase A reboot" "ping timeout"
-row=$(dbq "select status from scan order by id desc limit 1")
-if [ "$row" = "interrupted" ]; then
-	pass "orphan scan row marked 'interrupted' on reboot"
+if wait_done 180; then
+	pass "reboot: orphan scan row resumed and completed on its own (no startScan)"
 else
-	fail "orphan scan row" "status=$row"
+	fail "resume after reboot" "timed out: $LAST_ST"
 fi
-LAST_ST=$(api getScanStatus)
-if [ "$(ss_get scanning)" = "false" ]; then
-	pass "getScanStatus consistent after reboot (scanning=false)"
+n=$(dbq "select count(*) from scan")
+id=$(dbq "select id from scan order by id desc limit 1")
+if [ "$n" = "1" ] && [ "$id" = "$ROW_ID" ]; then
+	pass "resume reused the scan row (1 row, id=$ROW_ID unchanged)"
 else
-	fail "getScanStatus after reboot" "$LAST_ST"
+	fail "resume scan row" "rows=$n latest_id=$id want 1/$ROW_ID"
+fi
+row=$(dbq "select status || '/' || total || '/' || processed from scan order by id desc limit 1")
+case $row in complete/*/*)
+	pass "resumed scan row: $row (committed files re-diffed as skip)"
+	;; *)
+	fail "resumed scan row" "$row"
+	;; esac
+cnt=$(ss_get count)
+if [ "$cnt" = "$BIG_TOTAL" ]; then
+	pass "resumed scan: count=$cnt (no tracks lost to the kill)"
+else
+	fail "resumed scan count" "$cnt want=$BIG_TOTAL"
 fi
 
-# Re-scan to completion.
+# A fresh startScan inserts a second per-library row; everything
+# skipped -> zero work items.
 api startScan >/dev/null 2>&1
 if wait_done 120; then
-	cnt=$(ss_get count)
-	lsn=$(ss_get lastScan)
-	if [ "$cnt" = "$BIG_TOTAL" ]; then
-		pass "rescan after interrupt completed: count=$cnt"
+	row=$(dbq "select status || '/' || total || '/' || processed from scan order by id desc limit 1")
+	if [ "$row" = "complete/0/0" ]; then
+		pass "fresh startScan: new per-library row complete with zero work (all skipped)"
 	else
-		fail "rescan after interrupt" "count=$cnt want=$BIG_TOTAL"
+		fail "fresh startScan row" "$row want=complete/0/0"
 	fi
+	n=$(dbq "select count(*) from scan")
+	if [ "$n" = "2" ]; then
+		pass "two per-library scan rows after resume + startScan"
+	else
+		fail "scan row count" "$n want=2"
+	fi
+	lsn=$(ss_get lastScan)
 	if [ -n "$lsn" ]; then
-		pass "lastScan set after rescan"
+		pass "lastScan set"
 	else
 		fail "lastScan" "empty"
 	fi
 else
-	fail "rescan after interrupt" "timed out: $LAST_ST"
-fi
-row=$(dbq "select status || '/' || total || '/' || processed from scan order by id desc limit 1")
-if [ "$row" = "complete/$BIG_TOTAL/$BIG_TOTAL" ]; then
-	pass "scan row: complete, processed==total==$BIG_TOTAL"
-else
-	fail "scan row after rescan" "$row"
+	fail "fresh startScan" "timed out: $LAST_ST"
 fi
 stop_server
 if [ "$SRV_EXIT" = "0" ]; then
@@ -281,8 +317,8 @@ fi
 
 # --- scan row + manifest ---
 row=$(dbq "select status || '/' || total || '/' || processed from scan order by id desc limit 1")
-if [ "$row" = "complete/15/15" ]; then
-	pass "scan row: complete, total=15, processed=15 (true total)"
+if [ "$row" = "complete/16/16" ]; then
+	pass "scan row: complete, total=16, processed=16 (15 audio adds + 1 lrc work item)"
 else
 	fail "scan row" "$row"
 fi
@@ -326,7 +362,7 @@ fi
 
 # --- exact tag values: the "full" file (track-a.flac) ---
 mism=$(python3 - "$DBP" "$LIBB" <<'PY'
-import sqlite3, sys
+import json, sqlite3, sys
 con = sqlite3.connect("file:%s?busy_timeout=5000" % sys.argv[1], uri=True)
 cur = con.execute("select * from media_file where path=?", (sys.argv[2] + "/album1/track-a.flac",))
 cols = [d[0] for d in cur.description]
@@ -334,17 +370,24 @@ row = cur.fetchone()
 if row is None:
     sys.exit("track-a.flac missing from media_file")
 m = dict(zip(cols, row))
+# M2 lyrics (m2-scanner.md §2.3): sidecar first (full path as source),
+# embedded second — merged at parse time.
+sidecar = sys.argv[2] + "/album1/track-a.flac.lrc"
+exp_lyrics = json.dumps([
+    {"text": open(sidecar, encoding="utf-8").read(), "source": "sidecar:" + sidecar},
+    {"text": "hello from the fixture", "source": "embedded"},
+], separators=(",", ":"))
 exp = {
     "title": "Track A", "artist": "Test Artist", "album": "Album One",
     "album_artist": "Test Artist", "genre": "Ambient", "year": 2020,
     "track_number": 1, "disc_number": 1, "sample_rate": 44100,
     "channels": 1, "bit_depth": 16, "bpm": 120,
-    "explicit_status": "explicit", "display_composer": "Composer One",
+    "explicit_status": "explicit", "display_composer": "Composer One & Composer Two",
     "comment": "fixture comment",
     "moods_json": '["chill","relaxed"]',
     "genres_json": '[{"name":"Ambient"}]',
     "isrc_json": '["USX120000001"]',
-    "lyrics": '[{"source":"embedded","text":"hello from the fixture"}]',
+    "lyrics": exp_lyrics,
     "rg_track_gain": -8.5, "rg_track_peak": 0.95,
     "rg_album_gain": -9.1, "rg_album_peak": 0.91,
 }
@@ -483,18 +526,121 @@ else
 fi
 
 # 8. search2 / search3 (FTS)
-n=$(api search2 -d "query=Track" | jq '.["subsonic-response"].searchResult2.song | length')
+n=$(api search2 -d "q=Track" | jq '.["subsonic-response"].searchResult2.song | length')
 if [ "$n" = "15" ]; then
 	pass "search2 query=Track: 15 songs (FTS)"
 else
 	fail "search2" "songs=$n"
 fi
-n=$(api search3 -d "query=Track" -d "count=30" | jq '.["subsonic-response"].searchResult3.song | length')
+n=$(api search3 -d "q=Track" -d "count=30" | jq '.["subsonic-response"].searchResult3.song | length')
 if [ "$n" = "15" ]; then
 	pass "search3 query=Track: 15 songs (FTS)"
 else
 	fail "search3" "songs=$n"
 fi
+
+# 8b. core endpoint completion (delta v1.6): similar songs + search v1
+# (reuses TAIDART = 'Test Artist' artist id, set before phase B browse)
+
+# 8b-1. getSimilarSongs2: 13 songs, all tier-1 (own artist), no dupes
+got=$(api getSimilarSongs2 -d "id=$TAIDART" | jq -c --arg id "$TAIDART" '.["subsonic-response"].similarSongs2.song | [length, (map(.artistId) | unique == [$id]), (map(.id) | unique | length)]')
+if [ "$got" = '[13,true,13]' ]; then
+	pass "getSimilarSongs2: 13 songs, all tier-1 own-artist, no dupes"
+else
+	fail "getSimilarSongs2" "$got"
+fi
+
+# 8b-2. getSimilarSongs2: deterministic + count=5 is a prefix (tier order)
+full=$(api getSimilarSongs2 -d "id=$TAIDART" | jq -c '.["subsonic-response"].similarSongs2.song | [.[].id]')
+again=$(api getSimilarSongs2 -d "id=$TAIDART" | jq -c '.["subsonic-response"].similarSongs2.song | [.[].id]')
+cut=$(api getSimilarSongs2 -d "id=$TAIDART" -d "count=5" | jq -c '.["subsonic-response"].similarSongs2.song | [.[].id]')
+want=$(printf '%s' "$full" | jq -c '.[0:5]')
+if [ "$full" = "$again" ] && [ "$full" != "[]" ] && [ "$cut" = "$want" ]; then
+	pass "getSimilarSongs2: deterministic, count=5 is a prefix (tier order kept)"
+else
+	fail "getSimilarSongs2 deterministic" "full=${#full} again=${#again} cut=$cut want=$want"
+fi
+
+# 8b-3. getSimilarSongs2 unknown id -> error 70
+got=$(api getSimilarSongs2 -d "id=zzz" | jq -c '.["subsonic-response"] | {status, code: .error.code}')
+if [ "$got" = '{"status":"failed","code":70}' ]; then
+	pass "getSimilarSongs2 unknown id: error 70"
+else
+	fail "getSimilarSongs2 70" "$got"
+fi
+
+# 8b-4. getSimilarSongs v1 (delta v1.32, Dinosonic port): the whole
+# visible pool minus the anchor (15 - 1 = 14), anchor excluded, no dupes
+TID=$(printf '%s' "$full" | jq -r '.[0]')
+got=$(api getSimilarSongs -d "id=$TID" | jq -c --arg id "$TID" '.["subsonic-response"].similarSongs.song | [length, (map(.id) | index($id)), (map(.id) | unique | length)]')
+if [ "$got" = '[14,null,14]' ]; then
+	pass "getSimilarSongs: 14 songs (pool - anchor), anchor excluded, no dupes"
+else
+	fail "getSimilarSongs" "$got"
+fi
+
+# 8b-4b. getSimilarSongs v1: deterministic + count=5 is a prefix
+fullv1=$(api getSimilarSongs -d "id=$TID" | jq -c '.["subsonic-response"].similarSongs.song | [.[].id]')
+againv1=$(api getSimilarSongs -d "id=$TID" | jq -c '.["subsonic-response"].similarSongs.song | [.[].id]')
+cutv1=$(api getSimilarSongs -d "id=$TID" -d "count=5" | jq -c '.["subsonic-response"].similarSongs.song | [.[].id]')
+wantv1=$(printf '%s' "$fullv1" | jq -c '.[0:5]')
+if [ "$fullv1" = "$againv1" ] && [ "$fullv1" != "[]" ] && [ "$cutv1" = "$wantv1" ]; then
+	pass "getSimilarSongs: deterministic, count=5 is a prefix"
+else
+	fail "getSimilarSongs deterministic" "full=${#fullv1} again=${#againv1} cut=$cutv1 want=$wantv1"
+fi
+
+# 8b-4d. getSimilarSongs with an ARTIST id (delta v1.32, OpenSubsonic
+# note: tag-organizing servers accept artist ids in v1) -> must return
+# exactly what getSimilarSongs2 returns for the same id
+v1a=$(api getSimilarSongs -d "id=$TAIDART" | jq -c '.["subsonic-response"].similarSongs.song | [.[].id]')
+v2a=$(api getSimilarSongs2 -d "id=$TAIDART" | jq -c '.["subsonic-response"].similarSongs2.song | [.[].id]')
+if [ "$v1a" = "$v2a" ] && [ "$v1a" != "[]" ]; then
+	pass "getSimilarSongs artist id: identical to getSimilarSongs2"
+else
+	fail "getSimilarSongs artist id" "v1=${#v1a} v2=${#v2a}"
+fi
+
+# 8b-4e. getSimilarSongs2 with a SONG id (delta v1.32; some clients
+# don't follow the spec) -> must equal getSimilarSongs for the same id
+v2s=$(api getSimilarSongs2 -d "id=$TID" | jq -c '.["subsonic-response"].similarSongs2.song | [.[].id]')
+if [ "$v2s" = "$fullv1" ] && [ "$v2s" != "[]" ]; then
+	pass "getSimilarSongs2 song id: identical to getSimilarSongs"
+else
+	fail "getSimilarSongs2 song id" "v2s=${#v2s} v1=${#fullv1}"
+fi
+
+# 8b-4c. getTopSongs (delta v1.32 fallback chain, Last.fm off): no
+# scrobbles -> album/disc/track order (never empty); unknown artist ->
+# 70; no artist -> the user's play history (none yet -> empty)
+got=$(api getTopSongs -d "artist=Test%20Artist" | jq -c '.["subsonic-response"].topSongs.song | [.[].title]')
+if [ "$got" = '["Track A","Track B","Track C","Track D","Track E","Track F","Track G","Track H","Track I","Track J","Track K","Track A","Track B"]' ]; then
+	pass "getTopSongs artist, no scrobbles: album/disc/track order (14)"
+else
+	fail "getTopSongs album order" "$got"
+fi
+got=$(api getTopSongs -d "artist=Artist%20X" | jq -c '.["subsonic-response"].topSongs.song | [.[].title]')
+[ "$got" = '["Track X"]' ] && pass "getTopSongs Artist X: 1 song" || fail "getTopSongs Artist X" "$got"
+got=$(api getTopSongs -d "artist=No%20Such%20Artist" | jq -c '.["subsonic-response"] | {status, code: .error.code}')
+if [ "$got" = '{"status":"failed","code":70}' ]; then
+	pass "getTopSongs unknown artist: error 70"
+else
+	fail "getTopSongs unknown artist" "$got"
+fi
+got=$(api getTopSongs | jq -c '.["subsonic-response"].topSongs.song | length')
+[ "$got" = "0" ] && pass "getTopSongs no artist, no scrobbles: empty" || fail "getTopSongs no scrobbles" "$got"
+
+# 8b-5. search v1: per-section routing (title / album / any / empty)
+ok=1
+got=$(api search -d "title=Track" | jq -c '.["subsonic-response"].searchResult | [(.artist // [] | length), (.album // [] | length), (.song // [] | length)]')
+[ "$got" = '[0,0,15]' ] || { ok=0; fail "search v1 title=Track" "$got"; }
+got=$(api search -d "album=Album" | jq -c '.["subsonic-response"].searchResult | [(.artist // [] | length), (.album // [] | length), (.song // [] | length)]')
+[ "$got" = '[0,2,0]' ] || { ok=0; fail "search v1 album=Album" "$got"; }
+got=$(api search -d "any=Test" | jq -c '.["subsonic-response"].searchResult | [(.artist // [] | length), (.album // [] | length), (.song // [] | length)]')
+[ "$got" = '[1,2,13]' ] || { ok=0; fail "search v1 any=Test" "$got"; }
+got=$(api search | jq -c '.["subsonic-response"] | [.status, (.searchResult.artist // [] | length), (.searchResult.album // [] | length), (.searchResult.song // [] | length)]')
+[ "$got" = '["ok",0,0,0]' ] || { ok=0; fail "search v1 no params" "$got"; }
+[ "$ok" = "1" ] && pass "search v1: per-section routing (title/album/any/empty)"
 
 # 9. getGenres
 got=$(api getGenres | jq -c '[.["subsonic-response"].genres.genre[] | {value, songCount}] | sort_by(.value)')
@@ -620,13 +766,13 @@ if [ "$n" = "0" ]; then
 else
 	fail "orphan album" "$n rows remain"
 fi
-n=$(api search3 -d "query=Two" -d "count=10" | jq '.["subsonic-response"].searchResult3.album // [] | length')
+n=$(api search3 -d "q=Two" -d "count=10" | jq '.["subsonic-response"].searchResult3.album // [] | length')
 if [ "$n" = "0" ]; then
 	pass "FTS: 'Album Two' no longer searchable"
 else
 	fail "FTS after deletion" "still $n album hits for 'Two'"
 fi
-n=$(api search3 -d "query=Track" -d "count=30" | jq '.["subsonic-response"].searchResult3.song | length')
+n=$(api search3 -d "q=Track" -d "count=30" | jq '.["subsonic-response"].searchResult3.song | length')
 if [ "$n" = "13" ]; then
 	pass "FTS: remaining 13 songs still searchable"
 else

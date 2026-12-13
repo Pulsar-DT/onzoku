@@ -30,7 +30,8 @@ go.work.sum
 # testing stuff here
 bin
 
-# lyra build output
+# onzoku build output
 dist/
+/internal/webclient/dist/
 config.json
 /data/

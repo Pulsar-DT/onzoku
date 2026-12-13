@@ -9,11 +9,6 @@ type License struct {
 }
 
 // ScanStatus represents the library scan status.
-//
-// M1 (docs/milestones/m1-scanner.md §3) widens the M0 {scanning, count}
-// pair with real progress: the walk pass knows `total` before parsing
-// starts, and `processed` advances in commit batches. `count` stays for
-// back-compat. This is a client-visible delta (Dino reads processed/total).
 type ScanStatus struct {
 	Scanning  bool     `json:"scanning" xml:"scanning,attr"`
 	Phase     string   `json:"phase,omitempty" xml:"phase,attr,omitempty"`
@@ -26,12 +21,10 @@ type ScanStatus struct {
 
 // OpenSubsonicExtension represents a supported OpenSubsonic API extension.
 type OpenSubsonicExtension struct {
-	Name     string `json:"name" xml:"name,attr"`
-	Versions []int  `json:"versions" xml:"versions>version"` // Assumption: <versions><version>1</version>...</versions>
-}
-
-type OpenSubsonicExtensions struct {
-	Extensions []OpenSubsonicExtension `json:"openSubsonicExtensions" xml:"openSubsonicExtensions"`
+	Name          string   `json:"name" xml:"name,attr"`
+	Versions      []int    `json:"versions" xml:"versions>version"`
+	ServerVersion string   `json:"serverVersion,omitempty" xml:"serverVersion,attr,omitempty"`
+	Capabilities  []string `json:"capabilities,omitempty" xml:"capabilities>capability,omitempty"`
 }
 
 // MusicFolder represents a configured music folder.
@@ -47,10 +40,11 @@ type MusicFolders struct {
 
 // InternetRadioStation represents an internet radio station.
 type InternetRadioStation struct {
-	ID          string `json:"id" xml:"id,attr"`
-	Name        string `json:"name" xml:"name,attr"`
-	StreamURL   string `json:"streamUrl" xml:"streamUrl,attr"`
-	HomePageURL string `json:"homepageUrl,omitempty" xml:"homepageUrl,attr,omitempty"`
+	ID        string `json:"id" xml:"id,attr"`
+	Name      string `json:"name" xml:"name,attr"`
+	StreamURL string `json:"streamUrl" xml:"streamUrl,attr"`
+	HomeURL   string `json:"homePageUrl,omitempty" xml:"homePageUrl,attr,omitempty"`
+	CoverArt  string `json:"coverArt,omitempty" xml:"coverArt,attr,omitempty"`
 }
 
 // InternetRadioStations represents a list of internet radio stations.

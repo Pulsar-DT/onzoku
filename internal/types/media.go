@@ -53,6 +53,22 @@ type Child struct {
 	Moods                 []string      `json:"moods" xml:"moods>mood"`
 	ReplayGain            *ReplayGain   `json:"replayGain" xml:"replayGain"`
 	ExplicitStatus        string        `json:"explicitStatus" xml:"explicitStatus,attr"`
+	Works                 []Work        `json:"works,omitempty" xml:"works>work,omitempty"`
+	Movements             []Movement    `json:"movements,omitempty" xml:"movements>movement,omitempty"`
+	Groupings             []string      `json:"groupings,omitempty" xml:"groupings>grouping,omitempty"`
+}
+
+// Work represents a work associated with a song.
+type Work struct {
+	Name          string `json:"name" xml:"name,attr"`
+	MusicBrainzID string `json:"musicBrainzId,omitempty" xml:"musicBrainzId,attr,omitempty"`
+}
+
+// Movement represents a movement of a work.
+type Movement struct {
+	Name   string `json:"name,omitempty" xml:"name,attr,omitempty"`
+	Number int    `json:"number,omitempty" xml:"number,attr,omitempty"`
+	Count  int    `json:"count,omitempty" xml:"count,attr,omitempty"`
 }
 
 // Contributor represents a contributor artist for a song or an album.
@@ -65,10 +81,13 @@ type Contributor struct {
 // NowPlayingEntry represents a currently playing entry.
 type NowPlayingEntry struct {
 	Child
-	Username   string `json:"username" xml:"username,attr"`
-	MinutesAgo int    `json:"minutesAgo" xml:"minutesAgo,attr"`
-	PlayerID   int    `json:"playerId" xml:"playerId,attr"`
-	PlayerName string `json:"playerName,omitempty" xml:"playerName,attr,omitempty"`
+	Username     string  `json:"username" xml:"username,attr"`
+	MinutesAgo   int     `json:"minutesAgo" xml:"minutesAgo,attr"`
+	PlayerID     int     `json:"playerId" xml:"playerId,attr"`
+	PlayerName   string  `json:"playerName,omitempty" xml:"playerName,attr,omitempty"`
+	State        string  `json:"state,omitempty" xml:"state,attr,omitempty"`
+	PositionMs   *int64  `json:"positionMs,omitempty" xml:"positionMs,attr,omitempty"`
+	PlaybackRate float64 `json:"playbackRate,omitempty" xml:"playbackRate,attr,omitempty"`
 }
 
 // NowPlaying represents the response for getNowPlaying.

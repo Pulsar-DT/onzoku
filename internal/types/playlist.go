@@ -29,7 +29,7 @@ type Playlists struct {
 // PlayQueue represents the play queue (supports both ID-based and Index-based).
 type PlayQueue struct {
 	Current      string  `json:"current,omitempty" xml:"current,attr,omitempty"`
-	CurrentIndex int     `json:"currentIndex,omitempty" xml:"currentIndex,attr,omitempty"` // From PlayQueueByIndex
+	CurrentIndex int     `json:"currentIndex,omitempty" xml:"currentIndex,attr,omitempty"`
 	Position     int64   `json:"position,omitempty" xml:"position,attr,omitempty"`
 	Username     string  `json:"username" xml:"username,attr"`
 	Changed      string  `json:"changed" xml:"changed,attr"`
@@ -45,8 +45,8 @@ type JukeboxPlaylist struct {
 
 // JukeboxStatus represents the jukebox status.
 type JukeboxStatus struct {
-	CurrentIndex int     `json:"currentIndex" xml:"currentIndex,attr"`
-	Playing      bool    `json:"playing" xml:"playing,attr"`
-	Gain         float64 `json:"gain" xml:"gain,attr"`
-	Position     int     `json:"position,omitempty" xml:"position,attr,omitempty"`
+	CurrentIndex int  `json:"currentIndex" xml:"currentIndex,attr"`
+	Playing      bool `json:"playing" xml:"playing,attr"`
+	Volume       int  `json:"volume" xml:"volume,attr"`
+	Position     int  `json:"position,omitempty" xml:"position,attr,omitempty"`
 }

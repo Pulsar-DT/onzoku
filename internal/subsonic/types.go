@@ -1,14 +1,14 @@
 package subsonic
 
-import "github.com/ctag07/Lyra/internal/types"
+import "github.com/rapidfuge/onzoku/internal/types"
 
 var (
-	ServerName = "LyraDev"
+	ServerName = "OnzokuDev"
 	Version    = "dev"
 	ApiVersion = "1.16.1"
 	GitCommit  = "unknown"
 	BuildDate  = "unknown"
-	HelpURL    = "https://github.com/ctag07/Lyra"
+	HelpURL    = "https://github.com/rapidfuge/onzoku"
 )
 
 const (
@@ -23,7 +23,9 @@ const (
 	ErrInvalidApiKey          = 44
 	ErrUnauthorized           = 50
 	ErrTrialOver              = 60
-	ErrDataNotFound           = 70
+	// ErrForbidden — non-admin on a PermAdmin route.
+	ErrForbidden    = 60
+	ErrDataNotFound = 70
 )
 
 func NewResponse(err *types.Error) *types.SubsonicResponse {
@@ -109,10 +111,10 @@ func NewError(errCode int) *types.Error {
 			Message: "Unauthorized",
 			HelpURL: HelpURL,
 		}
-	case ErrTrialOver:
+	case ErrForbidden:
 		return &types.Error{
 			Code:    ErrTrialOver,
-			Message: "Trial over",
+			Message: "Forbidden",
 			HelpURL: HelpURL,
 		}
 	case ErrDataNotFound:

@@ -4,8 +4,8 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/ctag07/Lyra/internal/subsonic"
-	"github.com/ctag07/Lyra/internal/types"
+	"github.com/rapidfuge/onzoku/internal/subsonic"
+	"github.com/rapidfuge/onzoku/internal/types"
 )
 
 func (s *Server) pingHandler(w http.ResponseWriter, r *http.Request) {
@@ -14,23 +14,33 @@ func (s *Server) pingHandler(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) getLicenseHandler(w http.ResponseWriter, r *http.Request) {
 	response := subsonic.NewResponse(nil)
-	response.License = &types.License{
-		Valid:          true,
-		Email:          "no@license.needed",
-		LicenseExpires: "0000-00-00 00:00:00",
-		TrialExpires:   "0000-00-00 00:00:00",
-	}
+	response.License = &types.License{Valid: true}
 	s.respond(w, r, response)
 }
 
 func (s *Server) getOpenSubsonicExtensionsHandler(w http.ResponseWriter, r *http.Request) {
 	response := subsonic.NewResponse(nil)
-	response.Extensions = &types.OpenSubsonicExtensions{
-		Extensions: []types.OpenSubsonicExtension{
-			{Name: "apiKeyAuthentication", Versions: []int{1}},
-			{Name: "formPost", Versions: []int{1}},
-			{Name: "indexBasedQueue", Versions: []int{1}},
+	response.Extensions = []types.OpenSubsonicExtension{
+		{Name: "apiKeyAuthentication", Versions: []int{1}},
+		{Name: "formPost", Versions: []int{1}},
+		{Name: "indexBasedQueue", Versions: []int{1}},
+		{Name: "playbackReport", Versions: []int{1}},
+		{Name: "songLyrics", Versions: []int{1, 2}},
+		{Name: "transcodeOffset", Versions: []int{1}},
+		{Name: "transcoding", Versions: []int{1}},
+		{
+			Name:          "onzoku",
+			Versions:      []int{1},
+			ServerVersion: subsonic.Version,
+			Capabilities: []string{
+				"apiKey", "integrations", "library", "logs",
+				"scan", "server", "transcodeProfile",
+			},
 		},
+	}
+	if client, ok := s.audioMuseClient(r.Context()); ok && client.Enabled() {
+		response.Extensions = append(response.Extensions,
+			types.OpenSubsonicExtension{Name: "sonicSimilarity", Versions: []int{1}})
 	}
 	s.respond(w, r, response)
 }

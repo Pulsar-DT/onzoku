@@ -1,0 +1,28 @@
+# Onzoku ships Postgres as its primary database (tech-spec delta v1.5).
+# This compose file is the default-path database: `docker compose up -d`,
+# then point the server at it (the DSN default already matches).
+#
+#   docker compose up -d
+#   ./dist/onzoku   # ONZOKU_DB=postgres (default), ONZOKU_DB_DSN default
+#
+# SQLite remains the zero-dependency fallback for small hosters:
+#   ONZOKU_DB=sqlite ./dist/onzoku
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: onzoku
+      POSTGRES_PASSWORD: onzoku
+      POSTGRES_DB: onzoku
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U onzoku -d onzoku"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+volumes:
+  pgdata:

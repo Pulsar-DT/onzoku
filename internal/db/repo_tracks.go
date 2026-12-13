@@ -8,36 +8,59 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ctag07/Lyra/internal/types"
+	"github.com/rapidfuge/onzoku/internal/types"
 )
 
 const (
+	userLibAccess = " IN (SELECT library_id FROM user_library_access WHERE user_id = ?)"
+
 	trackCols = `
 		t.id, t.library_id, t.folder_id, t.path, t.embed_art_path, t.size, t.suffix, t.birth_time,
 		t.duration, t.bit_rate, t.sample_rate, t.channels, t.bit_depth, t.bpm,
 		t.rg_album_gain, t.rg_album_peak, t.rg_track_gain, t.rg_track_peak, t.rg_base_gain, t.rg_fallback_gain,
 		t.title, t.album, t.artist, t.artist_id, t.album_artist, t.album_id, t.genre, t.year,
+		t.release_date, t.original_release_date, t.version, t.mbz_release_group_id, t.label, t.release_type,
 		t.genres_json, t.artists_json, t.album_artists_json, t.contributors_json, t.moods_json, t.isrc_json,
 		t.track_number, t.disc_number, t.order_title, t.sort_title, t.sort_name, t.lyrics, t.comment,
 		t.mbz_recording_id, t.mbz_track_id, t.explicit_status,
 		t.display_artist, t.display_album_artist, t.display_composer,
+		t.groupings_json, t.work, t.mbz_work_id, t.movement_name, t.movement_number, t.movement_count,
+		t.disc_subtitle, t.disc_art_path, t.disambiguation,
 		t.created_at, t.updated_at, t.played_at`
 
 	queryGetTrackBase = `
-		SELECT ` + trackCols + `, IFNULL(s.rating, 0), s.starred_at
+		SELECT ` + trackCols + `, IFNULL(s.rating, 0), IFNULL(s.play_count, 0), s.starred_at, s.play_date
 		FROM media_file t
 		LEFT JOIN track_stats s ON s.media_file_id = t.id AND s.user_id = ?`
 	queryGetGenreStats = `
 		SELECT genre, COUNT(*) as song_count, COUNT(DISTINCT album_id) as album_count
 		FROM media_file
-		WHERE library_id IN (SELECT library_id FROM user_library_access WHERE user_id = ?)
+		WHERE library_id` + userLibAccess + `
 		  AND genre != ''
 		GROUP BY genre
 		ORDER BY genre`
 
-	queryGetTrackByID      = queryGetTrackBase + ` WHERE t.id = ?`
-	queryGetTracksByAlbum  = queryGetTrackBase + ` WHERE t.album_id = ? ORDER BY t.disc_number ASC, t.track_number ASC`
-	queryGetTracksByFolder = queryGetTrackBase + ` WHERE t.folder_id = ? ORDER BY t.path ASC`
+	queryGetTrackByID      = queryGetTrackBase + ` WHERE t.id = ? AND t.library_id` + userLibAccess
+	queryGetTracksByAlbum  = queryGetTrackBase + ` WHERE t.album_id = ? AND t.library_id` + userLibAccess + ` ORDER BY t.disc_number ASC, t.track_number ASC`
+	queryGetTracksByFolder = queryGetTrackBase + ` WHERE t.folder_id = ? AND t.library_id` + userLibAccess + ` ORDER BY t.path ASC`
+
+	queryGetTopSongs = queryGetTrackBase + `
+		WHERE s.play_count > 0
+		  AND t.library_id` + userLibAccess + `
+		ORDER BY s.play_count DESC, s.play_date DESC`
+	queryGetTopSongsByArtist = queryGetTrackBase + `
+		WHERE s.play_count > 0
+		  AND t.artist_id = ?
+		  AND t.library_id` + userLibAccess + `
+		ORDER BY s.play_count DESC, s.play_date DESC`
+
+	queryTracksByArtistTitleBase = `
+		SELECT ` + trackCols + `, IFNULL(s.rating, 0), IFNULL(s.play_count, 0), s.starred_at, s.play_date
+		FROM media_file t
+		LEFT JOIN track_stats s ON s.media_file_id = t.id AND s.user_id = ?
+		WHERE t.artist = ?
+		  AND t.library_id` + userLibAccess + `
+`
 
 	queryCreateTrack = `
 		INSERT INTO media_file (
@@ -106,7 +129,7 @@ func (r *TrackRepo) Copy(db DBExecutor) *TrackRepo {
 
 func (r *TrackRepo) GetTracksByFolder(ctx context.Context, userID, folderID string) ([]*TrackModel, error) {
 	stmt := ResolveStmt(r.db, r.stmtGetTracksByFolder)
-	rows, err := stmt.QueryContext(ctx, userID, folderID)
+	rows, err := stmt.QueryContext(ctx, userID, folderID, userID)
 	if err != nil {
 		return nil, fmt.Errorf("query tracks by folder: %w", err)
 	}
@@ -124,6 +147,45 @@ func (r *TrackRepo) GetTracksByFolder(ctx context.Context, userID, folderID stri
 		tracks = append(tracks, t)
 	}
 	return tracks, nil
+}
+
+func (r *TrackRepo) topSongs(ctx context.Context, userID, artistID string, limit int) ([]*TrackModel, error) {
+	query := queryGetTopSongs
+	args := []any{userID, userID}
+	if artistID != "" {
+		query = queryGetTopSongsByArtist
+		args = append(args[:1], artistID)
+		args = append(args, userID)
+	}
+	query += " LIMIT ?"
+	args = append(args, limit)
+
+	rows, err := r.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("query top songs: %w", err)
+	}
+	defer func(rows *sql.Rows) {
+		_ = rows.Close()
+	}(rows)
+
+	var tracks []*TrackModel
+	for rows.Next() {
+		t, err := r.scanTrack(rows)
+		if err != nil {
+			return nil, err
+		}
+		tracks = append(tracks, t)
+	}
+	return tracks, nil
+}
+
+func (r *TrackRepo) GetTopSongs(ctx context.Context, userID string, limit int) ([]*TrackModel, error) {
+	return r.topSongs(ctx, userID, "", limit)
+}
+
+// GetTopSongsByArtist is GetTopSongs restricted to one artist.
+func (r *TrackRepo) GetTopSongsByArtist(ctx context.Context, userID, artistID string, limit int) ([]*TrackModel, error) {
+	return r.topSongs(ctx, userID, artistID, limit)
 }
 
 func (r *TrackRepo) GetGenreStats(ctx context.Context, userID string) ([]types.Genre, error) {
@@ -154,28 +216,101 @@ func (r *TrackRepo) scanTrack(row Scannable) (*TrackModel, error) {
 		&t.Duration, &t.BitRate, &t.SampleRate, &t.Channels, &t.BitDepth, &t.BPM,
 		&t.RGAlbumGain, &t.RGAlbumPeak, &t.RGTrackGain, &t.RGTrackPeak, &t.RGBaseGain, &t.RGFallbackGain,
 		&t.Title, &t.Album, &t.Artist, &t.ArtistID, &t.AlbumArtist, &t.AlbumID, &t.Genre, &t.Year,
+		&t.ReleaseDate, &t.OriginalReleaseDate, &t.Version, &t.MBZReleaseGroupID, &t.Label, &t.ReleaseType,
 		&t.GenresJSON, &t.ArtistsJSON, &t.AlbumArtistsJSON, &t.ContributorsJSON, &t.MoodsJSON, &t.ISRCJSON,
 		&t.TrackNumber, &t.DiscNumber, &t.OrderTitle, &t.SortTitle, &t.SortName, &t.Lyrics, &t.Comment,
 		&t.MusicBrainzRecordingID, &t.MusicBrainzTrackID, &t.ExplicitStatus,
 		&t.DisplayArtist, &t.DisplayAlbumArtist, &t.DisplayComposer,
+		&t.GroupingsJSON, &t.Work, &t.MBZWorkID, &t.MovementName, &t.MovementNumber, &t.MovementCount,
+		&t.DiscSubtitle, &t.DiscArtPath, &t.Disambiguation,
 		&t.CreatedAt, &t.UpdatedAt, &t.PlayedAt,
-		&t.UserRating, &t.StarredAt,
+		&t.UserRating, &t.PlayCount, &t.StarredAt, &t.PlayDate,
 	)
 	return t, err
 }
 
 func (r *TrackRepo) GetTrack(ctx context.Context, userID, id string) (*TrackModel, error) {
 	stmt := ResolveStmt(r.db, r.stmtGetTrackByID)
-	t, err := r.scanTrack(stmt.QueryRowContext(ctx, userID, id))
+	t, err := r.scanTrack(stmt.QueryRowContext(ctx, userID, id, userID))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	return t, err
 }
 
+// LibraryTrackRef names one track row of a library with its album and primary artist ids.
+type LibraryTrackRef struct {
+	TrackID  string
+	AlbumID  string
+	ArtistID string
+}
+
+// ListLibraryTrackRefs returns every track row in the library, regardless of any user's access.
+func (r *TrackRepo) ListLibraryTrackRefs(ctx context.Context, libraryID int) ([]LibraryTrackRef, error) {
+	rows, err := r.db.QueryContext(ctx,
+		`SELECT id, album_id, artist_id FROM media_file WHERE library_id = ?`, libraryID)
+	if err != nil {
+		return nil, err
+	}
+	defer func(rows *sql.Rows) { _ = rows.Close() }(rows)
+	var refs []LibraryTrackRef
+	for rows.Next() {
+		var ref LibraryTrackRef
+		var albumID, artistID sql.NullString
+		if err := rows.Scan(&ref.TrackID, &albumID, &artistID); err != nil {
+			return nil, err
+		}
+		ref.AlbumID = albumID.String
+		ref.ArtistID = artistID.String
+		refs = append(refs, ref)
+	}
+	return refs, nil
+}
+
+// GetDiscArtPath returns the first non-empty disc-art file for an album disc, or "" when none.
+func (r *TrackRepo) GetDiscArtPath(ctx context.Context, albumID string, disc int) (string, error) {
+	var p string
+	err := r.db.QueryRowContext(ctx,
+		`SELECT disc_art_path FROM media_file
+		 WHERE album_id = ? AND disc_number = ? AND disc_art_path != ''
+		 ORDER BY track_number, path LIMIT 1`, albumID, disc).Scan(&p)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return p, err
+}
+
+func (r *TrackRepo) GetTracksByArtistTitle(ctx context.Context, userID, artist, title string) ([]*TrackModel, error) {
+	query := queryTracksByArtistTitleBase
+	args := []any{userID, artist, userID}
+	if title != "" {
+		query += " AND t.title = ?"
+		args = append(args, title)
+	}
+	query += " ORDER BY t.path ASC LIMIT 100"
+
+	rows, err := r.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("query tracks by artist/title: %w", err)
+	}
+	defer func(rows *sql.Rows) {
+		_ = rows.Close()
+	}(rows)
+
+	var tracks []*TrackModel
+	for rows.Next() {
+		t, err := r.scanTrack(rows)
+		if err != nil {
+			return nil, err
+		}
+		tracks = append(tracks, t)
+	}
+	return tracks, nil
+}
+
 func (r *TrackRepo) GetTracksByAlbum(ctx context.Context, userID, albumID string) ([]*TrackModel, error) {
 	stmt := ResolveStmt(r.db, r.stmtGetTracksByAlbum)
-	rows, err := stmt.QueryContext(ctx, userID, albumID)
+	rows, err := stmt.QueryContext(ctx, userID, albumID, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -244,9 +379,9 @@ func (r *TrackRepo) GetRandomSongs(ctx context.Context, userID string, size int,
 }
 
 func (r *TrackRepo) GetSongsByGenre(ctx context.Context, userID string, genre string, count, offset int) ([]*TrackModel, error) {
-	query := queryGetTrackBase + ` WHERE t.genre = ? ORDER BY t.sort_title ASC LIMIT ? OFFSET ?`
+	query := queryGetTrackBase + ` WHERE t.genre = ? AND t.library_id` + userLibAccess + ` ORDER BY t.sort_title ASC, t.id ASC LIMIT ? OFFSET ?`
 
-	rows, err := r.db.QueryContext(ctx, query, userID, genre, count, offset)
+	rows, err := r.db.QueryContext(ctx, query, userID, genre, userID, count, offset)
 	if err != nil {
 		return nil, err
 	}
@@ -265,6 +400,73 @@ func (r *TrackRepo) GetSongsByGenre(ctx context.Context, userID string, genre st
 	return tracks, nil
 }
 
+func (r *TrackRepo) scanTracks(ctx context.Context, query string, args ...any) ([]*TrackModel, error) {
+	rows, err := r.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func(rows *sql.Rows) {
+		_ = rows.Close()
+	}(rows)
+
+	var tracks []*TrackModel
+	for rows.Next() {
+		t, err := r.scanTrack(rows)
+		if err != nil {
+			return nil, err
+		}
+		tracks = append(tracks, t)
+	}
+	return tracks, nil
+}
+
+func (r *TrackRepo) GetTracksByArtist(ctx context.Context, userID, artistID string, limit int) ([]*TrackModel, error) {
+	query := queryGetTrackBase + ` WHERE t.artist_id = ? AND t.library_id` + userLibAccess + ` ORDER BY t.sort_title ASC, t.id ASC`
+	args := []any{userID, artistID, userID}
+	if limit > 0 {
+		query += " LIMIT ?"
+		args = append(args, limit)
+	}
+	return r.scanTracks(ctx, query, args...)
+}
+
+func (r *TrackRepo) GetArtistTracksAlbumOrder(ctx context.Context, userID, artistID string, limit int) ([]*TrackModel, error) {
+	query := queryGetTrackBase + ` WHERE t.artist_id = ? AND t.library_id` + userLibAccess +
+		` ORDER BY t.album ASC, t.disc_number ASC, t.track_number ASC, t.id ASC`
+	args := []any{userID, artistID, userID}
+	if limit > 0 {
+		query += " LIMIT ?"
+		args = append(args, limit)
+	}
+	return r.scanTracks(ctx, query, args...)
+}
+
+// GetVisibleTracks lists every track the user can see, deterministic sort_title order, no cap.
+func (r *TrackRepo) GetVisibleTracks(ctx context.Context, userID string) ([]*TrackModel, error) {
+	query := queryGetTrackBase + ` WHERE t.library_id` + userLibAccess + ` ORDER BY t.sort_title ASC, t.id ASC`
+	return r.scanTracks(ctx, query, userID, userID)
+}
+
+func (r *TrackRepo) GetTracksByGenresExcludingArtist(ctx context.Context, userID string, genres []string, artistID string, limit int) ([]*TrackModel, error) {
+	if len(genres) == 0 {
+		return nil, nil
+	}
+	ph := make([]string, len(genres))
+	args := make([]any, 0, len(genres)+3)
+	args = append(args, userID)
+	for i, g := range genres {
+		ph[i] = "?"
+		args = append(args, g)
+	}
+	query := queryGetTrackBase + ` WHERE t.genre IN (` + strings.Join(ph, ",") + `) AND t.artist_id <> ? AND t.library_id` + userLibAccess + ` ORDER BY t.sort_title ASC, t.id ASC`
+	args = append(args, artistID, userID)
+	if limit > 0 {
+		query += " LIMIT ?"
+		args = append(args, limit)
+	}
+	return r.scanTracks(ctx, query, args...)
+}
+
 func (r *TrackRepo) CreateTrack(ctx context.Context, t *TrackModel) error {
 	stmt := ResolveStmt(r.db, r.stmtCreateTrack)
 	now := time.Now()
@@ -274,7 +476,7 @@ func (r *TrackRepo) CreateTrack(ctx context.Context, t *TrackModel) error {
 	t.UpdatedAt = sql.NullTime{Time: now, Valid: true}
 
 	_, err := stmt.ExecContext(ctx,
-		t.ID, t.LibraryID, t.FolderID, t.Path, t.Size, t.Suffix, t.BirthTime,
+		t.ID, t.LibraryID, t.FolderID, t.Path, t.EmbedArtPath, t.Size, t.Suffix, t.BirthTime,
 		t.Duration, t.BitRate, t.SampleRate, t.Channels, t.BitDepth, t.BPM,
 		t.RGAlbumGain, t.RGAlbumPeak, t.RGTrackGain, t.RGTrackPeak, t.RGBaseGain, t.RGFallbackGain,
 		t.Title, t.Album, t.Artist, t.ArtistID, t.AlbumArtist, t.AlbumID, t.Genre, t.Year,

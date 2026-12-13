@@ -9,6 +9,7 @@ type Share struct {
 	Created     string  `json:"created" xml:"created,attr"`
 	Expires     string  `json:"expires,omitempty" xml:"expires,attr,omitempty"`
 	LastVisited string  `json:"lastVisited,omitempty" xml:"lastVisited,attr,omitempty"`
+	HasPassword bool    `json:"hasPassword,omitempty" xml:"hasPassword,attr,omitempty"`
 	VisitCount  int     `json:"visitCount" xml:"visitCount,attr"`
 	Entry       []Child `json:"entry,omitempty" xml:"entry,omitempty"`
 }

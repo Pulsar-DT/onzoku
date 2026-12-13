@@ -44,9 +44,17 @@ const (
 			size = (SELECT IFNULL(SUM(size), 0) FROM media_file WHERE id IN (SELECT media_file_id FROM playlist_tracks WHERE playlist_id = ?))
 		WHERE id = ?`
 
+	// stats-only update for track-list mutations.
+	queryUpdatePlaylistStats = `
+		UPDATE playlist SET
+			updated_at = ?,
+			duration = (SELECT IFNULL(SUM(duration), 0) FROM media_file WHERE id IN (SELECT media_file_id FROM playlist_tracks WHERE playlist_id = ?)),
+			song_count = (SELECT COUNT(*) FROM playlist_tracks WHERE playlist_id = ?),
+			size = (SELECT IFNULL(SUM(size), 0) FROM media_file WHERE id IN (SELECT media_file_id FROM playlist_tracks WHERE playlist_id = ?))
+		WHERE id = ?`
+
 	queryDeletePlaylist = `DELETE FROM playlist WHERE id = ?`
 
-	// Playlist Tracks
 	queryAddPlaylistTrack    = `INSERT INTO playlist_tracks (id, playlist_id, media_file_id) VALUES (?, ?, ?)`
 	queryClearPlaylistTracks = `DELETE FROM playlist_tracks WHERE playlist_id = ?`
 	queryGetPlaylistTracks   = `
@@ -178,8 +186,6 @@ func (r *PlaylistRepo) GetPlaylistsByUser(ctx context.Context, ownerID string) (
 	return playlists, nil
 }
 
-// --- Mutation Methods ---
-
 func (r *PlaylistRepo) CreatePlaylist(ctx context.Context, p *PlaylistModel, trackIDs []string) error {
 	stmtCreate := ResolveStmt(r.db, r.stmtCreatePlaylist)
 	stmtAdd := ResolveStmt(r.db, r.stmtAddPlaylistTrack)
@@ -217,13 +223,11 @@ func (r *PlaylistRepo) UpdatePlaylistTracks(ctx context.Context, playlistID stri
 		}
 	}
 
-	// Update the playlist aggregate stats (duration, size, count)
-	_, err := r.db.ExecContext(ctx, queryUpdatePlaylist, "", "", false, time.Now(), playlistID, playlistID, playlistID, playlistID)
+	_, err := r.db.ExecContext(ctx, queryUpdatePlaylistStats, time.Now(), playlistID, playlistID, playlistID, playlistID)
 	return err
 }
 
 func (r *PlaylistRepo) UpdatePlaylistMetadata(ctx context.Context, id, name, comment string, public bool) error {
-	// Custom query since we only update specific fields and recalculate stats
 	_, err := r.db.ExecContext(ctx, queryUpdatePlaylist, name, comment, public, time.Now(), id, id, id, id)
 	return err
 }

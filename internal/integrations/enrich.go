@@ -1,0 +1,436 @@
+package integrations
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/rapidfuge/onzoku/internal/db"
+)
+
+const (
+	artistBioMax     = 255
+	albumNotesMax    = 255
+	imageDownloadCap = 10 << 20
+	imageHTTPTimeout = 20 * time.Second
+)
+
+// ArtistInfoEngine enriches artists using MusicBrainz + Wikipedia REST summaries + ListenBrainz Labs similar-artists.
+type ArtistInfoEngine struct {
+	artists      *db.ArtistRepo
+	repo         *db.IntegrationsRepo
+	mb           *MusicBrainzClient
+	lb           *ListenBrainzClient
+	artArtistDir string
+	log          *slog.Logger
+	http         *http.Client
+
+	mu          sync.Mutex
+	inFlight    map[string]bool
+	passRunning bool
+}
+
+func NewArtistInfoEngine(artists *db.ArtistRepo, repo *db.IntegrationsRepo,
+	mb *MusicBrainzClient, lb *ListenBrainzClient, artArtistDir string, log *slog.Logger) *ArtistInfoEngine {
+	return &ArtistInfoEngine{
+		artists:      artists,
+		repo:         repo,
+		mb:           mb,
+		lb:           lb,
+		artArtistDir: artArtistDir,
+		log:          log,
+		http:         &http.Client{Timeout: imageHTTPTimeout},
+		inFlight:     map[string]bool{},
+	}
+}
+
+func (e *ArtistInfoEngine) Enabled() bool { return e != nil && e.mb.Enabled() }
+
+func (e *ArtistInfoEngine) Running() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.passRunning
+}
+
+func (e *ArtistInfoEngine) StartPass(ctx context.Context) {
+	if !e.Enabled() {
+		return
+	}
+	e.mu.Lock()
+	if e.passRunning {
+		e.mu.Unlock()
+		return
+	}
+	e.passRunning = true
+	e.mu.Unlock()
+	go func() {
+		defer func() {
+			e.mu.Lock()
+			e.passRunning = false
+			e.mu.Unlock()
+		}()
+		runCtx, cancel := context.WithTimeout(context.Background(), SyncRunTimeout)
+		defer cancel()
+		if n, err := e.runPass(runCtx); err != nil {
+			e.log.Warn("artist-info pass", "processed", n, "err", err)
+		} else {
+			e.log.Info("artist-info pass done", "processed", n)
+		}
+	}()
+}
+
+func (e *ArtistInfoEngine) runPass(ctx context.Context) (int, error) {
+	pending, err := e.artists.ListArtistsPendingInfo(ctx)
+	if err != nil {
+		return 0, err
+	}
+	done := 0
+	for _, a := range pending {
+		if ctx.Err() != nil {
+			return done, ctx.Err()
+		}
+		if err := e.enrichOne(ctx, a); err != nil {
+			e.log.Debug("artist-info: enrich", "artist", a.Name, "err", err)
+			continue
+		}
+		done++
+	}
+	return done, nil
+}
+
+func (e *ArtistInfoEngine) Enqueue(ctx context.Context, artistID string) {
+	if !e.Enabled() || artistID == "" {
+		return
+	}
+	status, err := e.repo.GetMBArtistInfo(ctx, artistID)
+	if err != nil || status != "" {
+		return
+	}
+	a, err := e.artists.GetArtistByID(ctx, artistID)
+	if err != nil || a == nil {
+		return
+	}
+	e.mu.Lock()
+	if e.inFlight[artistID] {
+		e.mu.Unlock()
+		return
+	}
+	e.inFlight[artistID] = true
+	e.mu.Unlock()
+	go func() {
+		defer func() {
+			e.mu.Lock()
+			delete(e.inFlight, artistID)
+			e.mu.Unlock()
+		}()
+		runCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		_ = e.enrichOne(runCtx, a)
+	}()
+}
+
+func (e *ArtistInfoEngine) enrichOne(ctx context.Context, a *db.ArtistModel) error {
+	info, err := e.mb.LookupArtist(ctx, a.Name, a.MusicBrainzArtistID)
+	if err != nil {
+		if errors.Is(err, ErrArtistNotFound) {
+			_ = e.repo.MarkMBArtistInfo(ctx, a.ID, "missing")
+			return nil
+		}
+		return err
+	}
+
+	mbid := a.MusicBrainzArtistID
+	if mbid == "" {
+		mbid = info.MBID
+	}
+
+	similar := []string{}
+	if e.lb != nil && mbid != "" {
+		if sims, serr := e.lb.SimilarArtists(ctx, mbid); serr == nil {
+			for _, s := range sims {
+				if s.Name != "" {
+					similar = append(similar, s.Name)
+				}
+			}
+		}
+	}
+
+	imgPath := a.LargeImageURL
+	if !pathExists(imgPath) && info.ImageURL != "" {
+		if p, derr := downloadArtFile(ctx, e.http, e.artArtistDir, a.ID, info.ImageURL); derr != nil {
+			e.log.Debug("artist-info: image", "artist", a.Name, "err", derr)
+		} else {
+			imgPath = p
+		}
+	}
+
+	bio := truncateRunes(info.Bio, artistBioMax)
+	if bio == "" && info.Disambiguation != "" {
+		bio = truncateRunes(info.Disambiguation, artistBioMax)
+	}
+
+	if err := e.artists.SetArtistExternalInfo(ctx, a.ID, bio, info.URL, mbid, db.JSONSlice[string](similar), imgPath); err != nil {
+		return err
+	}
+	return e.repo.MarkMBArtistInfo(ctx, a.ID, "ok")
+}
+
+type ArtistInfoStats struct {
+	Enabled  bool
+	Running  bool
+	Total    int
+	Enriched int
+	Missing  int
+}
+
+func (e *ArtistInfoEngine) Status(ctx context.Context) ArtistInfoStats {
+	st := ArtistInfoStats{Enabled: e.Enabled(), Running: e.Running()}
+	if !st.Enabled {
+		return st
+	}
+	st.Total, _ = e.artists.CountArtists(ctx)
+	st.Enriched, st.Missing, _ = e.repo.CountMBArtistInfo(ctx)
+	return st
+}
+
+type AlbumInfoEngine struct {
+	albums          *db.AlbumRepo
+	repo            *db.IntegrationsRepo
+	mb              *MusicBrainzClient
+	log             *slog.Logger
+	OnAlbumEnriched func()
+
+	mu          sync.Mutex
+	inFlight    map[string]bool
+	passRunning bool
+}
+
+func NewAlbumInfoEngine(albums *db.AlbumRepo, repo *db.IntegrationsRepo,
+	mb *MusicBrainzClient, log *slog.Logger) *AlbumInfoEngine {
+	return &AlbumInfoEngine{
+		albums:   albums,
+		repo:     repo,
+		mb:       mb,
+		log:      log,
+		inFlight: map[string]bool{},
+	}
+}
+
+func (e *AlbumInfoEngine) Enabled() bool { return e != nil && e.mb.Enabled() }
+
+func (e *AlbumInfoEngine) Running() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.passRunning
+}
+
+func (e *AlbumInfoEngine) StartPass(ctx context.Context) {
+	if !e.Enabled() {
+		return
+	}
+	e.mu.Lock()
+	if e.passRunning {
+		e.mu.Unlock()
+		return
+	}
+	e.passRunning = true
+	e.mu.Unlock()
+	go func() {
+		defer func() {
+			e.mu.Lock()
+			e.passRunning = false
+			e.mu.Unlock()
+		}()
+		runCtx, cancel := context.WithTimeout(context.Background(), SyncRunTimeout)
+		defer cancel()
+		n, err := e.runPass(runCtx)
+		if err != nil {
+			e.log.Warn("album-info pass", "processed", n, "err", err)
+		} else {
+			e.log.Info("album-info pass done", "processed", n)
+		}
+		if n > 0 && e.OnAlbumEnriched != nil {
+			e.OnAlbumEnriched()
+		}
+	}()
+}
+
+func (e *AlbumInfoEngine) runPass(ctx context.Context) (int, error) {
+	pending, err := e.albums.ListAlbumsPendingInfo(ctx)
+	if err != nil {
+		return 0, err
+	}
+	done := 0
+	for _, a := range pending {
+		if ctx.Err() != nil {
+			return done, ctx.Err()
+		}
+		if err := e.enrichOne(ctx, a); err != nil {
+			e.log.Debug("album-info: enrich", "album", a.Name, "err", err)
+			continue
+		}
+		done++
+	}
+	return done, nil
+}
+
+func (e *AlbumInfoEngine) Enqueue(ctx context.Context, albumID string) {
+	if !e.Enabled() || albumID == "" {
+		return
+	}
+	status, err := e.repo.GetMBAlbumInfo(ctx, albumID)
+	if err != nil || status != "" {
+		return
+	}
+	a, err := e.albums.GetAlbumRow(ctx, albumID)
+	if err != nil || a == nil {
+		return
+	}
+	e.mu.Lock()
+	if e.inFlight[albumID] {
+		e.mu.Unlock()
+		return
+	}
+	e.inFlight[albumID] = true
+	e.mu.Unlock()
+	go func() {
+		defer func() {
+			e.mu.Lock()
+			delete(e.inFlight, albumID)
+			e.mu.Unlock()
+		}()
+		runCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if err := e.enrichOne(runCtx, a); err == nil && e.OnAlbumEnriched != nil {
+			e.OnAlbumEnriched()
+		}
+	}()
+}
+
+func (e *AlbumInfoEngine) enrichOne(ctx context.Context, a *db.AlbumModel) error {
+	info, err := e.mb.LookupRelease(ctx, a.AlbumArtist, a.Name, a.MusicBrainzAlbumID, a.MusicBrainzReleaseGroupID)
+	if err != nil {
+		if errors.Is(err, ErrAlbumNotFound) {
+			_ = e.repo.MarkMBAlbumInfo(ctx, a.ID, "missing")
+			return nil
+		}
+		return err
+	}
+	notes := truncateRunes(info.Notes, albumNotesMax)
+	if err := e.albums.SetAlbumExternalInfo(ctx, a.ID, notes, info.URL, info.ReleaseMBID, info.ReleaseGroupMBID); err != nil {
+		return err
+	}
+	return e.repo.MarkMBAlbumInfo(ctx, a.ID, "ok")
+}
+
+type AlbumInfoStats struct {
+	Enabled  bool
+	Running  bool
+	Total    int
+	Enriched int
+	Missing  int
+}
+
+func (e *AlbumInfoEngine) Status(ctx context.Context) AlbumInfoStats {
+	st := AlbumInfoStats{Enabled: e.Enabled(), Running: e.Running()}
+	if !st.Enabled {
+		return st
+	}
+	st.Total, _ = e.albums.CountAlbums(ctx)
+	st.Enriched, st.Missing, _ = e.repo.CountMBAlbumInfo(ctx)
+	return st
+}
+
+func downloadArtFile(ctx context.Context, client *http.Client, dir, id, imageURL string) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, imageURL, nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("User-Agent", mbUserAgent)
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("image http %d", resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, imageDownloadCap))
+	if err != nil {
+		return "", err
+	}
+	if len(data) == 0 {
+		return "", fmt.Errorf("empty image")
+	}
+	ext := extFromMime(resp.Header.Get("Content-Type"))
+	if ext == "" {
+		ext = extFromURL(imageURL)
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", err
+	}
+	name := id + "." + ext
+	final := filepath.Join(dir, name)
+	tmp := filepath.Join(dir, name+".tmp")
+	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+		return "", err
+	}
+	if err := os.Rename(tmp, final); err != nil {
+		_ = os.Remove(tmp)
+		return "", err
+	}
+	return final, nil
+}
+
+func pathExists(p string) bool {
+	if p == "" {
+		return false
+	}
+	st, err := os.Stat(p)
+	return err == nil && !st.IsDir()
+}
+
+func extFromMime(mime string) string {
+	switch {
+	case strings.HasPrefix(mime, "image/jpeg"):
+		return "jpg"
+	case strings.HasPrefix(mime, "image/png"):
+		return "png"
+	case strings.HasPrefix(mime, "image/webp"):
+		return "webp"
+	case strings.HasPrefix(mime, "image/gif"):
+		return "gif"
+	case strings.HasPrefix(mime, "image/bmp"):
+		return "bmp"
+	}
+	return ""
+}
+
+func extFromURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "jpg"
+	}
+	ext := strings.TrimPrefix(filepath.Ext(u.Path), ".")
+	if ext == "" || len(ext) > 5 {
+		return "jpg"
+	}
+	return ext
+}
+
+func truncateRunes(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n])
+}

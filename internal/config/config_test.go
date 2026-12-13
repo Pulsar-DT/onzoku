@@ -7,27 +7,32 @@ import (
 	"testing"
 )
 
-// lyraEnv is the set of LYRA_* vars Load() reads; tests clear all of them
-// so each case starts from a known state.
-var lyraEnv = []string{
-	"LYRA_HOST", "LYRA_PORT", "LYRA_DATA", "LYRA_LIBRARIES", "LYRA_LOG_LEVEL",
-	"LYRA_SCAN_WORKERS", "LYRA_SCAN_INTERVAL", "LYRA_INOTIFY", "LYRA_FFMPEG_PATH",
-	"LYRA_TRANS_CACHE_DIR", "LYRA_TRANS_CACHE_SIZE", "LYRA_COVER_CACHE_SIZE",
-	"LYRA_LOG_RING", "LYRA_CONFIG",
+var onzokuEnv = []string{
+	"ONZOKU_HOST", "ONZOKU_PORT", "ONZOKU_DATA", "ONZOKU_LIBRARIES", "ONZOKU_LOG_LEVEL",
+	"ONZOKU_DB", "ONZOKU_DB_DSN",
+	"ONZOKU_SCAN_WORKERS", "ONZOKU_SCAN_INTERVAL", "ONZOKU_INOTIFY", "ONZOKU_SCAN_BATCH", "ONZOKU_FFMPEG_PATH",
+	"ONZOKU_TRANSCODE_WORKERS", "ONZOKU_TRANS_CACHE_DIR", "ONZOKU_TRANS_CACHE_SIZE", "ONZOKU_COVER_CACHE_SIZE",
+	"ONZOKU_AUTH_CACHE_SIZE", "ONZOKU_METADATA_CACHE_SIZE",
+	"ONZOKU_LOG_RING", "ONZOKU_CONFIG",
+	"ONZOKU_MASTER_KEY", "ONZOKU_PUBLIC_URL", "ONZOKU_WEB_DIR", "ONZOKU_UPLOAD_MAX_MB",
+	"ONZOKU_UPLOAD_MAX_UNPACKED_MB", "ONZOKU_UPLOAD_FOLDER", "ONZOKU_PODCAST_MAX_MB",
+	"ONZOKU_MUSICBRAINZ_BASE", "ONZOKU_MUSICBRAINZ_RATE",
+	"ONZOKU_MUSICBRAINZ_ARTISTINFO_AFTER_SCAN", "ONZOKU_MUSICBRAINZ_ALBUMINFO_AFTER_SCAN",
+	"ONZOKU_LISTENBRAINZ_BASE", "ONZOKU_LISTENBRAINZ_SYNC_MIRROR", "ONZOKU_LISTENBRAINZ_SYNC_AFTER_SCAN",
+	"ONZOKU_AUDIOMUSE_URL", "ONZOKU_AUDIOMUSE_API_TOKEN",
+	"ONZOKU_LRCLIB_BASE", "ONZOKU_LRARED_BASE", "ONZOKU_NETEASE_BASE", "ONZOKU_CAA_BASE",
 }
 
-func clearLyraEnv(t *testing.T) {
+func clearOnzokuEnv(t *testing.T) {
 	t.Helper()
-	for _, k := range lyraEnv {
+	for _, k := range onzokuEnv {
 		t.Setenv(k, "")
 	}
 }
 
-// useTempDir moves the test into a fresh directory (so the implicit
-// config.json lookup finds nothing) and clears all LYRA_* vars.
 func useTempDir(t *testing.T) {
 	t.Helper()
-	clearLyraEnv(t)
+	clearOnzokuEnv(t)
 	t.Chdir(t.TempDir())
 }
 
@@ -62,18 +67,16 @@ func TestDefaults(t *testing.T) {
 		cfg.Cache.CoverMB != 512 || cfg.Cache.TranscodeMB != 1024 {
 		t.Errorf("Cache defaults = %+v, want {1000 5000 512 1024}", cfg.Cache)
 	}
-	// Derived paths (slice §1.1).
 	wantData := cfg.DataDir
-	if got := cfg.DBPath(); got != filepath.Join(wantData, "lyra.db") {
+	if got := cfg.DBPath(); got != filepath.Join(wantData, "onzoku.db") {
 		t.Errorf("DBPath() = %q", got)
 	}
-	if got := cfg.LogFile(); got != filepath.Join(wantData, "logs", "lyra.log") {
+	if got := cfg.LogFile(); got != filepath.Join(wantData, "logs", "onzoku.log") {
 		t.Errorf("LogFile() = %q", got)
 	}
 	if got := cfg.TranscodeDir; got != filepath.Join(wantData, "transcode") {
 		t.Errorf("TranscodeDir = %q", got)
 	}
-	// Directories created.
 	for _, d := range []string{cfg.DataDir, filepath.Join(cfg.DataDir, "logs"), cfg.TranscodeDir} {
 		if _, err := os.Stat(d); err != nil {
 			t.Errorf("expected dir %s: %v", d, err)
@@ -83,19 +86,19 @@ func TestDefaults(t *testing.T) {
 
 func TestEnvOverrides(t *testing.T) {
 	useTempDir(t)
-	t.Setenv("LYRA_HOST", "127.0.0.1")
-	t.Setenv("LYRA_PORT", "9999")
-	t.Setenv("LYRA_DATA", "/tmp/lyra-test-data")
-	t.Setenv("LYRA_LIBRARIES", "/music/one, /music/two")
-	t.Setenv("LYRA_LOG_LEVEL", "debug")
-	t.Setenv("LYRA_SCAN_WORKERS", "2")
-	t.Setenv("LYRA_SCAN_INTERVAL", "30")
-	t.Setenv("LYRA_INOTIFY", "on")
-	t.Setenv("LYRA_FFMPEG_PATH", "/usr/bin/ffmpeg")
-	t.Setenv("LYRA_TRANS_CACHE_DIR", "/tmp/tc")
-	t.Setenv("LYRA_TRANS_CACHE_SIZE", "2048")
-	t.Setenv("LYRA_COVER_CACHE_SIZE", "128")
-	t.Setenv("LYRA_LOG_RING", "1000")
+	t.Setenv("ONZOKU_HOST", "127.0.0.1")
+	t.Setenv("ONZOKU_PORT", "9999")
+	t.Setenv("ONZOKU_DATA", "/tmp/onzoku-test-data")
+	t.Setenv("ONZOKU_LIBRARIES", "/music/one, /music/two")
+	t.Setenv("ONZOKU_LOG_LEVEL", "debug")
+	t.Setenv("ONZOKU_SCAN_WORKERS", "2")
+	t.Setenv("ONZOKU_SCAN_INTERVAL", "30")
+	t.Setenv("ONZOKU_INOTIFY", "on")
+	t.Setenv("ONZOKU_FFMPEG_PATH", "/usr/bin/ffmpeg")
+	t.Setenv("ONZOKU_TRANS_CACHE_DIR", "/tmp/tc")
+	t.Setenv("ONZOKU_TRANS_CACHE_SIZE", "2048")
+	t.Setenv("ONZOKU_COVER_CACHE_SIZE", "128")
+	t.Setenv("ONZOKU_LOG_RING", "1000")
 
 	cfg, err := Load(LoadOptions{})
 	if err != nil {
@@ -104,7 +107,7 @@ func TestEnvOverrides(t *testing.T) {
 	if cfg.Host != "127.0.0.1" || cfg.Port != 9999 {
 		t.Errorf("listen = %s:%d, want 127.0.0.1:9999", cfg.Host, cfg.Port)
 	}
-	if cfg.DataDir != "/tmp/lyra-test-data" {
+	if cfg.DataDir != "/tmp/onzoku-test-data" {
 		t.Errorf("DataDir = %q", cfg.DataDir)
 	}
 	if len(cfg.Libraries) != 2 || cfg.Libraries[0] != "/music/one" || cfg.Libraries[1] != "/music/two" {
@@ -134,7 +137,7 @@ func TestFileApplied(t *testing.T) {
 	useTempDir(t)
 	file := `{
 		"server":  { "host": "10.0.0.5", "port": 5000 },
-		"paths":   { "data": "/tmp/lyra-file-data", "transcode": "/tmp/lyra-file-tc" },
+		"paths":   { "data": "/tmp/onzoku-file-data", "transcode": "/tmp/onzoku-file-tc" },
 		"libraries": ["/lib/a"],
 		"logging": { "level": "warn", "ring": 2000 },
 		"scan":    { "workers": 4, "interval": 60, "inotify": true },
@@ -150,7 +153,7 @@ func TestFileApplied(t *testing.T) {
 	if cfg.Host != "10.0.0.5" || cfg.Port != 5000 {
 		t.Errorf("listen = %s:%d", cfg.Host, cfg.Port)
 	}
-	if cfg.DataDir != "/tmp/lyra-file-data" || cfg.TranscodeDir != "/tmp/lyra-file-tc" {
+	if cfg.DataDir != "/tmp/onzoku-file-data" || cfg.TranscodeDir != "/tmp/onzoku-file-tc" {
 		t.Errorf("paths = %q %q", cfg.DataDir, cfg.TranscodeDir)
 	}
 	if len(cfg.Libraries) != 1 || cfg.Libraries[0] != "/lib/a" {
@@ -190,11 +193,10 @@ func TestFilePartialKeepsDefaults(t *testing.T) {
 
 func TestPrecedenceFlagsEnvFile(t *testing.T) {
 	useTempDir(t)
-	// File says 5000; env says 6000; flag says 7000.
 	if err := os.WriteFile("config.json", []byte(`{"server": {"port": 5000}}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("LYRA_PORT", "6000")
+	t.Setenv("ONZOKU_PORT", "6000")
 
 	cfg, err := Load(LoadOptions{})
 	if err != nil {
@@ -215,9 +217,104 @@ func TestPrecedenceFlagsEnvFile(t *testing.T) {
 
 func TestExplicitConfigMissingIsError(t *testing.T) {
 	useTempDir(t)
-	_, err := Load(LoadOptions{ConfigPath: "/nonexistent/lyra-config.json"})
+	_, err := Load(LoadOptions{ConfigPath: "/nonexistent/onzoku-config.json"})
 	if err == nil {
 		t.Fatal("expected error for missing explicit config file")
+	}
+}
+
+func TestFileIntegrations(t *testing.T) {
+	useTempDir(t)
+	file := `{
+		"masterKey": "0123456789abcdef",
+		"publicUrl": "https://onzoku.example.com",
+		"upload":    { "maxMB": 250, "folder": "My Uploads" },
+		"podcast":   { "maxMB": 128 },
+		"musicbrainz":  { "base": "http://mb.local", "artistInfoAfterScan": true, "rate": 2 },
+		"listenbrainz": { "base": "http://lb.local", "syncAfterScan": true },
+		"lyrics":    { "lrclibBase": "http://lrclib.local/get", "lraredBase": "http://lrared.local", "neteaseBase": "http://netease.local" },
+		"coverArt":  { "base": "http://caa.local" },
+		"cache":     { "authSize": 333, "metadataSize": 444 }
+	}`
+	if err := os.WriteFile("config.json", []byte(file), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(LoadOptions{})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.MasterKey != "0123456789abcdef" {
+		t.Errorf("MasterKey = %q", cfg.MasterKey)
+	}
+	if cfg.PublicURL != "https://onzoku.example.com" {
+		t.Errorf("PublicURL = %q", cfg.PublicURL)
+	}
+	if cfg.UploadMaxMB != 250 || cfg.UploadFolder != "My Uploads" {
+		t.Errorf("upload = %d %q", cfg.UploadMaxMB, cfg.UploadFolder)
+	}
+	if cfg.PodcastMaxMB != 128 {
+		t.Errorf("podcast maxMB = %d", cfg.PodcastMaxMB)
+	}
+	if cfg.MusicBrainzBase != "http://mb.local" || cfg.MusicBrainzRate != 2 || !cfg.MusicBrainzArtistInfoAfterScan {
+		t.Errorf("musicbrainz = %q rate=%v artistInfo=%v", cfg.MusicBrainzBase, cfg.MusicBrainzRate, cfg.MusicBrainzArtistInfoAfterScan)
+	}
+	if cfg.ListenBrainzBase != "http://lb.local" || !cfg.ListenBrainzSyncAfterScan {
+		t.Errorf("listenbrainz = %q syncAfterScan=%v", cfg.ListenBrainzBase, cfg.ListenBrainzSyncAfterScan)
+	}
+	if cfg.LRCLibBase != "http://lrclib.local/get" || cfg.LRAredBase != "http://lrared.local" ||
+		cfg.NeteaseBase != "http://netease.local" {
+		t.Errorf("lyrics = %q %q %q", cfg.LRCLibBase, cfg.LRAredBase, cfg.NeteaseBase)
+	}
+	if cfg.CAABase != "http://caa.local" {
+		t.Errorf("coverArt = %q", cfg.CAABase)
+	}
+	if cfg.Cache.AuthSize != 333 || cfg.Cache.MetadataSize != 444 {
+		t.Errorf("cache = %+v", cfg.Cache)
+	}
+}
+
+func TestIntegrationsPrecedenceEnvOverFile(t *testing.T) {
+	useTempDir(t)
+	file := `{
+		"masterKey": "filefilefilefilefile",
+		"musicbrainz": { "base": "http://file.mb.local", "rate": 2 },
+		"lyrics":    { "neteaseBase": "http://file.netease.local" }
+	}`
+	if err := os.WriteFile("config.json", []byte(file), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ONZOKU_MASTER_KEY", "envenvenvenvenvenvenv")
+	t.Setenv("ONZOKU_MUSICBRAINZ_BASE", "http://env.mb.local")
+	t.Setenv("ONZOKU_NETEASE_BASE", "http://env.netease.local")
+
+	cfg, err := Load(LoadOptions{})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.MasterKey != "envenvenvenvenvenvenv" {
+		t.Errorf("env over file: MasterKey = %q", cfg.MasterKey)
+	}
+	if cfg.MusicBrainzBase != "http://env.mb.local" {
+		t.Errorf("env over file: MusicBrainzBase = %q", cfg.MusicBrainzBase)
+	}
+	if cfg.MusicBrainzRate != 2 {
+		t.Errorf("file kept where env absent: MusicBrainzRate = %v", cfg.MusicBrainzRate)
+	}
+	if cfg.NeteaseBase != "http://env.netease.local" {
+		t.Errorf("env over file: NeteaseBase = %q", cfg.NeteaseBase)
+	}
+}
+
+func TestEnvCacheSizes(t *testing.T) {
+	useTempDir(t)
+	t.Setenv("ONZOKU_AUTH_CACHE_SIZE", "777")
+	t.Setenv("ONZOKU_METADATA_CACHE_SIZE", "888")
+	cfg, err := Load(LoadOptions{})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Cache.AuthSize != 777 || cfg.Cache.MetadataSize != 888 {
+		t.Errorf("cache = %+v", cfg.Cache)
 	}
 }
 
@@ -242,14 +339,14 @@ func TestValidation(t *testing.T) {
 		name string
 		env  map[string]string
 	}{
-		{"bad port", map[string]string{"LYRA_PORT": "70000"}},
-		{"zero port", map[string]string{"LYRA_PORT": "0"}},
-		{"non-numeric port", map[string]string{"LYRA_PORT": "abc"}},
-		{"bad log level", map[string]string{"LYRA_LOG_LEVEL": "verbose"}},
-		{"ring too small", map[string]string{"LYRA_LOG_RING": "10"}},
-		{"bad inotify", map[string]string{"LYRA_INOTIFY": "maybe"}},
-		{"negative workers", map[string]string{"LYRA_SCAN_WORKERS": "-1"}},
-		{"cover mb zero", map[string]string{"LYRA_COVER_CACHE_SIZE": "0"}},
+		{"bad port", map[string]string{"ONZOKU_PORT": "70000"}},
+		{"zero port", map[string]string{"ONZOKU_PORT": "0"}},
+		{"non-numeric port", map[string]string{"ONZOKU_PORT": "abc"}},
+		{"bad log level", map[string]string{"ONZOKU_LOG_LEVEL": "verbose"}},
+		{"ring too small", map[string]string{"ONZOKU_LOG_RING": "10"}},
+		{"bad inotify", map[string]string{"ONZOKU_INOTIFY": "maybe"}},
+		{"negative workers", map[string]string{"ONZOKU_SCAN_WORKERS": "-1"}},
+		{"cover mb zero", map[string]string{"ONZOKU_COVER_CACHE_SIZE": "0"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

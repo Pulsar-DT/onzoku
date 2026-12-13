@@ -39,7 +39,7 @@ Two real bugs the tests caught and are fixed:
    format now falls back to the raw `f=` query param so error envelopes
    match the client's ask.
 3. **Master key** — `auth.go` silently fell back to a *hardcoded* 32-byte
-   constant when `LYRA_MASTER_KEY` was unset, so passwords "survived"
+   constant when `ONZOKU_MASTER_KEY` was unset, so passwords "survived"
    restarts with a key anyone reading the source already knew, and an
    invalid key size surfaced as a cryptic `crypto/aes: invalid key size`
    deep in init. Now `subsonic.InitMasterKey()` (called once from
@@ -52,22 +52,22 @@ Two real bugs the tests caught and are fixed:
 ## How to run it (manual pass)
 
 ```sh
-cd lyra
+cd onzoku
 
 # build + run with defaults (port 4100, data dir ./data)
 make run
 
 # ... or explicit:
-./dist/lyra --data ./data --port 4100 --log-level debug
+./dist/onzoku --data ./data --port 4100 --log-level debug
 # flags: --config --host --port --data --log-level
-# env:   LYRA_* (see tech spec §3.3 table) — LYRA_MASTER_KEY is env-only
+# env:   ONZOKU_* (see tech spec §3.3 table) — ONZOKU_MASTER_KEY is env-only
 
 # in another terminal:
 curl "http://localhost:4100/rest/ping.view?c=x&v=1.16.1&u=admin&p=password&f=json"
 
 # conformance:
 sh docs/conformance/conformance.sh all          # core + sweep
-LYRA_APIKEY=... sh docs/conformance/conformance.sh core   # enables tokenInfo positive
+ONZOKU_APIKEY=... sh docs/conformance/conformance.sh core   # enables tokenInfo positive
 
 # container:
 make docker && make smoke                        # build, boot, ping, SIGTERM, assert exit 0
@@ -82,33 +82,33 @@ gated at M0 — treat `./data` as throwable.
 
 ## Config system
 
-There **is** one — precedence **CLI flag > `LYRA_*` env > config file
+There **is** one — precedence **CLI flag > `ONZOKU_*` env > config file
 (JSON, optional) > default**, locked in `m0-foundation.md` §1, implemented
 in `internal/config/config.go`:
 
 | Setting | Flag | Env | config.json | Default |
 |---|---|---|---|---|
-| Host | `--host` | `LYRA_HOST` | `server.host` | `0.0.0.0` |
-| Port | `--port` | `LYRA_PORT` | `server.port` | `4100` |
-| Data dir | `--data` | `LYRA_DATA` | `paths.data` | `./data` |
-| Log level | `--log-level` | `LYRA_LOG_LEVEL` | `logging.level` | `info` |
-| Config path | `--config` | `LYRA_CONFIG` | — | `config.json` in CWD if present |
-| Libraries | — | `LYRA_LIBRARIES` (comma-sep) | `libraries` | none |
-| Scan workers / interval | — | `LYRA_SCAN_WORKERS` / `LYRA_SCAN_INTERVAL` | `scan.workers` / `scan.interval` | CPU count / off |
-| inotify | — | `LYRA_INOTIFY` | `scan.inotify` | off |
-| ffmpeg path | — | `LYRA_FFMPEG_PATH` | `server.ffmpegPath` | `ffmpeg` |
-| Transcode dir / size | — | `LYRA_TRANS_CACHE_DIR` / `LYRA_TRANS_CACHE_SIZE` | `paths.transcode` / `cache.transcodeMB` | `$DATA/transcode` / 1024 |
-| Cover cache | — | `LYRA_COVER_CACHE_SIZE` | `cache.coverMB` | 512 MB |
-| Log ring | — | `LYRA_LOG_RING` | `logging.ring` | 5000 lines |
+| Host | `--host` | `ONZOKU_HOST` | `server.host` | `0.0.0.0` |
+| Port | `--port` | `ONZOKU_PORT` | `server.port` | `4100` |
+| Data dir | `--data` | `ONZOKU_DATA` | `paths.data` | `./data` |
+| Log level | `--log-level` | `ONZOKU_LOG_LEVEL` | `logging.level` | `info` |
+| Config path | `--config` | `ONZOKU_CONFIG` | — | `config.json` in CWD if present |
+| Libraries | — | `ONZOKU_LIBRARIES` (comma-sep) | `libraries` | none |
+| Scan workers / interval | — | `ONZOKU_SCAN_WORKERS` / `ONZOKU_SCAN_INTERVAL` | `scan.workers` / `scan.interval` | CPU count / off |
+| inotify | — | `ONZOKU_INOTIFY` | `scan.inotify` | off |
+| ffmpeg path | — | `ONZOKU_FFMPEG_PATH` | `server.ffmpegPath` | `ffmpeg` |
+| Transcode dir / size | — | `ONZOKU_TRANS_CACHE_DIR` / `ONZOKU_TRANS_CACHE_SIZE` | `paths.transcode` / `cache.transcodeMB` | `$DATA/transcode` / 1024 |
+| Cover cache | — | `ONZOKU_COVER_CACHE_SIZE` | `cache.coverMB` | 512 MB |
+| Log ring | — | `ONZOKU_LOG_RING` | `logging.ring` | 5000 lines |
 | Auth / metadata cache | — | — | `cache.authSize` / `cache.metadataSize` | 1000 / 5000 |
-| Password key | — | `LYRA_MASTER_KEY` (env-only) | — | random per boot |
+| Password key | — | `ONZOKU_MASTER_KEY` (env-only) | — | random per boot |
 
 Example (every key optional — partial files keep defaults):
 
 ```json
 {
   "server":    { "port": 8080, "ffmpegPath": "/usr/bin/ffmpeg" },
-  "paths":     { "data": "/var/lib/lyra", "transcode": "/var/cache/lyra" },
+  "paths":     { "data": "/var/lib/onzoku", "transcode": "/var/cache/onzoku" },
   "libraries": ["/media/music"],
   "logging":   { "level": "debug", "ring": 10000 },
   "scan":      { "workers": 4, "interval": 3600, "inotify": true },
@@ -130,9 +130,9 @@ sh docs/conformance/manual-pass.sh        # add --keep to retain workdirs
 Runs the *entire* checklist below automatically with per-item
 PASS/FAIL — fresh boot, full data-dir layout, log format, the complete
 config system (defaults, flag, env, file, implicit CWD `config.json`,
-all precedence combos, validation failures incl. bad `LYRA_MASTER_KEY`
+all precedence combos, validation failures incl. bad `ONZOKU_MASTER_KEY`
 size), conformance core+sweep (182 checks), all three auth modes,
-graceful shutdown + restart integrity, `LYRA_MASTER_KEY` persistence
+graceful shutdown + restart integrity, `ONZOKU_MASTER_KEY` persistence
 semantics (same key survives / random key does not), SIGKILL recovery
 (DB integrity after hard kill), and CLI edge cases (`--help`,
 port-already-in-use clean error). Uses throwaway data dirs and runs each
@@ -142,9 +142,9 @@ in); ports 4100–4960 must be free. Result on 2026-11-02: **40/40 PASS**.
 Manual checklist (what the script covers, if you want to do it by hand):
 
 - [ ] **Fresh boot** — `make run` with an empty/absent data dir: creates
-      `./data/{lyra.db,logs/lyra.log,transcode}`, listens on **4100**,
+      `./data/{onzoku.db,logs/onzoku.log,transcode}`, listens on **4100**,
       structured log lines (`time=... level=... component=...`) visible
-      on stdout and in `./data/logs/lyra.log`.
+      on stdout and in `./data/logs/onzoku.log`.
 - [ ] **Clean shutdown** — `Ctrl-C` (or `kill -TERM`): log shows
       `shutdown signal received` → `pause scan` → `shutdown complete`,
       exit code 0. Restart: DB intact, no re-migration (log shows
@@ -196,7 +196,7 @@ No scanning, browsing, or playback at M0 — that's M1+.
 **Changed:**
 
 - `internal/subsonic/auth.go` (master-key fix — `InitMasterKey()`:
-  random per-boot key when `LYRA_MASTER_KEY` unset, 16/24/32-byte
+  random per-boot key when `ONZOKU_MASTER_KEY` unset, 16/24/32-byte
   validation, ephemeral warning)
 - `cmd/main/main.go` (calls `subsonic.InitMasterKey()` at startup)
 - `internal/db/schema/apply_schema.go` (slog-based migration logging)
@@ -219,7 +219,7 @@ No scanning, browsing, or playback at M0 — that's M1+.
   on alpine (27.8 MB) with a shell for `docker exec`. Both run as uid 1000
   with a pre-owned `/data` volume. Verified: scratch boot → ping →
   SIGTERM → exit 0.
-- `LYRA_MASTER_KEY` is **env-only by design** (locked in slice §1.4) and
+- `ONZOKU_MASTER_KEY` is **env-only by design** (locked in slice §1.4) and
   must be exactly 16, 24, or 32 bytes (anything else is a clean error at
   boot). Without it, a random key is generated per boot and the log warns
   that stored passwords won't decrypt after a restart. Set it for

@@ -1,6 +1,6 @@
 package subsonic
 
-import "github.com/ctag07/Lyra/internal/types"
+import "github.com/rapidfuge/onzoku/internal/types"
 
 type Permission int
 

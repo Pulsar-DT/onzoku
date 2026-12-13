@@ -3,12 +3,9 @@ package server
 import (
 	"net/http"
 
-	"github.com/ctag07/Lyra/internal/subsonic"
+	"github.com/rapidfuge/onzoku/internal/subsonic"
 )
 
-// getScanStatusHandler reports live scan progress (m1-scanner.md §3):
-// the widened ScanStatus with phase/processed/total from the persisted
-// scan row, plus the back-compat count.
 func (s *Server) getScanStatusHandler(w http.ResponseWriter, r *http.Request) {
 	st, err := s.scanner.Status(r.Context())
 	if err != nil {
@@ -20,8 +17,6 @@ func (s *Server) getScanStatusHandler(w http.ResponseWriter, r *http.Request) {
 	s.respond(w, r, resp)
 }
 
-// startScanHandler begins a full scan. Single-flight: if a scan is
-// already running it returns that scan's live status (idempotent).
 func (s *Server) startScanHandler(w http.ResponseWriter, r *http.Request) {
 	if _, err := s.scanner.Start(r.Context()); err != nil {
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))

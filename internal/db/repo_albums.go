@@ -6,21 +6,24 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 )
 
 var (
 	ErrInvalidListType = errors.New("invalid album list type")
 
-	// albumListSortMap translates API 'type' to SQL 'ORDER BY'
+	// albumListSortMap translates API 'type' to SQL 'ORDER BY'.
 	albumListSortMap = map[string]string{
 		"random":               "RANDOM()",
-		"newest":               "al.created_at DESC",
-		"highest":              "al.user_rating DESC",
-		"frequent":             "al.play_count DESC",
-		"recent":               "al.played_at DESC",
+		"newest":               "(al.release_date = '') ASC, al.release_date DESC, al.created_at DESC",
+		"highest":              "IFNULL(s.rating, 0) DESC, al.sort_album_name ASC",
+		"frequent":             "IFNULL(ps.play_count, 0) DESC, al.sort_album_name ASC",
+		"recent":               "IFNULL(ps.last_play, '1970-01-01') DESC, al.sort_album_name ASC",
 		"alphabeticalbyname":   "al.sort_album_name ASC",
 		"alphabeticalbyartist": "al.sort_album_artist_name ASC, al.sort_album_name ASC",
 		"starred":              "s.starred_at DESC",
+		"byyear":               "(al.release_date = '') ASC, al.release_date ASC, al.sort_album_name ASC",
+		"bygenre":              "al.genre ASC, al.sort_album_name ASC",
 	}
 )
 
@@ -29,22 +32,32 @@ const (
 		al.id, al.library_id, al.name, al.version, al.mbz_album_id, al.mbz_release_group_id, 
 		al.album_artist, al.album_artist_id, al.artists_json, al.display_artist,
 		al.min_year, al.max_year, al.original_release_date, al.release_date, 
-		al.created_at, al.updated_at, al.played_at,
+		al.created_at, al.updated_at, ps.last_play,
 		al.embed_art_path, al.compilation, al.genre, al.genres_json, al.moods_json, al.record_labels_json, al.release_types_json, 
-		al.description, al.small_image_url, al.medium_image_url, al.large_image_url,
-		al.song_count, al.duration, al.size, al.play_count, IFNULL(s.rating, 0),
+		al.description, al.small_image_url, al.medium_image_url, al.large_image_url, al.external_url,
+		al.song_count, al.duration, al.size, IFNULL(ps.play_count, 0), IFNULL(s.rating, 0),
 		al.order_album_name, al.order_album_artist_name, al.sort_album_name, al.sort_album_artist_name,
-		al.explicit_status, al.disc_titles_json`
+		al.explicit_status, al.disc_titles_json,
+		al.enriched_release_type, al.enriched_release_type_source`
 
 	queryGetAlbumBase = `
 		SELECT ` + albumCols + `, s.starred_at
 		FROM album al
-		LEFT JOIN album_stats s ON s.album_id = al.id AND s.user_id = ?`
+		LEFT JOIN album_stats s ON s.album_id = al.id AND s.user_id = ?
+		LEFT JOIN (
+			SELECT m.album_id AS album_id,
+				SUM(ts.play_count) AS play_count,
+				MAX(ts.play_date) AS last_play
+			FROM track_stats ts
+			JOIN media_file m ON m.id = ts.media_file_id
+			WHERE ts.user_id = ?
+			GROUP BY m.album_id
+		) ps ON ps.album_id = al.id`
 
-	queryGetAlbumByID = queryGetAlbumBase + ` WHERE al.id = ?`
+	queryGetAlbumByID = queryGetAlbumBase + ` WHERE al.id = ? AND al.library_id` + userLibAccess
 
 	queryGetAlbumsByArtist = queryGetAlbumBase + ` 
-		WHERE al.album_artist_id = ? 
+		WHERE al.album_artist_id = ? AND al.library_id` + userLibAccess + `
 		ORDER BY al.max_year DESC, al.sort_album_name ASC`
 )
 
@@ -79,23 +92,37 @@ func (r *AlbumRepo) Copy(db DBExecutor) *AlbumRepo {
 
 func (r *AlbumRepo) scanAlbum(row Scannable) (*AlbumModel, error) {
 	al := &AlbumModel{}
+	var playedAt any
 	err := row.Scan(
 		&al.ID, &al.LibraryID, &al.Name, &al.Version, &al.MusicBrainzAlbumID, &al.MusicBrainzReleaseGroupID,
 		&al.AlbumArtist, &al.AlbumArtistID, &al.ArtistsJSON, &al.DisplayArtist,
 		&al.MinYear, &al.MaxYear, &al.OriginalReleaseDate, &al.ReleaseDate,
-		&al.CreatedAt, &al.UpdatedAt, &al.PlayedAt,
+		&al.CreatedAt, &al.UpdatedAt, &playedAt,
 		&al.EmbedArtPath, &al.Compilation, &al.Genre, &al.GenresJSON, &al.MoodsJSON, &al.RecordLabelsJSON, &al.ReleaseTypesJSON,
-		&al.Description, &al.SmallImageURL, &al.MediumImageURL, &al.LargeImageURL,
+		&al.Description, &al.SmallImageURL, &al.MediumImageURL, &al.LargeImageURL, &al.ExternalURL,
 		&al.SongCount, &al.Duration, &al.Size, &al.PlayCount, &al.UserRating,
 		&al.OrderAlbumName, &al.OrderAlbumArtistName, &al.SortAlbumName, &al.SortAlbumArtistName,
-		&al.ExplicitStatus, &al.DiscTitlesJSON, &al.StarredAt,
+		&al.ExplicitStatus, &al.DiscTitlesJSON,
+		&al.EnrichedReleaseType, &al.EnrichedReleaseTypeSource,
+		&al.StarredAt,
 	)
+	al.PlayedAt = FlexTime(playedAt)
 	return al, err
 }
 
 func (r *AlbumRepo) GetAlbum(ctx context.Context, userID, id string) (*AlbumModel, error) {
 	stmt := ResolveStmt(r.db, r.stmtGetAlbumByID)
-	al, err := r.scanAlbum(stmt.QueryRowContext(ctx, userID, id))
+	al, err := r.scanAlbum(stmt.QueryRowContext(ctx, userID, userID, id, userID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return al, err
+}
+
+// GetAlbumRow fetches the album row by id without a user-visibility filter; (nil, nil) when absent.
+func (r *AlbumRepo) GetAlbumRow(ctx context.Context, id string) (*AlbumModel, error) {
+	row := r.db.QueryRowContext(ctx, queryGetAlbumBase+` WHERE al.id = ?`, "", "", id)
+	al, err := r.scanAlbum(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -104,7 +131,7 @@ func (r *AlbumRepo) GetAlbum(ctx context.Context, userID, id string) (*AlbumMode
 
 func (r *AlbumRepo) GetAlbumsByArtist(ctx context.Context, userID, artistID string) ([]*AlbumModel, error) {
 	stmt := ResolveStmt(r.db, r.stmtGetAlbumsByArtist)
-	rows, err := stmt.QueryContext(ctx, userID, artistID)
+	rows, err := stmt.QueryContext(ctx, userID, userID, artistID, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -125,18 +152,18 @@ func (r *AlbumRepo) GetAlbumsByArtist(ctx context.Context, userID, artistID stri
 
 // GetAlbumList implements the logic for getAlbumList/getAlbumList2 with filters and pagination.
 func (r *AlbumRepo) GetAlbumList(ctx context.Context, userID string, listType string, size, offset int, fromYear, toYear int, genre string, libraryID int) ([]*AlbumModel, error) {
-	// 1. Validate OrderBy
 	orderBy, ok := albumListSortMap[strings.ToLower(listType)]
 	if !ok {
 		return nil, ErrInvalidListType
 	}
 
-	// 2. Build Dynamic Query Parts
 	query := queryGetAlbumBase
 	var whereClauses []string
 	var args []any
-	args = append(args, userID) // For queryGetAlbumBase statistics join
+	args = append(args, userID, userID)
 
+	whereClauses = append(whereClauses, "al.library_id"+userLibAccess)
+	args = append(args, userID)
 	if listType == "starred" {
 		whereClauses = append(whereClauses, "s.starred = 1")
 	}
@@ -146,14 +173,20 @@ func (r *AlbumRepo) GetAlbumList(ctx context.Context, userID string, listType st
 		args = append(args, genre)
 	}
 
-	if fromYear > 0 {
-		whereClauses = append(whereClauses, "al.max_year >= ?")
-		args = append(args, fromYear)
+	reversed := listType == "byYear" && fromYear > toYear && toYear > 0
+	lo, hi := fromYear, toYear
+	if reversed {
+		lo, hi = hi, lo
 	}
 
-	if toYear > 0 {
+	if lo > 0 {
+		whereClauses = append(whereClauses, "al.max_year >= ?")
+		args = append(args, lo)
+	}
+
+	if hi > 0 {
 		whereClauses = append(whereClauses, "al.max_year <= ?")
-		args = append(args, toYear)
+		args = append(args, hi)
 	}
 
 	if libraryID > 0 {
@@ -161,16 +194,17 @@ func (r *AlbumRepo) GetAlbumList(ctx context.Context, userID string, listType st
 		args = append(args, libraryID)
 	}
 
-	// Assemble WHERE
 	if len(whereClauses) > 0 {
 		query += " WHERE " + strings.Join(whereClauses, " AND ")
 	}
 
-	// Add ORDER, LIMIT, OFFSET
-	query += fmt.Sprintf(" ORDER BY %s LIMIT ? OFFSET ?", orderBy)
+	order := orderBy
+	if reversed {
+		order = "(al.release_date = '') ASC, al.release_date DESC, al.sort_album_name ASC"
+	}
+	query += fmt.Sprintf(" ORDER BY %s LIMIT ? OFFSET ?", order)
 	args = append(args, size, offset)
 
-	// 3. Execute
 	rows, err := r.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("query album list (%s): %w", listType, err)
@@ -198,4 +232,63 @@ func (r *AlbumRepo) IsAlbumID(ctx context.Context, id string) (bool, error) {
 		return false, nil
 	}
 	return err == nil, err
+}
+
+// ListAlbumsPendingInfo lists albums with no recorded MusicBrainz enrichment attempt yet.
+func (r *AlbumRepo) ListAlbumsPendingInfo(ctx context.Context) ([]*AlbumModel, error) {
+	rows, err := r.db.QueryContext(ctx,
+		`SELECT al.id, al.name, al.album_artist, al.mbz_album_id, al.mbz_release_group_id, al.description,
+		        al.embed_art_path, al.small_image_url, al.medium_image_url, al.large_image_url
+		 FROM album al
+		 LEFT JOIN mb_album_info m ON m.album_id = al.id
+		 WHERE m.album_id IS NULL ORDER BY al.name ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer func(rows *sql.Rows) {
+		_ = rows.Close()
+	}(rows)
+	var out []*AlbumModel
+	for rows.Next() {
+		a := &AlbumModel{}
+		if err := rows.Scan(&a.ID, &a.Name, &a.AlbumArtist, &a.MusicBrainzAlbumID, &a.MusicBrainzReleaseGroupID, &a.Description,
+			&a.EmbedArtPath, &a.SmallImageURL, &a.MediumImageURL, &a.LargeImageURL); err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, nil
+}
+
+// CountAlbums is the library-wide album row count.
+func (r *AlbumRepo) CountAlbums(ctx context.Context) (int, error) {
+	var n int
+	err := r.db.QueryRowContext(ctx, `SELECT count(*) FROM album`).Scan(&n)
+	return n, err
+}
+
+// GetAlbumByName resolves an album by exact name within a user's visible libraries; (nil, nil) when no album matches.
+func (r *AlbumRepo) GetAlbumByName(ctx context.Context, userID, name string) (*AlbumModel, error) {
+	row := r.db.QueryRowContext(ctx, queryGetAlbumBase+
+		` WHERE al.name = ? AND al.library_id`+userLibAccess+` LIMIT 1`,
+		userID, userID, name, userID)
+	al, err := r.scanAlbum(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return al, err
+}
+
+// SetAlbumExternalInfo writes MusicBrainz album-info enrichment onto the album row.
+func (r *AlbumRepo) SetAlbumExternalInfo(ctx context.Context, id, notes, externalURL, mbid, rgid string) error {
+	now := time.Now()
+	_, err := r.db.ExecContext(ctx, `
+		UPDATE album SET
+			description = CASE WHEN description = '' THEN ? ELSE description END,
+			external_url = ?,
+			mbz_album_id = CASE WHEN mbz_album_id = '' THEN ? ELSE mbz_album_id END,
+			mbz_release_group_id = CASE WHEN mbz_release_group_id = '' THEN ? ELSE mbz_release_group_id END,
+			updated_at = ?
+		WHERE id = ?`, notes, externalURL, mbid, rgid, now, id)
+	return err
 }

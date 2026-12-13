@@ -1,0 +1,224 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"strconv"
+	"strings"
+
+	"github.com/rapidfuge/onzoku/internal/db"
+	"github.com/rapidfuge/onzoku/internal/subsonic"
+	"github.com/rapidfuge/onzoku/internal/transcode"
+	"github.com/rapidfuge/onzoku/internal/types"
+)
+
+func (s *Server) getTranscodeDecisionHandler(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	if r.Method != http.MethodPost {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+		return
+	}
+	user := subsonic.UserFromContext(ctx)
+	mediaID := r.Form.Get("mediaId")
+	mediaType := r.Form.Get("mediaType")
+	if mediaID == "" || mediaType != "song" && mediaType != "podcast" {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrMissingParameter))
+		return
+	}
+
+	var track *db.TrackModel
+	switch mediaType {
+	case "song":
+		track, _ = s.store.Tracks.GetTrack(ctx, user.ID, mediaID)
+	case "podcast":
+		track = s.podcastTrack(ctx, user.ID, mediaID)
+	}
+	if track == nil {
+		s.log.Debug("decision: get track (DBG no row)", "id", mediaID, "user", user.ID)
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
+		return
+	}
+
+	var info *types.ClientInfo
+	if r.ContentLength > 0 {
+		info = &types.ClientInfo{}
+		if err := json.NewDecoder(r.Body).Decode(info); err != nil {
+			s.log.Warn("getTranscodeDecision: bad client info body", "err", err)
+			info = nil
+		}
+	}
+
+	decision := s.decideTranscode(r, track, info)
+	response := subsonic.NewResponse(nil)
+	response.TranscodeDecision = decision
+	s.respond(w, r, response)
+}
+
+func sourceContainer(suffix string) string {
+	switch suffix {
+	case "ogg", "opus":
+		return "ogg"
+	case "m4a", "aac":
+		return "mp4"
+	default:
+		return suffix
+	}
+}
+
+func (s *Server) decideTranscode(r *http.Request, track *db.TrackModel, info *types.ClientInfo) *types.TranscodeDecision {
+	codec := transcode.CodecForSuffix(track.Suffix)
+	container := sourceContainer(track.Suffix)
+	bitrateBps := track.BitRate * 1000
+	src := &types.StreamDetails{
+		Protocol:        "http",
+		Container:       container,
+		Codec:           codec,
+		AudioBitrate:    bitrateBps,
+		AudioSamplerate: track.SampleRate,
+		AudioChannels:   track.Channels,
+		AudioBitdepth:   track.BitDepth,
+	}
+	d := &types.TranscodeDecision{SourceStream: src}
+
+	if info == nil {
+		user := subsonic.UserFromContext(r.Context())
+		dec, err := s.resolveDecision(r.Context(), user, r, track)
+		if err != nil || dec == nil {
+			d.ErrorReason = "unresolvable stream params"
+			return d
+		}
+		if dec.Raw {
+			d.CanDirectPlay = true
+			return d
+		}
+		if !s.transcoder.ffmpegReady() {
+			d.ErrorReason = "ffmpeg unavailable"
+			return d
+		}
+		d.CanTranscode = true
+		d.TranscodeReason = []string{dec.Reason}
+		d.TranscodeStream = streamDetailsForProfile(dec.Profile)
+		d.TranscodeParams = s.mintTranscodeParams(r.Form.Get("mediaType"), track, dec.Profile)
+		return d
+	}
+
+	d.CanDirectPlay = s.clientCanDirectPlay(info, container, codec, bitrateBps)
+
+	if len(info.TranscodingProfiles) > 0 && s.transcoder.ffmpegReady() {
+		profiles, err := s.store.Transcode.ListProfiles(r.Context())
+		if err == nil {
+			enabled := make([]transcode.Profile, 0, len(profiles))
+			for _, p := range profiles {
+				enabled = append(enabled, transcode.Profile{ID: p.ID, Format: p.Format, BitRate: p.BitRate})
+			}
+			budget := info.MaxTranscodingAudioBitrate / 1000
+			if budget <= 0 {
+				budget = 100000
+			}
+			if p := transcode.PickBest(enabled, budget); p != nil {
+				d.CanTranscode = true
+				d.TranscodeReason = []string{"client transcoding profiles"}
+				d.TranscodeStream = streamDetailsForProfile(p)
+				d.TranscodeParams = s.mintTranscodeParams(r.Form.Get("mediaType"), track, p)
+			}
+		}
+	}
+	return d
+}
+
+func (s *Server) clientCanDirectPlay(info *types.ClientInfo, container, codec string, bitrateBps int) bool {
+	matched := false
+	for _, p := range info.DirectPlayProfiles {
+		if !hasProtocol(p.Protocols, "http") {
+			continue
+		}
+		if len(p.Containers) > 0 && !containsStr(p.Containers, container) {
+			continue
+		}
+		if len(p.AudioCodecs) > 0 && !containsStr(p.AudioCodecs, codec) {
+			continue
+		}
+		matched = true
+		break
+	}
+	if !matched {
+		return false
+	}
+	if info.MaxAudioBitrate > 0 && bitrateBps > info.MaxAudioBitrate {
+		return false
+	}
+	for _, cp := range info.CodecProfiles {
+		if !strings.EqualFold(cp.Name, codec) {
+			continue
+		}
+		for _, l := range cp.Limitations {
+			if !strings.EqualFold(l.Name, "audioBitrate") {
+				continue
+			}
+			v, err := strconv.Atoi(strings.TrimSpace(l.Values[0]))
+			if err != nil || len(l.Values) == 0 {
+				continue
+			}
+			switch strings.ToLower(l.Comparison) {
+			case "lessthan":
+				if bitrateBps >= v {
+					return false
+				}
+			case "lessthanequal", "lessThanOrEqual":
+				if bitrateBps > v {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
+func streamDetailsForProfile(p *transcode.Profile) *types.StreamDetails {
+	container, _, _, _ := transcode.ContainerFor(p.Format)
+	codec := p.Format
+	if p.Format == "ogg" {
+		codec = "vorbis"
+	}
+	return &types.StreamDetails{
+		Protocol:     "http",
+		Container:    container,
+		Codec:        codec,
+		AudioBitrate: p.BitRate * 1000,
+	}
+}
+
+func (s *Server) mintTranscodeParams(mediaType string, track *db.TrackModel, profile *transcode.Profile) string {
+	tok, err := MintTranscodeParams(track.ID, mediaType, profile)
+	if err != nil {
+		s.log.Warn("transcodeParams: mint", "track", track.ID, "err", err)
+		return ""
+	}
+	return tok
+}
+
+func (s *Server) podcastTrack(ctx context.Context, userID, episodeID string) *db.TrackModel {
+	ep, err := s.store.Extras.GetEpisode(ctx, episodeID)
+	if err != nil || ep == nil || !ep.MediaFileID.Valid {
+		return nil
+	}
+	track, err := s.store.Tracks.GetTrack(ctx, userID, ep.MediaFileID.String)
+	if err != nil || track == nil {
+		return nil
+	}
+	return track
+}
+
+func hasProtocol(list []string, want string) bool {
+	return containsStr(list, want)
+}
+
+func containsStr(list []string, want string) bool {
+	for _, s := range list {
+		if strings.EqualFold(s, want) {
+			return true
+		}
+	}
+	return false
+}

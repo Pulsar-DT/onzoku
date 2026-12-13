@@ -22,6 +22,7 @@ type ArtistID3 struct {
 	UserRating     int      `json:"userRating" xml:"userRating,attr"`
 	MusicBrainzID  string   `json:"musicBrainzId" xml:"musicBrainzId,attr"`
 	SortName       string   `json:"sortName" xml:"sortName,attr"`
+	Disambiguation string   `json:"disambiguation,omitempty" xml:"disambiguation,attr,omitempty"`
 	Roles          []string `json:"roles" xml:"roles>role"`
 }
 

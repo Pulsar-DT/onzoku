@@ -3,26 +3,21 @@ package cache
 import (
 	"os"
 
-	"github.com/ctag07/Lyra/internal/config"
 	"github.com/maypok86/otter"
+	"github.com/rapidfuge/onzoku/internal/config"
 )
 
 type Manager struct {
-	// API keys and User objects.
 	Auth otter.Cache[string, any]
 
-	// Database query results (e.g. "GetAlbum").
 	Metadata otter.Cache[string, any]
 
-	// Binary image data (Cover Art).
 	Images otter.Cache[string, []byte]
 
-	// Paths to temporary files on disk.
 	Transcodes otter.Cache[string, string]
 }
 
 func New(cfg *config.Config) (*Manager, error) {
-	// Auth Cache (Fixed Item Count)
 	authCache, err := otter.MustBuilder[string, any](cfg.Cache.AuthSize).
 		CollectStats().
 		Build()
@@ -30,7 +25,6 @@ func New(cfg *config.Config) (*Manager, error) {
 		return nil, err
 	}
 
-	// Metadata Cache (Fixed Item Count)
 	metaCache, err := otter.MustBuilder[string, any](cfg.Cache.MetadataSize).
 		CollectStats().
 		Build()
@@ -38,8 +32,6 @@ func New(cfg *config.Config) (*Manager, error) {
 		return nil, err
 	}
 
-	// Image Cache (RAM-Based Count)
-	// We convert MB to Bytes for the capacity.
 	imageCapacityBytes := cfg.Cache.CoverMB * 1024 * 1024
 	imgCache, err := otter.MustBuilder[string, []byte](imageCapacityBytes).
 		Cost(func(key string, value []byte) uint32 {
@@ -51,7 +43,6 @@ func New(cfg *config.Config) (*Manager, error) {
 		return nil, err
 	}
 
-	// Transcode Cache (Filesize-Based Count)
 	transcodeCapacityBytes := int(cfg.Cache.TranscodeMB * 1024 * 1024)
 
 	transcodeCache, err := otter.MustBuilder[string, string](transcodeCapacityBytes).

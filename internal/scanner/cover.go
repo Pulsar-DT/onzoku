@@ -1,0 +1,305 @@
+package scanner
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"image"
+	"image/gif"
+	"image/jpeg"
+	"image/png"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	"golang.org/x/image/draw"
+	_ "golang.org/x/image/webp"
+)
+
+const (
+	coverTierSmall  = 120
+	coverTierMedium = 220
+	coverTierLarge  = 384
+)
+
+func isCoverName(name string) bool {
+	b := strings.ToLower(strings.TrimSuffix(name, filepath.Ext(name)))
+	return strings.HasPrefix(b, "cover") || strings.HasPrefix(b, "folder") || strings.HasPrefix(b, "front")
+}
+
+func fileExists(path string) bool {
+	if path == "" {
+		return false
+	}
+	fi, err := os.Stat(path)
+	return err == nil && fi.Mode().IsRegular()
+}
+
+func (e *Engine) coversPhase(ctx context.Context, scanID int) bool {
+	ids, err := e.store.Scanner.ListAlbumIDs(ctx)
+	if err != nil {
+		e.log.Error("covers: list albums", "err", err)
+		return false
+	}
+	for _, id := range ids {
+		if e.pauseTripped(scanID) {
+			return true
+		}
+		if err := e.resolveAlbumCover(ctx, id); err != nil {
+			e.log.Warn("covers: album", "album", id, "err", err)
+		}
+	}
+	e.cleanupOrphans(ctx)
+	e.setArtistCovers(ctx)
+	return false
+}
+
+func (e *Engine) findFolderArt(ctx context.Context, albumID string) string {
+	dirs, err := e.store.Scanner.AlbumDirs(ctx, albumID)
+	if err != nil || len(dirs) == 0 {
+		return ""
+	}
+	sort.Strings(dirs)
+	for _, dir := range dirs {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		var cands []string
+		for _, en := range entries {
+			if en.IsDir() {
+				continue
+			}
+			if !artExts[strings.TrimPrefix(strings.ToLower(filepath.Ext(en.Name())), ".")] {
+				continue
+			}
+			if isCoverName(en.Name()) {
+				cands = append(cands, en.Name())
+			}
+		}
+		if len(cands) > 0 {
+			sort.Strings(cands)
+			return filepath.Join(dir, cands[0])
+		}
+	}
+	return ""
+}
+
+func (e *Engine) resolveAlbumCover(ctx context.Context, albumID string) error {
+	info, err := e.store.Scanner.AlbumCoverInfo(ctx, albumID)
+	if err != nil {
+		return err
+	}
+	if info == nil {
+		return nil
+	}
+
+	emb, err := e.store.Scanner.AlbumFirstArt(ctx, albumID)
+	if err != nil {
+		return err
+	}
+	if emb != "" && !fileExists(emb) {
+		emb = ""
+	}
+	folder := e.findFolderArt(ctx, albumID)
+
+	var source, srcPath string
+	switch info.CoverSource {
+	case "":
+		switch {
+		case emb != "":
+			source, srcPath = "embedded", emb
+		case folder != "":
+			source, srcPath = "folder", folder
+		default:
+			return nil
+		}
+	default:
+		switch {
+		case emb != "":
+			source, srcPath = "embedded", emb
+		case folder != "":
+			source, srcPath = "folder", folder
+		case fileExists(info.EmbedArtPath):
+			source, srcPath = info.CoverSource, info.EmbedArtPath
+		default:
+			return e.clearAlbumCover(ctx, albumID)
+		}
+	}
+
+	if source == info.CoverSource && srcPath == info.EmbedArtPath &&
+		fileExists(info.SmallURL) && fileExists(info.MediumURL) && fileExists(info.LargeURL) {
+		return nil
+	}
+	canonical, small, medium, large, err := e.materializeCover(albumID, srcPath)
+	if err != nil {
+		return err
+	}
+	return e.store.Scanner.SetAlbumCover(ctx, albumID, small, medium, large, canonical, source)
+}
+
+func (e *Engine) materializeCover(albumID, srcPath string) (canonical, small, medium, large string, err error) {
+	ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(srcPath)), ".")
+	switch ext {
+	case "jpg", "jpeg", "png", "gif", "webp", "bmp":
+	default:
+		ext = "jpg"
+	}
+	if ext == "jpeg" {
+		ext = "jpg"
+	}
+	dir := filepath.Join(e.dataDir, artDirName, "album")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", "", "", "", err
+	}
+	canonical = filepath.Join(dir, albumID+"."+ext)
+	data, err := os.ReadFile(srcPath)
+	if err != nil {
+		return "", "", "", "", fmt.Errorf("read %q: %w", srcPath, err)
+	}
+	if err := os.WriteFile(canonical, data, 0o644); err != nil {
+		return "", "", "", "", err
+	}
+
+	img, format, derr := image.Decode(bytes.NewReader(data))
+	tiers := [3]int{coverTierSmall, coverTierMedium, coverTierLarge}
+	out := make([]string, 3)
+	for i, size := range tiers {
+		tp := filepath.Join(dir, fmt.Sprintf("%s.%d.%s", albumID, size, ext))
+		out[i] = tp
+		if derr != nil || img == nil {
+			if werr := os.WriteFile(tp, data, 0o644); werr != nil {
+				return "", "", "", "", werr
+			}
+			continue
+		}
+		resized := resizeSquare(img, size)
+		var werr error
+		switch format {
+		case "jpeg":
+			werr = os.WriteFile(tp, jpegBytes(resized, 90), 0o644)
+		case "png":
+			werr = os.WriteFile(tp, pngBytes(resized), 0o644)
+		case "gif":
+			werr = os.WriteFile(tp, gifBytes(resized), 0o644)
+		default:
+			werr = os.WriteFile(tp, data, 0o644)
+		}
+		if werr != nil {
+			return "", "", "", "", werr
+		}
+	}
+	return canonical, out[0], out[1], out[2], nil
+}
+
+func jpegBytes(img image.Image, quality int) []byte {
+	var buf bytes.Buffer
+	_ = jpeg.Encode(&buf, img, &jpeg.Options{Quality: quality})
+	return buf.Bytes()
+}
+
+func pngBytes(img image.Image) []byte {
+	var buf bytes.Buffer
+	_ = png.Encode(&buf, img)
+	return buf.Bytes()
+}
+
+func gifBytes(img image.Image) []byte {
+	var buf bytes.Buffer
+	_ = gif.Encode(&buf, img, nil)
+	return buf.Bytes()
+}
+
+func resizeSquare(img image.Image, size int) *image.RGBA {
+	b := img.Bounds()
+	side := b.Dx()
+	if b.Dy() < side {
+		side = b.Dy()
+	}
+	if side <= 0 {
+		return image.NewRGBA(image.Rect(0, 0, size, size))
+	}
+	x0 := b.Min.X + (b.Dx()-side)/2
+	y0 := b.Min.Y + (b.Dy()-side)/2
+	crop := b.Intersect(image.Rect(x0, y0, x0+side, y0+side))
+	dst := image.NewRGBA(image.Rect(0, 0, size, size))
+	draw.CatmullRom.Scale(dst, dst.Bounds(), img, crop, draw.Over, nil)
+	return dst
+}
+
+func (e *Engine) clearAlbumCover(ctx context.Context, albumID string) error {
+	return e.store.Scanner.SetAlbumCover(ctx, albumID, "", "", "", "", "")
+}
+
+func (e *Engine) cleanupOrphans(ctx context.Context) {
+	artDir := filepath.Join(e.dataDir, artDirName)
+	albumIDs, err := e.store.Scanner.ListAlbumIDs(ctx)
+	if err != nil {
+		return
+	}
+	albumSet := make(map[string]bool, len(albumIDs))
+	for _, id := range albumIDs {
+		albumSet[id] = true
+	}
+	keep, err := e.store.Scanner.MediaEmbedArtPaths(ctx)
+	if err != nil {
+		return
+	}
+
+	if entries, err := os.ReadDir(artDir); err == nil {
+		for _, en := range entries {
+			if en.IsDir() {
+				continue
+			}
+			if !keep[filepath.Join(artDir, en.Name())] {
+				_ = os.Remove(filepath.Join(artDir, en.Name()))
+			}
+		}
+	}
+	albumDir := filepath.Join(artDir, "album")
+	if entries, err := os.ReadDir(albumDir); err == nil {
+		for _, en := range entries {
+			if en.IsDir() {
+				continue
+			}
+			if id, ok := albumFileID(en.Name()); !ok || !albumSet[id] {
+				_ = os.Remove(filepath.Join(albumDir, en.Name()))
+			}
+		}
+	}
+	for _, id := range albumIDs {
+		info, err := e.store.Scanner.AlbumCoverInfo(ctx, id)
+		if err != nil || info == nil || info.CoverSource == "" {
+			continue
+		}
+		if !fileExists(info.EmbedArtPath) {
+			_ = e.clearAlbumCover(ctx, id)
+		}
+	}
+}
+
+func albumFileID(name string) (string, bool) {
+	if len(name) < 65 || name[64] != '.' {
+		return "", false
+	}
+	return name[:64], true
+}
+
+func (e *Engine) setArtistCovers(ctx context.Context) {
+	rows, err := e.store.Scanner.ArtistCoverModes(ctx)
+	if err != nil {
+		return
+	}
+	best := map[string]string{}
+	for _, r := range rows {
+		if _, ok := best[r.ArtistID]; !ok {
+			best[r.ArtistID] = r.Cover
+		}
+	}
+	for id, cover := range best {
+		if fileExists(cover) {
+			_ = e.store.Scanner.SetArtistCover(ctx, id, cover)
+		}
+	}
+}

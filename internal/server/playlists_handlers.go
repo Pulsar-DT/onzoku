@@ -5,9 +5,9 @@ import (
 	"sort"
 	"strconv"
 
-	"github.com/ctag07/Lyra/internal/db"
-	"github.com/ctag07/Lyra/internal/subsonic"
-	"github.com/ctag07/Lyra/internal/types"
+	"github.com/rapidfuge/onzoku/internal/db"
+	"github.com/rapidfuge/onzoku/internal/subsonic"
+	"github.com/rapidfuge/onzoku/internal/types"
 )
 
 func (s *Server) getPlaylistsHandler(w http.ResponseWriter, r *http.Request) {
@@ -34,7 +34,6 @@ func (s *Server) getPlaylistsHandler(w http.ResponseWriter, r *http.Request) {
 			playlists = append(playlists, m.ToAPI())
 		}
 	} else {
-		// Fetch all and filter based on ownership or public status
 		models, err = s.store.Playlists.GetPlaylists(ctx)
 
 		for _, m := range models {
@@ -100,12 +99,39 @@ func (s *Server) createPlaylistHandler(w http.ResponseWriter, r *http.Request) {
 	q := r.Form
 
 	name := q.Get("name")
+	ids := q["songId"]
+
+	if plID := q.Get("playlistId"); plID != "" {
+		model, err := s.store.Playlists.GetPlaylist(ctx, plID)
+		if err != nil || model == nil {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
+			return
+		}
+		if model.OwnerID != user.ID {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrUnauthorized))
+			return
+		}
+		newName := model.Name
+		if name != "" {
+			newName = name
+		}
+		if err := s.store.Playlists.UpdatePlaylistMetadata(ctx, plID, newName, model.Comment, model.Public); err != nil {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+			return
+		}
+		if err := s.store.Playlists.UpdatePlaylistTracks(ctx, plID, ids); err != nil {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+			return
+		}
+		s.respondOK(w, r)
+		return
+	}
+
 	if name == "" {
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrMissingParameter))
 		return
 	}
 
-	ids := q["songId"]
 	model := &db.PlaylistModel{
 		ID:      subsonic.GenerateID(),
 		OwnerID: user.ID,
@@ -118,7 +144,6 @@ func (s *Server) createPlaylistHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Subsonic 1.14.0+ expects the newly created playlist in the response
 	model, _ = s.store.Playlists.GetPlaylist(ctx, model.ID)
 	tracks, _ := s.store.Playlists.GetPlaylistTracks(ctx, user.ID, model.ID)
 	entries := make([]types.Child, len(tracks))
@@ -166,27 +191,35 @@ func (s *Server) updatePlaylistHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	public := model.Public
 	if q.Has("public") {
-		public, _ = strconv.ParseBool(q.Get("public"))
+		var err error
+		public, err = strconv.ParseBool(q.Get("public"))
+		if err != nil {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrMissingParameter))
+			return
+		}
 	}
 
-	// Update basic metadata
-	_ = s.store.Playlists.UpdatePlaylistMetadata(ctx, id, name, comment, public)
+	if err := s.store.Playlists.UpdatePlaylistMetadata(ctx, id, name, comment, public); err != nil {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+		return
+	}
 
-	// Modification logic: songIdToAdd and songIndexToRemove
 	toAdd := q["songIdToAdd"]
 	toRemove := q["songIndexToRemove"]
 
 	if len(toAdd) > 0 || len(toRemove) > 0 {
-		tracks, _ := s.store.Playlists.GetPlaylistTracks(ctx, user.ID, id)
+		tracks, err := s.store.Playlists.GetPlaylistTracks(ctx, user.ID, id)
+		if err != nil {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+			return
+		}
 		ids := make([]string, len(tracks))
 		for i, t := range tracks {
 			ids[i] = t.ID
 		}
 
-		// Add new songs to the end of the existing list
 		ids = append(ids, toAdd...)
 
-		// To remove by index correctly, we sort indices descending to prevent shifting
 		if len(toRemove) > 0 {
 			indices := make([]int, 0, len(toRemove))
 			for _, sIdx := range toRemove {
@@ -204,7 +237,10 @@ func (s *Server) updatePlaylistHandler(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		_ = s.store.Playlists.UpdatePlaylistTracks(ctx, id, ids)
+		if err := s.store.Playlists.UpdatePlaylistTracks(ctx, id, ids); err != nil {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+			return
+		}
 	}
 
 	s.respondOK(w, r)

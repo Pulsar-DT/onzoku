@@ -6,8 +6,8 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/ctag07/Lyra/internal/subsonic"
-	"github.com/ctag07/Lyra/internal/types"
+	"github.com/rapidfuge/onzoku/internal/subsonic"
+	"github.com/rapidfuge/onzoku/internal/types"
 )
 
 func (s *Server) getBookmarksHandler(w http.ResponseWriter, r *http.Request) {
@@ -62,13 +62,13 @@ func (s *Server) createBookmarkHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	pos, err := strconv.ParseFloat(posStr, 64)
+	pos, err := strconv.ParseInt(posStr, 10, 64)
 	if err != nil {
-		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrMissingParameter))
 		return
 	}
 
-	err = s.store.Interactions.SetBookmark(ctx, user.ID, id, pos, comment)
+	err = s.store.Interactions.SetBookmark(ctx, user.ID, id, float64(pos), comment)
 	if err != nil {
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 		return
@@ -174,9 +174,16 @@ func (s *Server) getPlayQueueByIndexHandler(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	// The types.PlayQueue struct in Lyra already contains CurrentIndex
+	if queue.CurrentIndex == 0 && queue.Current != "" {
+		for i, e := range queue.Entry {
+			if e.ID == queue.Current {
+				queue.CurrentIndex = i
+				break
+			}
+		}
+	}
 	resp := subsonic.NewResponse(nil)
-	resp.PlayQueue = queue
+	resp.PlayQueueByIndex = queue
 	s.respond(w, r, resp)
 }
 
@@ -185,19 +192,17 @@ func (s *Server) savePlayQueueByIndexHandler(w http.ResponseWriter, r *http.Requ
 	user := subsonic.UserFromContext(ctx)
 	params := subsonic.ParamsFromContext(ctx)
 
-	q := r.Form // Use Form to support POST
+	q := r.Form
 	ids := q["id"]
 	idxStr := q.Get("currentIndex")
 	positionStr := q.Get("position")
 
-	// OS Errata: If id is empty, clear the queue
 	if len(ids) == 0 {
 		s.queue.Clear(user.ID)
 		s.respondOK(w, r)
 		return
 	}
 
-	// currentIndex is required if ids are present
 	if idxStr == "" {
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrMissingParameter))
 		return
@@ -205,7 +210,6 @@ func (s *Server) savePlayQueueByIndexHandler(w http.ResponseWriter, r *http.Requ
 
 	idx, err := strconv.Atoi(idxStr)
 	if err != nil || idx < 0 || idx >= len(ids) {
-		// OS Spec: Must respond with error 10 if index is out of bounds
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrMissingParameter))
 		return
 	}
@@ -236,13 +240,12 @@ func (s *Server) savePlayQueueByIndexHandler(w http.ResponseWriter, r *http.Requ
 
 	newQueue := &types.PlayQueue{
 		CurrentIndex: idx,
-		// We still set Current (ID) for backward compatibility inside the manager
-		Current:   ids[idx],
-		Position:  pos,
-		Username:  user.Username,
-		Changed:   time.Now().Format(time.RFC3339),
-		ChangedBy: params.Client,
-		Entry:     entries,
+		Current:      ids[idx],
+		Position:     pos,
+		Username:     user.Username,
+		Changed:      time.Now().Format(time.RFC3339),
+		ChangedBy:    params.Client,
+		Entry:        entries,
 	}
 
 	s.queue.Save(user.ID, newQueue)

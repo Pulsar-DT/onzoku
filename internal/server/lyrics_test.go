@@ -1,0 +1,1340 @@
+package server
+
+import (
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"github.com/rapidfuge/onzoku/internal/db"
+	"github.com/rapidfuge/onzoku/internal/types"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func TestStripLRCWordMarkers(t *testing.T) {
+	in := "[ti:Griddlë]\n[ar:Yeat]\n[00:00.40]<00:00.40>I-I-I— <00:01.14>\n[00:01.25]<00:01.25>Uh, <00:03.01>uh <00:03.47>"
+	want := "[ti:Griddlë]\n[ar:Yeat]\n[00:00.40]I-I-I— \n[00:01.25]Uh, uh "
+	if got := stripLRCWordMarkers(in); got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+	plain := "[00:01.00] hello\n[00:02.50] world"
+	if got := stripLRCWordMarkers(plain); got != plain {
+		t.Errorf("plain got %q", got)
+	}
+}
+
+func TestParseStamp(t *testing.T) {
+	cases := []struct {
+		in string
+		ms int
+		ok bool
+	}{
+		{"0:00", 0, true},
+		{"00:00.00", 0, true},
+		{"1:30", 90000, true},
+		{"1:30.5", 90500, true},
+		{"1:30.25", 90250, true},
+		{"1:30.250", 90250, true},
+		{"1:30.2509", 90250, true},
+		{"1:30.000", 90000, true},
+		{"01:02:03", 3723000, true},
+		{"1:02:03.5", 3723500, true},
+		{"1.5:30", 0, false},
+		{"abc", 0, false},
+		{"1:", 0, false},
+		{"1:2:3:4", 0, false},
+		{"-1:00", 0, false},
+		{"", 0, false},
+		{"ti", 0, false},
+		{"ar:Test", 0, false},
+	}
+	for _, c := range cases {
+		got, ok := parseStamp(c.in)
+		if ok != c.ok || (ok && got != c.ms) {
+			t.Errorf("parseStamp(%q) = %d, %v; want %d, %v", c.in, got, ok, c.ms, c.ok)
+		}
+	}
+}
+
+func TestParseLyricsSynced(t *testing.T) {
+	in := "[00:00.00] first line\n[00:01.50] second line\n[00:02.00][00:04.00] repeated\n"
+	p, err := parseLyrics(in)
+	if err != nil {
+		t.Fatalf("parseLyrics: %v", err)
+	}
+	if !p.Synced {
+		t.Error("Synced = false; want true")
+	}
+	want := []struct {
+		start int
+		value string
+	}{
+		{0, "first line"},
+		{1500, "second line"},
+		{2000, "repeated"},
+		{4000, "repeated"},
+	}
+	if len(p.Lines) != len(want) {
+		t.Fatalf("len(Lines) = %d; want %d", len(p.Lines), len(want))
+	}
+	for i, w := range want {
+		ln := p.Lines[i]
+		if !ln.HasStart || ln.Start != w.start || ln.Value != w.value {
+			t.Errorf("line %d = %+v; want start %d value %q", i, ln, w.start, w.value)
+		}
+	}
+}
+
+func TestParseLyricsTags(t *testing.T) {
+	in := "\uFEFF[ti:My Title]\n[ar:My Artist]\n[la:jpn]\n[offset:+500]\n[00:01.00] one\n"
+	p, err := parseLyrics(in)
+	if err != nil {
+		t.Fatalf("parseLyrics: %v", err)
+	}
+	if p.Title != "My Title" || p.Artist != "My Artist" || p.Lang != "jpn" {
+		t.Errorf("tags = %q/%q/%q; want My Title/My Artist/jpn", p.Title, p.Artist, p.Lang)
+	}
+	if p.Offset != -500 {
+		t.Errorf("Offset = %d; want -500", p.Offset)
+	}
+	if !p.Synced || len(p.Lines) != 1 || p.Lines[0].Start != 1000 {
+		t.Errorf("lines = %+v; want one synced line at 1000", p.Lines)
+	}
+}
+
+func TestParseLyricsNegativeOffset(t *testing.T) {
+	p, _ := parseLyrics("[offset:-200]\n[00:01.00] one\n")
+	if p.Offset != 200 {
+		t.Errorf("Offset = %d; want 200", p.Offset)
+	}
+}
+
+func TestParseLyricsSections(t *testing.T) {
+	in := "[Intro]\n[00:00.00] a\n[Verse 2]\n[00:01.00] b\n[CHORUS]\n[00:02.00] c\n"
+	p, _ := parseLyrics(in)
+	want := []string{lineTypeIntro, lineTypeVerse, lineTypeChorus}
+	if len(p.Lines) != 3 {
+		t.Fatalf("len(Lines) = %d; want 3", len(p.Lines))
+	}
+	for i, w := range want {
+		if p.Lines[i].Type != w {
+			t.Errorf("line %d type = %q; want %q", i, p.Lines[i].Type, w)
+		}
+	}
+}
+
+func TestParseLyricsPlain(t *testing.T) {
+	p, _ := parseLyrics("line one\nline two\n\n")
+	if p.Synced {
+		t.Error("Synced = true; want false")
+	}
+	if len(p.Lines) != 2 || p.Lines[0].HasStart || p.Lines[1].Value != "line two" {
+		t.Errorf("lines = %+v; want two unsynced lines", p.Lines)
+	}
+}
+
+func TestParseLyricsCRLFAndBOM(t *testing.T) {
+	p, _ := parseLyrics("\uFEFF[00:00.00] first\r\n[00:01.00] second\r\n")
+	if !p.Synced || len(p.Lines) != 2 {
+		t.Fatalf("lines = %+v; want two synced lines", p.Lines)
+	}
+	if p.Lines[0].Value != "first" || p.Lines[1].Value != "second" {
+		t.Errorf("values = %q, %q; want first/second", p.Lines[0].Value, p.Lines[1].Value)
+	}
+}
+
+func TestParseLyricsUnclosedBracket(t *testing.T) {
+	p, _ := parseLyrics("[unclosed")
+	if p.Synced || len(p.Lines) != 1 || p.Lines[0].Value != "[unclosed" {
+		t.Errorf("lines = %+v; want one plain line \"[unclosed\"", p.Lines)
+	}
+}
+
+const wordSyncFile = `version: '1.0'
+metadata:
+  title: Track B
+  artist: Test Artist
+  language: en
+lines:
+- text: provider synced line
+  start_ms: 3250
+  end_ms: 4500
+  words:
+  - text: 'provider '
+    start_ms: 3250
+  - text: 'synced '
+    start_ms: 3550
+  - text: 'line'
+    start_ms: 3850
+- text: another line
+  start_ms: 4500
+  end_ms: 5000
+  words:
+  - text: 'another '
+    start_ms: 4500
+  - text: 'line'
+    start_ms: 4800
+`
+
+const lineSyncFile = `version: '1.0'
+metadata:
+  language: en
+lines:
+- text: first line
+  start_ms: 1000
+  end_ms: 2000
+- text: second line
+  start_ms: 2000
+`
+
+func TestParseLyricFileWordSync(t *testing.T) {
+	lf, err := parseLyricFile(wordSyncFile)
+	if err != nil {
+		t.Fatalf("parseLyricFile: %v", err)
+	}
+	if lf.Lang != "en" {
+		t.Errorf("Lang = %q; want en", lf.Lang)
+	}
+	if len(lf.Lines) != 2 {
+		t.Fatalf("lines = %d; want 2", len(lf.Lines))
+	}
+	l0 := lf.Lines[0]
+	if l0.Start != 3250 || l0.End != 4500 || l0.Value != "provider synced line" {
+		t.Errorf("line0 = %+v; want start 3250 end 4500", l0)
+	}
+	if len(l0.Words) != 3 {
+		t.Fatalf("line0 words = %d; want 3", len(l0.Words))
+	}
+	wantWords := []struct {
+		start int
+		text  string
+	}{
+		{3250, "provider "},
+		{3550, "synced "},
+		{3850, "line"},
+	}
+	for i, w := range wantWords {
+		if l0.Words[i].Start != w.start || l0.Words[i].Value != w.text {
+			t.Errorf("word %d = %+v; want %d %q", i, l0.Words[i], w.start, w.text)
+		}
+	}
+	if concatWordValues(l0.Words) != l0.Value {
+		t.Errorf("word concat %q != line text %q", concatWordValues(l0.Words), l0.Value)
+	}
+}
+
+func TestParseLyricFileLineSync(t *testing.T) {
+	lf, err := parseLyricFile(lineSyncFile)
+	if err != nil {
+		t.Fatalf("parseLyricFile: %v", err)
+	}
+	if len(lf.Lines) != 2 {
+		t.Fatalf("lines = %d; want 2", len(lf.Lines))
+	}
+	if len(lf.Lines[0].Words) != 0 {
+		t.Errorf("line0 has %d words; want none", len(lf.Lines[0].Words))
+	}
+	if lf.Lines[1].End != 0 {
+		t.Errorf("line1 end = %d; want 0", lf.Lines[1].End)
+	}
+}
+
+func TestParseLyricFileEdgeCases(t *testing.T) {
+	if _, err := parseLyricFile(":\n  - ["); err == nil {
+		t.Error("invalid YAML: err = nil; want error")
+	}
+	lf, err := parseLyricFile("")
+	if err != nil {
+		t.Fatalf("empty doc: %v", err)
+	}
+	if len(lf.Lines) != 0 {
+		t.Errorf("empty doc lines = %d; want 0", len(lf.Lines))
+	}
+	if lf.Lang != langUnknown {
+		t.Errorf("empty doc lang = %q; want %q", lf.Lang, langUnknown)
+	}
+}
+
+func TestCueLineFromWordLine(t *testing.T) {
+	lf, err := parseLyricFile(wordSyncFile)
+	if err != nil {
+		t.Fatalf("parseLyricFile: %v", err)
+	}
+	out := cueLineFromWordLine(0, lf.Lines[0])
+	if out.Start != 3250 || out.End != 4500 {
+		t.Errorf("bounds = %d-%d; want 3250-4500", out.Start, out.End)
+	}
+	if out.Value != "provider synced line" {
+		t.Errorf("value = %q", out.Value)
+	}
+	if len(out.Cue) != 3 {
+		t.Fatalf("cues = %d; want 3", len(out.Cue))
+	}
+	want := []struct {
+		start, end, bs, be int
+		value              string
+	}{
+		{3250, 3550, 0, 8, "provider "},
+		{3550, 3850, 9, 15, "synced "},
+		{3850, 4500, 16, 19, "line"},
+	}
+	for i, w := range want {
+		c := out.Cue[i]
+		if c.Start != w.start || c.End != w.end || c.ByteStart != w.bs || c.ByteEnd != w.be || c.Value != w.value {
+			t.Errorf("cue %d = %+v; want %+v", i, c, w)
+		}
+	}
+	out1 := cueLineFromWordLine(1, lf.Lines[1])
+	if out1.End != 5000 || out1.Cue[1].End != 5000 {
+		t.Errorf("line1 end/last cue = %d/%d; want 5000", out1.End, out1.Cue[1].End)
+	}
+}
+
+func TestCueLineFromWordLineNoWords(t *testing.T) {
+	lf, err := parseLyricFile(lineSyncFile)
+	if err != nil {
+		t.Fatalf("parseLyricFile: %v", err)
+	}
+	out := cueLineFromWordLine(0, lf.Lines[0])
+	if out.Start != 1000 || out.End != 2000 {
+		t.Errorf("bounds = %d-%d; want 1000-2000", out.Start, out.End)
+	}
+	if len(out.Cue) != 1 {
+		t.Fatalf("cues = %d; want 1 whole-line cue", len(out.Cue))
+	}
+	c := out.Cue[0]
+	if c.Value != "first line" || c.ByteStart != 0 || c.ByteEnd != len("first line")-1 {
+		t.Errorf("cue = %+v", c)
+	}
+	out1 := cueLineFromWordLine(1, lf.Lines[1])
+	if out1.End != 2000+defaultLineDurMs {
+		t.Errorf("no-end line end = %d; want %d", out1.End, 2000+defaultLineDurMs)
+	}
+}
+
+func TestDecodeCache(t *testing.T) {
+	if env, ok := decodeCache([]byte("")); ok || env.Text != "" {
+		t.Errorf("blank = %+v, %v; want miss", env, ok)
+	}
+	if env, ok := decodeCache([]byte("  \n\t")); ok || env.Text != "" {
+		t.Errorf("whitespace = %+v, %v; want miss", env, ok)
+	}
+
+	env, ok := decodeCache([]byte("[00:01.00] hello\nworld"))
+	if !ok || env.Text != "[00:01.00] hello\nworld" || env.LyricFile != "" || env.Source != "" || !env.Synced || env.Words {
+		t.Errorf("legacy = %+v, %v; want synced LRC text", env, ok)
+	}
+	env, ok = decodeCache([]byte("just a plain line\nof words"))
+	if !ok || env.Text != "just a plain line\nof words" || env.Synced || env.Words {
+		t.Errorf("legacy plain = %+v, %v; want unsynced", env, ok)
+	}
+
+	raw, _ := json.Marshal(cacheEnvelope{Text: "hello", LyricFile: "version: '1.0'", Source: "lrclib", Synced: true, Link: "https://lrclib.net/track/123"})
+	env, ok = decodeCache(raw)
+	if !ok || env.Text != "hello" || env.LyricFile != "version: '1.0'" || env.Source != "lrclib" || !env.Synced || env.Words || env.Link != "https://lrclib.net/track/123" {
+		t.Errorf("envelope = %+v, %v", env, ok)
+	}
+
+	const wordFile = "version: '1.0'\nlines:\n- text: hello\n  start_ms: 100\n  words:\n  - text: 'hello'\n    start_ms: 100\n"
+	raw, _ = json.Marshal(cacheEnvelope{Text: "[00:01.00] hello", LyricFile: wordFile, Source: "lrclib", Synced: true, Words: true})
+	env, ok = decodeCache(raw)
+	if !ok || env.Text != "[00:01.00] hello" || !env.Synced || !env.Words {
+		t.Errorf("envelope word-sync = %+v, %v", env, ok)
+	}
+
+	raw, _ = json.Marshal(cacheEnvelope{Text: "hello", Source: "lrc.red"})
+	env, ok = decodeCache(raw)
+	if !ok || env.Text != "hello" || env.LyricFile != "" || env.Source != "lrc.red" || env.Synced || env.Words {
+		t.Errorf("envelope no-file = %+v, %v", env, ok)
+	}
+
+	raw, _ = json.Marshal(cacheEnvelope{Text: "[00:01.00] hello", LyricFile: "version: '1.0'"})
+	env, ok = decodeCache(raw)
+	if !ok || env.Text != "[00:01.00] hello" || env.LyricFile != "version: '1.0'" || env.Source != "" || !env.Synced || env.Words {
+		t.Errorf("legacy envelope = %+v, %v", env, ok)
+	}
+
+	env, ok = decodeCache([]byte(`{"text": "oops`))
+	if !ok || env.Text == "" || env.LyricFile != "" || env.Source != "" {
+		t.Errorf("corrupt = %+v, %v; want non-empty text, no file/src", env, ok)
+	}
+}
+
+func TestHasLRC(t *testing.T) {
+	cases := map[string]bool{
+		"":                    false,
+		"   \n\t":             false,
+		"[00:01.00] hello":    true,
+		"[0:01] hello":        true,
+		"  [00:01.00] hi":     false,
+		"\n\n[00:01.00] hi":   true,
+		"[00:01.00]\nrest":    true,
+		"hello [00:01] world": false,
+	}
+	for in, want := range cases {
+		if got := hasLRC(in); got != want {
+			t.Errorf("hasLRC(%q) = %v, want %v", in, got, want)
+		}
+	}
+}
+
+func TestLRCLibBestSyncedFlag(t *testing.T) {
+	text, file, synced, instr, link := lrclibBest([]lrclibResult{
+		{PlainLyrics: "plain", Instrumental: false},
+		{ID: 42, SyncedLyrics: "[00:01.00] a", LyricFile: "version: '1.0'", Instrumental: false},
+	})
+	if text != "[00:01.00] a" || file != "version: '1.0'" || !synced || instr || link != "https://lrclib.net/track/42" {
+		t.Errorf("got %q, %q, %v, %v, %q", text, file, synced, instr, link)
+	}
+	text, file, synced, instr, link = lrclibBest([]lrclibResult{{PlainLyrics: "plain"}})
+	if text != "plain" || file != "" || synced || instr || link != "" {
+		t.Errorf("got %q, %q, %v, %v, %q", text, file, synced, instr, link)
+	}
+	text, _, synced, instr, _ = lrclibBest([]lrclibResult{
+		{ID: 1, PlainLyrics: "plain", Instrumental: false},
+		{ID: 2, SyncedLyrics: "[00:01.00] a", Instrumental: true},
+	})
+	if text != "plain" || synced || instr {
+		t.Errorf("tie got %q, %v, %v", text, synced, instr)
+	}
+	_, _, _, instr, _ = lrclibBest([]lrclibResult{{ID: 7, PlainLyrics: "intro", Instrumental: true}})
+	if !instr {
+		t.Error("instrumental flag lost")
+	}
+}
+
+func TestLRcRedBest(t *testing.T) {
+	hits := []lrcredSearchHit{
+		{ISRC: "AAAAAAAAAAAA", Title: "Other", Artist: "Test Artist", Duration: 4},
+		{ISRC: "BBBBBBBBBBBB", Title: "Track D", Artist: "Wrong Artist", Duration: 99},
+		{ISRC: "CCCCCCCCCCCC", Title: "Track D", Artist: "Test Artist", Duration: 4.1},
+		{ISRC: "DDDDDDDDDDDD", Title: "Track D", Artist: "Test Artist", Duration: 40},
+	}
+	if got := lrcredBest(hits, "Test Artist", "Track D", 4); got != "CCCCCCCCCCCC" {
+		t.Errorf("got %q, want CCCCCCCCCCC", got)
+	}
+	if got := lrcredBest(hits, "Test Artist", "Nope", 4); got != "" {
+		t.Errorf("got %q, want no hit", got)
+	}
+	if got := lrcredBest(hits, "Test Artist", "Track D", 0); got != "CCCCCCCCCCCC" {
+		t.Errorf("got %q, want CCCCCCCCCCC", got)
+	}
+	if got := lrcredBest(hits, "test artist", "track d", 4); got != "CCCCCCCCCCCC" {
+		t.Errorf("got %q, want CCCCCCCCCCC", got)
+	}
+}
+
+func startProviderMock(t *testing.T) (string, *atomic.Int64, *atomic.Int64) {
+	t.Helper()
+	var lrcHits, redHits atomic.Int64
+	const wordFile = "version: '1.0'\nlines:\n" +
+		"- text: e line one\n  start_ms: 500\n  end_ms: 1200\n  words:\n" +
+		"  - text: 'e '\n    start_ms: 500\n" +
+		"  - text: 'line'\n    start_ms: 750\n" +
+		"  - text: ' one'\n    start_ms: 1000\n"
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/get", func(w http.ResponseWriter, r *http.Request) {
+		lrcHits.Add(1)
+		if r.URL.Query().Get("track_name") == "Track T" {
+			w.Write([]byte(`{"trackName":"Track T","artistName":"Test Artist",` +
+				`"syncedLyrics":"[00:00.50] t line","plainLyrics":"t plain","instrumental":false}`))
+			return
+		}
+		w.Write([]byte(`{"trackName":"Track E","artistName":"Test Artist",` +
+			`"syncedLyrics":"[00:00.50] e line one\n[00:01.25] e line two",` +
+			`"plainLyrics":"e plain","instrumental":false}`))
+	})
+	mux.HandleFunc("/search.json", func(w http.ResponseWriter, r *http.Request) {
+		redHits.Add(1)
+		if r.URL.Query().Get("q") == "Test Artist Track T" {
+			w.Write([]byte(`{"hits":[{"isrc":"TESTLINE0001","title":"Track T",` +
+				`"artist":"Test Artist","duration":2.0}],"next":null}`))
+			return
+		}
+		w.Write([]byte(`{"hits":[{"isrc":"TESTWORD0001","title":"Track E",` +
+			`"artist":"Test Artist","duration":2.0}],"next":null}`))
+	})
+	mux.HandleFunc("/s/TESTWORD0001.json", func(w http.ResponseWriter, r *http.Request) {
+		redHits.Add(1)
+		w.Write([]byte(`{"isrc":"TESTWORD0001","title":"Track E","artist":"Test Artist",` +
+			`"sync":"word","page":"/s/TESTWORD0001","files":{` +
+			`"lrc":"/s/TESTWORD0001.lrc","lyricsfile":"/s/TESTWORD0001.lyricsfile.yaml"}}`))
+	})
+	mux.HandleFunc("/s/TESTWORD0001.lrc", func(w http.ResponseWriter, r *http.Request) {
+		redHits.Add(1)
+		w.Write([]byte("[00:00.50]<00:00.50>e <00:00.75>line <00:01.00>one\n[00:01.25] e line two\n"))
+	})
+	mux.HandleFunc("/s/TESTWORD0001.lyricsfile.yaml", func(w http.ResponseWriter, r *http.Request) {
+		redHits.Add(1)
+		w.Write([]byte(wordFile))
+	})
+	mux.HandleFunc("/s/TESTWORD0001.song.json", func(w http.ResponseWriter, r *http.Request) {
+		redHits.Add(1)
+		w.Write([]byte(`{"isrc":"TESTWORD0001","byModel":null}`))
+	})
+	mux.HandleFunc("/s/TESTLINE0001.json", func(w http.ResponseWriter, r *http.Request) {
+		redHits.Add(1)
+		w.Write([]byte(`{"isrc":"TESTLINE0001","title":"Track T","artist":"Test Artist",` +
+			`"duration":10.0,"sync":"line","page":"/s/TESTLINE0001","files":{"lrc":"/s/TESTLINE0001.lrc"}}`))
+	})
+	mux.HandleFunc("/s/TESTLINE0001.lrc", func(w http.ResponseWriter, r *http.Request) {
+		redHits.Add(1)
+		w.Write([]byte("[00:00.50] t line red\n"))
+	})
+	mux.HandleFunc("/s/TESTLINE0001.song.json", func(w http.ResponseWriter, r *http.Request) {
+		redHits.Add(1)
+		w.Write([]byte(`{"isrc":"TESTLINE0001","byModel":false}`))
+	})
+	mux.HandleFunc("/s/TESTBYMODEL1.json", func(w http.ResponseWriter, r *http.Request) {
+		redHits.Add(1)
+		w.Write([]byte(`{"isrc":"TESTBYMODEL1","title":"Track E","artist":"Test Artist",` +
+			`"duration":2.0,"sync":"word","page":"/s/TESTBYMODEL1","files":{` +
+			`"lrc":"/s/TESTBYMODEL1.lrc","lyricsfile":"/s/TESTBYMODEL1.lyricsfile.yaml"}}`))
+	})
+	mux.HandleFunc("/s/TESTBYMODEL1.song.json", func(w http.ResponseWriter, r *http.Request) {
+		redHits.Add(1)
+		w.Write([]byte(`{"isrc":"TESTBYMODEL1","byModel":true}`))
+	})
+	mux.HandleFunc("/s/TESTBYMODEL1.lrc", func(w http.ResponseWriter, r *http.Request) {
+		redHits.Add(1)
+		w.Write([]byte("[00:00.50] model line\n"))
+	})
+	mux.HandleFunc("/s/TESTBRACKET1.json", func(w http.ResponseWriter, r *http.Request) {
+		redHits.Add(1)
+		w.Write([]byte(`{"isrc":"TESTBRACKET1","title":"Track E (alt)","artist":"Test Artist",` +
+			`"duration":2.0,"sync":"word","page":"/s/TESTBRACKET1","files":{` +
+			`"lrc":"/s/TESTBRACKET1.lrc","lyricsfile":"/s/TESTBRACKET1.lyricsfile.yaml"}}`))
+	})
+	mux.HandleFunc("/s/TESTBRACKET1.lrc", func(w http.ResponseWriter, r *http.Request) {
+		redHits.Add(1)
+		w.Write([]byte("[00:00.50]<00:00.50>e <00:00.75>line <00:01.00>one\n[00:01.25] e line two\n"))
+	})
+	mux.HandleFunc("/s/TESTBRACKET1.lyricsfile.yaml", func(w http.ResponseWriter, r *http.Request) {
+		redHits.Add(1)
+		w.Write([]byte(wordFile))
+	})
+	mux.HandleFunc("/s/TESTBRACKET1.song.json", func(w http.ResponseWriter, r *http.Request) {
+		redHits.Add(1)
+		w.Write([]byte(`{"isrc":"TESTBRACKET1","byModel":null}`))
+	})
+	mux.HandleFunc("/s/", func(w http.ResponseWriter, r *http.Request) {
+		redHits.Add(1)
+		w.Write([]byte(`{"message":"Not in the catalog."}`))
+	})
+	mux.HandleFunc("/eapi/", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	})
+	ts := httptest.NewServer(mux)
+	t.Cleanup(ts.Close)
+	return ts.URL, &lrcHits, &redHits
+}
+
+func newTestLyricsProvider(base, cacheDir string) *lyricsProvider {
+	return &lyricsProvider{
+		log:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+		cacheDir: cacheDir,
+		lrclib:   base + "/api/get",
+		lrared:   base,
+		netease:  base,
+		client:   &http.Client{Timeout: lyricsProviderTimeout},
+		sem:      make(chan struct{}, 1),
+	}
+}
+
+func TestFetchWordPreference(t *testing.T) {
+	base, lrcHits, redHits := startProviderMock(t)
+	p := newTestLyricsProvider(base, t.TempDir())
+	ctx := context.Background()
+
+	text, file, _, src := p.fetch(ctx, "Test Artist", "Track E", "Album One", nil, 2, false)
+	if text == "" || !hasLRC(text) || file != "" || src.Source != "lrclib" || src.WordSync || !src.LineSync || src.Cached {
+		t.Fatalf("classic = %q, %q, %+v", text, file, src)
+	}
+	if redHits.Load() != 0 {
+		t.Fatalf("classic asked lrc.red %d times", redHits.Load())
+	}
+
+	p.lastAt = time.Time{}
+	text, file, _, src = p.fetch(ctx, "Test Artist", "Track E", "Album One", nil, 2, true)
+	if text == "" || file == "" || !lyricFileHasWords(file) || src.Source != "lrc.red" || !src.WordSync || src.Cached {
+		t.Fatalf("enhanced default = %q, %q, %+v", text, file, src)
+	}
+	if src.Ref != base+"/s/TESTWORD0001" {
+		t.Errorf("enhanced ref = %q, want %q", src.Ref, base+"/s/TESTWORD0001")
+	}
+	if !hasLRC(text) || strings.Contains(text, "<") {
+		t.Errorf("lrc word markers not stripped: %q", text)
+	}
+	if lrcHits.Load() != 2 || redHits.Load() != 4 {
+		t.Errorf("enhanced walk hits = lrc %d red %d, want 2/4", lrcHits.Load(), redHits.Load())
+	}
+
+	pref := ctxWithLyricPref(ctx, []types.OnzokuLyricProvider{
+		{Provider: "lrc.red", Enabled: true, Order: 0, Quality: "word"},
+		{Provider: "lrclib", Enabled: true, Order: 1, Quality: "word"},
+		{Provider: "netease", Enabled: true, Order: 2, Quality: "word"},
+	})
+	p2 := newTestLyricsProvider(base, t.TempDir())
+	lrcBefore := lrcHits.Load()
+	text, file, _, src = p2.fetch(pref, "Test Artist", "Track E", "Album One", nil, 2, true)
+	if text == "" || file == "" || !lyricFileHasWords(file) || src.Source != "lrc.red" || !src.WordSync || src.Cached {
+		t.Fatalf("pref = %q, %q, %+v", text, file, src)
+	}
+	if lrcHits.Load() != lrcBefore {
+		t.Errorf("pref walk consulted LRCLIB: %d -> %d", lrcBefore, lrcHits.Load())
+	}
+
+	lrcBefore, redBefore := lrcHits.Load(), redHits.Load()
+	text, file, _, src = p.fetch(ctx, "Test Artist", "Track E", "Album One", nil, 2, true)
+	if !src.Cached || !src.WordSync || src.Source != "lrc.red" || file == "" || !lyricFileHasWords(file) {
+		t.Fatalf("repeat = %q, %q, %+v", text, file, src)
+	}
+	if lrcHits.Load() != lrcBefore || redHits.Load() != redBefore {
+		t.Errorf("repeat refetched: lrc %d->%d red %d->%d",
+			lrcBefore, lrcHits.Load(), redBefore, redHits.Load())
+	}
+}
+
+func TestFetchFirstHitWins(t *testing.T) {
+	base, _, redHits := startProviderMock(t)
+	p := newTestLyricsProvider(base, t.TempDir())
+	ctx := context.Background()
+
+	text, file, _, src := p.fetch(ctx, "Test Artist", "Track T", "Album One", nil, 2, false)
+	if text != "[00:00.50] t line" || file != "" || src.Source != "lrclib" || src.WordSync || !src.LineSync || src.Cached {
+		t.Fatalf("default = %q, %q, %+v", text, file, src)
+	}
+	if redHits.Load() != 0 {
+		t.Errorf("red hits = %d, want 0", redHits.Load())
+	}
+
+	p2 := newTestLyricsProvider(base, t.TempDir())
+	pref := ctxWithLyricPref(ctx, []types.OnzokuLyricProvider{
+		{Provider: "lrc.red", Enabled: true, Order: 0, Quality: "word"},
+		{Provider: "lrclib", Enabled: true, Order: 1, Quality: "word"},
+		{Provider: "netease", Enabled: true, Order: 2, Quality: "word"},
+	})
+	text, file, _, src = p2.fetch(pref, "Test Artist", "Track T", "Album One", nil, 2, false)
+	if text != "[00:00.50] t line red" || file != "" || src.Source != "lrc.red" || src.WordSync || !src.LineSync || src.Cached {
+		t.Fatalf("pref = %q, %q, %+v", text, file, src)
+	}
+	if redHits.Load() != 3 {
+		t.Errorf("red hits = %d, want 3", redHits.Load())
+	}
+
+	p3 := newTestLyricsProvider(base, t.TempDir())
+	redBefore := redHits.Load()
+	text, file, _, src = p3.fetch(ctx, "Test Artist", "Track T", "Album One", nil, 2, true)
+	if text != "[00:00.50] t line" || file != "" || src.Source != "lrclib" || src.WordSync || !src.LineSync || src.Cached {
+		t.Fatalf("enhanced no-word = %q, %q, %+v", text, file, src)
+	}
+	if redHits.Load() != redBefore+3 {
+		t.Errorf("enhanced red hits = %d, want %d", redHits.Load(), redBefore+3)
+	}
+}
+
+func TestFetchISRCFirst(t *testing.T) {
+	base, _, redHits := startProviderMock(t)
+	ctx := context.Background()
+	pref := ctxWithLyricPref(ctx, []types.OnzokuLyricProvider{
+		{Provider: "lrc.red", Enabled: true, Order: 0, Quality: "word"},
+		{Provider: "lrclib", Enabled: true, Order: 1, Quality: "word"},
+		{Provider: "netease", Enabled: true, Order: 2, Quality: "word"},
+	})
+
+	p := newTestLyricsProvider(base, t.TempDir())
+	text, file, _, src := p.fetch(pref, "Test Artist", "Track E", "Album One",
+		[]string{" testword0001 "}, 2, true)
+	if text == "" || file == "" || !lyricFileHasWords(file) || src.Source != "lrc.red" || !src.WordSync || src.Cached {
+		t.Fatalf("direct = %q, %q, %+v", text, file, src)
+	}
+	if src.Ref != base+"/s/TESTWORD0001" {
+		t.Errorf("direct ref = %q, want %q", src.Ref, base+"/s/TESTWORD0001")
+	}
+	if redHits.Load() != 3 {
+		t.Errorf("direct red hits = %d, want 3 (no search)", redHits.Load())
+	}
+
+	p2 := newTestLyricsProvider(base, t.TempDir())
+	text, file, _, src = p2.fetch(pref, "Test Artist", "Track E", "Album One",
+		[]string{"TESTLINE0001", "short", "BAD ISRC!"}, 2, true)
+	if text == "" || file == "" || !lyricFileHasWords(file) || src.Source != "lrc.red" || !src.WordSync || src.Cached {
+		t.Fatalf("fallback = %q, %q, %+v", text, file, src)
+	}
+	if redHits.Load() != 8 {
+		t.Errorf("fallback red hits = %d, want 8", redHits.Load())
+	}
+
+	p3 := newTestLyricsProvider(base, t.TempDir())
+	text, file, _, src = p3.fetch(pref, "Test Artist", "Track E", "Album One",
+		[]string{"USX120000001"}, 2, true)
+	if text == "" || file == "" || !lyricFileHasWords(file) || src.Source != "lrc.red" || !src.WordSync || src.Cached {
+		t.Fatalf("catalog = %q, %q, %+v", text, file, src)
+	}
+	if redHits.Load() != 13 {
+		t.Errorf("catalog red hits = %d, want 13", redHits.Load())
+	}
+
+	p4 := newTestLyricsProvider(base, t.TempDir())
+	text, file, _, src = p4.fetch(pref, "Test Artist", "Track E [alt]", "Album One",
+		[]string{"TESTBRACKET1"}, 2, true)
+	if text == "" || file == "" || !lyricFileHasWords(file) || src.Source != "lrc.red" || !src.WordSync || src.Cached {
+		t.Fatalf("bracket = %q, %q, %+v", text, file, src)
+	}
+	if src.Ref != base+"/s/TESTBRACKET1" {
+		t.Errorf("bracket ref = %q, want %q", src.Ref, base+"/s/TESTBRACKET1")
+	}
+	if redHits.Load() != 16 {
+		t.Errorf("bracket red hits = %d, want 16", redHits.Load())
+	}
+}
+
+func TestNeteaseYRCAndTrashStripping(t *testing.T) {
+	decryptParams := func(t *testing.T, r *http.Request) (string, map[string]any) {
+		t.Helper()
+		if err := r.ParseForm(); err != nil {
+			t.Fatalf("ParseForm: %v", err)
+		}
+		rawHex := r.Form.Get("params")
+		cipherBytes, err := hex.DecodeString(rawHex)
+		if err != nil {
+			t.Fatalf("hex params: %v", err)
+		}
+		plain, err := eapiDecrypt(cipherBytes)
+		if err != nil {
+			t.Fatalf("eapiDecrypt: %v", err)
+		}
+		parts := strings.Split(string(plain), "-36cd479b6b5-")
+		if len(parts) != 3 {
+			t.Fatalf("unexpected EAPI plaintext parts: %q", string(plain))
+		}
+		var body map[string]any
+		if err := json.Unmarshal([]byte(parts[1]), &body); err != nil {
+			t.Fatalf("json payload: %v", err)
+		}
+		return parts[0], body
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/get", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNotFound) })
+	mux.HandleFunc("/s/", func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"message":"Not in the catalog."}`))
+	})
+	mux.HandleFunc("/search/track", func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`[]`))
+	})
+	mux.HandleFunc("/eapi/cloudsearch/pc", func(w http.ResponseWriter, r *http.Request) {
+		signPath, body := decryptParams(t, r)
+		if signPath != "/api/cloudsearch/pc" {
+			t.Errorf("search sign path = %q", signPath)
+		}
+		q, _ := body["s"].(string)
+		switch {
+		case strings.Contains(q, "Blue Flower"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 200,
+				"result": map[string]any{
+					"songs": []map[string]any{
+						{"id": 1001, "name": "Blue Flower", "ar": []map[string]string{{"name": "Wrong Artist"}}, "dt": 210000},
+						{"id": 185809, "name": "Blue Flower", "ar": []map[string]string{{"name": "Jay Chou"}}, "dt": 238000},
+					},
+				},
+			})
+		case strings.Contains(q, "Line Track"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 200,
+				"result": map[string]any{
+					"songs": []map[string]any{
+						{"id": 2002, "name": "Line Track", "ar": []map[string]string{{"name": "Tester"}}, "dt": 180000},
+					},
+				},
+			})
+		case strings.Contains(q, "Pure Track"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 200,
+				"result": map[string]any{
+					"songs": []map[string]any{
+						{"id": 3003, "name": "Pure Track", "ar": []map[string]string{{"name": "Tester"}}, "dt": 120000},
+					},
+				},
+			})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 200, "result": map[string]any{"songs": []any{}}})
+		}
+	})
+	mux.HandleFunc("/eapi/song/lyric/v1", func(w http.ResponseWriter, r *http.Request) {
+		signPath, body := decryptParams(t, r)
+		if signPath != "/api/song/lyric/v1" {
+			t.Errorf("lyric sign path = %q", signPath)
+		}
+		idFloat, _ := body["id"].(float64)
+		switch int64(idFloat) {
+		case 185809:
+			yrc := strings.Join([]string{
+				`{"t":0,"c":[{"tx":"作词 : "},{"tx":"方文山","or":"orpheus://nm/artist/1"}]}`,
+				`{"t":1000,"c":[{"tx":"作曲 : "},{"tx":"周杰伦"}]}`,
+				`[0,400](0,200,0)编曲：林迈可`,
+				`[500,300](500,300,0)Blue Flower - Jay Chou`,
+				`[12450,3500](12450,400,0)素(12850,500,0)胚(13350,600,0)勾勒`,
+				`[16000,2000](16000,800,0)Lyrics: (16800,1200,0)kept mid-song`,
+			}, "\n")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 200,
+				"yrc":  map[string]string{"lyric": yrc},
+				"lrc":  map[string]string{"lyric": "[00:12.45] fallback"},
+			})
+		case 2002:
+			lrc := strings.Join([]string{
+				`[by:UploaderName]`,
+				`{"t":0,"c":[{"tx":"制作人 : 测试"}]}`,
+				`[00:00.00] 作词 : Alice`,
+				`[00:01.00] Composer: Bob`,
+				`[00:10.50] First sung line`,
+				`[00:15.00] Second sung line`,
+			}, "\n")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 200,
+				"lrc":  map[string]string{"lyric": lrc},
+			})
+		case 3003:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code":      200,
+				"pureMusic": true,
+				"lrc":       map[string]string{"lyric": "[00:00.00] 纯音乐，请欣赏\n"},
+			})
+		}
+	})
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	ctx := context.Background()
+	p := newTestLyricsProvider(ts.URL, t.TempDir())
+
+	text, file, _, src := p.fetch(ctx, "Jay Chou", "Blue Flower", "", nil, 238, true)
+	if !src.WordSync || !src.LineSync || src.Source != "netease" {
+		t.Fatalf("yrc src = %+v, text=%q", src, text)
+	}
+	if src.Ref != "https://music.163.com/#/song?id=185809" {
+		t.Errorf("yrc ref = %q", src.Ref)
+	}
+	if strings.Contains(text, "作词") || strings.Contains(text, "编曲") || strings.Contains(text, "Jay Chou") || strings.Contains(text, "orpheus") {
+		t.Errorf("trash survived into LRC text: %q", text)
+	}
+	if !strings.Contains(text, "素胚勾勒") || !strings.Contains(text, "Lyrics: kept mid-song") {
+		t.Errorf("missing real lines in text: %q", text)
+	}
+	lf, err := parseLyricFile(file)
+	if err != nil || len(lf.Lines) != 2 || len(lf.Lines[0].Words) != 3 {
+		t.Fatalf("parsed lyricsfile = %+v, err=%v", lf, err)
+	}
+	if lf.Lines[0].Words[0].Start != 12450 || lf.Lines[0].Words[0].Value != "素" {
+		t.Errorf("first word = %+v", lf.Lines[0].Words[0])
+	}
+
+	p.lastAt = time.Time{}
+	migrated := normalizeLyricPrefs(`[{"provider":"qq","enabled":true,"order":0}]`)
+	if len(migrated) != 9 || migrated[0].Provider != "netease" || migrated[0].Quality != "word" || !migrated[0].Enabled || migrated[1].Provider != "embedded" || migrated[1].Quality != "line" {
+		t.Fatalf("legacy qq pref migration = %+v", migrated)
+	}
+	text, file, _, src = p.fetch(ctx, "Tester", "Line Track", "", nil, 180, true)
+	if src.Source != "netease" || src.WordSync || !src.LineSync || file != "" {
+		t.Fatalf("lrc fallback = src=%+v file=%q", src, file)
+	}
+	if strings.Contains(text, "UploaderName") || strings.Contains(text, "Alice") || strings.Contains(text, "Bob") || strings.Contains(text, "制作人") {
+		t.Errorf("trash survived into LRC fallback: %q", text)
+	}
+	if !strings.Contains(text, "[00:10.50] First sung line") || !strings.Contains(text, "[00:15.00] Second sung line") {
+		t.Errorf("missing real LRC lines: %q", text)
+	}
+
+	p.lastAt = time.Time{}
+	text, _, _, _ = p.fetch(ctx, "Tester", "Pure Track", "", nil, 120, true)
+	if text != "" {
+		t.Errorf("pure instrumental returned unexpected text: %q", text)
+	}
+}
+
+func TestTtmlTimeMs(t *testing.T) {
+	cases := []struct {
+		in   string
+		want int
+		ok   bool
+	}{
+		{"18.039", 18039, true},
+		{"0.500", 500, true},
+		{"1:26.611", 86611, true},
+		{"4:12.069", 252069, true},
+		{"0:00", 0, true},
+		{"9.9", 9900, true},
+		{"", 0, false},
+		{"1:2:3:4", 0, false},
+		{"1:x.001", 0, false},
+		{"-1.000", 0, false},
+	}
+	for _, c := range cases {
+		got, ok := ttmlTimeMs(c.in)
+		if ok != c.ok || (ok && got != c.want) {
+			t.Errorf("ttmlTimeMs(%q) = %d, %v; want %d, %v", c.in, got, ok, c.want, c.ok)
+		}
+	}
+}
+
+func TestParseTtmlInheritance(t *testing.T) {
+	const doc = `<tt xmlns="http://www.w3.org/ns/ttml"
+     xmlns:ttm="http://www.w3.org/ns/ttml#metadata">
+  <head><metadata>
+    <ttm:agent type="person" xml:id="a1"/>
+    <ttm:agent type="person" xml:id="a2"/>
+  </metadata></head>
+  <body ttm:agent="a1">
+    <p begin="0.100">inherited body agent</p>
+    <p begin="0.500" ttm:agent="a2"><span begin="0.600">word</span></p>
+    <div begin="1.000" ttm:agent="a2">
+      <p begin="1.100"><span ttm:role="x-bg"><span begin="1.200">ooh</span></span></p>
+      <p begin="1.500"><span ttm:role="x-bg" begin="1.600">no timed children</span></p>
+      <p begin="2.000"><span ttm:role="x-bg"><span begin="2.000">collision</span></span></p>
+    </div>
+  </body>
+</tt>`
+	d := parseTtml(doc)
+	if d == nil {
+		t.Fatal("parseTtml = nil; want parsed")
+	}
+	if len(d.AgentOrder) != 2 || d.AgentOrder[0] != "a1" || d.AgentOrder[1] != "a2" {
+		t.Fatalf("AgentOrder = %v; want [a1 a2]", d.AgentOrder)
+	}
+	want := map[int]ttmlLineRef{
+		100:  {Agent: "a1"},
+		500:  {Agent: "a2"},
+		1100: {Agent: "a2"},
+		1200: {Agent: "a2", Bg: true},
+		1500: {Agent: "a2"},
+		1600: {Agent: "a2", Bg: true},
+		2000: {Agent: "a2"},
+	}
+	if len(d.ByStart) != len(want) {
+		t.Fatalf("len(ByStart) = %d; want %d (%v)", len(d.ByStart), len(want), d.ByStart)
+	}
+	for k, v := range want {
+		if got := d.ByStart[k]; got != v {
+			t.Errorf("ByStart[%d] = %+v; want %+v", k, got, v)
+		}
+	}
+	if parseTtml(`<tt x="unterminated`) != nil {
+		t.Errorf("parseTtml(malformed) = non-nil; want nil")
+	}
+}
+
+func TestParseTtmlFamilyTies(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("testdata", "family-ties.ttml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := parseTtml(string(raw))
+	if d == nil {
+		t.Fatal("parseTtml(family ties) = nil")
+	}
+	if len(d.AgentOrder) != 2 || d.AgentOrder[0] != "v1" || d.AgentOrder[1] != "v2" {
+		t.Fatalf("AgentOrder = %v; want [v1 v2]", d.AgentOrder)
+	}
+	if len(d.ByStart) != 91 {
+		t.Fatalf("len(ByStart) = %d; want 91", len(d.ByStart))
+	}
+	bgs := 0
+	for _, r := range d.ByStart {
+		if r.Bg {
+			bgs++
+		}
+	}
+	if bgs != 7 {
+		t.Fatalf("bg entries = %d; want 7", bgs)
+	}
+	cases := map[int]ttmlLineRef{
+		18039:  {Agent: "v1"},
+		18546:  {Agent: "v1", Bg: true},
+		20651:  {Agent: "v1"},
+		70272:  {Agent: "v1", Bg: true},
+		140748: {Agent: "v2"},
+		227325: {Agent: "v2", Bg: true},
+		234525: {Agent: "v2", Bg: true},
+	}
+	for k, v := range cases {
+		if got := d.ByStart[k]; got != v {
+			t.Errorf("ByStart[%d] = %+v; want %+v", k, got, v)
+		}
+	}
+}
+
+func TestStructuredLyricsFromLyricFileAgents(t *testing.T) {
+	lyricFile, err := os.ReadFile(filepath.Join("testdata", "family-ties.lyricsfile.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ttml, err := os.ReadFile(filepath.Join("testdata", "family-ties.ttml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lf, err := parseLyricFile(string(lyricFile))
+	if err != nil || len(lf.Lines) != 91 {
+		t.Fatalf("lyricsfile: %v, %d lines; want 91", err, len(lf.Lines))
+	}
+	track := &db.TrackModel{Artist: "Baby Keem, Kendrick Lamar", Title: "family ties"}
+	sl := structuredLyricsFromLyricFile(track, lf, string(ttml))
+
+	if len(sl.Line) != 91 || len(sl.CueLine) != 91 {
+		t.Fatalf("lines=%d cueLines=%d; want 91/91", len(sl.Line), len(sl.CueLine))
+	}
+	if len(sl.Agents) != 2 || sl.Agents[0].ID != "v1" || sl.Agents[0].Role != "main" ||
+		sl.Agents[1].ID != "v2" || sl.Agents[1].Role != "voice" {
+		t.Fatalf("Agents = %+v; want v1/main, v2/voice", sl.Agents)
+	}
+	if sl.CueLine[0].AgentID != "v1" || sl.CueLine[0].Role != "" {
+		t.Errorf("cueLine 0 = %q/%q; want v1, no role", sl.CueLine[0].AgentID, sl.CueLine[0].Role)
+	}
+	if sl.CueLine[1].AgentID != "v1" || sl.CueLine[1].Role != "bg" {
+		t.Errorf("cueLine 1 = %q/%q; want v1/bg", sl.CueLine[1].AgentID, sl.CueLine[1].Role)
+	}
+	firstV2 := -1
+	for i, cl := range sl.CueLine {
+		if cl.AgentID == "v2" {
+			firstV2 = i
+			break
+		}
+	}
+	if firstV2 < 0 {
+		t.Fatal("no v2 cueLine")
+	}
+	if got := sl.CueLine[firstV2].Start; got != 140748 {
+		t.Errorf("first v2 cueLine start = %d; want 140748", got)
+	}
+	for i := 0; i < firstV2; i++ {
+		if sl.CueLine[i].AgentID != "v1" {
+			t.Fatalf("cueLine %d = %q; want v1 (before the hand-off)", i, sl.CueLine[i].AgentID)
+		}
+	}
+	bgs := 0
+	for _, cl := range sl.CueLine {
+		if cl.Role == "bg" {
+			bgs++
+		}
+	}
+	if bgs != 7 {
+		t.Errorf("bg cueLines = %d; want 7", bgs)
+	}
+	if sl.Line[0].End == nil || *sl.Line[0].End != 20642 {
+		t.Errorf("line 0 end = %v; want 20642", sl.Line[0].End)
+	}
+}
+
+func TestStructuredLyricsFromLyricFileDeclarationOrder(t *testing.T) {
+	const lfYAML = `version: '1.0'
+metadata:
+  language: en
+lines:
+- text: guest intro line
+  start_ms: 2803
+  end_ms: 4259
+  words:
+  - text: 'guest '
+    start_ms: 2803
+  - text: 'intro'
+    start_ms: 3500
+- text: main verse line
+  start_ms: 7675
+  end_ms: 10183
+  words:
+  - text: 'main '
+    start_ms: 7675
+  - text: 'verse'
+    start_ms: 9000
+`
+	const ttml = `<tt xmlns="http://www.w3.org/ns/ttml"
+     xmlns:ttm="http://www.w3.org/ns/ttml#metadata">
+  <head><metadata>
+    <ttm:agent type="person" xml:id="v1"/>
+    <ttm:agent type="person" xml:id="v2"/>
+  </metadata></head>
+  <body>
+    <p begin="2.803" ttm:agent="v2">guest intro line</p>
+    <p begin="7.675" ttm:agent="v1">main verse line</p>
+  </body>
+</tt>`
+	lf, err := parseLyricFile(lfYAML)
+	if err != nil || len(lf.Lines) != 2 {
+		t.Fatalf("lyricsfile: %v, %d lines", err, len(lf.Lines))
+	}
+	sl := structuredLyricsFromLyricFile(&db.TrackModel{Artist: "A", Title: "B"}, lf, ttml)
+	if len(sl.Agents) != 2 || sl.Agents[0].ID != "v1" || sl.Agents[0].Role != "main" ||
+		sl.Agents[1].ID != "v2" || sl.Agents[1].Role != "voice" {
+		t.Fatalf("Agents = %+v; want v1/main, v2/voice despite v2 singing first", sl.Agents)
+	}
+	if sl.CueLine[0].AgentID != "v2" || sl.CueLine[1].AgentID != "v1" {
+		t.Errorf("cueLine agentIds = %q, %q; want v2, v1", sl.CueLine[0].AgentID, sl.CueLine[1].AgentID)
+	}
+}
+
+func TestStructuredLyricsFromLyricFileSolo(t *testing.T) {
+	const lfYAML = `version: '1.0'
+metadata:
+  language: en
+lines:
+- text: solo line
+  start_ms: 1000
+  end_ms: 2000
+  words:
+  - text: 'solo '
+    start_ms: 1000
+  - text: 'line'
+    start_ms: 1500
+`
+	const ttml = `<tt xmlns="http://www.w3.org/ns/ttml"
+     xmlns:ttm="http://www.w3.org/ns/ttml#metadata">
+  <head><metadata><ttm:agent type="person" xml:id="v1"/></metadata></head>
+  <body ttm:agent="v1"><p begin="1.000">solo line</p></body>
+</tt>`
+	lf, err := parseLyricFile(lfYAML)
+	if err != nil || len(lf.Lines) != 1 {
+		t.Fatalf("lyricsfile: %v, %d lines", err, len(lf.Lines))
+	}
+	sl := structuredLyricsFromLyricFile(&db.TrackModel{Artist: "A", Title: "B"}, lf, ttml)
+	if len(sl.Agents) != 0 {
+		t.Errorf("solo Agents = %+v; want none", sl.Agents)
+	}
+	if sl.CueLine[0].AgentID != "" || sl.CueLine[0].Role != "" {
+		t.Errorf("solo cueLine 0 agentId/role = %q/%q; want none", sl.CueLine[0].AgentID, sl.CueLine[0].Role)
+	}
+}
+
+func TestCacheEnvelopeTTML(t *testing.T) {
+	const ttml = `<tt xmlns="http://www.w3.org/ns/ttml"></tt>`
+	const lf = "lines:\n- text: 'w '\n  start_ms: 1\n  words:\n  - text: 'w '\n    start_ms: 1\n"
+	env := cacheEnvelope{Text: "x", LyricFile: lf, TTML: ttml, Source: "lrc.red", Words: true, Link: "L"}
+	out, _ := json.Marshal(env)
+	env2, ok := decodeCache(out)
+	if !ok {
+		t.Fatal("decodeCache = false")
+	}
+	if env2.TTML != ttml || env2.Source != "lrc.red" || !env2.Words {
+		t.Errorf("round trip = %+v; want ttml + provenance kept", env2)
+	}
+	legacy := []byte(`{"text":"old"}`)
+	env3, ok := decodeCache(legacy)
+	if !ok || env3.TTML != "" || env3.Text != "old" {
+		t.Errorf("legacy = %+v, %v; want ttml kept blank", env3, ok)
+	}
+}
+
+func TestLiveTraceBypassesCacheAndQueriesAllProviders(t *testing.T) {
+	base, lrcHits, redHits := startProviderMock(t)
+	cacheDir := t.TempDir()
+	p := newTestLyricsProvider(base, cacheDir)
+
+	ctx := ctxWithLyricPref(context.Background(), []types.OnzokuLyricProvider{
+		{Provider: "lrc.red", Enabled: true, Order: 0, Quality: "word"},
+		{Provider: "lrclib", Enabled: true, Order: 1, Quality: "word"},
+		{Provider: "netease", Enabled: false, Order: 2, Quality: "word"},
+	})
+
+	// Prime disk cache with a word-synced hit from lrc.red.
+	_, _, _, first := p.fetch(ctx, "Test Artist", "Track E", "Album One", nil, 2, true)
+	if first.Source != "lrc.red" || !first.WordSync {
+		t.Fatalf("prime = %+v", first)
+	}
+
+	// Normal fetch uses disk cache and hits neither provider.
+	lrcBefore, redBefore := lrcHits.Load(), redHits.Load()
+	_, _, _, cached := p.fetch(ctx, "Test Artist", "Track E", "Album One", nil, 2, true)
+	if !cached.Cached || lrcHits.Load() != lrcBefore || redHits.Load() != redBefore {
+		t.Fatalf("expected disk cache hit; cached=%v lrc=%d->%d red=%d->%d",
+			cached.Cached, lrcBefore, lrcHits.Load(), redBefore, redHits.Load())
+	}
+
+	// Live trace bypasses cache AND queries every provider even after an early word winner.
+	liveCtx := ctxWithLyricTrace(ctx, lyricTraceOptions{SkipCache: true, AllProviders: true})
+	_, _, _, traced := p.fetch(liveCtx, "Test Artist", "Track E", "Album One", nil, 2, true)
+	if traced.Cached {
+		t.Fatalf("expected Cached=false on live trace, got true")
+	}
+	if traced.Source != "lrc.red" {
+		t.Fatalf("winner = %q, want lrc.red", traced.Source)
+	}
+	if lrcHits.Load() == lrcBefore || redHits.Load() == redBefore {
+		t.Fatalf("expected live calls to lrclib & lrc.red: lrc=%d->%d red=%d->%d",
+			lrcBefore, lrcHits.Load(), redBefore, redHits.Load())
+	}
+	var cacheStep, lrcStep, neteaseStep *providerStep
+	for i := range traced.Steps {
+		s := &traced.Steps[i]
+		switch s.Provider {
+		case "cache":
+			cacheStep = s
+		case "lrclib":
+			lrcStep = s
+		case "netease":
+			neteaseStep = s
+		}
+	}
+	if cacheStep == nil || cacheStep.Consulted || cacheStep.Detail != "bypassed (live trace)" {
+		t.Fatalf("cache step = %+v", cacheStep)
+	}
+	if lrcStep == nil || !lrcStep.Consulted || lrcStep.Outcome != "hit" {
+		t.Fatalf("lrclib step = %+v; expected live hit despite earlier winner", lrcStep)
+	}
+	if neteaseStep == nil || !neteaseStep.Consulted {
+		t.Fatalf("netease step = %+v; expected live check even when disabled in prefs", neteaseStep)
+	}
+}
+
+func TestEnhancedIgnoresNonWordCache(t *testing.T) {
+	base, _, _ := startProviderMock(t)
+	cacheDir := t.TempDir()
+	ctx := context.Background()
+
+	// Seed disk cache with a classic (line-only, non-word) entry from a classic fetch.
+	classic := newTestLyricsProvider(base, cacheDir)
+	_, _, _, csrc := classic.fetch(ctx, "Test Artist", "Track E", "Album One", nil, 2, false)
+	if csrc.Source != "lrclib" || csrc.WordSync {
+		t.Fatalf("seed classic = %+v", csrc)
+	}
+
+	// On an enhanced request where providers are unavailable (empty base) AND cooldown/miss happens,
+	// the non-word cache entry must NOT be served as a fallback.
+	deadMux := http.NewServeMux()
+	deadSrv := httptest.NewServer(deadMux)
+	defer deadSrv.Close()
+	dead := newTestLyricsProvider(deadSrv.URL, cacheDir)
+	text, _, _, esrc := dead.fetch(ctx, "Test Artist", "Track E", "Album One", nil, 2, true)
+	if text != "" || esrc.Cached {
+		t.Fatalf("expected non-word cache ignored on enhanced miss, got text=%q src=%+v", text, esrc)
+	}
+	if len(esrc.Steps) == 0 || esrc.Steps[0].Provider != "cache" || esrc.Steps[0].Detail != "ignored non-word cache (enhanced request)" {
+		t.Fatalf("cache step = %+v", esrc.Steps)
+	}
+}
+
+func TestEmbeddedLyricPreferenceOrderAndDisable(t *testing.T) {
+	srv := newTestServer(t)
+	base, _, _ := startProviderMock(t)
+	srv.lyricProv = newTestLyricsProvider(base, t.TempDir())
+
+	// Default prefs expose all 9 (provider, sync-tier) entries cleanly.
+	defs := defaultLyricPrefs()
+	if len(defs) != 9 || defs[0].Provider != "lrclib" || defs[0].Quality != "word" || defs[3].Provider != "embedded" || defs[3].Quality != "line" || defs[7].Quality != "plain" {
+		t.Fatalf("defaultLyricPrefs = %+v", defs)
+	}
+	// Legacy stored prefs missing embedded keep existing order behind prepended embedded line/plain tiers.
+	up := normalizeLyricPrefs(`[{"provider":"lrc.red","enabled":true,"order":0}]`)
+	if len(up) != 9 || up[0].Provider != "lrc.red" || up[0].Quality != "word" || up[1].Provider != "embedded" || up[1].Quality != "line" {
+		t.Fatalf("normalizeLyricPrefs upgrade = %+v", up)
+	}
+
+	track := &db.TrackModel{
+		Artist:   "Test Artist",
+		Title:    "Track F",
+		Album:    "Album One",
+		Duration: 2,
+		Path:     "/music/track-f.flac",
+		Lyrics:   []byte(`[{"text":"[00:00.00]embedded line one","source":"embedded"}]`),
+	}
+
+	// Default order: embedded:line runs before lrclib:line and wins when no word sync exists.
+	ctxDef := ctxWithLyricPref(context.Background(), defaultLyricPrefs())
+	text, _, _, src := srv.resolveLyrics(ctxDef, track.Artist, track.Title, track.Album, track, true, false)
+	if !strings.HasPrefix(src.Source, "stored:") || !strings.Contains(text, "embedded line one") {
+		t.Fatalf("default order: text=%q src=%+v; want stored embedded", text, src)
+	}
+
+	// Moving lrclib:line ahead of embedded:line lets lrclib line hit beat stored embedded.
+	srv.lyricProv.mu.Lock()
+	srv.lyricProv.lastAt = time.Time{}
+	srv.lyricProv.mu.Unlock()
+	provFirst := []types.OnzokuLyricProvider{
+		{Provider: "lrclib", Enabled: true, Order: 0, Quality: "line"},
+		{Provider: "embedded", Enabled: true, Order: 1, Quality: "line"},
+		{Provider: "lrc.red", Enabled: true, Order: 2, Quality: "word"},
+		{Provider: "lrclib", Enabled: true, Order: 3, Quality: "word"},
+		{Provider: "netease", Enabled: true, Order: 4, Quality: "word"},
+		{Provider: "lrc.red", Enabled: true, Order: 5, Quality: "line"},
+		{Provider: "netease", Enabled: true, Order: 6, Quality: "line"},
+		{Provider: "embedded", Enabled: true, Order: 7, Quality: "plain"},
+		{Provider: "lrclib", Enabled: true, Order: 8, Quality: "plain"},
+	}
+	text2, _, _, src2 := srv.resolveLyrics(ctxWithLyricPref(context.Background(), provFirst), track.Artist, track.Title, track.Album, track, true, false)
+	if src2.Source != "lrclib" || !strings.Contains(text2, "e line one") {
+		t.Fatalf("lrclib:line before embedded:line: text=%q src=%+v; want lrclib", text2, src2)
+	}
+
+	// Moving lrclib:line ahead of lrc.red:word lets line-synced LRCLIB beat word-synced lrc.red even on enhanced=true.
+	srv.lyricProv.mu.Lock()
+	srv.lyricProv.lastAt = time.Time{}
+	srv.lyricProv.mu.Unlock()
+	wordTrack := &db.TrackModel{Artist: "Test Artist", Title: "Track E", Album: "Album One", Duration: 2}
+	textW, fileW, _, srcW := srv.resolveLyrics(ctxWithLyricPref(context.Background(), provFirst), wordTrack.Artist, wordTrack.Title, wordTrack.Album, wordTrack, true, false)
+	if srcW.Source != "lrclib" || srcW.WordSync || fileW != "" || !strings.Contains(textW, "e line one") {
+		t.Fatalf("lrclib:line ahead of lrc.red:word: text=%q file=%q src=%+v; want lrclib line-only", textW, fileW, srcW)
+	}
+
+	// Disabling all tiers omits both stored and network lyrics.
+	srv.lyricProv.mu.Lock()
+	srv.lyricProv.lastAt = time.Time{}
+	srv.lyricProv.mu.Unlock()
+	var disabled []types.OnzokuLyricProvider
+	for _, r := range defaultLyricPrefs() {
+		r.Enabled = false
+		disabled = append(disabled, r)
+	}
+	text3, _, _, src3 := srv.resolveLyrics(ctxWithLyricPref(context.Background(), disabled), track.Artist, track.Title, track.Album, track, false, false)
+	if text3 != "" || src3.Source != "none" {
+		t.Fatalf("all disabled: text=%q src=%+v; want empty/none", text3, src3)
+	}
+}
+
+func TestLyricsPacedConcurrencyPrefersProviders(t *testing.T) {
+	base, _, _ := startProviderMock(t)
+	srv := newTestServer(t)
+	srv.lyricProv = newTestLyricsProvider(base, t.TempDir())
+
+	// Even when tracks carry embedded lyrics, two concurrent enhanced requests
+	// pace cleanly via acquirePaced instead of dropping to stored embedded tags.
+	t1 := &db.TrackModel{
+		Artist:   "Test Artist",
+		Title:    "Track E",
+		Album:    "Album One",
+		Duration: 2,
+		Path:     "/music/e1.flac",
+		Lyrics:   []byte(`[{"text":"[00:00.00]embedded fallback 1","source":"embedded"}]`),
+	}
+	t2 := &db.TrackModel{
+		Artist:   "Test Artist",
+		Title:    "Track E",
+		Album:    "Album Two",
+		Duration: 2,
+		Path:     "/music/e2.flac",
+		Lyrics:   []byte(`[{"text":"[00:00.00]embedded fallback 2","source":"embedded"}]`),
+	}
+
+	ctx := ctxWithLyricPref(context.Background(), defaultLyricPrefs())
+	results := make(chan lyricsSource, 2)
+	go func() {
+		_, _, _, s1 := srv.resolveLyrics(ctx, t1.Artist, t1.Title, t1.Album, t1, true, false)
+		results <- s1
+	}()
+	go func() {
+		_, _, _, s2 := srv.resolveLyrics(ctx, t2.Artist, t2.Title, t2.Album, t2, true, false)
+		results <- s2
+	}()
+
+	for i := 0; i < 2; i++ {
+		s := <-results
+		if !s.WordSync || strings.HasPrefix(s.Source, "stored:") {
+			t.Fatalf("concurrent request %d dropped to non-word/stored: %+v", i, s)
+		}
+	}
+}

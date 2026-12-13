@@ -6,22 +6,64 @@
   },
   "paths": {
     "data": "./data",
-    "transcode": "./data/transcode"
+    "transcode": "./data/transcode",
+    "web": ""
   },
   "libraries": ["/media/music"],
   "logging": {
     "level": "info",
     "ring": 5000
   },
+  "db": {
+    "engine": "postgres",
+    "dsn": "postgres://onzoku:onzoku@localhost:5432/onzoku"
+  },
   "scan": {
     "workers": 0,
     "interval": 0,
-    "inotify": false
+    "inotify": false,
+    "batch": 0
+  },
+  "transcode": {
+    "workers": 0
   },
   "cache": {
     "authSize": 1000,
     "metadataSize": 5000,
     "coverMB": 512,
     "transcodeMB": 1024
+  },
+  "masterKey": "0123456789abcdef",
+  "publicUrl": "",
+  "upload": {
+    "maxMB": 500,
+    "maxUnpackedMB": 4096,
+    "folder": "Uploads"
+  },
+  "podcast": {
+    "maxMB": 500
+  },
+  "musicbrainz": {
+    "base": "",
+    "artistInfoAfterScan": false,
+    "albumInfoAfterScan": false,
+    "rate": 1
+  },
+  "listenbrainz": {
+    "base": "",
+    "syncMirror": false,
+    "syncAfterScan": false
+  },
+  "audiomuse": {
+    "url": "",
+    "apiToken": ""
+  },
+  "lyrics": {
+    "lrclibBase": "",
+    "lraredBase": "",
+    "neteaseBase": ""
+  },
+  "coverArt": {
+    "base": ""
   }
 }

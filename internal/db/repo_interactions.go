@@ -2,14 +2,15 @@ package db
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"time"
 )
 
 const (
-	// --- Stats (Stars/Ratings) ---
 	queryUpsertTrackStats = `INSERT OR REPLACE INTO track_stats (user_id, media_file_id, play_count, play_date, rating, starred, starred_at) 
 		VALUES (?, ?, (SELECT play_count FROM track_stats WHERE user_id = ? AND media_file_id = ?), (SELECT play_date FROM track_stats WHERE user_id = ? AND media_file_id = ?), ?, ?, ?)`
 
@@ -19,33 +20,27 @@ const (
 	queryUpsertArtistStats = `INSERT OR REPLACE INTO artist_stats (user_id, artist_id, rating, starred, starred_at) 
 		VALUES (?, ?, (SELECT rating FROM artist_stats WHERE user_id = ? AND artist_id = ?), ?, ?)`
 
-	// --- Starred Lists (IDs only, to be hydrated by specific Repos) ---
 	queryGetStarredTracks  = `SELECT media_file_id FROM track_stats WHERE user_id = ? AND starred = 1 ORDER BY starred_at DESC`
 	queryGetStarredAlbums  = `SELECT album_id FROM album_stats WHERE user_id = ? AND starred = 1 ORDER BY starred_at DESC`
 	queryGetStarredArtists = `SELECT artist_id FROM artist_stats WHERE user_id = ? AND starred = 1 ORDER BY starred_at DESC`
 
-	// --- Scrobbles ---
 	queryAddScrobble = `INSERT INTO scrobbles (user_id, media_file_id, submission_time) VALUES (?, ?, ?)`
 
-	// --- Bookmarks ---
 	queryGetBookmarks   = `SELECT media_file_id, user_id, position, comment, created_at, updated_at FROM bookmark WHERE user_id = ? ORDER BY updated_at DESC`
 	queryUpsertBookmark = `INSERT OR REPLACE INTO bookmark (user_id, media_file_id, position, comment, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)`
 	queryDeleteBookmark = `DELETE FROM bookmark WHERE user_id = ? AND media_file_id = ?`
 
-	// --- Chat ---
 	queryGetChatMessages = `SELECT c.id, c.user_id, u.user_name, c.time, c.message FROM chat_message c JOIN user u ON u.id = c.user_id WHERE c.time > ? ORDER BY c.time`
 	queryAddChatMessage  = `INSERT INTO chat_message (user_id, time, message) VALUES (?, ?, ?)`
 
-	// --- Sharing ---
-	queryGetShares     = `SELECT s.id, s.user_id, u.user_name, s.description, s.visit_count, s.expires, s.last_visited, s.created_at FROM share s JOIN user u ON u.id = s.user_id WHERE s.user_id = ?`
-	queryGetShare      = `SELECT s.id, s.user_id, u.user_name, s.description, s.visit_count, s.expires, s.last_visited, s.created_at FROM share s JOIN user u ON u.id = s.user_id WHERE s.id = ?`
-	queryCreateShare   = `INSERT INTO share (id, user_id, description, visit_count, expires, created_at) VALUES (?, ?, ?, ?, ?, ?)`
-	queryUpdateShare   = `UPDATE share SET description = ?, expires = ? WHERE id = ?`
+	queryGetShares     = `SELECT s.id, s.user_id, u.user_name, s.description, s.password, s.visit_count, s.expires, s.last_visited, s.created_at FROM share s JOIN user u ON u.id = s.user_id WHERE s.user_id = ?`
+	queryGetShare      = `SELECT s.id, s.user_id, u.user_name, s.description, s.password, s.visit_count, s.expires, s.last_visited, s.created_at FROM share s JOIN user u ON u.id = s.user_id WHERE s.id = ?`
+	queryCreateShare   = `INSERT INTO share (id, user_id, description, password, visit_count, expires, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`
+	queryUpdateShare   = `UPDATE share SET description = ?, password = ?, expires = ? WHERE id = ?`
 	queryDeleteShare   = `DELETE FROM share WHERE id = ?`
 	queryAddShareFile  = `INSERT INTO share_file (share_id, media_file_id) VALUES (?, ?)`
 	queryGetShareFiles = `SELECT media_file_id FROM share_file WHERE share_id = ?`
 
-	// --- Stats ---
 	queryGetTrackStatsModel = `SELECT play_count, play_date, rating, starred, starred_at FROM track_stats WHERE user_id = ? AND media_file_id = ?`
 	querySetTrackStatsModel = `INSERT OR REPLACE INTO track_stats (user_id, media_file_id, play_count, play_date, rating, starred, starred_at) VALUES (?, ?, ?, ?, ?, ?, ?)`
 
@@ -54,6 +49,10 @@ const (
 
 	queryGetArtistStatsModel = `SELECT rating, starred, starred_at FROM artist_stats WHERE user_id = ? AND artist_id = ?`
 	querySetArtistStatsModel = `INSERT OR REPLACE INTO artist_stats (user_id, artist_id, rating, starred, starred_at) VALUES (?, ?, ?, ?, ?)`
+
+	queryGetPlayQueue    = `SELECT current_id, current_index, position_ms, changed_by, entry_ids_json, changed_at FROM play_queue WHERE user_id = ?`
+	queryUpsertPlayQueue = `INSERT OR REPLACE INTO play_queue (user_id, current_id, current_index, position_ms, changed_by, entry_ids_json, changed_at) VALUES (?, ?, ?, ?, ?, ?, ?)`
+	queryDeletePlayQueue = `DELETE FROM play_queue WHERE user_id = ?`
 )
 
 type InteractionRepo struct {
@@ -86,6 +85,10 @@ type InteractionRepo struct {
 	stmtSetAlbumStats  *sql.Stmt
 	stmtGetArtistStats *sql.Stmt
 	stmtSetArtistStats *sql.Stmt
+
+	stmtGetPlayQueue    *sql.Stmt
+	stmtUpsertPlayQueue *sql.Stmt
+	stmtDeletePlayQueue *sql.Stmt
 }
 
 func NewInteractionRepo(db DBExecutor) (*InteractionRepo, error) {
@@ -120,6 +123,9 @@ func NewInteractionRepo(db DBExecutor) (*InteractionRepo, error) {
 		{&r.stmtSetAlbumStats, querySetAlbumStatsModel},
 		{&r.stmtGetArtistStats, queryGetArtistStatsModel},
 		{&r.stmtSetArtistStats, querySetArtistStatsModel},
+		{&r.stmtGetPlayQueue, queryGetPlayQueue},
+		{&r.stmtUpsertPlayQueue, queryUpsertPlayQueue},
+		{&r.stmtDeletePlayQueue, queryDeletePlayQueue},
 	}
 
 	for _, s := range stmts {
@@ -143,10 +149,9 @@ func (r *InteractionRepo) Copy(db DBExecutor) *InteractionRepo {
 		stmtGetTrackStats: r.stmtGetTrackStats, stmtSetTrackStats: r.stmtSetTrackStats,
 		stmtGetAlbumStats: r.stmtGetAlbumStats, stmtSetAlbumStats: r.stmtSetAlbumStats,
 		stmtGetArtistStats: r.stmtGetArtistStats, stmtSetArtistStats: r.stmtSetArtistStats,
+		stmtGetPlayQueue: r.stmtGetPlayQueue, stmtUpsertPlayQueue: r.stmtUpsertPlayQueue, stmtDeletePlayQueue: r.stmtDeletePlayQueue,
 	}
 }
-
-// --- Starred Fetchers ---
 
 func (r *InteractionRepo) GetStarredTrackIDs(ctx context.Context, userID string) ([]string, error) {
 	stmt := ResolveStmt(r.db, r.stmtGetStarredTracks)
@@ -208,15 +213,12 @@ func (r *InteractionRepo) GetStarredArtistIDs(ctx context.Context, userID string
 	return ids, nil
 }
 
-// --- Stats Upserts ---
-
 func (r *InteractionRepo) SetTrackStarred(ctx context.Context, userID, trackID string, starred bool) error {
 	stmt := ResolveStmt(r.db, r.stmtUpsertTrackStats)
 	var starredAt sql.NullTime
 	if starred {
 		starredAt = NullTimePtr(time.Now())
 	}
-	// We use subqueries in the SQL to preserve existing play_count/date
 	_, err := stmt.ExecContext(ctx, userID, trackID, userID, trackID, userID, trackID, 0, starred, starredAt)
 	return err
 }
@@ -241,15 +243,11 @@ func (r *InteractionRepo) SetArtistStarred(ctx context.Context, userID, artistID
 	return err
 }
 
-// --- Scrobbles ---
-
 func (r *InteractionRepo) AddScrobble(ctx context.Context, userID, trackID string) error {
 	stmt := ResolveStmt(r.db, r.stmtAddScrobble)
 	_, err := stmt.ExecContext(ctx, userID, trackID, time.Now().UnixMilli())
 	return err
 }
-
-// --- Bookmarks ---
 
 func (r *InteractionRepo) GetBookmarks(ctx context.Context, userID string) ([]*BookmarkModel, error) {
 	stmt := ResolveStmt(r.db, r.stmtGetBookmarks)
@@ -284,8 +282,6 @@ func (r *InteractionRepo) DeleteBookmark(ctx context.Context, userID, trackID st
 	return err
 }
 
-// --- Chat ---
-
 func (r *InteractionRepo) GetChatMessages(ctx context.Context, since int64) ([]*ChatMessageModel, error) {
 	stmt := ResolveStmt(r.db, r.stmtGetChatMessages)
 	rows, err := stmt.QueryContext(ctx, since)
@@ -312,8 +308,6 @@ func (r *InteractionRepo) AddChatMessage(ctx context.Context, userID, message st
 	return err
 }
 
-// --- Sharing ---
-
 func (r *InteractionRepo) GetShares(ctx context.Context, userID string) ([]*ShareModel, error) {
 	stmt := ResolveStmt(r.db, r.stmtGetShares)
 	rows, err := stmt.QueryContext(ctx, userID)
@@ -326,7 +320,7 @@ func (r *InteractionRepo) GetShares(ctx context.Context, userID string) ([]*Shar
 	var out []*ShareModel
 	for rows.Next() {
 		s := &ShareModel{}
-		if err := rows.Scan(&s.ID, &s.UserID, &s.UserName, &s.Description, &s.VisitCount, &s.Expires, &s.LastVisited, &s.CreatedAt); err != nil {
+		if err := rows.Scan(&s.ID, &s.UserID, &s.UserName, &s.Description, &s.Password, &s.VisitCount, &s.Expires, &s.LastVisited, &s.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, s)
@@ -337,19 +331,19 @@ func (r *InteractionRepo) GetShares(ctx context.Context, userID string) ([]*Shar
 func (r *InteractionRepo) GetShare(ctx context.Context, id string) (*ShareModel, error) {
 	stmt := ResolveStmt(r.db, r.stmtGetShare)
 	s := &ShareModel{}
-	err := stmt.QueryRowContext(ctx, id).Scan(&s.ID, &s.UserID, &s.UserName, &s.Description, &s.VisitCount, &s.Expires, &s.LastVisited, &s.CreatedAt)
+	err := stmt.QueryRowContext(ctx, id).Scan(&s.ID, &s.UserID, &s.UserName, &s.Description, &s.Password, &s.VisitCount, &s.Expires, &s.LastVisited, &s.CreatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	return s, err
 }
 
-func (r *InteractionRepo) CreateShare(ctx context.Context, userID, shareID, description string, expires *time.Time, trackIDs []string) error {
+func (r *InteractionRepo) CreateShare(ctx context.Context, userID, shareID, description, passwordHash string, expires *time.Time, trackIDs []string) error {
 	var exp sql.NullTime
 	if expires != nil {
 		exp = NullTimePtr(*expires)
 	}
-	_, err := r.db.ExecContext(ctx, queryCreateShare, shareID, userID, description, 0, exp, time.Now())
+	_, err := r.db.ExecContext(ctx, queryCreateShare, shareID, userID, description, passwordHash, 0, exp, time.Now())
 	if err != nil {
 		return err
 	}
@@ -382,13 +376,16 @@ func (r *InteractionRepo) GetShareFiles(ctx context.Context, shareID string) ([]
 	return out, nil
 }
 
-func (r *InteractionRepo) UpdateShare(ctx context.Context, id, description string, expires *time.Time) error {
+func (r *InteractionRepo) UpdateShare(ctx context.Context, id, description string, passwordHash *string, expires *time.Time) error {
 	var exp sql.NullTime
 	if expires != nil {
 		exp = NullTimePtr(*expires)
 	}
-	// Note: 0 in visit_count means we don't reset it on update
-	_, err := r.db.ExecContext(ctx, "", description, exp, id)
+	if passwordHash == nil {
+		_, err := r.db.ExecContext(ctx, `UPDATE share SET description = ?, expires = ? WHERE id = ?`, description, exp, id)
+		return err
+	}
+	_, err := r.db.ExecContext(ctx, queryUpdateShare, description, *passwordHash, exp, id)
 	return err
 }
 
@@ -398,7 +395,62 @@ func (r *InteractionRepo) DeleteShare(ctx context.Context, id string) error {
 	return err
 }
 
-// --- Stats
+// TouchShareVisit increments the share's visit counter and stamps last_visited.
+func (r *InteractionRepo) TouchShareVisit(ctx context.Context, id string, at time.Time) error {
+	_, err := r.db.ExecContext(ctx,
+		`UPDATE share SET visit_count = visit_count + 1, last_visited = ? WHERE id = ?`, at, id)
+	return err
+}
+
+// CoverShare maps a cover ID.
+type CoverShare struct {
+	CoverID string
+	Token   string
+	UserID  string
+}
+
+// GetOrCreateCoverShare returns the existing public cover token for coverID or inserts a new random token.
+func (r *InteractionRepo) GetOrCreateCoverShare(ctx context.Context, coverID, userID string) (string, error) {
+	var tok string
+	err := r.db.QueryRowContext(ctx, `SELECT token FROM cover_share WHERE cover_id = ?`, coverID).Scan(&tok)
+	if err == nil && tok != "" {
+		return tok, nil
+	}
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return "", err
+	}
+	var b [16]byte
+	if _, rerr := rand.Read(b[:]); rerr != nil {
+		return "", rerr
+	}
+	cand := hex.EncodeToString(b[:])
+	_, err = r.db.ExecContext(ctx,
+		`INSERT INTO cover_share (cover_id, token, user_id, created_at) VALUES (?, ?, ?, ?)
+		 ON CONFLICT(cover_id) DO NOTHING`,
+		coverID, cand, userID, time.Now())
+	if err != nil {
+		return "", err
+	}
+	if err := r.db.QueryRowContext(ctx, `SELECT token FROM cover_share WHERE cover_id = ?`, coverID).Scan(&tok); err != nil {
+		return "", err
+	}
+	return tok, nil
+}
+
+// GetCoverShareByToken returns the cover share for a public token, or nil if unknown.
+func (r *InteractionRepo) GetCoverShareByToken(ctx context.Context, token string) (*CoverShare, error) {
+	var cs CoverShare
+	err := r.db.QueryRowContext(ctx,
+		`SELECT cover_id, token, user_id FROM cover_share WHERE token = ?`, token).
+		Scan(&cs.CoverID, &cs.Token, &cs.UserID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &cs, nil
+}
 
 func (r *InteractionRepo) GetTrackStats(ctx context.Context, userID, trackID string) (*TrackStatsModel, error) {
 	stmt := ResolveStmt(r.db, r.stmtGetTrackStats)
@@ -445,5 +497,55 @@ func (r *InteractionRepo) GetArtistStats(ctx context.Context, userID, artistID s
 func (r *InteractionRepo) SetArtistStats(ctx context.Context, userID, artistID string, s *ArtistStatsModel) error {
 	stmt := ResolveStmt(r.db, r.stmtSetArtistStats)
 	_, err := stmt.ExecContext(ctx, userID, artistID, s.Rating, s.Starred, s.StarredAt)
+	return err
+}
+
+type PlayQueueModel struct {
+	UserID       string
+	CurrentID    string
+	CurrentIndex int
+	PositionMs   int64
+	ChangedBy    string
+	EntryIDsJSON string
+	ChangedAt    time.Time
+}
+
+func (r *InteractionRepo) GetPlayQueue(ctx context.Context, userID string) (*PlayQueueModel, error) {
+	stmt := ResolveStmt(r.db, r.stmtGetPlayQueue)
+	m := &PlayQueueModel{UserID: userID}
+	err := stmt.QueryRowContext(ctx, userID).Scan(
+		&m.CurrentID,
+		&m.CurrentIndex,
+		&m.PositionMs,
+		&m.ChangedBy,
+		&m.EntryIDsJSON,
+		&m.ChangedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
+func (r *InteractionRepo) UpsertPlayQueue(ctx context.Context, m *PlayQueueModel) error {
+	stmt := ResolveStmt(r.db, r.stmtUpsertPlayQueue)
+	_, err := stmt.ExecContext(ctx,
+		m.UserID,
+		m.CurrentID,
+		m.CurrentIndex,
+		m.PositionMs,
+		m.ChangedBy,
+		m.EntryIDsJSON,
+		m.ChangedAt,
+	)
+	return err
+}
+
+func (r *InteractionRepo) DeletePlayQueue(ctx context.Context, userID string) error {
+	stmt := ResolveStmt(r.db, r.stmtDeletePlayQueue)
+	_, err := stmt.ExecContext(ctx, userID)
 	return err
 }

@@ -14,24 +14,23 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ctag07/Lyra/internal/config"
-	"github.com/ctag07/Lyra/internal/db"
-	"github.com/ctag07/Lyra/internal/logging"
-	"github.com/ctag07/Lyra/internal/subsonic"
+	"github.com/rapidfuge/onzoku/internal/config"
+	"github.com/rapidfuge/onzoku/internal/db"
+	"github.com/rapidfuge/onzoku/internal/logging"
+	"github.com/rapidfuge/onzoku/internal/subsonic"
 )
 
 func TestMain(m *testing.M) {
-	if err := subsonic.InitMasterKey(); err != nil {
+	if err := subsonic.InitMasterKey(""); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 	os.Exit(m.Run())
 }
 
-// newTestServer boots a real server against a throwaway data dir and
-// seeds a user "alice" (password "wonderland") with an API key.
 func newTestServer(t *testing.T) *Server {
 	t.Helper()
+	t.Setenv("ONZOKU_DB", config.DBSQLite)
 	dir := t.TempDir()
 	conf, err := config.Load(config.LoadOptions{DataDir: dir})
 	if err != nil {
@@ -57,22 +56,22 @@ func newTestServer(t *testing.T) *Server {
 	}
 	now := time.Now()
 	alice := &db.UserModel{
-		ID:                  subsonic.GenerateID(),
-		UserName:            "alice",
-		Name:                "alice",
-		Email:               "alice@example.com",
-		Password:            pass,
-		LastLoginAt:         sql.NullTime{Time: now, Valid: true},
-		LastAccessAt:        sql.NullTime{Time: now, Valid: true},
-		RoleStream:          true,
-		RoleDownload:        true,
-		RolePlaylist:        true,
-		RoleCoverArt:        true,
-		RoleComment:         true,
-		RoleShare:           true,
-		AvatarLastChanged:   sql.NullTime{Time: now, Valid: true},
-		CreatedAt:           now,
-		UpdatedAt:           now,
+		ID:                subsonic.GenerateID(),
+		UserName:          "alice",
+		Name:              "alice",
+		Email:             "alice@example.com",
+		Password:          pass,
+		LastLoginAt:       sql.NullTime{Time: now, Valid: true},
+		LastAccessAt:      sql.NullTime{Time: now, Valid: true},
+		RoleStream:        true,
+		RoleDownload:      true,
+		RolePlaylist:      true,
+		RoleCoverArt:      true,
+		RoleComment:       true,
+		RoleShare:         true,
+		AvatarLastChanged: sql.NullTime{Time: now, Valid: true},
+		CreatedAt:         now,
+		UpdatedAt:         now,
 	}
 	if err := srv.store.Users.CreateUser(context.Background(), alice); err != nil {
 		t.Fatal(err)
@@ -87,15 +86,11 @@ func newTestServer(t *testing.T) *Server {
 	if err := srv.store.Users.CreateAPIKey(context.Background(), key); err != nil {
 		t.Fatal(err)
 	}
-	// Close the DB before TempDir cleanup; the auth middleware spawns
-	// a background last-login update that would otherwise recreate
-	// files in the removed directory.
 	t.Cleanup(func() { _ = srv.store.Close() })
+	t.Cleanup(func() { srv.bgWG.Wait() })
 	return srv
 }
 
-// doRequest runs the router against one query string and returns the
-// parsed envelope (status + error code).
 func doRequest(t *testing.T, srv *Server, query string) (status string, code int, raw string) {
 	t.Helper()
 	r, err := http.NewRequest(http.MethodGet, "http://localhost/rest/ping.view?"+query, nil)
@@ -117,7 +112,7 @@ func doRequest(t *testing.T, srv *Server, query string) (status string, code int
 	return e.Status, e.Error.Code, w.Body.String()
 }
 
-const base = "v=1.16.1&c=lyra-test&f=json"
+const base = "v=1.16.1&c=onzoku-test&f=json"
 
 func TestAuthPassword(t *testing.T) {
 	srv := newTestServer(t)
@@ -236,7 +231,6 @@ func TestAuthNoCredentials(t *testing.T) {
 
 func TestAuthPermissionDenied(t *testing.T) {
 	srv := newTestServer(t)
-	// bob: full roles except stream → stream.view must reject with 50.
 	pass, err := subsonic.EncryptPassword("bobpass")
 	if err != nil {
 		t.Fatal(err)
@@ -264,13 +258,12 @@ func TestAuthPermissionDenied(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	status, code, _ := doRequest(t, srv, "v=1.16.1&c=lyra-test&f=json&u=bob&p=bobpass")
-	// ping needs PermNone, so bob still passes there.
+	status, code, _ := doRequest(t, srv, "v=1.16.1&c=onzoku-test&f=json&u=bob&p=bobpass")
 	if status != "ok" {
 		t.Fatalf("ping as bob: status=%q code=%d, want ok", status, code)
 	}
 
-	r, err := http.NewRequest(http.MethodGet, "http://localhost/rest/stream.view?v=1.16.1&c=lyra-test&f=json&u=bob&p=bobpass&id=1", nil)
+	r, err := http.NewRequest(http.MethodGet, "http://localhost/rest/stream.view?v=1.16.1&c=onzoku-test&f=json&u=bob&p=bobpass&id=1", nil)
 	if err != nil {
 		t.Fatal(err)
 	}

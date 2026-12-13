@@ -3,10 +3,13 @@ package server
 import (
 	"context"
 	"net/http"
+	"net/url"
+	"sort"
+	"strings"
 	"time"
 
-	"github.com/ctag07/Lyra/internal/db"
-	"github.com/ctag07/Lyra/internal/subsonic"
+	"github.com/rapidfuge/onzoku/internal/db"
+	"github.com/rapidfuge/onzoku/internal/subsonic"
 )
 
 func (s *Server) authenticated(requiredRole subsonic.Permission, next http.HandlerFunc) http.HandlerFunc {
@@ -18,8 +21,6 @@ func (s *Server) authenticated(requiredRole subsonic.Permission, next http.Handl
 			s.respond(w, r, subsonic.NewResponse(err))
 			return
 		}
-		// Carry params in the context from here on so early error
-		// envelopes (bad creds, permission) honour the requested format.
 		ctx = subsonic.NewContext(ctx, nil, params)
 		r = r.WithContext(ctx)
 
@@ -70,11 +71,17 @@ func (s *Server) authenticated(requiredRole subsonic.Permission, next http.Handl
 		userAPI := user.ToAPI(folderIDs, true)
 
 		if !subsonic.HasPermission(&userAPI, requiredRole) {
-			s.respondError(w, r, subsonic.NewError(subsonic.ErrUnauthorized))
+			code := subsonic.ErrUnauthorized
+			if requiredRole == subsonic.PermAdmin {
+				code = subsonic.ErrForbidden
+			}
+			s.respondError(w, r, subsonic.NewError(code))
 			return
 		}
 
+		s.bgWG.Add(1)
 		go func(uid string) {
+			defer s.bgWG.Done()
 			bgCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
 			_ = s.store.Users.UpdateUserLastLogin(bgCtx, uid)
@@ -83,4 +90,90 @@ func (s *Server) authenticated(requiredRole subsonic.Permission, next http.Handl
 		ctx = subsonic.NewContext(ctx, &userAPI, params)
 		next(w, r.WithContext(ctx))
 	}
+}
+
+type statusWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func cors(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("Access-Control-Allow-Origin", "*")
+		h.Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+		h.Set("Access-Control-Allow-Headers", "Range, Content-Type")
+		h.Set("Access-Control-Expose-Headers", "Accept-Ranges, Content-Range, Content-Length")
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (w *statusWriter) WriteHeader(code int) {
+	if w.status == 0 {
+		w.status = code
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (s *Server) accessLog(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if p := r.URL.Path; p == "/admin" || strings.HasPrefix(p, "/admin/") ||
+			strings.HasPrefix(p, "/assets/") || strings.HasPrefix(p, "/canvaskit/") {
+			next.ServeHTTP(w, r)
+			return
+		}
+		start := time.Now()
+		rec := &statusWriter{ResponseWriter: w}
+		next.ServeHTTP(rec, r)
+		status := rec.status
+		if status == 0 {
+			status = http.StatusOK
+		}
+		s.log.Debug("request",
+			"method", r.Method,
+			"path", r.URL.Path,
+			"query", accessLogQuery(r),
+			"user", accessLogUser(r),
+			"status", status,
+			"ms", time.Since(start).Milliseconds(),
+		)
+	})
+}
+
+func accessLogQuery(r *http.Request) string {
+	q := r.URL.Query()
+	if len(q) == 0 {
+		return "-"
+	}
+	parts := make([]string, 0, len(q))
+	for k, vs := range q {
+		if k == "p" || k == "t" {
+			parts = append(parts, k+"=***")
+			continue
+		}
+		for _, v := range vs {
+			parts = append(parts, url.QueryEscape(k)+"="+url.QueryEscape(v))
+		}
+	}
+	sort.Strings(parts)
+	return strings.Join(parts, "&")
+}
+
+func accessLogUser(r *http.Request) string {
+	u := r.URL.Query().Get("u")
+	if u == "" {
+		_ = r.ParseForm()
+		u = r.Form.Get("u")
+	}
+	if u != "" {
+		return u
+	}
+	if r.URL.Query().Get("apiKey") != "" {
+		return "api-key"
+	}
+	return "-"
 }

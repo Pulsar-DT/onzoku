@@ -1,112 +1,442 @@
-// Package scanner implements the M1 library scanner (docs/milestones/
-// m1-scanner.md): walk → stat (manifest) → parse → batched commit, with
-// persisted progress and restart-consistent state. Full scans only;
-// incremental diff is M2.
 package scanner
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/ctag07/Lyra/internal/db"
-	"github.com/ctag07/Lyra/internal/types"
+	"github.com/rapidfuge/onzoku/internal/db"
+	"github.com/rapidfuge/onzoku/internal/integrations"
+	"github.com/rapidfuge/onzoku/internal/types"
 )
 
 const (
-	commitBatchSize  = 50 // m1-scanner.md §3.3: batches ~50
-	manifestBatch    = 500
-	maxScanErrors    = 100
-	artDirName       = "art"
-	variousArtists   = "Various Artists"
+	manifestBatch  = 500
+	maxScanErrors  = 100
+	artDirName     = "art"
+	variousArtists = "Various Artists"
 )
 
-// Engine drives full scans over the configured library paths.
+// Engine drives independent per-library scans over the configured library paths.
 type Engine struct {
 	store   *db.Store
 	paths   []string
 	workers int
+	batch   int
 	dataDir string
 	log     *slog.Logger
 
-	mu         sync.Mutex
-	activeID   int
-	activeWait chan struct{}
+	mu       sync.Mutex
+	active   map[int]bool
+	libOf    map[int]int
+	pauseReq map[int]bool
+	waitCh   chan struct{}
+	writeMu  sync.Mutex
+
+	caaMu      sync.Mutex
+	caaRunning bool
+	caaBase    string
+
+	rtMu      sync.Mutex
+	rtRunning bool
+
+	moodsMu        sync.Mutex
+	moodsRunning   bool
+	audioMuseURL   string
+	audioMuseToken string
+
+	OnTracksCommitted func(trackIDs []string)
+
+	OnIngest func(pf *ParsedFile)
+
+	listenBzSyncHook func(ctx context.Context)
+	lbSyncMu         sync.Mutex
+	lbSyncRunning    bool
+
+	artistInfoHook func(ctx context.Context)
+	aiHookMu       sync.Mutex
+	aiHookRunning  bool
+
+	albumInfoHook func(ctx context.Context)
+	abHookMu      sync.Mutex
+	abHookRunning bool
 }
 
-// New creates a scanner engine. workers <= 0 means CPU count.
-func New(store *db.Store, paths []string, workers int, dataDir string, log *slog.Logger) *Engine {
+// SetListenBrainzSyncHook registers (nil = clear) the post-scan ListenBrainz loved-sync callback.
+func (e *Engine) SetListenBrainzSyncHook(fn func(ctx context.Context)) {
+	e.lbSyncMu.Lock()
+	e.listenBzSyncHook = fn
+	e.lbSyncMu.Unlock()
+}
+
+func (e *Engine) StartListenBrainzSync() {
+	e.lbSyncMu.Lock()
+	if e.lbSyncRunning || e.listenBzSyncHook == nil {
+		e.lbSyncMu.Unlock()
+		return
+	}
+	e.lbSyncRunning = true
+	hook := e.listenBzSyncHook
+	e.lbSyncMu.Unlock()
+	go func() {
+		defer func() {
+			e.lbSyncMu.Lock()
+			e.lbSyncRunning = false
+			e.lbSyncMu.Unlock()
+		}()
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+		defer cancel()
+		hook(ctx)
+	}()
+}
+
+// SetArtistInfoHook registers (nil = clear) the post-scan Last.fm artist-info enrichment callback.
+func (e *Engine) SetArtistInfoHook(fn func(ctx context.Context)) {
+	e.aiHookMu.Lock()
+	e.artistInfoHook = fn
+	e.aiHookMu.Unlock()
+}
+
+func (e *Engine) StartArtistInfo() {
+	e.aiHookMu.Lock()
+	if e.aiHookRunning || e.artistInfoHook == nil {
+		e.aiHookMu.Unlock()
+		return
+	}
+	e.aiHookRunning = true
+	hook := e.artistInfoHook
+	e.aiHookMu.Unlock()
+	go func() {
+		defer func() {
+			e.aiHookMu.Lock()
+			e.aiHookRunning = false
+			e.aiHookMu.Unlock()
+		}()
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+		defer cancel()
+		hook(ctx)
+	}()
+}
+
+// SetAlbumInfoHook registers (nil = clear) the post-scan Last.fm album-info enrichment callback.
+func (e *Engine) SetAlbumInfoHook(fn func(ctx context.Context)) {
+	e.abHookMu.Lock()
+	e.albumInfoHook = fn
+	e.abHookMu.Unlock()
+}
+
+func (e *Engine) StartAlbumInfo() {
+	e.abHookMu.Lock()
+	if e.abHookRunning || e.albumInfoHook == nil {
+		e.abHookMu.Unlock()
+		return
+	}
+	e.abHookRunning = true
+	hook := e.albumInfoHook
+	e.abHookMu.Unlock()
+	go func() {
+		defer func() {
+			e.abHookMu.Lock()
+			e.abHookRunning = false
+			e.abHookMu.Unlock()
+		}()
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+		defer cancel()
+		hook(ctx)
+	}()
+}
+
+// New creates a scanner engine.
+func New(store *db.Store, paths []string, workers, batch int, dataDir string, log *slog.Logger) *Engine {
 	if workers <= 0 {
 		workers = runtime.NumCPU()
+	}
+	if batch <= 0 {
+		batch = 50
 	}
 	if log == nil {
 		log = slog.Default()
 	}
-	return &Engine{store: store, paths: paths, workers: workers, dataDir: dataDir, log: log}
+	caaBase := os.Getenv("ONZOKU_CAA_BASE")
+	if caaBase == "" {
+		caaBase = defaultCAABaseURL
+	}
+	return &Engine{
+		store: store, paths: paths, workers: workers, batch: batch,
+		dataDir: dataDir, log: log, active: map[int]bool{},
+		libOf: map[int]int{}, pauseReq: map[int]bool{}, caaBase: caaBase,
+	}
 }
 
-// RecoverOrphans marks stale 'scanning' rows interrupted (process died
-// mid-scan; M1 does not resume) and clears the library scan flag.
-func (e *Engine) RecoverOrphans(ctx context.Context) (int64, error) {
-	n, err := e.store.Scanner.InterruptOrphans(ctx, time.Now())
+// SetCAABase applies the resolved CAA endpoint override.
+func (e *Engine) SetCAABase(base string) {
+	if base != "" {
+		e.caaBase = base
+	}
+}
+
+// SetAudioMuse stores the env/config AudioMuse endpoint; empty keeps whatever was set.
+func (e *Engine) SetAudioMuse(baseURL, apiToken string) {
+	if baseURL != "" {
+		e.audioMuseURL = baseURL
+		e.audioMuseToken = apiToken
+	}
+}
+
+func (e *Engine) audioMuseClient(ctx context.Context) *integrations.AudioMuseClient {
+	url, token := e.audioMuseURL, e.audioMuseToken
+	if url == "" {
+		if link, err := e.store.Integrations.GetAudioMuseLink(ctx); err == nil && link != nil {
+			url, token = link.URL, link.APIToken
+		}
+	}
+	return integrations.NewAudioMuseClient(url, token)
+}
+
+func (e *Engine) Resume(ctx context.Context) (int, error) {
+	if paused, err := e.store.Scanner.ListPausedScans(ctx); err != nil {
+		return 0, err
+	} else if len(paused) > 0 {
+		libs, err := e.store.Scanner.ListLibraries(ctx)
+		if err != nil {
+			return 0, err
+		}
+		byID := map[int]string{}
+		for _, l := range libs {
+			byID[l.ID] = l.Path
+		}
+		gone := 0
+		for _, r := range paused {
+			if byID[r.LibraryID] == "" {
+				_ = e.store.Scanner.InterruptScan(ctx, r.ID, time.Now())
+				gone++
+			}
+		}
+		e.log.Info("paused scan(s) from previous boot kept", "kept", len(paused)-gone, "interrupted", gone)
+	}
+
+	active, err := e.store.Scanner.ListActiveScans(ctx)
 	if err != nil {
 		return 0, err
 	}
-	if n > 0 {
-		e.log.Info("marked interrupted scan(s) from previous boot", "count", n)
+	if len(active) == 0 {
+		return 0, e.store.Scanner.ResetLibraryFlags(ctx)
 	}
+	libs, err := e.store.Scanner.ListLibraries(ctx)
+	if err != nil {
+		return 0, err
+	}
+	byID := map[int]string{}
+	for _, l := range libs {
+		byID[l.ID] = l.Path
+	}
+	n := 0
+	for _, r := range active {
+		root := byID[r.LibraryID]
+		if root == "" {
+			_ = e.store.Scanner.InterruptScan(ctx, r.ID, time.Now())
+			continue
+		}
+		e.begin(r.ID, r.LibraryID, root)
+		n++
+	}
+	e.log.Info("resumed scan(s) from previous boot", "count", n)
 	return n, e.store.Scanner.ResetLibraryFlags(ctx)
 }
 
-// Start begins a full scan in the background. Idempotent: if a scan is
-// already running it returns that scan's id (m1-scanner.md §3).
-func (e *Engine) Start(ctx context.Context) (int, error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.activeID != 0 {
-		return e.activeID, nil
-	}
-	id, err := e.store.Scanner.InsertScanRow(ctx, time.Now())
-	if err != nil {
-		return 0, fmt.Errorf("insert scan row: %w", err)
-	}
-	e.activeID = id
-	e.activeWait = make(chan struct{})
-	go e.run(id)
-	e.log.Info("scan started", "id", id, "libraries", e.paths)
-	return id, nil
+// Start begins a scan for every configured library (boot, interval rescan, inotify, standard startScan).
+func (e *Engine) Start(ctx context.Context) ([]int, error) {
+	started, _, err := e.Trigger(ctx, 0)
+	return started, err
 }
 
-// Wait blocks until scan id finishes (test/conformance helper).
-func (e *Engine) Wait(id int) {
+// ErrLibraryUnknown is returned when a per-library action targets an id with no library row (handlers map it to error 70).
+var ErrLibraryUnknown = errors.New("unknown library")
+
+func (e *Engine) triggerRoots(ctx context.Context, libraryID int) ([]string, error) {
+	if libraryID == 0 {
+		return e.paths, nil
+	}
+	lib, err := e.store.Core.GetLibrary(ctx, libraryID)
+	if err != nil {
+		return nil, fmt.Errorf("get library %d: %w", libraryID, err)
+	}
+	if lib == nil {
+		return nil, fmt.Errorf("get library %d: %w", libraryID, ErrLibraryUnknown)
+	}
+	return []string{lib.Path}, nil
+}
+
+// Trigger starts scans for the target libraries.
+func (e *Engine) Trigger(ctx context.Context, libraryID int) (started, resumed []int, err error) {
+	roots, err := e.triggerRoots(ctx, libraryID)
+	if err != nil {
+		return nil, nil, err
+	}
 	e.mu.Lock()
-	ch := e.activeWait
+	defer e.mu.Unlock()
+	for _, p := range roots {
+		abs, err := filepath.Abs(p)
+		if err != nil {
+			return started, resumed, fmt.Errorf("abs %q: %w", p, err)
+		}
+		info, err := os.Stat(abs)
+		if err != nil {
+			e.log.Warn("library path missing, skipping", "path", abs, "err", err)
+			continue
+		}
+		if !info.IsDir() {
+			e.log.Warn("library path is not a directory, skipping", "path", abs)
+			continue
+		}
+		libID, err := e.store.Scanner.UpsertLibrary(ctx, filepath.Base(abs), abs)
+		if err != nil {
+			return started, resumed, fmt.Errorf("upsert library %q: %w", abs, err)
+		}
+		id, err := e.store.Scanner.ActiveScanForLibrary(ctx, libID)
+		if err != nil {
+			return started, resumed, fmt.Errorf("active scan for library %d: %w", libID, err)
+		}
+		switch {
+		case id == 0:
+			rowID, err := e.store.Scanner.InsertScanRow(ctx, time.Now(), libID)
+			if err != nil {
+				return started, resumed, fmt.Errorf("insert scan row: %w", err)
+			}
+			e.beginLocked(rowID, libID, abs)
+			started = append(started, rowID)
+			e.log.Info("scan started", "id", rowID, "library", abs)
+		case id > 0:
+			row, err := e.store.Scanner.GetScanRow(ctx, id)
+			if err != nil {
+				return started, resumed, fmt.Errorf("get scan row %d: %w", id, err)
+			}
+			if row.Status == "scanning" {
+				continue
+			}
+			delete(e.pauseReq, id)
+			e.beginLocked(id, libID, abs)
+			resumed = append(resumed, id)
+			e.log.Info("scan resumed", "id", id, "library", abs)
+		}
+	}
+	return started, resumed, nil
+}
+
+// Pause requests a pause for the in-flight scans of the target libraries.
+func (e *Engine) Pause(ctx context.Context, libraryID int) (int, error) {
+	if _, err := e.triggerRoots(ctx, libraryID); err != nil {
+		return 0, err
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	n := 0
+	for id := range e.active {
+		if libraryID != 0 && e.libOf[id] != libraryID {
+			continue
+		}
+		e.pauseReq[id] = true
+		n++
+	}
+	return n, nil
+}
+
+// Force clears the target libraries' manifest rows, so the scan diffs every file as new, then triggers.
+func (e *Engine) Force(ctx context.Context, libraryID int) (started, resumed []int, err error) {
+	roots, err := e.triggerRoots(ctx, libraryID)
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, p := range roots {
+		abs, err := filepath.Abs(p)
+		if err != nil {
+			return started, resumed, fmt.Errorf("abs %q: %w", p, err)
+		}
+		if _, err := os.Stat(abs); err != nil {
+			continue
+		}
+		if _, err := e.store.Scanner.ClearLibraryManifest(ctx, abs); err != nil {
+			return started, resumed, fmt.Errorf("clear manifest %q: %w", abs, err)
+		}
+	}
+	return e.Trigger(ctx, libraryID)
+}
+
+func (e *Engine) pauseTripped(scanID int) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.pauseReq[scanID]
+}
+
+func (e *Engine) pauseScan(ctx context.Context, scanID int) {
+	if err := e.store.Scanner.PauseScan(ctx, scanID); err != nil {
+		e.log.Error("pause scan row", "id", scanID, "err", err)
+		return
+	}
+	e.log.Info("scan paused", "id", scanID)
+}
+
+// Wait blocks until no scan is in flight.
+func (e *Engine) Wait() {
+	e.mu.Lock()
+	ch := e.waitCh
 	e.mu.Unlock()
 	if ch != nil {
 		<-ch
 	}
 }
 
-// Running reports whether a scan is in flight.
+// Running reports whether any scan is in flight.
 func (e *Engine) Running() bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return e.activeID != 0
+	return len(e.active) > 0
 }
 
-// Status builds the extended ScanStatus (m1-scanner.md §3).
+func (e *Engine) begin(id, libID int, root string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.beginLocked(id, libID, root)
+}
+
+func (e *Engine) beginLocked(id, libID int, root string) {
+	e.active[id] = true
+	e.libOf[id] = libID
+	if e.waitCh == nil {
+		e.waitCh = make(chan struct{})
+	}
+	go e.run(id, root)
+}
+
+func (e *Engine) end(id int) {
+	e.mu.Lock()
+	delete(e.active, id)
+	delete(e.libOf, id)
+	delete(e.pauseReq, id)
+	if len(e.active) == 0 {
+		close(e.waitCh)
+		e.waitCh = nil
+	}
+	e.mu.Unlock()
+}
+
 func (e *Engine) Status(ctx context.Context) (*types.ScanStatus, error) {
-	rec, err := e.store.Scanner.GetLatestScan(ctx)
+	rows, err := e.store.Scanner.LatestPerLibrary(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -115,22 +445,25 @@ func (e *Engine) Status(ctx context.Context) (*types.ScanStatus, error) {
 		return nil, err
 	}
 	st := &types.ScanStatus{Count: count}
-	if rec == nil {
+	if len(rows) == 0 {
 		return st, nil
 	}
-	st.Errors = parseErrors(rec.ErrorsJSON)
-	if rec.Status == "scanning" {
-		st.Scanning = true
-		st.Phase = rec.Phase
-		st.Processed = rec.Processed
-		st.Total = rec.Total
-		return st, nil
+	var last time.Time
+	for _, r := range rows {
+		st.Processed += r.Processed
+		st.Total += r.Total
+		st.Errors = append(st.Errors, parseErrors(r.ErrorsJSON)...)
+		if r.Status == "scanning" {
+			st.Scanning = true
+			st.Phase = r.Phase
+			continue
+		}
+		if r.FinishedAt.Valid && r.FinishedAt.Time.After(last) {
+			last = r.FinishedAt.Time
+		}
 	}
-	// finished: report lastScan + back-compat count
-	if rec.FinishedAt.Valid {
-		st.LastScan = rec.FinishedAt.Time.UTC().Format(time.RFC3339)
-	} else if t, err := e.store.Scanner.MaxLibraryScanAt(ctx); err == nil && t.Valid {
-		st.LastScan = t.Time.UTC().Format(time.RFC3339)
+	if !st.Scanning && !last.IsZero() {
+		st.LastScan = last.UTC().Format(time.RFC3339)
 	}
 	return st, nil
 }
@@ -146,84 +479,166 @@ func parseErrors(b []byte) []string {
 	return out
 }
 
-// run is the full scan: walk+manifest → parse → delete → finalize.
-func (e *Engine) run(id int) {
+func (e *Engine) run(scanID int, root string) {
 	ctx := context.Background()
-	defer func() {
-		e.mu.Lock()
-		e.activeID = 0
-		wait := e.activeWait
-		e.mu.Unlock()
-		close(wait)
-	}()
+	defer e.end(scanID)
 
-	walkStart := time.Now()
-	walk, err := e.walk(ctx, id)
-	walkDur := time.Since(walkStart)
+	start := time.Now()
+
+	oldAll, err := e.store.Scanner.ListScanFiles(ctx)
 	if err != nil {
-		e.log.Error("scan walk failed", "id", id, "err", err)
-		e.failScan(ctx, id, fmt.Sprintf("walk: %v", err))
+		e.log.Error("scan: list manifest", "id", scanID, "err", err)
+		e.failScan(ctx, scanID, "snapshot: "+err.Error())
 		return
 	}
-	e.log.Info("scan walk complete", "id", id, "audio", len(walk.audio), "files", walk.fileCount, "walk_ms", walkDur.Milliseconds())
-	if err := e.store.Scanner.MarkWalkDone(ctx, id, len(walk.audio)); err != nil {
-		e.log.Error("mark walk done", "err", err)
+	oldMine := make([]db.ScanFileRow, 0, len(oldAll))
+	for _, r := range oldAll {
+		if underRoot(r.Path, root) {
+			oldMine = append(oldMine, r)
+		}
+	}
+	tracksAll, err := e.store.Scanner.ListMediaFiles(ctx)
+	if err != nil {
+		e.log.Error("scan: list media files", "id", scanID, "err", err)
+		e.failScan(ctx, scanID, "snapshot: "+err.Error())
+		return
+	}
+	tracksMine := make(map[string]string, len(tracksAll))
+	for p, t := range tracksAll {
+		if underRoot(p, root) {
+			tracksMine[p] = t.ID
+		}
 	}
 
-	albums := map[string]AlbumRef{} // album id → tag-derived identity
+	walk, err := e.walk(ctx, root)
+	if err != nil {
+		e.log.Error("scan walk failed", "id", scanID, "err", err)
+		e.failScan(ctx, scanID, "walk: "+err.Error())
+		return
+	}
+
+	plan := diff(oldMine, walk.rows, tracksMine)
 	errs := &scanErrors{}
-	parseStart := time.Now()
-	commitDur, err := e.parse(ctx, id, walk, errs, albums)
-	if err != nil {
-		e.log.Error("scan parse failed", "id", id, "err", err)
-		// A failed commit batch means its files were not stored; record
-		// it so getScanStatus shows why (M1 still completes the scan).
-		errs.add("commit: " + err.Error())
-	}
-	parseDur := time.Since(parseStart)
-
-	// Deletion: media_file rows whose path left the manifest.
-	removed, err := e.deleteStale(ctx, walk)
-	if err != nil {
-		e.log.Error("delete stale rows", "err", err)
-	} else {
-		e.log.Info("stale rows deleted", "tracks", removed)
+	if tripped, err := e.resolveAmbiguous(ctx, scanID, plan); err != nil {
+		errs.add("hash: " + err.Error())
+	} else if tripped {
+		e.pauseScan(ctx, scanID)
+		return
 	}
 
-	if err := e.finalize(ctx, id, walk, errs, albums); err != nil {
-		e.log.Error("scan finalize failed", "id", id, "err", err)
-	} else {
-		e.log.Info("scan complete", "id", id, "audio", len(walk.audio), "errors", errs.len(),
-			"walk_ms", walkDur.Milliseconds(), "parse_ms", parseDur.Milliseconds(),
-			"commit_ms", commitDur.Milliseconds())
+	libIDForScan, _ := e.store.Scanner.LibraryIDByPath(ctx, root)
+	reparseIDs, preParsed := e.reconcileMetadataMoves(ctx, libIDForScan, plan, tracksMine)
+
+	e.writeMu.Lock()
+	_ = e.store.Scanner.MarkWalkDone(ctx, scanID, plan.total())
+	albums := map[string]AlbumRef{}
+	e.execMoves(ctx, scanID, plan, tracksMine, errs)
+	e.execDeletes(ctx, scanID, plan, errs)
+	if tripped := e.execParse(ctx, scanID, plan, walk, albums, errs, tracksMine, reparseIDs, preParsed); tripped {
+		e.pauseScan(ctx, scanID)
+		e.writeMu.Unlock()
+		return
 	}
+	e.execLyrics(ctx, scanID, plan, tracksMine, errs)
+	e.log.Info("work items", "id", scanID,
+		"add", len(plan.Add), "reparse", len(plan.Reparse),
+		"moved", len(plan.Move), "deleted", len(plan.Delete),
+		"lyrics", len(plan.Lyrics), "skipped", plan.Skipped)
+
+	keepFiles := make(map[string]bool, len(walk.files))
+	for p := range walk.files {
+		keepFiles[p] = true
+	}
+	if removed, err := e.store.Scanner.DeleteScanFilesNotIn(ctx, root, keepFiles); err == nil && removed > 0 {
+		e.log.Info("stale manifest rows deleted", "files", removed)
+	} else if err != nil {
+		e.log.Error("delete stale manifest rows", "err", err)
+	}
+	keepDirs := make(map[string]bool, len(walk.dirs))
+	for d := range walk.dirs {
+		keepDirs[d] = true
+	}
+	if _, err := e.store.Scanner.DeleteFoldersNotIn(ctx, root, keepDirs); err != nil {
+		e.log.Error("delete stale folders", "err", err)
+	}
+	if _, err := e.store.Scanner.DeleteOrphanAlbums(ctx); err != nil {
+		e.log.Error("delete orphan albums", "err", err)
+	}
+	if _, err := e.store.Scanner.DeleteOrphanArtists(ctx); err != nil {
+		e.log.Error("delete orphan artists", "err", err)
+	}
+
+	if err := e.finalize(ctx, scanID, walk, errs, albums); err != nil {
+		e.log.Error("scan finalize failed", "id", scanID, "err", err)
+	}
+	if tripped := e.coversPhase(ctx, scanID); tripped {
+		e.pauseScan(ctx, scanID)
+		e.writeMu.Unlock()
+		return
+	}
+	e.writeMu.Unlock()
+
+	if len(errs.snapshot()) > 0 {
+		_ = e.store.Scanner.SetErrors(ctx, scanID, mustJSON(errs.snapshot()))
+	}
+	_ = e.store.Scanner.Complete(ctx, scanID, time.Now())
+	e.log.Info("scan complete", "id", scanID, "library", root, "ms", time.Since(start).Milliseconds())
+	e.StartCAAFill()
+	e.StartAudioMuseMoods()
+	e.StartListenBrainzSync()
+	e.StartArtistInfo()
+	e.StartAlbumInfo()
+	e.StartReleaseTypeEnrich()
 }
 
-// failScan records a fatal scan error and marks the row interrupted.
 func (e *Engine) failScan(ctx context.Context, id int, msg string) {
 	_ = e.store.Scanner.SetErrors(ctx, id, mustJSON([]string{msg}))
 	_ = e.store.Scanner.InterruptScan(ctx, id, time.Now())
 }
 
-// --- walk + manifest ---
-
-type walkResult struct {
-	audio     []string
-	fileCount int
-	files     map[string]bool // all walked files (manifest keep set)
-	dirs      map[string]bool // walked directories (folder keep set)
-	dirCounts map[string]int  // audio files directly in dir
-	libRoots  map[string]int  // library root path → library id
+func underRoot(path, root string) bool {
+	return path == root || strings.HasPrefix(path, root+string(filepath.Separator))
 }
 
-func (e *Engine) walk(ctx context.Context, scanID int) (*walkResult, error) {
-	res := &walkResult{dirs: map[string]bool{}, dirCounts: map[string]int{}, libRoots: map[string]int{}, files: map[string]bool{}}
+type walkResult struct {
+	root      string
+	audio     []string
+	rows      []db.ScanFileRow
+	fileCount int
+	files     map[string]bool
+	dirs      map[string]bool
+	dirCounts map[string]int
+	artByDir  map[string][]string
+}
 
-	// Grant every user access to each library row we upsert (M1 is
-	// single-status over the configured set).
+func (e *Engine) walk(ctx context.Context, root string) (*walkResult, error) {
+	res := &walkResult{
+		root: root, dirs: map[string]bool{}, dirCounts: map[string]int{},
+		files: map[string]bool{}, artByDir: map[string][]string{},
+	}
+
+	libID, err := e.store.Scanner.UpsertLibrary(ctx, filepath.Base(root), root)
+	if err != nil {
+		return nil, fmt.Errorf("upsert library %q: %w", root, err)
+	}
+	lib, gerr := e.store.Core.GetLibrary(ctx, libID)
+	if gerr != nil || lib == nil {
+		return nil, fmt.Errorf("get library %d: %v", libID, gerr)
+	}
 	users, err := e.store.Users.GetAllUsers(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("list users: %w", err)
+	}
+	for _, u := range users {
+		if lib.UserID != "" && u.ID != lib.UserID {
+			continue
+		}
+		if err := e.store.Users.GrantLibraryAccess(ctx, u.ID, libID); err != nil {
+			return nil, fmt.Errorf("grant library access: %w", err)
+		}
+	}
+	if err := e.store.Scanner.FlagLibraryScanning(ctx, libID); err != nil {
+		e.log.Warn("flag library scanning", "lib", libID, "err", err)
 	}
 
 	manifest := make([]db.ScanFileRow, 0, manifestBatch)
@@ -233,7 +648,7 @@ func (e *Engine) walk(ctx context.Context, scanID int) (*walkResult, error) {
 		}
 		rows := manifest
 		manifest = make([]db.ScanFileRow, 0, manifestBatch)
-		return e.store.ExecTx(ctx, func(ts *db.Store) error {
+		err := e.store.ExecTx(ctx, func(ts *db.Store) error {
 			for _, row := range rows {
 				if err := ts.Scanner.UpsertScanFile(ctx, row); err != nil {
 					return err
@@ -241,96 +656,72 @@ func (e *Engine) walk(ctx context.Context, scanID int) (*walkResult, error) {
 			}
 			return nil
 		})
+		return err
 	}
 
-	for _, p := range e.paths {
-		abs, err := filepath.Abs(p)
+	walkErr := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
-			return nil, fmt.Errorf("abs %q: %w", p, err)
-		}
-		info, err := os.Stat(abs)
-		if err != nil {
-			e.log.Warn("library path missing, skipping", "path", abs, "err", err)
-			continue
-		}
-		if !info.IsDir() {
-			e.log.Warn("library path is not a directory, skipping", "path", abs)
-			continue
-		}
-		libID, err := e.store.Scanner.UpsertLibrary(ctx, filepath.Base(abs), abs)
-		if err != nil {
-			return nil, fmt.Errorf("upsert library %q: %w", abs, err)
-		}
-		for _, u := range users {
-			if err := e.store.Users.GrantLibraryAccess(ctx, u.ID, libID); err != nil {
-				return nil, fmt.Errorf("grant library access: %w", err)
-			}
-		}
-		res.libRoots[abs] = libID
-		if err := e.store.Scanner.FlagLibraryScanning(ctx, libID); err != nil {
-			e.log.Warn("flag library scanning", "lib", libID, "err", err)
-		}
-
-		walkErr := filepath.WalkDir(abs, func(path string, d fs.DirEntry, err error) error {
-			if err != nil {
-				if os.IsNotExist(err) {
-					return nil // deleted mid-walk
-				}
-				return err
-			}
-			name := d.Name()
-			if strings.HasPrefix(name, ".") {
-				if d.IsDir() {
-					return filepath.SkipDir
-				}
+			if os.IsNotExist(err) {
 				return nil
 			}
+			return err
+		}
+		name := d.Name()
+		if strings.HasPrefix(name, ".") {
 			if d.IsDir() {
-				res.dirs[path] = true
-				parent := ""
-				if path != abs {
-					parent = filepath.Dir(path)
-				}
-				if err := e.store.Scanner.UpsertFolder(ctx, path, libID, parent, name); err != nil {
-					return fmt.Errorf("upsert folder %q: %w", path, err)
-				}
-				return nil
-			}
-			fi, err := d.Info()
-			if err != nil {
-				return nil // vanished mid-walk
-			}
-			ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(path)), ".")
-			res.fileCount++
-			res.files[path] = true
-			manifest = append(manifest, db.ScanFileRow{
-				Path:  path,
-				Type:  Classify(ext),
-				Mtime: fi.ModTime().Unix(),
-				Size:  fi.Size(),
-			})
-			if len(manifest) >= manifestBatch {
-				if err := flush(); err != nil {
-					return fmt.Errorf("manifest flush: %w", err)
-				}
-			}
-			if Classify(ext) == "audio" {
-				res.audio = append(res.audio, path)
-				res.dirCounts[filepath.Dir(path)]++
+				return filepath.SkipDir
 			}
 			return nil
-		})
-		if walkErr != nil {
-			return nil, fmt.Errorf("walk %q: %w", abs, walkErr)
 		}
+		if d.IsDir() {
+			res.dirs[path] = true
+			parent := ""
+			if path != root {
+				parent = filepath.Dir(path)
+			}
+			if err := e.store.Scanner.UpsertFolder(ctx, path, libID, parent, name); err != nil {
+				return fmt.Errorf("upsert folder %q: %w", path, err)
+			}
+			return nil
+		}
+		fi, err := d.Info()
+		if err != nil {
+			return nil
+		}
+		ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(path)), ".")
+		res.fileCount++
+		res.files[path] = true
+		row := db.ScanFileRow{
+			Path:  path,
+			Type:  Classify(ext),
+			Mtime: fi.ModTime().Unix(),
+			Size:  fi.Size(),
+		}
+		res.rows = append(res.rows, row)
+		manifest = append(manifest, row)
+		if len(manifest) >= manifestBatch {
+			if err := flush(); err != nil {
+				return fmt.Errorf("manifest flush: %w", err)
+			}
+		}
+		switch row.Type {
+		case "audio":
+			res.audio = append(res.audio, path)
+			res.dirCounts[filepath.Dir(path)]++
+		case "art":
+			res.artByDir[filepath.Dir(path)] = append(res.artByDir[filepath.Dir(path)], path)
+		}
+		return nil
+	})
+	if walkErr != nil {
+		return nil, fmt.Errorf("walk %q: %w", root, walkErr)
 	}
 	if err := flush(); err != nil {
 		return nil, err
 	}
+	e.log.Info("scan walk complete", "library", root, "audio", len(res.audio), "files", res.fileCount)
 	return res, nil
 }
-
-// --- parse ---
 
 type scanErrors struct {
 	mu   sync.Mutex
@@ -359,10 +750,103 @@ func (s *scanErrors) snapshot() []string {
 	return out
 }
 
-// parse runs the worker pool and batched commits. It returns the total
-// time spent inside commit batches (serial single-writer work, exposed
-// in the scan-complete log so parse vs commit bottlenecks are visible).
-func (e *Engine) parse(ctx context.Context, id int, walk *walkResult, errs *scanErrors, albums map[string]AlbumRef) (time.Duration, error) {
+func extractArt(dataDir, trackID, ext string, data []byte) (string, error) {
+	dir := filepath.Join(dataDir, artDirName)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", err
+	}
+	p := filepath.Join(dir, trackID+"."+ext)
+	if err := os.WriteFile(p, data, 0o644); err != nil {
+		return "", err
+	}
+	return p, nil
+}
+
+func (e *Engine) reconcileMetadataMoves(ctx context.Context, libID int, plan *Plan, tracks map[string]string) (map[string]string, map[string]*ParsedFile) {
+	reparseIDs := map[string]string{}
+	preParsed := map[string]*ParsedFile{}
+	if libID <= 0 || len(plan.Delete) == 0 || len(plan.Add) == 0 {
+		return reparseIDs, preParsed
+	}
+
+	allCands, err := e.store.Scanner.ListLibraryTrackMatchCandidates(ctx, libID)
+	if err != nil || len(allCands) == 0 {
+		return reparseIDs, preParsed
+	}
+	byID := make(map[string]db.TrackMatchCandidate, len(allCands))
+	for _, c := range allCands {
+		byID[c.ID] = c
+	}
+
+	delByID := make(map[string]int, len(plan.Delete))
+	delCands := make([]db.TrackMatchCandidate, 0, len(plan.Delete))
+	for i, d := range plan.Delete {
+		id := d.TrackID
+		if id == "" {
+			id = tracks[d.Path]
+		}
+		if c, ok := byID[id]; ok {
+			delByID[id] = i
+			delCands = append(delCands, c)
+		}
+	}
+	if len(delCands) == 0 {
+		return reparseIDs, preParsed
+	}
+
+	usedDel := map[string]bool{}
+	keptAdd := make([]string, 0, len(plan.Add))
+	for _, addPath := range plan.Add {
+		pf, err := parseFile(addPath)
+		if err != nil || pf == nil {
+			keptAdd = append(keptAdd, addPath)
+			continue
+		}
+		if b, rerr := os.ReadFile(addPath + ".lrc"); rerr == nil {
+			pf.SidecarText = string(b)
+		}
+		preParsed[addPath] = pf
+
+		avail := make([]db.TrackMatchCandidate, 0, len(delCands))
+		for _, c := range delCands {
+			if !usedDel[c.ID] {
+				avail = append(avail, c)
+			}
+		}
+		if m := MatchTrackCandidate(pf, avail); m != nil {
+			usedDel[m.ID] = true
+			reparseIDs[addPath] = m.ID
+			plan.Move = append(plan.Move, WorkItem{Kind: WorkMove, Path: addPath, TrackID: m.ID})
+			plan.Reparse = append(plan.Reparse, addPath)
+			continue
+		}
+		keptAdd = append(keptAdd, addPath)
+	}
+	if len(usedDel) > 0 {
+		plan.Add = keptAdd
+		keptDel := make([]WorkItem, 0, len(plan.Delete)-len(usedDel))
+		for _, d := range plan.Delete {
+			id := d.TrackID
+			if id == "" {
+				id = tracks[d.Path]
+			}
+			if !usedDel[id] {
+				keptDel = append(keptDel, d)
+			}
+		}
+		plan.Delete = keptDel
+	}
+	return reparseIDs, preParsed
+}
+
+func (e *Engine) execParse(ctx context.Context, scanID int, plan *Plan, walk *walkResult, albums map[string]AlbumRef, errs *scanErrors, tracks, reparseIDs map[string]string, preParsed map[string]*ParsedFile) (tripped bool) {
+	paths := make([]string, 0, len(plan.Add)+len(plan.Reparse))
+	paths = append(paths, plan.Add...)
+	paths = append(paths, plan.Reparse...)
+	if len(paths) == 0 {
+		return
+	}
+
 	jobs := make(chan string, e.workers*2)
 	type result struct {
 		path string
@@ -377,7 +861,25 @@ func (e *Engine) parse(ctx context.Context, id int, walk *walkResult, errs *scan
 		go func() {
 			defer wg.Done()
 			for path := range jobs {
-				pf, err := parseFile(path)
+				var pf *ParsedFile
+				var err error
+				if cached, ok := preParsed[path]; ok {
+					pf = cached
+				} else {
+					pf, err = parseFile(path)
+					if err == nil && pf != nil {
+						if b, rerr := os.ReadFile(path + ".lrc"); rerr == nil {
+							pf.SidecarText = string(b)
+						}
+					}
+				}
+				if err == nil && pf != nil {
+					if id := reparseIDs[path]; id != "" {
+						pf.Track.ID = id
+					} else if id := tracks[path]; id != "" {
+						pf.Track.ID = id
+					}
+				}
 				results <- result{path: path, pf: pf, err: err}
 			}
 		}()
@@ -387,16 +889,33 @@ func (e *Engine) parse(ctx context.Context, id int, walk *walkResult, errs *scan
 		close(results)
 	}()
 
-	var commitNanos int64
+	libID, err := e.store.Scanner.UpsertLibrary(ctx, filepath.Base(walk.root), walk.root)
+	if err != nil {
+		errs.add("lib: " + err.Error())
+		return
+	}
+
 	commit := func(batch []*ParsedFile) error {
-		start := time.Now()
-		defer func() { commitNanos += time.Since(start).Nanoseconds() }()
+		for _, pf := range batch {
+			if len(pf.ArtBytes) > 0 {
+				artPath, err := extractArt(e.dataDir, pf.Track.ID, pf.ArtExt, pf.ArtBytes)
+				if err != nil {
+					return fmt.Errorf("extract art: %w", err)
+				}
+				pf.Track.EmbedArtPath = artPath
+			}
+			if len(pf.DiscArtBytes) > 0 {
+				artPath, err := extractArt(e.dataDir, pf.Track.ID+"-disc", pf.DiscArtExt, pf.DiscArtBytes)
+				if err != nil {
+					return fmt.Errorf("extract disc art: %w", err)
+				}
+				pf.Track.DiscArtPath = artPath
+			}
+		}
 		if len(batch) > 0 {
 			err := e.store.ExecTx(ctx, func(ts *db.Store) error {
 				for _, pf := range batch {
-					libID := libForPath(walk.libRoots, pf.Path)
 					pf.Track.LibraryID = sql.NullInt64{Int64: int64(libID), Valid: true}
-					// artist rows (track artists + album artist)
 					seen := map[string]bool{}
 					for _, a := range pf.Artists {
 						if !seen[a.ID] {
@@ -405,24 +924,42 @@ func (e *Engine) parse(ctx context.Context, id int, walk *walkResult, errs *scan
 								return err
 							}
 						}
+						if a.MBZArtistID != "" {
+							if err := ts.Scanner.SetArtistMBIDIfEmpty(ctx, a.ID, a.MBZArtistID); err != nil {
+								return err
+							}
+						}
 					}
 					aa := pf.Album.AlbumArtist
+					if len(pf.Album.Artists) > 0 {
+						aa = pf.Album.Artists[0].Name
+					}
 					aaID := artistID(aa)
 					if !seen[aaID] {
 						if err := ts.Scanner.UpsertArtist(ctx, aaID, aa, stripLeadingArticle(aa)); err != nil {
 							return err
 						}
 					}
+					for _, a := range pf.Album.Artists {
+						if !seen[a.ID] {
+							seen[a.ID] = true
+							if err := ts.Scanner.UpsertArtist(ctx, a.ID, a.Name, a.SortName); err != nil {
+								return err
+							}
+						}
+						if a.MBZArtistID != "" {
+							if err := ts.Scanner.SetArtistMBIDIfEmpty(ctx, a.ID, a.MBZArtistID); err != nil {
+								return err
+							}
+						}
+					}
 					if err := ts.Scanner.CreateAlbum(ctx, pf.Album.ID, libID, pf.Album.Name, pf.Album.SortName); err != nil {
 						return err
 					}
-					// embedded art → $DATA/art/<trackID>.<ext> (stable path)
-					if len(pf.ArtBytes) > 0 {
-						artPath, err := extractArt(e.dataDir, pf.Track.ID, pf.ArtExt, pf.ArtBytes)
-						if err != nil {
-							return fmt.Errorf("extract art: %w", err)
-						}
-						pf.Track.EmbedArtPath = artPath
+					if pf.SidecarText != "" {
+						entries := lyricsOf(pf.Track.Lyrics)
+						entries = upsertEntry(entries, lyricSource(pf.Path+".lrc"), pf.SidecarText)
+						pf.Track.Lyrics = mustJSON(entries)
 					}
 					if err := ts.Scanner.UpsertTrack(ctx, pf.Track); err != nil {
 						return err
@@ -447,23 +984,27 @@ func (e *Engine) parse(ctx context.Context, id int, walk *walkResult, errs *scan
 				albums[pf.Album.ID] = pf.Album
 			}
 		}
-		if err := e.store.Scanner.BumpProcessed(ctx, id, len(batch)); err != nil {
-			return err
-		}
-		return nil
+		return e.store.Scanner.BumpProcessed(ctx, scanID, len(batch))
 	}
 
-	batch := make([]*ParsedFile, 0, commitBatchSize)
+	batchFiles := make([]*ParsedFile, 0, e.batch)
 	flushBatch := func() error {
-		if err := commit(batch); err != nil {
+		ids := make([]string, 0, len(batchFiles))
+		for _, pf := range batchFiles {
+			ids = append(ids, pf.Track.ID)
+		}
+		if err := commit(batchFiles); err != nil {
 			return err
 		}
-		batch = make([]*ParsedFile, 0, commitBatchSize)
+		if len(ids) > 0 && e.OnTracksCommitted != nil {
+			e.OnTracksCommitted(ids)
+		}
+		batchFiles = make([]*ParsedFile, 0, e.batch)
 		return nil
 	}
 
 	go func() {
-		for _, path := range walk.audio {
+		for _, path := range paths {
 			jobs <- path
 		}
 		close(jobs)
@@ -471,117 +1012,205 @@ func (e *Engine) parse(ctx context.Context, id int, walk *walkResult, errs *scan
 
 	var lastErr error
 	for r := range results {
+		if tripped {
+			continue
+		}
+		if e.pauseTripped(scanID) {
+			tripped = true
+			continue
+		}
 		if r.err != nil {
 			msg := fmt.Sprintf("%s: %v", r.path, r.err)
 			errs.add(msg)
-			_ = e.store.Scanner.SetErrors(ctx, id, mustJSON(errs.snapshot()))
+			_ = e.store.Scanner.SetErrors(ctx, scanID, mustJSON(errs.snapshot()))
 			continue
 		}
-		batch = append(batch, r.pf)
-		if len(batch) >= commitBatchSize {
+		batchFiles = append(batchFiles, r.pf)
+		if len(batchFiles) >= e.batch {
 			if err := flushBatch(); err != nil {
 				lastErr = err
 				break
 			}
 		}
 	}
-	if lastErr == nil {
+	if !tripped && lastErr == nil {
 		lastErr = flushBatch()
 	}
-	return time.Duration(commitNanos), lastErr
+	if lastErr != nil {
+		errs.add("commit: " + lastErr.Error())
+	}
+	return tripped
 }
 
-// libForPath maps a file path to its library id by longest root prefix.
-func libForPath(roots map[string]int, path string) int {
-	best := 0
-	bestLen := -1
-	for root, id := range roots {
-		if strings.HasPrefix(path, root+string(filepath.Separator)) || path == root {
-			if len(root) > bestLen {
-				best, bestLen = id, len(root)
-			}
-		}
+func (e *Engine) execMoves(ctx context.Context, scanID int, plan *Plan, tracks map[string]string, errs *scanErrors) {
+	if len(plan.Move) == 0 {
+		return
 	}
-	return best
-}
-
-// extractArt writes embedded art to $DATA/art/<trackID>.<ext>.
-func extractArt(dataDir, trackID, ext string, data []byte) (string, error) {
-	dir := filepath.Join(dataDir, artDirName)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return "", err
-	}
-	p := filepath.Join(dir, trackID+"."+ext)
-	if err := os.WriteFile(p, data, 0o644); err != nil {
-		return "", err
-	}
-	return p, nil
-}
-
-// --- deletion (m1-scanner.md §3.4) ---
-
-func (e *Engine) deleteStale(ctx context.Context, walk *walkResult) (int, error) {
-	audioSet := make(map[string]bool, len(walk.audio))
-	for _, p := range walk.audio {
-		audioSet[p] = true
-	}
-	tracks, err := e.store.Scanner.ListTrackPaths(ctx)
-	if err != nil {
-		return 0, err
-	}
-	var removed int
-	manifestRemoved := int64(0)
-	err = e.store.ExecTx(ctx, func(ts *db.Store) error {
-		for id, p := range tracks {
-			if audioSet[p] {
+	err := e.store.ExecTx(ctx, func(ts *db.Store) error {
+		for _, m := range plan.Move {
+			if m.TrackID == "" {
+				errs.add("move: no track id for " + m.Path)
 				continue
 			}
-			if err := ts.Scanner.DeleteTrack(ctx, id); err != nil {
+			if err := ts.Scanner.MoveTrack(ctx, m.TrackID, m.Path, filepath.Dir(m.Path)); err != nil {
 				return err
 			}
-			removed++
-		}
-		var merr error
-		manifestRemoved, merr = ts.Scanner.DeleteScanFilesNotIn(ctx, walk.files)
-		if merr != nil {
-			return merr
-		}
-		if _, err := ts.Scanner.DeleteFoldersNotIn(ctx, walk.dirs); err != nil {
-			return err
+			if err := ts.Scanner.SetScanFileMedia(ctx, m.Path, m.TrackID); err != nil {
+				return err
+			}
 		}
 		return nil
 	})
 	if err != nil {
-		return 0, err
+		errs.add("move: " + err.Error())
 	}
-	if manifestRemoved > 0 {
-		e.log.Info("stale manifest rows deleted", "files", manifestRemoved)
-	}
-	// Orphaned albums/artists.
-	if _, err := e.store.Scanner.DeleteOrphanAlbums(ctx); err != nil {
-		return removed, err
-	}
-	if _, err := e.store.Scanner.DeleteOrphanArtists(ctx); err != nil {
-		return removed, err
-	}
-	return removed, nil
+	_ = e.store.Scanner.BumpProcessed(ctx, scanID, len(plan.Move))
 }
 
-// --- finalize ---
+func (e *Engine) execDeletes(ctx context.Context, scanID int, plan *Plan, errs *scanErrors) {
+	if len(plan.Delete) == 0 {
+		return
+	}
+	err := e.store.ExecTx(ctx, func(ts *db.Store) error {
+		for _, d := range plan.Delete {
+			if d.TrackID == "" {
+				continue
+			}
+			if err := ts.Scanner.DeleteTrack(ctx, d.TrackID); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		errs.add("delete: " + err.Error())
+	}
+	_ = e.store.Scanner.BumpProcessed(ctx, scanID, len(plan.Delete))
+}
 
-func (e *Engine) finalize(ctx context.Context, id int, walk *walkResult, errs *scanErrors, albums map[string]AlbumRef) error {
+func (e *Engine) execLyrics(ctx context.Context, scanID int, plan *Plan, tracks map[string]string, errs *scanErrors) {
+	if len(plan.Lyrics) == 0 {
+		return
+	}
+	ids := make(map[string]string, len(tracks))
+	for p, id := range tracks {
+		ids[p] = id
+	}
+	for _, m := range plan.Move {
+		ids[m.Path] = m.TrackID
+	}
+	for _, d := range plan.Delete {
+		delete(ids, d.Path)
+	}
+	for _, l := range plan.Lyrics {
+		if id, ok := ids[l.Track]; ok {
+			l.TrackID = id
+		} else {
+			l.TrackID = trackID(l.Track)
+		}
+		if err := e.applyLyrics(ctx, l); err != nil {
+			errs.add("lyrics: " + err.Error())
+		}
+	}
+	_ = e.store.Scanner.BumpProcessed(ctx, scanID, len(plan.Lyrics))
+}
+
+func hashFile(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = f.Close() }()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func (e *Engine) resolveAmbiguous(ctx context.Context, scanID int, plan *Plan) (bool, error) {
+	for i := range plan.Ambiguous {
+		if e.pauseTripped(scanID) {
+			return true, nil
+		}
+		g := &plan.Ambiguous[i]
+
+		type appear struct {
+			path, hash string
+			paired     bool
+		}
+		type gone struct {
+			path, hash, id string
+			paired         bool
+		}
+		appears := make([]appear, 0, len(g.Appear))
+		for _, p := range g.Appear {
+			a := appear{path: p}
+			if h, err := hashFile(p); err != nil {
+				e.log.Warn("hash failed, pairing by path order", "path", p, "err", err)
+			} else {
+				a.hash = h
+				_ = e.store.Scanner.SetScanFileHash(ctx, p, h)
+			}
+			appears = append(appears, a)
+		}
+		pool := make([]gone, 0, len(g.Gone))
+		for _, gf := range g.Gone {
+			pool = append(pool, gone{path: gf.Path, hash: gf.Hash, id: gf.TrackID})
+		}
+
+		for ai := range appears {
+			if appears[ai].hash == "" {
+				continue
+			}
+			for gi := range pool {
+				if !pool[gi].paired && pool[gi].hash != "" && pool[gi].hash == appears[ai].hash {
+					plan.Move = append(plan.Move, WorkItem{Kind: WorkMove, Path: appears[ai].path, TrackID: pool[gi].id})
+					appears[ai].paired = true
+					pool[gi].paired = true
+					break
+				}
+			}
+		}
+		restGone := make([]gone, 0)
+		for _, p := range pool {
+			if !p.paired {
+				restGone = append(restGone, p)
+			}
+		}
+		restAppear := make([]appear, 0)
+		for _, a := range appears {
+			if !a.paired {
+				restAppear = append(restAppear, a)
+			}
+		}
+		n := len(restGone)
+		if len(restAppear) < n {
+			n = len(restAppear)
+		}
+		for i := 0; i < n; i++ {
+			plan.Move = append(plan.Move, WorkItem{Kind: WorkMove, Path: restAppear[i].path, TrackID: restGone[i].id})
+		}
+		for i := n; i < len(restGone); i++ {
+			plan.Delete = append(plan.Delete, WorkItem{Kind: WorkDelete, Path: restGone[i].path, TrackID: restGone[i].id})
+		}
+		for i := n; i < len(restAppear); i++ {
+			plan.Add = append(plan.Add, restAppear[i].path)
+		}
+	}
+	sort.Strings(plan.Add)
+	sort.Slice(plan.Delete, func(i, j int) bool { return plan.Delete[i].Path < plan.Delete[j].Path })
+	return false, nil
+}
+
+func (e *Engine) finalize(ctx context.Context, scanID int, walk *walkResult, errs *scanErrors, albums map[string]AlbumRef) error {
 	now := time.Now()
 
-	// Per-album aggregates.
 	aggs, err := e.store.Scanner.AlbumAggRows(ctx)
 	if err != nil {
 		return err
 	}
 	artistModes, _ := groupNames(e.store.Scanner.AlbumArtistModes(ctx))
-	// Distinct main (role='') track artists per album: feeds the album's
-	// artists_json and the compilation heuristic (an album with more than
-	// one distinct track artist is a compilation; featured artists don't
-	// count).
 	_, artistNames := groupNames(e.store.Scanner.AlbumMainArtists(ctx))
 	genreModes, genreNames := groupNames(e.store.Scanner.AlbumGenreModes(ctx))
 	moods, err := e.store.Scanner.AlbumMoodsRows(ctx)
@@ -590,9 +1219,73 @@ func (e *Engine) finalize(ctx context.Context, id int, walk *walkResult, errs *s
 	}
 	artFirst := map[string]db.AlbumArtTrack{}
 	if tracks, err := e.store.Scanner.AlbumArtTracks(ctx); err == nil {
-		for _, t := range tracks { // ordered by album, track_number, path
+		for _, t := range tracks {
 			if _, ok := artFirst[t.AlbumID]; !ok {
 				artFirst[t.AlbumID] = t
+			}
+		}
+	}
+	releaseModes := map[string]string{}
+	if rows, err := e.store.Scanner.AlbumReleaseIDModes(ctx); err == nil {
+		for _, r := range rows {
+			if _, ok := releaseModes[r.AlbumID]; !ok {
+				releaseModes[r.AlbumID] = r.Name
+			}
+		}
+	}
+
+	dateRelease := map[string]string{}
+	if rows, err := e.store.Scanner.AlbumReleaseDateModes(ctx); err == nil {
+		dateRelease, _ = pickDateMode(rows, nil)
+	}
+	dateOriginal := map[string]string{}
+	if rows, err := e.store.Scanner.AlbumOriginalDateModes(ctx); err == nil {
+		dateOriginal, _ = pickDateMode(rows, nil)
+	}
+	versionModes := map[string]string{}
+	if rows, err := e.store.Scanner.AlbumVersionModes(ctx); err == nil {
+		versionModes, _ = groupNames(rows, nil)
+	}
+	rgidModes := map[string]string{}
+	if rows, err := e.store.Scanner.AlbumReleaseGroupIDModes(ctx); err == nil {
+		rgidModes, _ = groupNames(rows, nil)
+	}
+	explicitModes := map[string]string{}
+	if rows, err := e.store.Scanner.AlbumExplicitModes(ctx); err == nil {
+		explicitModes, _ = groupNames(rows, nil)
+	}
+	labelMap := map[string][]string{}
+	if rows, err := e.store.Scanner.AlbumLabelRows(ctx); err == nil {
+		labelMap = rows
+	}
+	rtMap := map[string][]string{}
+	if rows, err := e.store.Scanner.AlbumReleaseTypeRows(ctx); err == nil {
+		rtMap = rows
+	}
+
+	discSubs := map[string]map[int]string{}
+	if rows, err := e.store.Scanner.AlbumDiscSubtitles(ctx); err == nil {
+		for _, r := range rows {
+			m, ok := discSubs[r.AlbumID]
+			if !ok {
+				m = map[int]string{}
+				discSubs[r.AlbumID] = m
+			}
+			if _, seen := m[r.DiscNumber]; !seen {
+				m[r.DiscNumber] = r.Value
+			}
+		}
+	}
+	discArt := map[string]map[int]string{}
+	if rows, err := e.store.Scanner.AlbumDiscArt(ctx); err == nil {
+		for _, r := range rows {
+			m, ok := discArt[r.AlbumID]
+			if !ok {
+				m = map[int]string{}
+				discArt[r.AlbumID] = m
+			}
+			if _, seen := m[r.DiscNumber]; !seen {
+				m[r.DiscNumber] = r.Value
 			}
 		}
 	}
@@ -602,28 +1295,38 @@ func (e *Engine) finalize(ctx context.Context, id int, walk *walkResult, errs *s
 		names := artistNames[a.AlbumID]
 		sort.Strings(names)
 		albumArtist := artistModes[a.AlbumID]
-		compilation := len(names) > 1
-		if compilation {
-			albumArtist = variousArtists
-		}
 		if albumArtist == "" {
 			albumArtist = ref.AlbumArtist
+		}
+		compilation := isVariousArtists(albumArtist)
+		parts := splitAlbumArtistParts(albumArtist)
+		if len(parts) == 0 {
+			parts = []string{albumArtist}
+		}
+		displayArtist := albumArtist
+		listArtists := names
+		if len(parts) > 1 {
+			listArtists = parts
+			displayArtist = formatDisplayArtists(parts)
+		}
+		if ref.Name == "" {
+			ref.Name = a.Name
 		}
 		if ref.Name == "" {
 			ref = AlbumRef{ID: a.AlbumID, Name: a.AlbumID}
 		}
-		// The display album artist (e.g. a synthesized "Various Artists"
-		// for compilations) must exist as an artist row: album has an FK
-		// to it. UpsertArtist is idempotent.
-		if err := e.store.Scanner.UpsertArtist(ctx, artistID(albumArtist), albumArtist, stripLeadingArticle(albumArtist)); err != nil {
-			return err
+		for _, p := range parts {
+			if err := e.store.Scanner.UpsertArtist(ctx, artistID(p), p, stripLeadingArticle(p)); err != nil {
+				return err
+			}
 		}
 		agg := db.AlbumAgg{
 			ID:              a.AlbumID,
 			Name:            ref.Name,
 			AlbumArtist:     albumArtist,
-			AlbumArtistID:   artistID(albumArtist),
-			DisplayArtist:   albumArtist,
+			AlbumArtistID:   artistID(parts[0]),
+			DisplayArtist:   displayArtist,
+			MBZAlbumID:      releaseModes[a.AlbumID],
 			Compilation:     compilation,
 			Genre:           genreModes[a.AlbumID],
 			SongCount:       a.Count,
@@ -632,26 +1335,70 @@ func (e *Engine) finalize(ctx context.Context, id int, walk *walkResult, errs *s
 			MinYear:         a.MinYear,
 			MaxYear:         a.MaxYear,
 			OrderAlbumName:  ref.Name,
-			OrderArtistName: albumArtist,
+			OrderArtistName: parts[0],
 			SortAlbumName:   stripLeadingArticle(ref.Name),
-			SortArtistName:  stripLeadingArticle(albumArtist),
+			SortArtistName:  stripLeadingArticle(parts[0]),
 		}
-		for _, n := range names {
+		for _, n := range listArtists {
 			agg.ArtistsJSON = append(agg.ArtistsJSON, types.ArtistID3{ID: artistID(n), Name: n, SortName: stripLeadingArticle(n)})
 		}
 		for _, gn := range genreNames[a.AlbumID] {
 			agg.GenresJSON = append(agg.GenresJSON, types.ItemGenre{Name: gn})
 		}
 		agg.MoodsJSON = dedupStrings(moods[a.AlbumID])
+		agg.ReleaseDate = dateRelease[a.AlbumID]
+		agg.OriginalReleaseDate = dateOriginal[a.AlbumID]
+		agg.Version = versionModes[a.AlbumID]
+		agg.MBZReleaseGroupID = rgidModes[a.AlbumID]
+		agg.ExplicitStatus = explicitModes[a.AlbumID]
+		for _, l := range labelMap[a.AlbumID] {
+			agg.LabelsJSON = append(agg.LabelsJSON, types.RecordLabel{Name: l})
+		}
+		for _, rt := range rtMap[a.AlbumID] {
+			agg.ReleaseTypesJSON = append(agg.ReleaseTypesJSON, rt)
+		}
 		if t, ok := artFirst[a.AlbumID]; ok {
 			agg.EmbedArtPath = t.EmbedArtPath
+		}
+		if subs := discSubs[a.AlbumID]; len(subs) > 0 || len(discArt[a.AlbumID]) > 0 {
+			nums := map[int]bool{}
+			for n := range subs {
+				nums[n] = true
+			}
+			for n := range discArt[a.AlbumID] {
+				nums[n] = true
+			}
+			ns := make([]int, 0, len(nums))
+			for n := range nums {
+				ns = append(ns, n)
+			}
+			sort.Ints(ns)
+			for _, n := range ns {
+				dt := types.DiscTitle{Disc: n, Title: subs[n]}
+				if p := discArt[a.AlbumID][n]; p != "" {
+					dt.CoverArt = "al-" + a.AlbumID + "-d" + strconv.Itoa(n)
+				}
+				if dt.Title != "" || dt.CoverArt != "" {
+					agg.DiscTitlesJSON = append(agg.DiscTitlesJSON, dt)
+				}
+			}
 		}
 		if err := e.store.Scanner.FinalizeAlbum(ctx, &agg); err != nil {
 			return err
 		}
 	}
 
-	// Folder counts (audio files directly in each walked directory).
+	if rows, err := e.store.Scanner.ArtistDisambiguationModes(ctx); err == nil {
+		seen := map[string]bool{}
+		for _, r := range rows {
+			if seen[r.ArtistID] {
+				continue
+			}
+			seen[r.ArtistID] = true
+			_ = e.store.Scanner.SetArtistDisambiguation(ctx, r.ArtistID, r.Value)
+		}
+	}
+
 	for dir, n := range walk.dirCounts {
 		_ = e.store.Scanner.SetFolderCount(ctx, dir, n)
 	}
@@ -661,43 +1408,28 @@ func (e *Engine) finalize(ctx context.Context, id int, walk *walkResult, errs *s
 		}
 	}
 
-	// Artist cover fallback: first embedded-art file per artist.
-	if ids, err := e.store.Scanner.ListArtistIDs(ctx); err == nil {
-		for _, id := range ids {
-			if art, err := e.store.Scanner.FirstArtByArtist(ctx, id); err == nil && art != "" {
-				_ = e.store.Scanner.SetArtistCover(ctx, id, art)
-			}
-		}
-	}
-
-	// Library stats.
-	songs, size, dur, err := e.store.Scanner.MediaStats(ctx)
+	libID, err := e.store.Scanner.UpsertLibrary(ctx, filepath.Base(walk.root), walk.root)
 	if err != nil {
 		return err
 	}
-	artists, err := e.store.Scanner.CountArtistsReferenced(ctx)
+	songs, size, dur, err := e.store.Scanner.LibraryMediaStats(ctx, libID)
 	if err != nil {
 		return err
 	}
-	for root, libID := range walk.libRoots {
-		albumCount, err := e.store.Scanner.CountAlbumsForLibrary(ctx, libID)
-		if err != nil {
-			return err
-		}
-		_ = root
-		if err := e.store.Scanner.SetLibraryStats(ctx, libID, now, false, songs, albumCount, artists, size, dur); err != nil {
-			return err
-		}
+	artists, err := e.store.Scanner.LibraryArtistCount(ctx, libID)
+	if err != nil {
+		return err
+	}
+	albumCount, err := e.store.Scanner.CountAlbumsForLibrary(ctx, libID)
+	if err != nil {
+		return err
+	}
+	if err := e.store.Scanner.SetLibraryStats(ctx, libID, now, false, songs, albumCount, artists, size, dur); err != nil {
+		return err
 	}
 
-	// Close the scan row.
-	if len(errs.snapshot()) > 0 {
-		_ = e.store.Scanner.SetErrors(ctx, id, mustJSON(errs.snapshot()))
-	}
-	return e.store.Scanner.Complete(ctx, id, now)
+	return nil
 }
-
-// --- helpers ---
 
 func mustJSON(v any) []byte {
 	b, _ := json.Marshal(v)
@@ -716,9 +1448,6 @@ func dedupStrings(in []string) []string {
 	return out
 }
 
-// groupNames reduces (album_id, name, count) rows into two maps per
-// album: the mode name (highest count; ties broken alphabetically) and
-// the full set of distinct names.
 func groupNames(rows []db.NameCount, err error) (modes map[string]string, all map[string][]string) {
 	modes = map[string]string{}
 	all = map[string][]string{}
@@ -749,4 +1478,42 @@ func contains(list []string, s string) bool {
 		}
 	}
 	return false
+}
+
+func pickDateMode(rows []db.NameCount, err error) (map[string]string, error) {
+	out := map[string]string{}
+	if err != nil {
+		return out, err
+	}
+	best := map[string]*db.NameCount{}
+	for i := range rows {
+		r := &rows[i]
+		cur, ok := best[r.AlbumID]
+		if !ok || dateValueWins(r, cur) {
+			best[r.AlbumID] = r
+		}
+	}
+	for id, r := range best {
+		out[id] = r.Name
+	}
+	return out, nil
+}
+
+func dateValueWins(a, b *db.NameCount) bool {
+	if a.Count != b.Count {
+		return a.Count > b.Count
+	}
+	prec := func(s string) int {
+		n := 1
+		for i := 0; i < len(s); i++ {
+			if s[i] == '-' {
+				n++
+			}
+		}
+		return n
+	}
+	if pa, pb := prec(a.Name), prec(b.Name); pa != pb {
+		return pa > pb
+	}
+	return a.Name > b.Name
 }

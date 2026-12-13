@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"time"
 )
 
@@ -10,6 +11,9 @@ import (
 type Scannable interface {
 	Scan(dest ...interface{}) error
 }
+
+// ErrNoRows reports that a mutation matched no row (handlers map it to Subsonic error 70, data not found).
+var ErrNoRows = errors.New("no rows affected")
 
 // DBExecutor captures the common methods of *sql.DB and *sql.Tx
 type DBExecutor interface {
@@ -19,13 +23,46 @@ type DBExecutor interface {
 	PrepareContext(ctx context.Context, query string) (*sql.Stmt, error)
 }
 
+var flexTimeFormats = []string{
+	"2006-01-02 15:04:05.999999999-07:00",
+	"2006-01-02T15:04:05.999999999-07:00",
+	time.RFC3339Nano,
+	time.RFC3339,
+	"2006-01-02 15:04:05.999999999",
+	"2006-01-02T15:04:05.999999999",
+	"2006-01-02 15:04:05",
+	"2006-01-02T15:04:05",
+	"2006-01-02 15:04",
+	"2006-01-02T15:04",
+	"2006-01-02",
+}
+
+// FlexTime converts a raw scanned timestamp column into sql.NullTime.
+func FlexTime(v any) sql.NullTime {
+	switch t := v.(type) {
+	case nil:
+		return sql.NullTime{}
+	case time.Time:
+		if t.IsZero() {
+			return sql.NullTime{}
+		}
+		return sql.NullTime{Time: t, Valid: true}
+	case string:
+		for _, layout := range flexTimeFormats {
+			if parsed, err := time.Parse(layout, t); err == nil {
+				return sql.NullTime{Time: parsed, Valid: true}
+			}
+		}
+		return sql.NullTime{}
+	case []byte:
+		return FlexTime(string(t))
+	}
+	return sql.NullTime{}
+}
+
 // ResolveStmt ensures a prepared statement is valid for the current executor.
-// If the executor is a Transaction, it re-binds the global statement to the Tx.
-// If the executor is the DB (no tx), it returns the global statement as is.
 func ResolveStmt(ex DBExecutor, stmt *sql.Stmt) *sql.Stmt {
 	if tx, ok := ex.(*sql.Tx); ok {
-		// tx.Stmt returns a statement specific to this transaction.
-		// It closes automatically when the transaction commits/rollbacks.
 		return tx.Stmt(stmt)
 	}
 	return stmt

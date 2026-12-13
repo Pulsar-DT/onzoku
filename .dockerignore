@@ -1,0 +1,21 @@
+# Version control and local tooling
+.git
+.gitignore
+.github
+.idea
+.vscode
+
+# Local runtime state and secrets — never bake into the build context
+config.json
+data/
+dist/
+bin/
+*.log
+
+# Generated frontend bundle (built via `make frontend`, only needed for embed builds)
+internal/webclient/dist/
+
+# Test and benchmark output
+*.test
+*.out
+coverage.*

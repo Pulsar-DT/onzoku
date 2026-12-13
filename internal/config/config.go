@@ -1,12 +1,10 @@
-// Package config resolves Lyra's runtime configuration.
-//
-// Precedence (highest wins): CLI flags > LYRA_* env vars > config file
-// (JSON, optional) > defaults. Locked contract: docs/milestones/m0-foundation.md §1.
+// Package config resolves Onzoku's runtime configuration.
 package config
 
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -14,60 +12,101 @@ import (
 	"strings"
 )
 
+// Database engines.
+const (
+	DBPostgres = "postgres"
+	DBSQLite   = "sqlite"
+)
+
 // Config is the fully resolved, immutable-after-load server configuration.
 type Config struct {
-	Host         string
-	Port         int
-	DataDir      string
-	Libraries    []string
-	LogLevel     string // debug/info/warn/error
-	ScanWorkers  int    // 0 = CPU count
-	ScanInterval int    // seconds; 0 = off
-	Inotify      bool
-	FFmpegPath   string
-	TranscodeDir string
-	LogRing      int // ring buffer capacity, lines
+	Host          string
+	Port          int
+	DataDir       string
+	Libraries     []string
+	LogLevel      string
+	DBEngine      string
+	DBDSN         string
+	ScanWorkers   int
+	ScanBatch     int
+	ScanInterval  int
+	Inotify       bool
+	FFmpegPath    string
+	TranscodeDir  string
+	TranscodeWork int
+	LogRing       int
+
+	MasterKey string
+
+	LRCLibBase  string
+	LRAredBase  string
+	NeteaseBase string
+	CAABase     string
+
+	MusicBrainzBase                string
+	MusicBrainzArtistInfoAfterScan bool
+	MusicBrainzAlbumInfoAfterScan  bool
+	MusicBrainzRate                float64
+	ListenBrainzBase               string
+	ListenBrainzSyncMirror         bool
+	ListenBrainzSyncAfterScan      bool
+
+	AudioMuseURL   string
+	AudioMuseToken string
+
+	PublicURL           string
+	WebDir              string
+	UploadMaxMB         int
+	UploadMaxUnpackedMB int
+	UploadFolder        string
+	PodcastMaxMB        int
 
 	Cache CacheConfig
 }
 
-// CacheConfig holds the cache tuning knobs (tech-spec §4.3 + cache layer).
+// CacheConfig holds the cache tuning knobs.
 type CacheConfig struct {
-	AuthSize     int    // in-memory user/token entries
-	MetadataSize int    // in-memory DB query result entries
-	CoverMB      int    // in-memory cover art budget (LYRA_COVER_CACHE_SIZE)
-	TranscodeMB  int64  // on-disk transcode cache budget (LYRA_TRANS_CACHE_SIZE)
+	AuthSize     int
+	MetadataSize int
+	CoverMB      int
+	TranscodeMB  int64
 }
 
 // LoadOptions carries the CLI flags; empty values mean "flag not given".
 type LoadOptions struct {
-	ConfigPath string // --config
-	Host       string // --host
-	Port       int    // --port (0 = not given)
-	DataDir    string // --data
-	LogLevel   string // --log-level
+	ConfigPath string
+	Host       string
+	Port       int
+	DataDir    string
+	LogLevel   string
 }
 
-// DefaultConfigFile is used when neither --config nor LYRA_CONFIG is set
-// and a file happens to exist at this path in the working directory.
 const DefaultConfigFile = "config.json"
 
-func (c *Config) DBPath() string  { return filepath.Join(c.DataDir, "lyra.db") }
-func (c *Config) LogFile() string { return filepath.Join(c.DataDir, "logs", "lyra.log") }
+func (c *Config) DBPath() string  { return filepath.Join(c.DataDir, "onzoku.db") }
+func (c *Config) LogFile() string { return filepath.Join(c.DataDir, "logs", "onzoku.log") }
 
-// defaults is the bottom of the precedence stack (slice §1.1).
 func defaults() *Config {
 	return &Config{
-		Host:         "0.0.0.0",
-		Port:         4100,
-		DataDir:      "./data",
-		LogLevel:     "info",
-		ScanWorkers:  runtime.NumCPU(),
-		ScanInterval: 0,
-		Inotify:      false,
-		FFmpegPath:   "ffmpeg",
-		TranscodeDir: "", // derived: $DATA/transcode
-		LogRing:      5000,
+		Host:                "0.0.0.0",
+		Port:                4100,
+		DataDir:             "./data",
+		LogLevel:            "info",
+		DBEngine:            DBPostgres,
+		DBDSN:               "postgres://onzoku:onzoku@localhost:5432/onzoku",
+		ScanWorkers:         runtime.NumCPU(),
+		ScanBatch:           0,
+		ScanInterval:        0,
+		Inotify:             false,
+		FFmpegPath:          "ffmpeg",
+		TranscodeDir:        "",
+		TranscodeWork:       runtime.NumCPU(),
+		LogRing:             5000,
+		UploadMaxMB:         500,
+		UploadMaxUnpackedMB: 4096,
+		UploadFolder:        "Uploads",
+		PodcastMaxMB:        500,
+		MusicBrainzRate:     1,
 		Cache: CacheConfig{
 			AuthSize:     1000,
 			MetadataSize: 5000,
@@ -77,8 +116,6 @@ func defaults() *Config {
 	}
 }
 
-// fileConfig mirrors the JSON config-file shape (slice §1.2). Pointer
-// fields distinguish "absent" (keep current value) from "present".
 type fileConfig struct {
 	Server struct {
 		Host       *string `json:"host"`
@@ -88,9 +125,17 @@ type fileConfig struct {
 	Paths struct {
 		Data      *string `json:"data"`
 		Transcode *string `json:"transcode"`
+		Web       *string `json:"web"`
 	} `json:"paths"`
 	Libraries *[]string `json:"libraries"`
-	Logging   struct {
+	Transcode struct {
+		Workers *int `json:"workers"`
+	} `json:"transcode"`
+	DB struct {
+		Engine *string `json:"engine"`
+		DSN    *string `json:"dsn"`
+	} `json:"db"`
+	Logging struct {
 		Level *string `json:"level"`
 		Ring  *int    `json:"ring"`
 	} `json:"logging"`
@@ -98,6 +143,7 @@ type fileConfig struct {
 		Workers  *int  `json:"workers"`
 		Interval *int  `json:"interval"`
 		Inotify  *bool `json:"inotify"`
+		Batch    *int  `json:"batch"`
 	} `json:"scan"`
 	Cache struct {
 		AuthSize     *int   `json:"authSize"`
@@ -105,6 +151,39 @@ type fileConfig struct {
 		CoverMB      *int   `json:"coverMB"`
 		TranscodeMB  *int64 `json:"transcodeMB"`
 	} `json:"cache"`
+	MasterKey *string `json:"masterKey"`
+	PublicURL *string `json:"publicUrl"`
+	Upload    struct {
+		MaxMB         *int    `json:"maxMB"`
+		MaxUnpackedMB *int    `json:"maxUnpackedMB"`
+		Folder        *string `json:"folder"`
+	} `json:"upload"`
+	Podcast struct {
+		MaxMB *int `json:"maxMB"`
+	} `json:"podcast"`
+	MusicBrainz struct {
+		Base                *string  `json:"base"`
+		ArtistInfoAfterScan *bool    `json:"artistInfoAfterScan"`
+		AlbumInfoAfterScan  *bool    `json:"albumInfoAfterScan"`
+		Rate                *float64 `json:"rate"`
+	} `json:"musicbrainz"`
+	ListenBrainz struct {
+		Base          *string `json:"base"`
+		SyncMirror    *bool   `json:"syncMirror"`
+		SyncAfterScan *bool   `json:"syncAfterScan"`
+	} `json:"listenbrainz"`
+	AudioMuse struct {
+		URL      *string `json:"url"`
+		APIToken *string `json:"apiToken"`
+	} `json:"audiomuse"`
+	Lyrics struct {
+		LRCLibBase  *string `json:"lrclibBase"`
+		LRAredBase  *string `json:"lraredBase"`
+		NeteaseBase *string `json:"neteaseBase"`
+	} `json:"lyrics"`
+	CoverArt struct {
+		Base *string `json:"base"`
+	} `json:"coverArt"`
 }
 
 func (f *fileConfig) apply(cfg *Config) {
@@ -123,8 +202,20 @@ func (f *fileConfig) apply(cfg *Config) {
 	if f.Paths.Transcode != nil {
 		cfg.TranscodeDir = *f.Paths.Transcode
 	}
+	if f.Paths.Web != nil {
+		cfg.WebDir = *f.Paths.Web
+	}
 	if f.Libraries != nil {
 		cfg.Libraries = *f.Libraries
+	}
+	if f.Transcode.Workers != nil {
+		cfg.TranscodeWork = *f.Transcode.Workers
+	}
+	if f.DB.Engine != nil {
+		cfg.DBEngine = *f.DB.Engine
+	}
+	if f.DB.DSN != nil {
+		cfg.DBDSN = *f.DB.DSN
 	}
 	if f.Logging.Level != nil {
 		cfg.LogLevel = *f.Logging.Level
@@ -141,6 +232,9 @@ func (f *fileConfig) apply(cfg *Config) {
 	if f.Scan.Inotify != nil {
 		cfg.Inotify = *f.Scan.Inotify
 	}
+	if f.Scan.Batch != nil {
+		cfg.ScanBatch = *f.Scan.Batch
+	}
 	if f.Cache.AuthSize != nil {
 		cfg.Cache.AuthSize = *f.Cache.AuthSize
 	}
@@ -153,15 +247,69 @@ func (f *fileConfig) apply(cfg *Config) {
 	if f.Cache.TranscodeMB != nil {
 		cfg.Cache.TranscodeMB = *f.Cache.TranscodeMB
 	}
+	if f.MasterKey != nil {
+		cfg.MasterKey = *f.MasterKey
+	}
+	if f.PublicURL != nil {
+		cfg.PublicURL = *f.PublicURL
+	}
+	if f.Upload.MaxMB != nil {
+		cfg.UploadMaxMB = *f.Upload.MaxMB
+	}
+	if f.Upload.MaxUnpackedMB != nil {
+		cfg.UploadMaxUnpackedMB = *f.Upload.MaxUnpackedMB
+	}
+	if f.Upload.Folder != nil {
+		cfg.UploadFolder = *f.Upload.Folder
+	}
+	if f.Podcast.MaxMB != nil {
+		cfg.PodcastMaxMB = *f.Podcast.MaxMB
+	}
+	if f.MusicBrainz.Base != nil {
+		cfg.MusicBrainzBase = *f.MusicBrainz.Base
+	}
+	if f.MusicBrainz.ArtistInfoAfterScan != nil {
+		cfg.MusicBrainzArtistInfoAfterScan = *f.MusicBrainz.ArtistInfoAfterScan
+	}
+	if f.MusicBrainz.AlbumInfoAfterScan != nil {
+		cfg.MusicBrainzAlbumInfoAfterScan = *f.MusicBrainz.AlbumInfoAfterScan
+	}
+	if f.MusicBrainz.Rate != nil {
+		cfg.MusicBrainzRate = *f.MusicBrainz.Rate
+	}
+	if f.ListenBrainz.Base != nil {
+		cfg.ListenBrainzBase = *f.ListenBrainz.Base
+	}
+	if f.ListenBrainz.SyncMirror != nil {
+		cfg.ListenBrainzSyncMirror = *f.ListenBrainz.SyncMirror
+	}
+	if f.ListenBrainz.SyncAfterScan != nil {
+		cfg.ListenBrainzSyncAfterScan = *f.ListenBrainz.SyncAfterScan
+	}
+	if f.AudioMuse.URL != nil {
+		cfg.AudioMuseURL = *f.AudioMuse.URL
+	}
+	if f.AudioMuse.APIToken != nil {
+		cfg.AudioMuseToken = *f.AudioMuse.APIToken
+	}
+	if f.Lyrics.LRCLibBase != nil {
+		cfg.LRCLibBase = *f.Lyrics.LRCLibBase
+	}
+	if f.Lyrics.LRAredBase != nil {
+		cfg.LRAredBase = *f.Lyrics.LRAredBase
+	}
+	if f.Lyrics.NeteaseBase != nil {
+		cfg.NeteaseBase = *f.Lyrics.NeteaseBase
+	}
+	if f.CoverArt.Base != nil {
+		cfg.CAABase = *f.CoverArt.Base
+	}
 }
 
-// configFilePath resolves where the optional JSON file lives. An explicit
-// path (--config or $LYRA_CONFIG) must exist; the implicit default is used
-// only if it happens to exist. Returns ("", nil) for "no file".
 func configFilePath(opts LoadOptions) (string, error) {
 	path := opts.ConfigPath
 	if path == "" {
-		path = os.Getenv("LYRA_CONFIG")
+		path = os.Getenv("ONZOKU_CONFIG")
 	}
 	if path != "" {
 		if _, err := os.Stat(path); err != nil {
@@ -189,20 +337,26 @@ func loadFile(path string, cfg *Config) error {
 }
 
 func applyEnv(cfg *Config) error {
-	if v := os.Getenv("LYRA_HOST"); v != "" {
+	if v := os.Getenv("ONZOKU_HOST"); v != "" {
 		cfg.Host = v
 	}
-	if v := os.Getenv("LYRA_PORT"); v != "" {
+	if v := os.Getenv("ONZOKU_PORT"); v != "" {
 		port, err := strconv.Atoi(v)
 		if err != nil {
-			return fmt.Errorf("LYRA_PORT: %w", err)
+			return fmt.Errorf("ONZOKU_PORT: %w", err)
 		}
 		cfg.Port = port
 	}
-	if v := os.Getenv("LYRA_DATA"); v != "" {
+	if v := os.Getenv("ONZOKU_DATA"); v != "" {
 		cfg.DataDir = v
 	}
-	if v := os.Getenv("LYRA_LIBRARIES"); v != "" {
+	if v := os.Getenv("ONZOKU_DB"); v != "" {
+		cfg.DBEngine = strings.ToLower(v)
+	}
+	if v := os.Getenv("ONZOKU_DB_DSN"); v != "" {
+		cfg.DBDSN = v
+	}
+	if v := os.Getenv("ONZOKU_LIBRARIES"); v != "" {
 		var libs []string
 		for _, p := range strings.Split(v, ",") {
 			if p = strings.TrimSpace(p); p != "" {
@@ -211,58 +365,201 @@ func applyEnv(cfg *Config) error {
 		}
 		cfg.Libraries = libs
 	}
-	if v := os.Getenv("LYRA_LOG_LEVEL"); v != "" {
+	if v := os.Getenv("ONZOKU_LOG_LEVEL"); v != "" {
 		cfg.LogLevel = v
 	}
-	if v := os.Getenv("LYRA_SCAN_WORKERS"); v != "" {
+	if v := os.Getenv("ONZOKU_SCAN_WORKERS"); v != "" {
 		n, err := strconv.Atoi(v)
 		if err != nil {
-			return fmt.Errorf("LYRA_SCAN_WORKERS: %w", err)
+			return fmt.Errorf("ONZOKU_SCAN_WORKERS: %w", err)
 		}
 		cfg.ScanWorkers = n
 	}
-	if v := os.Getenv("LYRA_SCAN_INTERVAL"); v != "" {
+	if v := os.Getenv("ONZOKU_SCAN_BATCH"); v != "" {
 		n, err := strconv.Atoi(v)
 		if err != nil {
-			return fmt.Errorf("LYRA_SCAN_INTERVAL: %w", err)
+			return fmt.Errorf("ONZOKU_SCAN_BATCH: %w", err)
+		}
+		cfg.ScanBatch = n
+	}
+	if v := os.Getenv("ONZOKU_SCAN_INTERVAL"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return fmt.Errorf("ONZOKU_SCAN_INTERVAL: %w", err)
 		}
 		cfg.ScanInterval = n
 	}
-	if v := os.Getenv("LYRA_INOTIFY"); v != "" {
+	if v := os.Getenv("ONZOKU_INOTIFY"); v != "" {
 		on, err := parseBoolEnv(v)
 		if err != nil {
-			return fmt.Errorf("LYRA_INOTIFY: %w", err)
+			return fmt.Errorf("ONZOKU_INOTIFY: %w", err)
 		}
 		cfg.Inotify = on
 	}
-	if v := os.Getenv("LYRA_FFMPEG_PATH"); v != "" {
+	if v := os.Getenv("ONZOKU_FFMPEG_PATH"); v != "" {
 		cfg.FFmpegPath = v
 	}
-	if v := os.Getenv("LYRA_TRANS_CACHE_DIR"); v != "" {
+	if v := os.Getenv("ONZOKU_TRANSCODE_WORKERS"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return fmt.Errorf("ONZOKU_TRANSCODE_WORKERS: %w", err)
+		}
+		if n < 1 {
+			return fmt.Errorf("ONZOKU_TRANSCODE_WORKERS: %d below minimum 1", n)
+		}
+		cfg.TranscodeWork = n
+	}
+	if v := os.Getenv("ONZOKU_TRANS_CACHE_DIR"); v != "" {
 		cfg.TranscodeDir = v
 	}
-	if v := os.Getenv("LYRA_TRANS_CACHE_SIZE"); v != "" {
+	if v := os.Getenv("ONZOKU_TRANS_CACHE_SIZE"); v != "" {
 		n, err := strconv.ParseInt(v, 10, 64)
 		if err != nil {
-			return fmt.Errorf("LYRA_TRANS_CACHE_SIZE: %w", err)
+			return fmt.Errorf("ONZOKU_TRANS_CACHE_SIZE: %w", err)
 		}
 		cfg.Cache.TranscodeMB = n
 	}
-	if v := os.Getenv("LYRA_COVER_CACHE_SIZE"); v != "" {
+	if v := os.Getenv("ONZOKU_COVER_CACHE_SIZE"); v != "" {
 		n, err := strconv.Atoi(v)
 		if err != nil {
-			return fmt.Errorf("LYRA_COVER_CACHE_SIZE: %w", err)
+			return fmt.Errorf("ONZOKU_COVER_CACHE_SIZE: %w", err)
 		}
 		cfg.Cache.CoverMB = n
 	}
-	if v := os.Getenv("LYRA_LOG_RING"); v != "" {
+	if v := os.Getenv("ONZOKU_AUTH_CACHE_SIZE"); v != "" {
 		n, err := strconv.Atoi(v)
 		if err != nil {
-			return fmt.Errorf("LYRA_LOG_RING: %w", err)
+			return fmt.Errorf("ONZOKU_AUTH_CACHE_SIZE: %w", err)
+		}
+		cfg.Cache.AuthSize = n
+	}
+	if v := os.Getenv("ONZOKU_METADATA_CACHE_SIZE"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return fmt.Errorf("ONZOKU_METADATA_CACHE_SIZE: %w", err)
+		}
+		cfg.Cache.MetadataSize = n
+	}
+	if v := os.Getenv("ONZOKU_LOG_RING"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return fmt.Errorf("ONZOKU_LOG_RING: %w", err)
 		}
 		cfg.LogRing = n
 	}
+	if v := os.Getenv("ONZOKU_MUSICBRAINZ_BASE"); v != "" {
+		cfg.MusicBrainzBase = v
+	}
+	if v := os.Getenv("ONZOKU_MUSICBRAINZ_ARTISTINFO_AFTER_SCAN"); v != "" {
+		on, err := parseBoolEnv(v)
+		if err != nil {
+			return fmt.Errorf("ONZOKU_MUSICBRAINZ_ARTISTINFO_AFTER_SCAN: %w", err)
+		}
+		cfg.MusicBrainzArtistInfoAfterScan = on
+	}
+	if v := os.Getenv("ONZOKU_MUSICBRAINZ_ALBUMINFO_AFTER_SCAN"); v != "" {
+		on, err := parseBoolEnv(v)
+		if err != nil {
+			return fmt.Errorf("ONZOKU_MUSICBRAINZ_ALBUMINFO_AFTER_SCAN: %w", err)
+		}
+		cfg.MusicBrainzAlbumInfoAfterScan = on
+	}
+	if v := os.Getenv("ONZOKU_MUSICBRAINZ_RATE"); v != "" {
+		n, err := strconv.ParseFloat(v, 64)
+		if err != nil || n < 0 {
+			return fmt.Errorf("ONZOKU_MUSICBRAINZ_RATE: %w", err)
+		}
+		cfg.MusicBrainzRate = n
+	}
+	if v := os.Getenv("ONZOKU_LISTENBRAINZ_BASE"); v != "" {
+		cfg.ListenBrainzBase = v
+	}
+	if v := os.Getenv("ONZOKU_LISTENBRAINZ_SYNC_MIRROR"); v != "" {
+		on, err := parseBoolEnv(v)
+		if err != nil {
+			return fmt.Errorf("ONZOKU_LISTENBRAINZ_SYNC_MIRROR: %w", err)
+		}
+		cfg.ListenBrainzSyncMirror = on
+	}
+	if v := os.Getenv("ONZOKU_LISTENBRAINZ_SYNC_AFTER_SCAN"); v != "" {
+		on, err := parseBoolEnv(v)
+		if err != nil {
+			return fmt.Errorf("ONZOKU_LISTENBRAINZ_SYNC_AFTER_SCAN: %w", err)
+		}
+		cfg.ListenBrainzSyncAfterScan = on
+	}
+	if v := os.Getenv("ONZOKU_AUDIOMUSE_URL"); v != "" {
+		cfg.AudioMuseURL = v
+	}
+	if v := os.Getenv("ONZOKU_AUDIOMUSE_API_TOKEN"); v != "" {
+		cfg.AudioMuseToken = v
+	}
+	if v := os.Getenv("ONZOKU_MASTER_KEY"); v != "" {
+		cfg.MasterKey = v
+	}
+	if v := os.Getenv("ONZOKU_LRCLIB_BASE"); v != "" {
+		cfg.LRCLibBase = v
+	}
+	if v := os.Getenv("ONZOKU_LRARED_BASE"); v != "" {
+		cfg.LRAredBase = v
+	}
+	if v := os.Getenv("ONZOKU_NETEASE_BASE"); v != "" {
+		cfg.NeteaseBase = v
+	}
+	if v := os.Getenv("ONZOKU_CAA_BASE"); v != "" {
+		cfg.CAABase = v
+	}
+	if v := os.Getenv("ONZOKU_PUBLIC_URL"); v != "" {
+		cfg.PublicURL = v
+	}
+	if v := os.Getenv("ONZOKU_WEB_DIR"); v != "" {
+		cfg.WebDir = v
+	}
+	if v := os.Getenv("ONZOKU_UPLOAD_MAX_MB"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return fmt.Errorf("ONZOKU_UPLOAD_MAX_MB: %w", err)
+		}
+		if n < 1 {
+			return fmt.Errorf("ONZOKU_UPLOAD_MAX_MB: %d below minimum 1", n)
+		}
+		cfg.UploadMaxMB = n
+	}
+	if v := os.Getenv("ONZOKU_UPLOAD_MAX_UNPACKED_MB"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return fmt.Errorf("ONZOKU_UPLOAD_MAX_UNPACKED_MB: %w", err)
+		}
+		if n < 1 {
+			return fmt.Errorf("ONZOKU_UPLOAD_MAX_UNPACKED_MB: %d below minimum 1", n)
+		}
+		cfg.UploadMaxUnpackedMB = n
+	}
+	if v := os.Getenv("ONZOKU_UPLOAD_FOLDER"); v != "" {
+		cfg.UploadFolder = v
+	}
+	if v := os.Getenv("ONZOKU_PODCAST_MAX_MB"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return fmt.Errorf("ONZOKU_PODCAST_MAX_MB: %w", err)
+		}
+		if n < 1 {
+			return fmt.Errorf("ONZOKU_PODCAST_MAX_MB: %d below minimum 1", n)
+		}
+		cfg.PodcastMaxMB = n
+	}
 	return nil
+}
+
+func (c *Config) PublicURLBase() string {
+	if c.PublicURL != "" {
+		return strings.TrimRight(c.PublicURL, "/")
+	}
+	host := c.Host
+	if host == "0.0.0.0" || host == "::" {
+		host = "127.0.0.1"
+	}
+	return "http://" + net.JoinHostPort(host, strconv.Itoa(c.Port))
 }
 
 func applyFlags(cfg *Config, opts LoadOptions) {
@@ -304,6 +601,18 @@ func validate(cfg *Config) error {
 	if cfg.LogRing < 100 {
 		return fmt.Errorf("log ring buffer %d below minimum 100", cfg.LogRing)
 	}
+	switch strings.ToLower(cfg.DBEngine) {
+	case DBPostgres:
+		if cfg.DBDSN == "" {
+			return fmt.Errorf("DB engine %q requires a DSN (ONZOKU_DB_DSN)", cfg.DBEngine)
+		}
+	case DBSQLite:
+	default:
+		return fmt.Errorf("DB engine %q must be %s or %s", cfg.DBEngine, DBPostgres, DBSQLite)
+	}
+	if cfg.ScanBatch < 0 {
+		return fmt.Errorf("scan batch %d must be >= 0", cfg.ScanBatch)
+	}
 	if cfg.ScanWorkers < 0 {
 		return fmt.Errorf("scan workers %d must be >= 0", cfg.ScanWorkers)
 	}
@@ -316,8 +625,7 @@ func validate(cfg *Config) error {
 	return nil
 }
 
-// Load resolves the configuration per the locked precedence and creates
-// the runtime directories. It never fails on a missing default file.
+// Load resolves the configuration per the locked precedence and creates the runtime directories.
 func Load(opts LoadOptions) (*Config, error) {
 	cfg := defaults()
 
@@ -335,9 +643,20 @@ func Load(opts LoadOptions) (*Config, error) {
 	}
 	applyFlags(cfg, opts)
 
-	// Derived paths (slice §1.1): DB, logs, transcode dir.
+	if abs, err := filepath.Abs(cfg.DataDir); err == nil {
+		cfg.DataDir = abs
+	}
+
 	if cfg.TranscodeDir == "" {
 		cfg.TranscodeDir = filepath.Join(cfg.DataDir, "transcode")
+	}
+	if abs, err := filepath.Abs(cfg.TranscodeDir); err == nil {
+		cfg.TranscodeDir = abs
+	}
+	for i, p := range cfg.Libraries {
+		if abs, err := filepath.Abs(p); err == nil {
+			cfg.Libraries[i] = abs
+		}
 	}
 	logDir := filepath.Join(cfg.DataDir, "logs")
 

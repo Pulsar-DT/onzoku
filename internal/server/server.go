@@ -10,36 +10,75 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"sync"
 	"syscall"
 	"time"
 
-	_ "github.com/mattn/go-sqlite3"
-
-	"github.com/ctag07/Lyra/internal/cache"
-	"github.com/ctag07/Lyra/internal/config"
-	"github.com/ctag07/Lyra/internal/db"
-	"github.com/ctag07/Lyra/internal/db/schema"
-	"github.com/ctag07/Lyra/internal/logging"
-	"github.com/ctag07/Lyra/internal/scanner"
-	"github.com/ctag07/Lyra/internal/subsonic"
+	"github.com/rapidfuge/onzoku/internal/cache"
+	"github.com/rapidfuge/onzoku/internal/config"
+	"github.com/rapidfuge/onzoku/internal/db"
+	dbpostgres "github.com/rapidfuge/onzoku/internal/db/postgres"
+	dbsqlite "github.com/rapidfuge/onzoku/internal/db/sqlite"
+	"github.com/rapidfuge/onzoku/internal/integrations"
+	"github.com/rapidfuge/onzoku/internal/logging"
+	"github.com/rapidfuge/onzoku/internal/podcast"
+	"github.com/rapidfuge/onzoku/internal/scanner"
+	"github.com/rapidfuge/onzoku/internal/subsonic"
 )
 
-// shutdownGrace is how long in-flight requests get to finish once the
-// server stops accepting new connections (slice §2).
 const shutdownGrace = 5 * time.Second
 
-func initDB(dataSource string) (*sql.DB, error) {
-	return sql.Open("sqlite3", dataSource)
+func (s *Server) openDB() (*sql.DB, error) {
+	switch s.config.DBEngine {
+	case config.DBPostgres:
+		s.log.Info("opening database", "engine", config.DBPostgres)
+		return dbpostgres.Open(s.config.DBDSN)
+	case config.DBSQLite:
+		s.log.Info("opening database", "engine", config.DBSQLite, "path", s.config.DBPath())
+		return dbsqlite.Open(s.config.DBPath())
+	default:
+		return nil, fmt.Errorf("unknown DB engine %q", s.config.DBEngine)
+	}
 }
 
 type Server struct {
-	store   *db.Store
-	cache   *cache.Manager
-	config  *config.Config
-	queue   *QueueManager
-	scanner *scanner.Engine
-	log     *slog.Logger
-	logger  *logging.Logger
+	store     *db.Store
+	cache     *cache.Manager
+	config    *config.Config
+	queue     *QueueManager
+	playback  *PlaybackManager
+	jukebox   *jukeboxState
+	scanner   *scanner.Engine
+	log       *slog.Logger
+	logger    *logging.Logger
+	lyricProv *lyricsProvider
+
+	fsWatcher    *scanner.FSWatcher
+	scanStop     chan struct{}
+	scanStopOnce sync.Once
+	transcoder   *transcoder
+
+	mb           *integrations.MusicBrainzClient
+	listenBz     *integrations.ListenBrainzClient
+	outbox       *integrations.OutboxWorker
+	outboxStop   chan struct{}
+	outboxWait   sync.WaitGroup
+	listenBzSync *integrations.ListenBrainzSyncEngine
+	artistInfo   *integrations.ArtistInfoEngine
+	albumInfo    *integrations.AlbumInfoEngine
+
+	sonicMu    sync.Mutex
+	sonicCache map[string]*sonicPoolEntry
+
+	podcastWorker *podcast.Worker
+
+	shareVisitMu sync.Mutex
+	shareVisits  map[string]time.Time
+
+	startedAt time.Time
+
+	bgWG sync.WaitGroup
 }
 
 func NewServer(conf *config.Config, logger *logging.Logger) (*Server, error) {
@@ -47,22 +86,27 @@ func NewServer(conf *config.Config, logger *logging.Logger) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Server{
-		cache:  cach,
-		config: conf,
-		queue:  NewQueueManager(),
-		log:    logger.With("server"),
-		logger: logger,
-	}, nil
+	s := &Server{
+		cache:     cach,
+		config:    conf,
+		queue:     NewQueueManager(),
+		playback:  NewPlaybackManager(),
+		jukebox:   newJukeboxState(),
+		log:       logger.With("server"),
+		logger:    logger,
+		startedAt: time.Now(),
+		lyricProv: newLyricsProvider(logger.With("lyrics"), conf.DataDir),
+		transcoder: newTranscoder(conf.FFmpegPath, conf.TranscodeDir, conf.Cache.TranscodeMB,
+			conf.TranscodeWork, logger.With("transcode")),
+	}
+	s.lyricProv.SetBases(conf.LRCLibBase, conf.LRAredBase, conf.NeteaseBase)
+	return s, nil
 }
 
 func (s *Server) Config() *config.Config { return s.config }
 
 func (s *Server) Init() error {
-	logger := s.log
-	dbPath := s.config.DBPath()
-	logger.Info("opening database", "path", dbPath)
-	conn, err := initDB(dbPath)
+	conn, err := s.openDB()
 	if err != nil {
 		return err
 	}
@@ -73,11 +117,17 @@ func (s *Server) Init() error {
 	}()
 
 	if err = conn.Ping(); err != nil {
-		return fmt.Errorf("connecting to %s: %w", dbPath, err)
+		return fmt.Errorf("connecting to %s database: %w", s.config.DBEngine, err)
 	}
 
 	s.log.Info("checking database schema")
-	if err = schema.Apply(conn, s.log); err != nil {
+	switch s.config.DBEngine {
+	case config.DBPostgres:
+		err = dbpostgres.Migrate(conn, s.log)
+	default:
+		err = dbsqlite.Apply(conn, s.log)
+	}
+	if err != nil {
 		return err
 	}
 	s.log.Info("database schema up to date")
@@ -85,8 +135,8 @@ func (s *Server) Init() error {
 	if err != nil {
 		return err
 	}
+	s.queue.SetStore(s.store)
 
-	// Some simple logic to insert a default user with all permissions if there are no users.
 	users, err := s.store.Users.GetAllUsers(context.Background())
 	if err != nil {
 		return err
@@ -131,33 +181,190 @@ func (s *Server) Init() error {
 		s.log.Warn("no users found; created default admin user \"admin\" (password \"password\") — change it before exposing the server")
 	}
 
-	// M1 scanner engine: recover orphans from a previous (crashed) boot,
-	// then auto-run the first full scan if the library has never been
-	// scanned (m1-scanner.md §10: auto-scan on first boot if empty).
-	s.scanner = scanner.New(s.store, s.config.Libraries, s.config.ScanWorkers, s.config.DataDir, s.log)
-	if _, err := s.scanner.RecoverOrphans(context.Background()); err != nil {
-		s.log.Warn("scanner orphan recovery", "err", err)
+	if n, err := s.store.NormalizeRelativeLibraryPaths(context.Background()); err != nil {
+		s.log.Warn("relative library path normalization", "err", err)
+	} else if n > 0 {
+		s.log.Warn("normalized relative library root(s) to absolute", "count", n)
 	}
-	count, err := s.store.Scanner.CountMediaFiles(context.Background())
+	batch := s.config.ScanBatch
+	if batch <= 0 {
+		if s.config.DBEngine == config.DBPostgres {
+			batch = dbpostgres.BatchDefault
+		} else {
+			batch = dbsqlite.BatchDefault
+		}
+	}
+	s.scanner = scanner.New(s.store, s.config.Libraries, s.config.ScanWorkers, batch, s.config.DataDir, s.log)
+	s.scanner.SetCAABase(s.config.CAABase)
+	s.scanner.SetAudioMuse(s.config.AudioMuseURL, s.config.AudioMuseToken)
+	s.scanner.OnTracksCommitted = s.transcoder.InvalidateTracks
+	s.scanner.OnIngest = s.invalidateIngested
+	if err := os.MkdirAll(s.config.TranscodeDir, 0o755); err != nil {
+		return fmt.Errorf("transcode dir: %w", err)
+	}
+	if n, err := s.scanner.Resume(context.Background()); err != nil {
+		s.log.Warn("scanner resume", "err", err)
+	} else if n > 0 {
+		s.log.Info("scanner resumed in-flight scan(s)", "count", n)
+	}
+	latest, err := s.store.Scanner.GetLatestScan(context.Background())
 	if err != nil {
 		return err
 	}
-	if len(s.config.Libraries) > 0 && count == 0 {
-		s.log.Info("empty library; starting first full scan", "libraries", s.config.Libraries)
+	if len(s.config.Libraries) > 0 && latest == nil {
+		s.log.Info("no scan history; starting first full scan", "libraries", s.config.Libraries)
 		if _, err := s.scanner.Start(context.Background()); err != nil {
 			s.log.Error("auto scan start", "err", err)
 		}
 	}
+	s.startScanTriggers()
+	s.startIntegrations()
 	return nil
 }
 
-// Run starts the HTTP server and blocks until SIGINT/SIGTERM, then
-// performs the locked graceful-shutdown sequence (slice §2). It returns
-// nil on a clean shutdown.
+func (s *Server) startIntegrations() {
+	s.mb = integrations.NewMusicBrainzClient(s.config.MusicBrainzBase)
+	s.mb.Limiter = integrations.NewRateLimiter(s.config.MusicBrainzRate)
+	s.listenBz = integrations.NewListenBrainzClient(s.config.ListenBrainzBase)
+	s.log.Info("musicbrainz + listenbrainz enabled")
+
+	s.listenBzSync = integrations.NewListenBrainzSyncEngine(
+		s.store.Integrations, s.store.Tracks, s.store.Interactions,
+		s.listenBz, s.config.ListenBrainzSyncMirror, s.log.With("scope", "listenbrainz-sync"))
+	if s.config.ListenBrainzSyncAfterScan {
+		s.scanner.SetListenBrainzSyncHook(s.resyncListenBrainz)
+	}
+
+	s.artistInfo = integrations.NewArtistInfoEngine(
+		s.store.Artists, s.store.Integrations, s.mb, s.listenBz,
+		filepath.Join(s.config.DataDir, "art", "artist"),
+		s.log.With("scope", "mb-artist-info"))
+	if s.config.MusicBrainzArtistInfoAfterScan {
+		s.scanner.SetArtistInfoHook(func(ctx context.Context) {
+			s.artistInfo.StartPass(ctx)
+		})
+	}
+
+	s.albumInfo = integrations.NewAlbumInfoEngine(
+		s.store.Albums, s.store.Integrations, s.mb,
+		s.log.With("scope", "mb-album-info"))
+	s.albumInfo.OnAlbumEnriched = s.scanner.StartCAAFill
+	if s.config.MusicBrainzAlbumInfoAfterScan {
+		s.scanner.SetAlbumInfoHook(func(ctx context.Context) {
+			s.albumInfo.StartPass(ctx)
+		})
+	}
+
+	if client, ok := s.audioMuseClient(context.Background()); ok {
+		s.log.Info("audiomuse enabled", "url", client.BaseURL)
+	}
+	s.scanner.StartAudioMuseMoods()
+
+	s.outbox = integrations.NewOutboxWorker(
+		s.store.Integrations, s.listenBz, s.resolveTrackMeta, s.log.With("scope", "outbox"))
+	s.outboxStop = make(chan struct{})
+	s.outboxWait.Add(1)
+	go func() {
+		defer s.outboxWait.Done()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go func() {
+			<-s.outboxStop
+			cancel()
+		}()
+		s.outbox.Run(ctx)
+	}()
+
+	s.podcastWorker = podcast.NewWorker(
+		s.store, s.scanner, s.config.DataDir, s.config.PodcastMaxMB, s.log.With("scope", "podcast"))
+	s.podcastWorker.Start()
+}
+
+func (s *Server) stopIntegrations() {
+	if s.podcastWorker != nil {
+		s.podcastWorker.Stop()
+	}
+	if s.outboxStop != nil {
+		close(s.outboxStop)
+		s.outboxWait.Wait()
+	}
+}
+
+func (s *Server) resolveTrackMeta(ctx context.Context, userID, trackID string) (integrations.TrackMeta, bool) {
+	t, err := s.store.Tracks.GetTrack(ctx, userID, trackID)
+	if err != nil || t == nil {
+		return integrations.TrackMeta{}, false
+	}
+	meta := integrations.TrackMeta{
+		Track:         t.Title,
+		Artist:        t.Artist,
+		Album:         t.Album,
+		Duration:      int(t.Duration),
+		RecordingMBID: t.MusicBrainzRecordingID,
+		ReleaseMBID:   t.MBZAlbumReleaseID,
+	}
+	if len(t.ISRCJSON) > 0 {
+		meta.ISRC = t.ISRCJSON[0]
+	}
+	if t.ArtistID.Valid && t.ArtistID.String != "" {
+		if a, aerr := s.store.Artists.GetArtist(ctx, userID, t.ArtistID.String); aerr == nil && a != nil && a.MusicBrainzArtistID != "" {
+			meta.ArtistMBIDs = []string{a.MusicBrainzArtistID}
+		}
+	}
+	return meta, true
+}
+
+func (s *Server) startScanTriggers() {
+	if len(s.config.Libraries) == 0 {
+		return
+	}
+	if s.config.ScanInterval > 0 {
+		s.scanStop = make(chan struct{})
+		interval := time.Duration(s.config.ScanInterval) * time.Second
+		s.log.Info("periodic rescan enabled", "interval", interval)
+		go func() {
+			t := time.NewTicker(interval)
+			defer t.Stop()
+			for {
+				select {
+				case <-s.scanStop:
+					return
+				case <-t.C:
+					if _, err := s.scanner.Start(context.Background()); err != nil {
+						s.log.Debug("interval rescan", "err", err)
+					}
+				}
+			}
+		}()
+	}
+	if s.config.Inotify {
+		w := scanner.NewFSWatcher(s.config.Libraries, s.log, func() {
+			if _, err := s.scanner.Start(context.Background()); err != nil {
+				s.log.Debug("fs-triggered rescan", "err", err)
+			}
+		})
+		if err := w.Start(); err != nil {
+			s.log.Warn("inotify watcher start", "err", err)
+			return
+		}
+		s.fsWatcher = w
+		s.log.Info("filesystem watcher enabled", "libraries", s.config.Libraries)
+	}
+}
+
+func (s *Server) stopScanTriggers() {
+	s.scanStopOnce.Do(func() {
+		if s.fsWatcher != nil {
+			s.fsWatcher.Stop()
+		}
+		if s.scanStop != nil {
+			close(s.scanStop)
+		}
+	})
+}
+
+// Run starts the HTTP server and blocks until SIGINT/SIGTERM, then performs the locked graceful-shutdown sequence.
 func (s *Server) Run() error {
-	// Wait for the first signal before binding the port: a signal during
-	// startup should not start serving, and this keeps signal handling in
-	// one place.
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 
@@ -169,7 +376,7 @@ func (s *Server) Run() error {
 	}
 
 	httpServer := &http.Server{
-		Handler:     router,
+		Handler:           router,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	s.log.Info("listening", "addr", addr)
@@ -194,17 +401,19 @@ func (s *Server) Run() error {
 	signal.Stop(stop)
 	s.log.Info("shutdown signal received", "signal", sig.String())
 
-	// 1+2: stop accepting connections; in-flight requests get the grace.
 	ctx, cancel := context.WithTimeout(context.Background(), shutdownGrace)
 	defer cancel()
 	if err := httpServer.Shutdown(ctx); err != nil {
 		s.log.Error("http shutdown", "error", err)
 	}
 
-	// 3: scan pause hook (M1/M2 fills it; no-op at M0).
 	s.log.Info("pause scan")
+	s.stopScanTriggers()
 
-	// 4: DB closed (SQLite clean close).
+	s.stopIntegrations()
+
+	s.bgWG.Wait()
+
 	if err := s.store.Close(); err != nil {
 		s.log.Error("closing database", "error", err)
 	}
@@ -216,5 +425,5 @@ func (s *Server) Run() error {
 func (s *Server) Router() http.Handler {
 	mux := http.NewServeMux()
 	s.registerRoutes(mux)
-	return mux
+	return s.accessLog(cors(mux))
 }

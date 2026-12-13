@@ -1,16 +1,19 @@
 package server
 
 import (
+	"context"
+	"encoding/json"
 	"sync"
+	"time"
 
-	"github.com/ctag07/Lyra/internal/types"
+	"github.com/rapidfuge/onzoku/internal/db"
+	"github.com/rapidfuge/onzoku/internal/types"
 )
 
-// QueueManager handles in-memory storage of user play queues.
-// This allows for fast access without persistent DB overhead.
 type QueueManager struct {
 	mu     sync.RWMutex
 	queues map[string]*types.PlayQueue
+	store  *db.Store
 }
 
 func NewQueueManager() *QueueManager {
@@ -19,19 +22,74 @@ func NewQueueManager() *QueueManager {
 	}
 }
 
-// Get returns a pointer to the user's current play queue.
-func (m *QueueManager) Get(userID string) (*types.PlayQueue, bool) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	q, ok := m.queues[userID]
-	return q, ok
+// SetStore binds the backing store for DB-persisted queues.
+func (m *QueueManager) SetStore(store *db.Store) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.store = store
 }
 
-// GetAll returns all active queues for the getNowPlaying endpoint.
+// Get returns a pointer to the user's current play queue, hydrating from DB on a cold cache miss after a server restart.
+func (m *QueueManager) Get(userID string) (*types.PlayQueue, bool) {
+	m.mu.RLock()
+	q, ok := m.queues[userID]
+	store := m.store
+	m.mu.RUnlock()
+	if ok {
+		return q, true
+	}
+	if store == nil {
+		return nil, false
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	row, err := store.Interactions.GetPlayQueue(ctx, userID)
+	if err != nil || row == nil {
+		return nil, false
+	}
+
+	var ids []string
+	if row.EntryIDsJSON != "" {
+		_ = json.Unmarshal([]byte(row.EntryIDsJSON), &ids)
+	}
+	entries := make([]types.Child, 0, len(ids))
+	for _, id := range ids {
+		track, err := store.Tracks.GetTrack(ctx, userID, id)
+		if err == nil && track != nil {
+			entries = append(entries, track.ToAPI())
+		}
+	}
+	if len(entries) == 0 && row.CurrentID == "" {
+		return nil, false
+	}
+
+	username := ""
+	if user, err := store.Users.GetUser(ctx, userID); err == nil && user != nil {
+		username = user.UserName
+	}
+
+	hydrated := &types.PlayQueue{
+		Current:      row.CurrentID,
+		CurrentIndex: row.CurrentIndex,
+		Position:     row.PositionMs,
+		Username:     username,
+		Changed:      row.ChangedAt.UTC().Format(time.RFC3339),
+		ChangedBy:    row.ChangedBy,
+		Entry:        entries,
+	}
+
+	m.mu.Lock()
+	m.queues[userID] = hydrated
+	m.mu.Unlock()
+	return hydrated, true
+}
+
+// GetAll returns all active in-memory queues for the getNowPlaying endpoint.
 func (m *QueueManager) GetAll() map[string]*types.PlayQueue {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	// Create a snapshot to avoid long locks during hydration
 	snapshot := make(map[string]*types.PlayQueue)
 	for k, v := range m.queues {
 		snapshot[k] = v
@@ -39,20 +97,53 @@ func (m *QueueManager) GetAll() map[string]*types.PlayQueue {
 	return snapshot
 }
 
-// Save stores the user's play queue. If q is nil, it clears the queue.
+// Save stores the user's play queue in memory and persists it to the database.
 func (m *QueueManager) Save(userID string, q *types.PlayQueue) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
 	if q == nil {
-		delete(m.queues, userID)
+		m.Clear(userID)
 		return
 	}
+	m.mu.Lock()
 	m.queues[userID] = q
+	store := m.store
+	m.mu.Unlock()
+
+	if store == nil {
+		return
+	}
+	ids := make([]string, len(q.Entry))
+	for i, e := range q.Entry {
+		ids[i] = e.ID
+	}
+	idsBytes, _ := json.Marshal(ids)
+	changedAt, err := time.Parse(time.RFC3339, q.Changed)
+	if err != nil {
+		changedAt = time.Now().UTC()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = store.Interactions.UpsertPlayQueue(ctx, &db.PlayQueueModel{
+		UserID:       userID,
+		CurrentID:    q.Current,
+		CurrentIndex: q.CurrentIndex,
+		PositionMs:   q.Position,
+		ChangedBy:    q.ChangedBy,
+		EntryIDsJSON: string(idsBytes),
+		ChangedAt:    changedAt,
+	})
 }
 
-// Clear removes a specific user's queue from memory.
+// Clear removes a specific user's queue from memory and the database.
 func (m *QueueManager) Clear(userID string) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	delete(m.queues, userID)
+	store := m.store
+	m.mu.Unlock()
+
+	if store == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = store.Interactions.DeletePlayQueue(ctx, userID)
 }

@@ -1,0 +1,3053 @@
+version: '1.0'
+
+metadata:
+  title: "family ties"
+  artist: "Baby Keem, Kendrick Lamar"
+  album: "The Melodic Blue"
+  duration_ms: 252262
+  language: "en"
+
+lines:
+  - text: "Jump in that, summon that bitch"
+    start_ms: 18039
+    end_ms: 20642
+    words:
+      - text: "Jump "
+        start_ms: 18039
+        end_ms: 18202
+      - text: "in "
+        start_ms: 18202
+        end_ms: 18315
+      - text: "that, "
+        start_ms: 18315
+        end_ms: 18452
+      - text: "summon "
+        start_ms: 19564
+        end_ms: 19862
+      - text: "that "
+        start_ms: 19862
+        end_ms: 20092
+      - text: "bitch"
+        start_ms: 20092
+        end_ms: 20642
+  - text: "(Hah, hah)"
+    start_ms: 18546
+    end_ms: 19345
+    words:
+      - text: "(Hah, "
+        start_ms: 18546
+        end_ms: 18758
+      - text: "hah)"
+        start_ms: 19071
+        end_ms: 19345
+  - text: "Jump in that, jump in that fire, jump in that bitch"
+    start_ms: 20651
+    end_ms: 24767
+    words:
+      - text: "Jump "
+        start_ms: 20651
+        end_ms: 20810
+      - text: "in "
+        start_ms: 20810
+        end_ms: 20912
+      - text: "that, "
+        start_ms: 20912
+        end_ms: 21059
+      - text: "jump "
+        start_ms: 22179
+        end_ms: 22333
+      - text: "in "
+        start_ms: 22333
+        end_ms: 22467
+      - text: "that "
+        start_ms: 22467
+        end_ms: 22715
+      - text: "fire, "
+        start_ms: 22715
+        end_ms: 22954
+      - text: "jump "
+        start_ms: 23735
+        end_ms: 23889
+      - text: "in "
+        start_ms: 23889
+        end_ms: 24025
+      - text: "that "
+        start_ms: 24025
+        end_ms: 24275
+      - text: "bitch"
+        start_ms: 24275
+        end_ms: 24767
+  - text: "(Hah, hah, hah)"
+    start_ms: 21166
+    end_ms: 23493
+    words:
+      - text: "(Hah, "
+        start_ms: 21166
+        end_ms: 21411
+      - text: "hah, "
+        start_ms: 21680
+        end_ms: 21934
+      - text: "hah)"
+        start_ms: 23186
+        end_ms: 23493
+  - text: "Hittin' that fire, jump in that whip, thumbin' that bitch"
+    start_ms: 24775
+    end_ms: 28933
+    words:
+      - text: "Hittin' "
+        start_ms: 24775
+        end_ms: 25045
+      - text: "that "
+        start_ms: 25045
+        end_ms: 25299
+      - text: "fire, "
+        start_ms: 25299
+        end_ms: 25556
+      - text: "jump "
+        start_ms: 26312
+        end_ms: 26502
+      - text: "in "
+        start_ms: 26502
+        end_ms: 26606
+      - text: "that "
+        start_ms: 26606
+        end_ms: 26873
+      - text: "whip, "
+        start_ms: 26873
+        end_ms: 27115
+      - text: "thumbin' "
+        start_ms: 27874
+        end_ms: 28125
+      - text: "that "
+        start_ms: 28125
+        end_ms: 28394
+      - text: "bitch"
+        start_ms: 28394
+        end_ms: 28933
+  - text: "Cum in that bitch, drummin' that"
+    start_ms: 28943
+    end_ms: 30970
+    words:
+      - text: "Cum "
+        start_ms: 28943
+        end_ms: 29087
+      - text: "in "
+        start_ms: 29087
+        end_ms: 29187
+      - text: "that "
+        start_ms: 29187
+        end_ms: 29467
+      - text: "bitch, "
+        start_ms: 29467
+        end_ms: 29806
+      - text: "drummin' "
+        start_ms: 30439
+        end_ms: 30708
+      - text: "that"
+        start_ms: 30708
+        end_ms: 30970
+  - text: "(Ho, hah, hah)"
+    start_ms: 29926
+    end_ms: 31983
+    words:
+      - text: "(Ho, "
+        start_ms: 29926
+        end_ms: 30265
+      - text: "hah, "
+        start_ms: 31024
+        end_ms: 31265
+      - text: "hah)"
+        start_ms: 31517
+        end_ms: 31983
+  - text: "Drummin' that bitch"
+    start_ms: 31993
+    end_ms: 33003
+    words:
+      - text: "Drummin' "
+        start_ms: 31993
+        end_ms: 32295
+      - text: "that "
+        start_ms: 32295
+        end_ms: 32549
+      - text: "bitch"
+        start_ms: 32549
+        end_ms: 33003
+  - text: "Choppa doin' circles, it's a bird, bird"
+    start_ms: 33013
+    end_ms: 36631
+    words:
+      - text: "Choppa "
+        start_ms: 33013
+        end_ms: 33527
+      - text: "doin' "
+        start_ms: 33554
+        end_ms: 33879
+      - text: "circles, "
+        start_ms: 34081
+        end_ms: 34440
+      - text: "it's "
+        start_ms: 34608
+        end_ms: 34808
+      - text: "a "
+        start_ms: 34808
+        end_ms: 34988
+      - text: "bird, "
+        start_ms: 35128
+        end_ms: 35498
+      - text: "bird"
+        start_ms: 36169
+        end_ms: 36631
+  - text: "Take him to the party, he's a nerd, pop out"
+    start_ms: 37138
+    end_ms: 41250
+    words:
+      - text: "Take "
+        start_ms: 37138
+        end_ms: 37344
+      - text: "him "
+        start_ms: 37344
+        end_ms: 37471
+      - text: "to "
+        start_ms: 37717
+        end_ms: 37851
+      - text: "the "
+        start_ms: 37851
+        end_ms: 37991
+      - text: "party, "
+        start_ms: 38238
+        end_ms: 38512
+      - text: "he's "
+        start_ms: 38758
+        end_ms: 38890
+      - text: "a "
+        start_ms: 38890
+        end_ms: 39071
+      - text: "nerd, "
+        start_ms: 39266
+        end_ms: 39672
+      - text: "pop "
+        start_ms: 40323
+        end_ms: 40803
+      - text: "out"
+        start_ms: 40803
+        end_ms: 41250
+  - text: "I seen **** hit corners in the motherfuckin' 'burbs, huh, pop out"
+    start_ms: 41311
+    end_ms: 45236
+    words:
+      - text: "I "
+        start_ms: 41311
+        end_ms: 41566
+      - text: "seen "
+        start_ms: 41566
+        end_ms: 41860
+      - text: "**** "
+        start_ms: 41860
+        end_ms: 42114
+      - text: "hit "
+        start_ms: 42114
+        end_ms: 42383
+      - text: "corners "
+        start_ms: 42383
+        end_ms: 42620
+      - text: "in "
+        start_ms: 42620
+        end_ms: 42728
+      - text: "the "
+        start_ms: 42728
+        end_ms: 42871
+      - text: "motherfuckin' "
+        start_ms: 42871
+        end_ms: 43394
+      - text: "'burbs, "
+        start_ms: 43394
+        end_ms: 43859
+      - text: "huh, "
+        start_ms: 43859
+        end_ms: 44136
+      - text: "pop "
+        start_ms: 44420
+        end_ms: 44926
+      - text: "out"
+        start_ms: 44926
+        end_ms: 45236
+  - text: "Done politickin' with the competition, what's the word? Yeah"
+    start_ms: 45433
+    end_ms: 48284
+    words:
+      - text: "Done "
+        start_ms: 45433
+        end_ms: 45730
+      - text: "politickin' "
+        start_ms: 45730
+        end_ms: 46223
+      - text: "with "
+        start_ms: 46223
+        end_ms: 46375
+      - text: "the "
+        start_ms: 46375
+        end_ms: 46516
+      - text: "competition, "
+        start_ms: 46516
+        end_ms: 46970
+      - text: "what's "
+        start_ms: 46970
+        end_ms: 47277
+      - text: "the "
+        start_ms: 47277
+        end_ms: 47544
+      - text: "word? "
+        start_ms: 47544
+        end_ms: 47894
+      - text: "Yeah"
+        start_ms: 48037
+        end_ms: 48284
+  - text: "Put that on my mama, ****, eight in the process, **** tryna tippy-toe through the progress"
+    start_ms: 48514
+    end_ms: 52757
+    words:
+      - text: "Put "
+        start_ms: 48514
+        end_ms: 48720
+      - text: "that "
+        start_ms: 48720
+        end_ms: 48861
+      - text: "on "
+        start_ms: 48861
+        end_ms: 48974
+      - text: "my "
+        start_ms: 48974
+        end_ms: 49095
+      - text: "mama, "
+        start_ms: 49095
+        end_ms: 49338
+      - text: "****, "
+        start_ms: 49338
+        end_ms: 49609
+      - text: "eight "
+        start_ms: 49609
+        end_ms: 49874
+      - text: "in "
+        start_ms: 49874
+        end_ms: 50015
+      - text: "the "
+        start_ms: 50015
+        end_ms: 50128
+      - text: "process, "
+        start_ms: 50128
+        end_ms: 50643
+      - text: "**** "
+        start_ms: 50883
+        end_ms: 51154
+      - text: "tryna "
+        start_ms: 51154
+        end_ms: 51418
+      - text: "tippy-"
+        start_ms: 51418
+        end_ms: 51662
+      - text: "toe "
+        start_ms: 51662
+        end_ms: 51941
+      - text: "through "
+        start_ms: 51941
+        end_ms: 52071
+      - text: "the "
+        start_ms: 52071
+        end_ms: 52203
+      - text: "progress"
+        start_ms: 52203
+        end_ms: 52757
+  - text: "Tongue-tied when the truth is an object, what's the pros and the cons of this next check?"
+    start_ms: 52866
+    end_ms: 56805
+    words:
+      - text: "Tongue-"
+        start_ms: 52866
+        end_ms: 53213
+      - text: "tied "
+        start_ms: 53213
+        end_ms: 53488
+      - text: "when "
+        start_ms: 53488
+        end_ms: 53631
+      - text: "the "
+        start_ms: 53631
+        end_ms: 53776
+      - text: "truth "
+        start_ms: 53776
+        end_ms: 54025
+      - text: "is "
+        start_ms: 54025
+        end_ms: 54153
+      - text: "an "
+        start_ms: 54153
+        end_ms: 54288
+      - text: "object, "
+        start_ms: 54288
+        end_ms: 54718
+      - text: "what's "
+        start_ms: 54996
+        end_ms: 55128
+      - text: "the "
+        start_ms: 55128
+        end_ms: 55280
+      - text: "pros "
+        start_ms: 55280
+        end_ms: 55538
+      - text: "and "
+        start_ms: 55538
+        end_ms: 55685
+      - text: "the "
+        start_ms: 55685
+        end_ms: 55822
+      - text: "cons "
+        start_ms: 55822
+        end_ms: 56046
+      - text: "of "
+        start_ms: 56046
+        end_ms: 56178
+      - text: "this "
+        start_ms: 56178
+        end_ms: 56317
+      - text: "next "
+        start_ms: 56317
+        end_ms: 56547
+      - text: "check?"
+        start_ms: 56547
+        end_ms: 56805
+  - text: "Wasn't nobody 'round, I was independent, in the '90s, sittin' bum with the windows tinted"
+    start_ms: 58089
+    end_ms: 62041
+    words:
+      - text: "Wasn't "
+        start_ms: 58089
+        end_ms: 58399
+      - text: "nobody "
+        start_ms: 58399
+        end_ms: 58892
+      - text: "'round, "
+        start_ms: 58892
+        end_ms: 59204
+      - text: "I "
+        start_ms: 59204
+        end_ms: 59344
+      - text: "was "
+        start_ms: 59344
+        end_ms: 59457
+      - text: "independent, "
+        start_ms: 59457
+        end_ms: 59900
+      - text: "in "
+        start_ms: 60159
+        end_ms: 60324
+      - text: "the "
+        start_ms: 60324
+        end_ms: 60473
+      - text: "'90s, "
+        start_ms: 60473
+        end_ms: 60712
+      - text: "sittin' "
+        start_ms: 60712
+        end_ms: 60964
+      - text: "bum "
+        start_ms: 60964
+        end_ms: 61258
+      - text: "with "
+        start_ms: 61258
+        end_ms: 61407
+      - text: "the "
+        start_ms: 61407
+        end_ms: 61520
+      - text: "windows "
+        start_ms: 61520
+        end_ms: 61751
+      - text: "tinted"
+        start_ms: 61751
+        end_ms: 62041
+  - text: "Heard a bum got a strap in the party, who the fuck let this **** in the party?"
+    start_ms: 62206
+    end_ms: 65862
+    words:
+      - text: "Heard "
+        start_ms: 62206
+        end_ms: 62422
+      - text: "a "
+        start_ms: 62422
+        end_ms: 62563
+      - text: "bum "
+        start_ms: 62563
+        end_ms: 62804
+      - text: "got "
+        start_ms: 62804
+        end_ms: 62960
+      - text: "a "
+        start_ms: 62960
+        end_ms: 63097
+      - text: "strap "
+        start_ms: 63097
+        end_ms: 63323
+      - text: "in "
+        start_ms: 63323
+        end_ms: 63476
+      - text: "the "
+        start_ms: 63476
+        end_ms: 63596
+      - text: "party, "
+        start_ms: 63596
+        end_ms: 63823
+      - text: "who "
+        start_ms: 64329
+        end_ms: 64483
+      - text: "the "
+        start_ms: 64483
+        end_ms: 64620
+      - text: "fuck "
+        start_ms: 64620
+        end_ms: 64854
+      - text: "let "
+        start_ms: 64854
+        end_ms: 64965
+      - text: "this "
+        start_ms: 64965
+        end_ms: 65113
+      - text: "**** "
+        start_ms: 65113
+        end_ms: 65375
+      - text: "in "
+        start_ms: 65375
+        end_ms: 65518
+      - text: "the "
+        start_ms: 65518
+        end_ms: 65629
+      - text: "party?"
+        start_ms: 65629
+        end_ms: 65862
+  - text: "Beat 'em up, beat 'em up, beat 'em up, beat 'em up"
+    start_ms: 67132
+    end_ms: 70781
+    words:
+      - text: "Beat "
+        start_ms: 67132
+        end_ms: 67340
+      - text: "'em "
+        start_ms: 67340
+        end_ms: 67453
+      - text: "up, "
+        start_ms: 67453
+        end_ms: 67636
+      - text: "beat "
+        start_ms: 68227
+        end_ms: 68366
+      - text: "'em "
+        start_ms: 68366
+        end_ms: 68513
+      - text: "up, "
+        start_ms: 68513
+        end_ms: 68695
+      - text: "beat "
+        start_ms: 69253
+        end_ms: 69428
+      - text: "'em "
+        start_ms: 69428
+        end_ms: 69537
+      - text: "up, "
+        start_ms: 69537
+        end_ms: 69731
+      - text: "beat "
+        start_ms: 70282
+        end_ms: 70425
+      - text: "'em "
+        start_ms: 70425
+        end_ms: 70555
+      - text: "up"
+        start_ms: 70555
+        end_ms: 70781
+  - text: "(Ah)"
+    start_ms: 70272
+    end_ms: 70564
+    words:
+      - text: "(Ah)"
+        start_ms: 70272
+        end_ms: 70564
+  - text: "I was seein' double in the projects, mad at myself when I put it to the side"
+    start_ms: 70784
+    end_ms: 74201
+    words:
+      - text: "I "
+        start_ms: 70784
+        end_ms: 70939
+      - text: "was "
+        start_ms: 70939
+        end_ms: 71069
+      - text: "seein' "
+        start_ms: 71069
+        end_ms: 71314
+      - text: "double "
+        start_ms: 71314
+        end_ms: 71570
+      - text: "in "
+        start_ms: 71570
+        end_ms: 71711
+      - text: "the "
+        start_ms: 71711
+        end_ms: 71847
+      - text: "projects, "
+        start_ms: 71847
+        end_ms: 72349
+      - text: "mad "
+        start_ms: 72349
+        end_ms: 72594
+      - text: "at "
+        start_ms: 72594
+        end_ms: 72745
+      - text: "myself "
+        start_ms: 72745
+        end_ms: 73125
+      - text: "when "
+        start_ms: 73125
+        end_ms: 73268
+      - text: "I "
+        start_ms: 73268
+        end_ms: 73400
+      - text: "put "
+        start_ms: 73400
+        end_ms: 73543
+      - text: "it "
+        start_ms: 73543
+        end_ms: 73671
+      - text: "to "
+        start_ms: 73671
+        end_ms: 73806
+      - text: "the "
+        start_ms: 73806
+        end_ms: 73919
+      - text: "side"
+        start_ms: 73919
+        end_ms: 74201
+  - text: "Mama had to cater for the coupe that we rode after school on the way to Popeyes"
+    start_ms: 74907
+    end_ms: 78376
+    words:
+      - text: "Mama "
+        start_ms: 74907
+        end_ms: 75224
+      - text: "had "
+        start_ms: 75224
+        end_ms: 75416
+      - text: "to "
+        start_ms: 75416
+        end_ms: 75520
+      - text: "cater "
+        start_ms: 75520
+        end_ms: 75736
+      - text: "for "
+        start_ms: 75736
+        end_ms: 75891
+      - text: "the "
+        start_ms: 75891
+        end_ms: 76000
+      - text: "coupe "
+        start_ms: 76000
+        end_ms: 76235
+      - text: "that "
+        start_ms: 76235
+        end_ms: 76391
+      - text: "we "
+        start_ms: 76391
+        end_ms: 76506
+      - text: "rode "
+        start_ms: 76506
+        end_ms: 76768
+      - text: "after "
+        start_ms: 76768
+        end_ms: 76996
+      - text: "school "
+        start_ms: 76996
+        end_ms: 77261
+      - text: "on "
+        start_ms: 77261
+        end_ms: 77415
+      - text: "the "
+        start_ms: 77415
+        end_ms: 77528
+      - text: "way "
+        start_ms: 77528
+        end_ms: 77688
+      - text: "to "
+        start_ms: 77688
+        end_ms: 77822
+      - text: "Popeyes"
+        start_ms: 77822
+        end_ms: 78376
+  - text: "And **** wanna play both sides, it's a red dot, don't get on the wrong red eye"
+    start_ms: 78982
+    end_ms: 82422
+    words:
+      - text: "And "
+        start_ms: 78982
+        end_ms: 79105
+      - text: "**** "
+        start_ms: 79105
+        end_ms: 79365
+      - text: "wanna "
+        start_ms: 79365
+        end_ms: 79606
+      - text: "play "
+        start_ms: 79606
+        end_ms: 79860
+      - text: "both "
+        start_ms: 79860
+        end_ms: 80103
+      - text: "sides, "
+        start_ms: 80103
+        end_ms: 80376
+      - text: "it's "
+        start_ms: 80376
+        end_ms: 80525
+      - text: "a "
+        start_ms: 80525
+        end_ms: 80664
+      - text: "red "
+        start_ms: 80664
+        end_ms: 80888
+      - text: "dot, "
+        start_ms: 80888
+        end_ms: 81161
+      - text: "don't "
+        start_ms: 81161
+        end_ms: 81283
+      - text: "get "
+        start_ms: 81283
+        end_ms: 81421
+      - text: "on "
+        start_ms: 81421
+        end_ms: 81560
+      - text: "the "
+        start_ms: 81560
+        end_ms: 81675
+      - text: "wrong "
+        start_ms: 81675
+        end_ms: 81906
+      - text: "red "
+        start_ms: 81906
+        end_ms: 82162
+      - text: "eye"
+        start_ms: 82162
+        end_ms: 82422
+  - text: "It's a headshot, Damien Kane, woo, them guys, fuck around and bury two of them guys"
+    start_ms: 82422
+    end_ms: 86611
+    words:
+      - text: "It's "
+        start_ms: 82422
+        end_ms: 82568
+      - text: "a "
+        start_ms: 82568
+        end_ms: 82702
+      - text: "headshot, "
+        start_ms: 82702
+        end_ms: 83210
+      - text: "Damien "
+        start_ms: 83210
+        end_ms: 83432
+      - text: "Kane, "
+        start_ms: 83432
+        end_ms: 83743
+      - text: "woo, "
+        start_ms: 83743
+        end_ms: 83993
+      - text: "them "
+        start_ms: 83993
+        end_ms: 84230
+      - text: "guys, "
+        start_ms: 84230
+        end_ms: 84575
+      - text: "fuck "
+        start_ms: 84785
+        end_ms: 84949
+      - text: "around "
+        start_ms: 84949
+        end_ms: 85294
+      - text: "and "
+        start_ms: 85294
+        end_ms: 85448
+      - text: "bury "
+        start_ms: 85448
+        end_ms: 85777
+      - text: "two "
+        start_ms: 85777
+        end_ms: 85956
+      - text: "of "
+        start_ms: 85956
+        end_ms: 86099
+      - text: "them "
+        start_ms: 86099
+        end_ms: 86323
+      - text: "guys"
+        start_ms: 86323
+        end_ms: 86611
+  - text: "I'm OD in Paris, I'm OD in France"
+    start_ms: 87143
+    end_ms: 89188
+    words:
+      - text: "I'm "
+        start_ms: 87143
+        end_ms: 87383
+      - text: "OD "
+        start_ms: 87383
+        end_ms: 87654
+      - text: "in "
+        start_ms: 87654
+        end_ms: 87848
+      - text: "Paris, "
+        start_ms: 87848
+        end_ms: 88196
+      - text: "I'm "
+        start_ms: 88196
+        end_ms: 88381
+      - text: "OD "
+        start_ms: 88381
+        end_ms: 88703
+      - text: "in "
+        start_ms: 88703
+        end_ms: 88870
+      - text: "France"
+        start_ms: 88870
+        end_ms: 89188
+  - text: "I thought that I told you, I need the advance"
+    start_ms: 89188
+    end_ms: 91404
+    words:
+      - text: "I "
+        start_ms: 89188
+        end_ms: 89400
+      - text: "thought "
+        start_ms: 89400
+        end_ms: 89601
+      - text: "that "
+        start_ms: 89601
+        end_ms: 89744
+      - text: "I "
+        start_ms: 89744
+        end_ms: 89912
+      - text: "told "
+        start_ms: 89912
+        end_ms: 90123
+      - text: "you, "
+        start_ms: 90123
+        end_ms: 90277
+      - text: "I "
+        start_ms: 90277
+        end_ms: 90443
+      - text: "need "
+        start_ms: 90443
+        end_ms: 90642
+      - text: "the "
+        start_ms: 90642
+        end_ms: 90870
+      - text: "advance"
+        start_ms: 90870
+        end_ms: 91404
+  - text: "Put down your IG and look through my lens"
+    start_ms: 91454
+    end_ms: 93339
+    words:
+      - text: "Put "
+        start_ms: 91454
+        end_ms: 91683
+      - text: "down "
+        start_ms: 91683
+        end_ms: 91830
+      - text: "your "
+        start_ms: 91830
+        end_ms: 91990
+      - text: "IG "
+        start_ms: 91990
+        end_ms: 92357
+      - text: "and "
+        start_ms: 92357
+        end_ms: 92537
+      - text: "look "
+        start_ms: 92537
+        end_ms: 92709
+      - text: "through "
+        start_ms: 92709
+        end_ms: 92863
+      - text: "my "
+        start_ms: 92863
+        end_ms: 93044
+      - text: "lens"
+        start_ms: 93044
+        end_ms: 93339
+  - text: "A million to grandma, who did I offend?"
+    start_ms: 93339
+    end_ms: 95382
+    words:
+      - text: "A "
+        start_ms: 93339
+        end_ms: 93538
+      - text: "million "
+        start_ms: 93538
+        end_ms: 93843
+      - text: "to "
+        start_ms: 93843
+        end_ms: 94044
+      - text: "grandma, "
+        start_ms: 94044
+        end_ms: 94404
+      - text: "who "
+        start_ms: 94404
+        end_ms: 94582
+      - text: "did "
+        start_ms: 94582
+        end_ms: 94769
+      - text: "I "
+        start_ms: 94769
+        end_ms: 94921
+      - text: "offend?"
+        start_ms: 94921
+        end_ms: 95382
+  - text: "The girl of your dreams to me is a fan"
+    start_ms: 95382
+    end_ms: 97538
+    words:
+      - text: "The "
+        start_ms: 95382
+        end_ms: 95639
+      - text: "girl "
+        start_ms: 95639
+        end_ms: 95816
+      - text: "of "
+        start_ms: 95816
+        end_ms: 95974
+      - text: "your "
+        start_ms: 95974
+        end_ms: 96177
+      - text: "dreams "
+        start_ms: 96177
+        end_ms: 96503
+      - text: "to "
+        start_ms: 96503
+        end_ms: 96703
+      - text: "me "
+        start_ms: 96703
+        end_ms: 96868
+      - text: "is "
+        start_ms: 96868
+        end_ms: 97023
+      - text: "a "
+        start_ms: 97023
+        end_ms: 97213
+      - text: "fan"
+        start_ms: 97213
+        end_ms: 97538
+  - text: "I netted ten million and did a lil' dance"
+    start_ms: 97538
+    end_ms: 99551
+    words:
+      - text: "I "
+        start_ms: 97538
+        end_ms: 97718
+      - text: "netted "
+        start_ms: 97718
+        end_ms: 98023
+      - text: "ten "
+        start_ms: 98023
+        end_ms: 98249
+      - text: "million "
+        start_ms: 98249
+        end_ms: 98569
+      - text: "and "
+        start_ms: 98569
+        end_ms: 98772
+      - text: "did "
+        start_ms: 98772
+        end_ms: 98928
+      - text: "a "
+        start_ms: 98928
+        end_ms: 99069
+      - text: "lil' "
+        start_ms: 99069
+        end_ms: 99252
+      - text: "dance"
+        start_ms: 99252
+        end_ms: 99551
+  - text: "I'm fuckin' the world, I unzip my pants"
+    start_ms: 99551
+    end_ms: 101608
+    words:
+      - text: "I'm "
+        start_ms: 99551
+        end_ms: 99735
+      - text: "fuckin' "
+        start_ms: 99735
+        end_ms: 100081
+      - text: "the "
+        start_ms: 100081
+        end_ms: 100271
+      - text: "world, "
+        start_ms: 100271
+        end_ms: 100589
+      - text: "I "
+        start_ms: 100589
+        end_ms: 100789
+      - text: "unzip "
+        start_ms: 100789
+        end_ms: 101122
+      - text: "my "
+        start_ms: 101122
+        end_ms: 101314
+      - text: "pants"
+        start_ms: 101314
+        end_ms: 101608
+  - text: "My uncle G told me that I had a chance"
+    start_ms: 101608
+    end_ms: 103676
+    words:
+      - text: "My "
+        start_ms: 101608
+        end_ms: 101807
+      - text: "uncle "
+        start_ms: 101807
+        end_ms: 102112
+      - text: "G "
+        start_ms: 102112
+        end_ms: 102330
+      - text: "told "
+        start_ms: 102330
+        end_ms: 102516
+      - text: "me "
+        start_ms: 102516
+        end_ms: 102680
+      - text: "that "
+        start_ms: 102680
+        end_ms: 102848
+      - text: "I "
+        start_ms: 102848
+        end_ms: 103023
+      - text: "had "
+        start_ms: 103023
+        end_ms: 103185
+      - text: "a "
+        start_ms: 103185
+        end_ms: 103369
+      - text: "chance"
+        start_ms: 103369
+        end_ms: 103676
+  - text: "So then I popped out and did it again"
+    start_ms: 103676
+    end_ms: 105772
+    words:
+      - text: "So "
+        start_ms: 103676
+        end_ms: 103899
+      - text: "then "
+        start_ms: 103899
+        end_ms: 104078
+      - text: "I "
+        start_ms: 104078
+        end_ms: 104247
+      - text: "popped "
+        start_ms: 104247
+        end_ms: 104460
+      - text: "out "
+        start_ms: 104460
+        end_ms: 104778
+      - text: "and "
+        start_ms: 104778
+        end_ms: 104972
+      - text: "did "
+        start_ms: 104972
+        end_ms: 105155
+      - text: "it "
+        start_ms: 105155
+        end_ms: 105315
+      - text: "again"
+        start_ms: 105315
+        end_ms: 105772
+  - text: "And did it again and did it again"
+    start_ms: 105782
+    end_ms: 107823
+    words:
+      - text: "And "
+        start_ms: 105782
+        end_ms: 105986
+      - text: "did "
+        start_ms: 105986
+        end_ms: 106167
+      - text: "it "
+        start_ms: 106167
+        end_ms: 106312
+      - text: "again "
+        start_ms: 106312
+        end_ms: 106839
+      - text: "and "
+        start_ms: 106839
+        end_ms: 107031
+      - text: "did "
+        start_ms: 107031
+        end_ms: 107193
+      - text: "it "
+        start_ms: 107193
+        end_ms: 107351
+      - text: "again"
+        start_ms: 107351
+        end_ms: 107823
+  - text: "I can not respect them, where did he begin?"
+    start_ms: 107823
+    end_ms: 109888
+    words:
+      - text: "I "
+        start_ms: 107823
+        end_ms: 108007
+      - text: "can "
+        start_ms: 108007
+        end_ms: 108167
+      - text: "not "
+        start_ms: 108167
+        end_ms: 108334
+      - text: "respect "
+        start_ms: 108334
+        end_ms: 108692
+      - text: "them, "
+        start_ms: 108692
+        end_ms: 108884
+      - text: "where "
+        start_ms: 108884
+        end_ms: 109072
+      - text: "did "
+        start_ms: 109072
+        end_ms: 109247
+      - text: "he "
+        start_ms: 109247
+        end_ms: 109403
+      - text: "begin?"
+        start_ms: 109403
+        end_ms: 109888
+  - text: "Advice from the council, let nobody in"
+    start_ms: 109888
+    end_ms: 111983
+    words:
+      - text: "Advice "
+        start_ms: 109888
+        end_ms: 110292
+      - text: "from "
+        start_ms: 110292
+        end_ms: 110456
+      - text: "the "
+        start_ms: 110456
+        end_ms: 110642
+      - text: "council, "
+        start_ms: 110642
+        end_ms: 110973
+      - text: "let "
+        start_ms: 110973
+        end_ms: 111150
+      - text: "nobody "
+        start_ms: 111150
+        end_ms: 111640
+      - text: "in"
+        start_ms: 111640
+        end_ms: 111983
+  - text: "Been swervin' through rumors, avoidin' the trends"
+    start_ms: 111983
+    end_ms: 114084
+    words:
+      - text: "Been "
+        start_ms: 111983
+        end_ms: 112176
+      - text: "swervin' "
+        start_ms: 112176
+        end_ms: 112483
+      - text: "through "
+        start_ms: 112483
+        end_ms: 112696
+      - text: "rumors, "
+        start_ms: 112696
+        end_ms: 113016
+      - text: "avoidin' "
+        start_ms: 113016
+        end_ms: 113524
+      - text: "the "
+        start_ms: 113524
+        end_ms: 113723
+      - text: "trends"
+        start_ms: 113723
+        end_ms: 114084
+  - text: "And duckin' the hoes"
+    start_ms: 114084
+    end_ms: 115085
+    words:
+      - text: "And "
+        start_ms: 114084
+        end_ms: 114253
+      - text: "duckin' "
+        start_ms: 114253
+        end_ms: 114573
+      - text: "the "
+        start_ms: 114573
+        end_ms: 114733
+      - text: "hoes"
+        start_ms: 114733
+        end_ms: 115085
+  - text: "I'm duckin' the loonies that come with the shows"
+    start_ms: 115085
+    end_ms: 117148
+    words:
+      - text: "I'm "
+        start_ms: 115085
+        end_ms: 115284
+      - text: "duckin' "
+        start_ms: 115284
+        end_ms: 115585
+      - text: "the "
+        start_ms: 115585
+        end_ms: 115790
+      - text: "loonies "
+        start_ms: 115790
+        end_ms: 116133
+      - text: "that "
+        start_ms: 116133
+        end_ms: 116325
+      - text: "come "
+        start_ms: 116325
+        end_ms: 116490
+      - text: "with "
+        start_ms: 116490
+        end_ms: 116645
+      - text: "the "
+        start_ms: 116645
+        end_ms: 116842
+      - text: "shows"
+        start_ms: 116842
+        end_ms: 117148
+  - text: "I'm grateful to Man-Man, he opened up doors"
+    start_ms: 117148
+    end_ms: 119200
+    words:
+      - text: "I'm "
+        start_ms: 117148
+        end_ms: 117369
+      - text: "grateful "
+        start_ms: 117369
+        end_ms: 117687
+      - text: "to "
+        start_ms: 117687
+        end_ms: 117876
+      - text: "Man-"
+        start_ms: 117876
+        end_ms: 118039
+      - text: "Man, "
+        start_ms: 118039
+        end_ms: 118211
+      - text: "he "
+        start_ms: 118211
+        end_ms: 118382
+      - text: "opened "
+        start_ms: 118382
+        end_ms: 118687
+      - text: "up "
+        start_ms: 118687
+        end_ms: 118864
+      - text: "doors"
+        start_ms: 118864
+        end_ms: 119200
+  - text: "A bunk on the tour bus to come and compose"
+    start_ms: 119200
+    end_ms: 121315
+    words:
+      - text: "A "
+        start_ms: 119200
+        end_ms: 119410
+      - text: "bunk "
+        start_ms: 119410
+        end_ms: 119585
+      - text: "on "
+        start_ms: 119585
+        end_ms: 119747
+      - text: "the "
+        start_ms: 119747
+        end_ms: 119920
+      - text: "tour "
+        start_ms: 119920
+        end_ms: 120093
+      - text: "bus "
+        start_ms: 120093
+        end_ms: 120265
+      - text: "to "
+        start_ms: 120265
+        end_ms: 120451
+      - text: "come "
+        start_ms: 120451
+        end_ms: 120626
+      - text: "and "
+        start_ms: 120626
+        end_ms: 120788
+      - text: "compose"
+        start_ms: 120788
+        end_ms: 121315
+  - text: "I reach to the stars on my tippy-toes"
+    start_ms: 121315
+    end_ms: 123348
+    words:
+      - text: "I "
+        start_ms: 121315
+        end_ms: 121512
+      - text: "reach "
+        start_ms: 121512
+        end_ms: 121685
+      - text: "to "
+        start_ms: 121685
+        end_ms: 121839
+      - text: "the "
+        start_ms: 121839
+        end_ms: 122007
+      - text: "stars "
+        start_ms: 122007
+        end_ms: 122351
+      - text: "on "
+        start_ms: 122351
+        end_ms: 122526
+      - text: "my "
+        start_ms: 122526
+        end_ms: 122700
+      - text: "tippy-"
+        start_ms: 122700
+        end_ms: 123006
+      - text: "toes"
+        start_ms: 123006
+        end_ms: 123348
+  - text: "This greatest success where most **** fold"
+    start_ms: 123348
+    end_ms: 125463
+    words:
+      - text: "This "
+        start_ms: 123348
+        end_ms: 123537
+      - text: "greatest "
+        start_ms: 123537
+        end_ms: 123869
+      - text: "success "
+        start_ms: 123869
+        end_ms: 124403
+      - text: "where "
+        start_ms: 124403
+        end_ms: 124616
+      - text: "most "
+        start_ms: 124616
+        end_ms: 124778
+      - text: "**** "
+        start_ms: 124778
+        end_ms: 125137
+      - text: "fold"
+        start_ms: 125137
+        end_ms: 125463
+  - text: "I tell you my past, that shit don't get old"
+    start_ms: 125463
+    end_ms: 127469
+    words:
+      - text: "I "
+        start_ms: 125463
+        end_ms: 125635
+      - text: "tell "
+        start_ms: 125635
+        end_ms: 125827
+      - text: "you "
+        start_ms: 125827
+        end_ms: 125984
+      - text: "my "
+        start_ms: 125984
+        end_ms: 126157
+      - text: "past, "
+        start_ms: 126157
+        end_ms: 126473
+      - text: "that "
+        start_ms: 126473
+        end_ms: 126674
+      - text: "shit "
+        start_ms: 126674
+        end_ms: 126829
+      - text: "don't "
+        start_ms: 126829
+        end_ms: 126994
+      - text: "get "
+        start_ms: 126994
+        end_ms: 127166
+      - text: "old"
+        start_ms: 127166
+        end_ms: 127469
+  - text: "But how could you ask like I don't be writin' my raps?"
+    start_ms: 127469
+    end_ms: 130062
+    words:
+      - text: "But "
+        start_ms: 127469
+        end_ms: 127666
+      - text: "how "
+        start_ms: 127666
+        end_ms: 127852
+      - text: "could "
+        start_ms: 127852
+        end_ms: 128018
+      - text: "you "
+        start_ms: 128018
+        end_ms: 128195
+      - text: "ask "
+        start_ms: 128195
+        end_ms: 128526
+      - text: "like "
+        start_ms: 128526
+        end_ms: 128709
+      - text: "I "
+        start_ms: 128709
+        end_ms: 128899
+      - text: "don't "
+        start_ms: 128899
+        end_ms: 129068
+      - text: "be "
+        start_ms: 129068
+        end_ms: 129245
+      - text: "writin' "
+        start_ms: 129245
+        end_ms: 129556
+      - text: "my "
+        start_ms: 129556
+        end_ms: 129731
+      - text: "raps?"
+        start_ms: 129731
+        end_ms: 130062
+  - text: "These critics got everyone tapped"
+    start_ms: 130062
+    end_ms: 131615
+    words:
+      - text: "These "
+        start_ms: 130062
+        end_ms: 130242
+      - text: "critics "
+        start_ms: 130242
+        end_ms: 130596
+      - text: "got "
+        start_ms: 130596
+        end_ms: 130784
+      - text: "everyone "
+        start_ms: 130784
+        end_ms: 131251
+      - text: "tapped"
+        start_ms: 131251
+        end_ms: 131615
+  - text: "You gotta relax, the city where nobody sleep"
+    start_ms: 131615
+    end_ms: 134162
+    words:
+      - text: "You "
+        start_ms: 131615
+        end_ms: 131806
+      - text: "gotta "
+        start_ms: 131806
+        end_ms: 132136
+      - text: "relax, "
+        start_ms: 132136
+        end_ms: 132657
+      - text: "the "
+        start_ms: 132657
+        end_ms: 132870
+      - text: "city "
+        start_ms: 132870
+        end_ms: 133190
+      - text: "where "
+        start_ms: 133190
+        end_ms: 133391
+      - text: "nobody "
+        start_ms: 133391
+        end_ms: 133843
+      - text: "sleep"
+        start_ms: 133843
+        end_ms: 134162
+  - text: "Just tap in and ask where I'm at, ho"
+    start_ms: 134162
+    end_ms: 136441
+    words:
+      - text: "Just "
+        start_ms: 134162
+        end_ms: 134355
+      - text: "tap "
+        start_ms: 134355
+        end_ms: 134564
+      - text: "in "
+        start_ms: 134564
+        end_ms: 134722
+      - text: "and "
+        start_ms: 134722
+        end_ms: 134890
+      - text: "ask "
+        start_ms: 134890
+        end_ms: 135106
+      - text: "where "
+        start_ms: 135106
+        end_ms: 135255
+      - text: "I'm "
+        start_ms: 135255
+        end_ms: 135445
+      - text: "at, "
+        start_ms: 135445
+        end_ms: 135712
+      - text: "ho"
+        start_ms: 135944
+        end_ms: 136441
+  - text: "Smoking on your top five tonight, yeah, tonight"
+    start_ms: 140748
+    end_ms: 144064
+    words:
+      - text: "Smoking "
+        start_ms: 140748
+        end_ms: 141179
+      - text: "on "
+        start_ms: 141179
+        end_ms: 141571
+      - text: "your "
+        start_ms: 141571
+        end_ms: 141811
+      - text: "top "
+        start_ms: 141811
+        end_ms: 142097
+      - text: "five "
+        start_ms: 142097
+        end_ms: 142454
+      - text: "tonight, "
+        start_ms: 142454
+        end_ms: 143105
+      - text: "yeah, "
+        start_ms: 143105
+        end_ms: 143395
+      - text: "tonight"
+        start_ms: 143395
+        end_ms: 144064
+  - text: "Yeah, I'm smokin' on your, what's his name, tonight, tonight"
+    start_ms: 144064
+    end_ms: 147621
+    words:
+      - text: "Yeah, "
+        start_ms: 144064
+        end_ms: 144298
+      - text: "I'm "
+        start_ms: 144298
+        end_ms: 144503
+      - text: "smokin' "
+        start_ms: 144503
+        end_ms: 144802
+      - text: "on "
+        start_ms: 144802
+        end_ms: 145130
+      - text: "your, "
+        start_ms: 145130
+        end_ms: 145429
+      - text: "what's "
+        start_ms: 145429
+        end_ms: 145658
+      - text: "his "
+        start_ms: 145658
+        end_ms: 145863
+      - text: "name, "
+        start_ms: 145863
+        end_ms: 146122
+      - text: "tonight, "
+        start_ms: 146122
+        end_ms: 146994
+      - text: "tonight"
+        start_ms: 146994
+        end_ms: 147621
+  - text: "Smokin' on you, shores, ain't two-nine, yeah, two"
+    start_ms: 147926
+    end_ms: 150756
+    words:
+      - text: "Smokin' "
+        start_ms: 147926
+        end_ms: 148344
+      - text: "on "
+        start_ms: 148344
+        end_ms: 148675
+      - text: "you, "
+        start_ms: 148675
+        end_ms: 148963
+      - text: "shores, "
+        start_ms: 148963
+        end_ms: 149373
+      - text: "ain't "
+        start_ms: 149373
+        end_ms: 149667
+      - text: "two-"
+        start_ms: 149667
+        end_ms: 149917
+      - text: "nine, "
+        start_ms: 149917
+        end_ms: 150307
+      - text: "yeah, "
+        start_ms: 150307
+        end_ms: 150536
+      - text: "two"
+        start_ms: 150536
+        end_ms: 150756
+  - text: "I am the omega, pgLang, Rollie gang, SIE"
+    start_ms: 150826
+    end_ms: 153486
+    words:
+      - text: "I "
+        start_ms: 150826
+        end_ms: 150991
+      - text: "am "
+        start_ms: 150991
+        end_ms: 151169
+      - text: "the "
+        start_ms: 151169
+        end_ms: 151351
+      - text: "omega, "
+        start_ms: 151351
+        end_ms: 151868
+      - text: "pgLang, "
+        start_ms: 152201
+        end_ms: 152617
+      - text: "Rollie "
+        start_ms: 152617
+        end_ms: 152929
+      - text: "gang, "
+        start_ms: 152929
+        end_ms: 153113
+      - text: "SIE"
+        start_ms: 153113
+        end_ms: 153486
+  - text: "Don't you address me unless it's with four letters, I thought you'd known better"
+    start_ms: 153496
+    end_ms: 157190
+    words:
+      - text: "Don't "
+        start_ms: 153496
+        end_ms: 153697
+      - text: "you "
+        start_ms: 153697
+        end_ms: 153849
+      - text: "address "
+        start_ms: 153849
+        end_ms: 154175
+      - text: "me "
+        start_ms: 154175
+        end_ms: 154406
+      - text: "unless "
+        start_ms: 154406
+        end_ms: 154587
+      - text: "it's "
+        start_ms: 154587
+        end_ms: 154736
+      - text: "with "
+        start_ms: 154736
+        end_ms: 154913
+      - text: "four "
+        start_ms: 154913
+        end_ms: 155176
+      - text: "letters, "
+        start_ms: 155176
+        end_ms: 155525
+      - text: "I "
+        start_ms: 156227
+        end_ms: 156391
+      - text: "thought "
+        start_ms: 156391
+        end_ms: 156534
+      - text: "you'd "
+        start_ms: 156534
+        end_ms: 156677
+      - text: "known "
+        start_ms: 156677
+        end_ms: 156961
+      - text: "better"
+        start_ms: 156961
+        end_ms: 157190
+  - text: "I been duckin' the pandemic, I been, social gimmicks, I been duckin' the overnight activists, yeah"
+    start_ms: 157200
+    end_ms: 161795
+    words:
+      - text: "I "
+        start_ms: 157200
+        end_ms: 157416
+      - text: "been "
+        start_ms: 157416
+        end_ms: 157555
+      - text: "duckin' "
+        start_ms: 157555
+        end_ms: 157837
+      - text: "the "
+        start_ms: 157837
+        end_ms: 157999
+      - text: "pandemic, "
+        start_ms: 157999
+        end_ms: 158596
+      - text: "I "
+        start_ms: 158596
+        end_ms: 158760
+      - text: "been, "
+        start_ms: 158760
+        end_ms: 158935
+      - text: "social "
+        start_ms: 159343
+        end_ms: 159639
+      - text: "gimmicks, "
+        start_ms: 159639
+        end_ms: 159970
+      - text: "I "
+        start_ms: 159970
+        end_ms: 160126
+      - text: "been "
+        start_ms: 160126
+        end_ms: 160277
+      - text: "duckin' "
+        start_ms: 160277
+        end_ms: 160548
+      - text: "the "
+        start_ms: 160548
+        end_ms: 160704
+      - text: "overnight "
+        start_ms: 160704
+        end_ms: 161081
+      - text: "activists, "
+        start_ms: 161081
+        end_ms: 161544
+      - text: "yeah"
+        start_ms: 161544
+        end_ms: 161795
+  - text: "I'm not a trending topic, I'm a, hold on, y'all **** playin' with me, man"
+    start_ms: 162030
+    end_ms: 165078
+    words:
+      - text: "I'm "
+        start_ms: 162030
+        end_ms: 162187
+      - text: "not "
+        start_ms: 162187
+        end_ms: 162362
+      - text: "a "
+        start_ms: 162362
+        end_ms: 162513
+      - text: "trending "
+        start_ms: 162513
+        end_ms: 162786
+      - text: "topic, "
+        start_ms: 162786
+        end_ms: 163083
+      - text: "I'm "
+        start_ms: 163083
+        end_ms: 163228
+      - text: "a, "
+        start_ms: 163228
+        end_ms: 163388
+      - text: "hold "
+        start_ms: 163388
+        end_ms: 163569
+      - text: "on, "
+        start_ms: 163569
+        end_ms: 163765
+      - text: "y'all "
+        start_ms: 163765
+        end_ms: 163932
+      - text: "**** "
+        start_ms: 163932
+        end_ms: 164213
+      - text: "playin' "
+        start_ms: 164213
+        end_ms: 164497
+      - text: "with "
+        start_ms: 164497
+        end_ms: 164651
+      - text: "me, "
+        start_ms: 164651
+        end_ms: 164849
+      - text: "man"
+        start_ms: 164849
+        end_ms: 165078
+  - text: "I am the omega, pgLang, Rollie gang, SIE"
+    start_ms: 165089
+    end_ms: 167787
+    words:
+      - text: "I "
+        start_ms: 165089
+        end_ms: 165322
+      - text: "am "
+        start_ms: 165322
+        end_ms: 165502
+      - text: "the "
+        start_ms: 165502
+        end_ms: 165672
+      - text: "omega, "
+        start_ms: 165672
+        end_ms: 166270
+      - text: "pgLang, "
+        start_ms: 166527
+        end_ms: 166968
+      - text: "Rollie "
+        start_ms: 166968
+        end_ms: 167235
+      - text: "gang, "
+        start_ms: 167235
+        end_ms: 167423
+      - text: "SIE"
+        start_ms: 167423
+        end_ms: 167787
+  - text: "Don't you address me unless it's with four letters, bitch, I thought you'd known better"
+    start_ms: 167797
+    end_ms: 171598
+    words:
+      - text: "Don't "
+        start_ms: 167797
+        end_ms: 168018
+      - text: "you "
+        start_ms: 168018
+        end_ms: 168165
+      - text: "address "
+        start_ms: 168165
+        end_ms: 168478
+      - text: "me "
+        start_ms: 168478
+        end_ms: 168632
+      - text: "unless "
+        start_ms: 168632
+        end_ms: 168897
+      - text: "it's "
+        start_ms: 168897
+        end_ms: 169059
+      - text: "with "
+        start_ms: 169059
+        end_ms: 169219
+      - text: "four "
+        start_ms: 169219
+        end_ms: 169479
+      - text: "letters, "
+        start_ms: 169479
+        end_ms: 169825
+      - text: "bitch, "
+        start_ms: 170119
+        end_ms: 170370
+      - text: "I "
+        start_ms: 170546
+        end_ms: 170736
+      - text: "thought "
+        start_ms: 170736
+        end_ms: 170878
+      - text: "you'd "
+        start_ms: 170878
+        end_ms: 171034
+      - text: "known "
+        start_ms: 171034
+        end_ms: 171305
+      - text: "better"
+        start_ms: 171305
+        end_ms: 171598
+  - text: "I been duckin' the pandemic, I been duckin' the social gimmicks"
+    start_ms: 171628
+    end_ms: 174274
+    words:
+      - text: "I "
+        start_ms: 171628
+        end_ms: 171795
+      - text: "been "
+        start_ms: 171795
+        end_ms: 171932
+      - text: "duckin' "
+        start_ms: 171932
+        end_ms: 172179
+      - text: "the "
+        start_ms: 172179
+        end_ms: 172352
+      - text: "pandemic, "
+        start_ms: 172352
+        end_ms: 172939
+      - text: "I "
+        start_ms: 172939
+        end_ms: 173129
+      - text: "been "
+        start_ms: 173129
+        end_ms: 173299
+      - text: "duckin' "
+        start_ms: 173299
+        end_ms: 173540
+      - text: "the "
+        start_ms: 173540
+        end_ms: 173705
+      - text: "social "
+        start_ms: 173705
+        end_ms: 173965
+      - text: "gimmicks"
+        start_ms: 173965
+        end_ms: 174274
+  - text: "I been duckin' the overnight activists, yeah"
+    start_ms: 174274
+    end_ms: 176215
+    words:
+      - text: "I "
+        start_ms: 174274
+        end_ms: 174448
+      - text: "been "
+        start_ms: 174448
+        end_ms: 174586
+      - text: "duckin' "
+        start_ms: 174586
+        end_ms: 174874
+      - text: "the "
+        start_ms: 174874
+        end_ms: 175051
+      - text: "overnight "
+        start_ms: 175051
+        end_ms: 175461
+      - text: "activists, "
+        start_ms: 175461
+        end_ms: 175888
+      - text: "yeah"
+        start_ms: 175888
+        end_ms: 176215
+  - text: "I'm not a trending topic, I'm a prophet, I answer to Metatron and Gabriel"
+    start_ms: 176362
+    end_ms: 179751
+    words:
+      - text: "I'm "
+        start_ms: 176362
+        end_ms: 176581
+      - text: "not "
+        start_ms: 176581
+        end_ms: 176719
+      - text: "a "
+        start_ms: 176719
+        end_ms: 176860
+      - text: "trending "
+        start_ms: 176860
+        end_ms: 177107
+      - text: "topic, "
+        start_ms: 177107
+        end_ms: 177430
+      - text: "I'm "
+        start_ms: 177430
+        end_ms: 177587
+      - text: "a "
+        start_ms: 177587
+        end_ms: 177750
+      - text: "prophet, "
+        start_ms: 177750
+        end_ms: 178025
+      - text: "I "
+        start_ms: 178025
+        end_ms: 178183
+      - text: "answer "
+        start_ms: 178183
+        end_ms: 178447
+      - text: "to "
+        start_ms: 178447
+        end_ms: 178622
+      - text: "Metatron "
+        start_ms: 178622
+        end_ms: 179028
+      - text: "and "
+        start_ms: 179028
+        end_ms: 179210
+      - text: "Gabriel"
+        start_ms: 179210
+        end_ms: 179751
+  - text: "Bitch, looking for a better me, I am a legacy, I come from the seventy"
+    start_ms: 179834
+    end_ms: 182922
+    words:
+      - text: "Bitch, "
+        start_ms: 179834
+        end_ms: 180176
+      - text: "looking "
+        start_ms: 180388
+        end_ms: 180642
+      - text: "for "
+        start_ms: 180642
+        end_ms: 180785
+      - text: "a "
+        start_ms: 180785
+        end_ms: 180919
+      - text: "better "
+        start_ms: 180919
+        end_ms: 181113
+      - text: "me, "
+        start_ms: 181113
+        end_ms: 181214
+      - text: "I "
+        start_ms: 181335
+        end_ms: 181531
+      - text: "am "
+        start_ms: 181531
+        end_ms: 181676
+      - text: "a "
+        start_ms: 181676
+        end_ms: 181789
+      - text: "legacy, "
+        start_ms: 181789
+        end_ms: 182097
+      - text: "I "
+        start_ms: 182097
+        end_ms: 182216
+      - text: "come "
+        start_ms: 182216
+        end_ms: 182412
+      - text: "from "
+        start_ms: 182412
+        end_ms: 182555
+      - text: "the "
+        start_ms: 182555
+        end_ms: 182664
+      - text: "seventy"
+        start_ms: 182664
+        end_ms: 182922
+  - text: "The Al Green offspring, guns and the melody, the big shot, wrist on cryotherapy"
+    start_ms: 182938
+    end_ms: 186599
+    words:
+      - text: "The "
+        start_ms: 182938
+        end_ms: 183078
+      - text: "Al "
+        start_ms: 183078
+        end_ms: 183306
+      - text: "Green "
+        start_ms: 183306
+        end_ms: 183517
+      - text: "offspring, "
+        start_ms: 183517
+        end_ms: 183965
+      - text: "guns "
+        start_ms: 183965
+        end_ms: 184208
+      - text: "and "
+        start_ms: 184208
+        end_ms: 184341
+      - text: "the "
+        start_ms: 184341
+        end_ms: 184451
+      - text: "melody, "
+        start_ms: 184451
+        end_ms: 184765
+      - text: "the "
+        start_ms: 184765
+        end_ms: 184878
+      - text: "big "
+        start_ms: 184878
+        end_ms: 185094
+      - text: "shot, "
+        start_ms: 185094
+        end_ms: 185303
+      - text: "wrist "
+        start_ms: 185303
+        end_ms: 185525
+      - text: "on "
+        start_ms: 185525
+        end_ms: 185740
+      - text: "cryo"
+        start_ms: 185740
+        end_ms: 186170
+      - text: "therapy"
+        start_ms: 186170
+        end_ms: 186599
+  - text: "Soon as I press that button, **** better get right like the ambulance comin'"
+    start_ms: 186603
+    end_ms: 189525
+    words:
+      - text: "Soon "
+        start_ms: 186603
+        end_ms: 186883
+      - text: "as "
+        start_ms: 186883
+        end_ms: 187024
+      - text: "I "
+        start_ms: 187024
+        end_ms: 187129
+      - text: "press "
+        start_ms: 187129
+        end_ms: 187368
+      - text: "that "
+        start_ms: 187368
+        end_ms: 187564
+      - text: "button, "
+        start_ms: 187564
+        end_ms: 187794
+      - text: "**** "
+        start_ms: 187794
+        end_ms: 187997
+      - text: "better "
+        start_ms: 187997
+        end_ms: 188234
+      - text: "get "
+        start_ms: 188234
+        end_ms: 188451
+      - text: "right "
+        start_ms: 188451
+        end_ms: 188671
+      - text: "like "
+        start_ms: 188671
+        end_ms: 188816
+      - text: "the "
+        start_ms: 188816
+        end_ms: 188925
+      - text: "ambulance "
+        start_ms: 188925
+        end_ms: 189326
+      - text: "comin'"
+        start_ms: 189326
+        end_ms: 189525
+  - text: "Us two ain't alike, he ain't been through nothin', Dave Free got at least one B in the oven"
+    start_ms: 189525
+    end_ms: 193149
+    words:
+      - text: "Us "
+        start_ms: 189525
+        end_ms: 189778
+      - text: "two "
+        start_ms: 189778
+        end_ms: 189980
+      - text: "ain't "
+        start_ms: 189980
+        end_ms: 190123
+      - text: "alike, "
+        start_ms: 190123
+        end_ms: 190443
+      - text: "he "
+        start_ms: 190443
+        end_ms: 190554
+      - text: "ain't "
+        start_ms: 190554
+        end_ms: 190701
+      - text: "been "
+        start_ms: 190701
+        end_ms: 190904
+      - text: "through "
+        start_ms: 190904
+        end_ms: 191130
+      - text: "nothin', "
+        start_ms: 191130
+        end_ms: 191356
+      - text: "Dave "
+        start_ms: 191356
+        end_ms: 191585
+      - text: "Free "
+        start_ms: 191585
+        end_ms: 191800
+      - text: "got "
+        start_ms: 191800
+        end_ms: 191934
+      - text: "at "
+        start_ms: 191934
+        end_ms: 192048
+      - text: "least "
+        start_ms: 192048
+        end_ms: 192246
+      - text: "one "
+        start_ms: 192246
+        end_ms: 192481
+      - text: "B "
+        start_ms: 192481
+        end_ms: 192705
+      - text: "in "
+        start_ms: 192705
+        end_ms: 192841
+      - text: "the "
+        start_ms: 192841
+        end_ms: 192944
+      - text: "oven"
+        start_ms: 192944
+        end_ms: 193149
+  - text: "I'm trippin', I'm juugin', my mental is amazing, brother, pop off, only on occasions, brother"
+    start_ms: 193086
+    end_ms: 197198
+    words:
+      - text: "I'm "
+        start_ms: 193086
+        end_ms: 193351
+      - text: "trippin', "
+        start_ms: 193351
+        end_ms: 193603
+      - text: "I'm "
+        start_ms: 193603
+        end_ms: 193823
+      - text: "juugin', "
+        start_ms: 193823
+        end_ms: 194038
+      - text: "my "
+        start_ms: 194038
+        end_ms: 194256
+      - text: "mental "
+        start_ms: 194256
+        end_ms: 194486
+      - text: "is "
+        start_ms: 194486
+        end_ms: 194657
+      - text: "amazing, "
+        start_ms: 194657
+        end_ms: 195165
+      - text: "brother, "
+        start_ms: 195165
+        end_ms: 195467
+      - text: "pop "
+        start_ms: 195604
+        end_ms: 195833
+      - text: "off, "
+        start_ms: 195833
+        end_ms: 196050
+      - text: "only "
+        start_ms: 196050
+        end_ms: 196274
+      - text: "on "
+        start_ms: 196274
+        end_ms: 196402
+      - text: "occasions, "
+        start_ms: 196402
+        end_ms: 196938
+      - text: "brother"
+        start_ms: 196938
+        end_ms: 197198
+  - text: "Rich ****, momma know I made it, brother, go figure, never caught cases, brother"
+    start_ms: 197418
+    end_ms: 200831
+    words:
+      - text: "Rich "
+        start_ms: 197418
+        end_ms: 197649
+      - text: "****, "
+        start_ms: 197649
+        end_ms: 197878
+      - text: "momma "
+        start_ms: 197878
+        end_ms: 198031
+      - text: "know "
+        start_ms: 198031
+        end_ms: 198236
+      - text: "I "
+        start_ms: 198236
+        end_ms: 198343
+      - text: "made "
+        start_ms: 198343
+        end_ms: 198550
+      - text: "it, "
+        start_ms: 198550
+        end_ms: 198759
+      - text: "brother, "
+        start_ms: 198759
+        end_ms: 199091
+      - text: "go "
+        start_ms: 199196
+        end_ms: 199414
+      - text: "figure, "
+        start_ms: 199414
+        end_ms: 199638
+      - text: "never "
+        start_ms: 199638
+        end_ms: 199849
+      - text: "caught "
+        start_ms: 199849
+        end_ms: 200077
+      - text: "cases, "
+        start_ms: 200077
+        end_ms: 200529
+      - text: "brother"
+        start_ms: 200529
+        end_ms: 200831
+  - text: "Face it, brother, gracious brother, new flows comin', be patient, brother"
+    start_ms: 200920
+    end_ms: 204429
+    words:
+      - text: "Face "
+        start_ms: 200920
+        end_ms: 201200
+      - text: "it, "
+        start_ms: 201200
+        end_ms: 201427
+      - text: "brother, "
+        start_ms: 201427
+        end_ms: 201754
+      - text: "gracious "
+        start_ms: 201881
+        end_ms: 202333
+      - text: "brother, "
+        start_ms: 202333
+        end_ms: 202633
+      - text: "new "
+        start_ms: 202775
+        end_ms: 203014
+      - text: "flows "
+        start_ms: 203014
+        end_ms: 203231
+      - text: "comin', "
+        start_ms: 203231
+        end_ms: 203460
+      - text: "be "
+        start_ms: 203460
+        end_ms: 203694
+      - text: "patient, "
+        start_ms: 203694
+        end_ms: 204134
+      - text: "brother"
+        start_ms: 204134
+        end_ms: 204429
+  - text: "Show my ass and take y'all to class, I can multitask like Megan, brother"
+    start_ms: 204762
+    end_ms: 207999
+    words:
+      - text: "Show "
+        start_ms: 204762
+        end_ms: 204931
+      - text: "my "
+        start_ms: 204931
+        end_ms: 205042
+      - text: "ass "
+        start_ms: 205042
+        end_ms: 205249
+      - text: "and "
+        start_ms: 205249
+        end_ms: 205478
+      - text: "take "
+        start_ms: 205478
+        end_ms: 205691
+      - text: "y'all "
+        start_ms: 205691
+        end_ms: 205823
+      - text: "to "
+        start_ms: 205823
+        end_ms: 205943
+      - text: "class, "
+        start_ms: 205943
+        end_ms: 206139
+      - text: "I "
+        start_ms: 206139
+        end_ms: 206271
+      - text: "can "
+        start_ms: 206271
+        end_ms: 206391
+      - text: "multitask "
+        start_ms: 206391
+        end_ms: 207046
+      - text: "like "
+        start_ms: 207046
+        end_ms: 207272
+      - text: "Megan, "
+        start_ms: 207272
+        end_ms: 207726
+      - text: "brother"
+        start_ms: 207726
+        end_ms: 207999
+  - text: "2021, I ain't takin' no prisoner"
+    start_ms: 209000
+    end_ms: 210805
+    words:
+      - text: "2021, "
+        start_ms: 209000
+        end_ms: 209722
+      - text: "I "
+        start_ms: 209722
+        end_ms: 209865
+      - text: "ain't "
+        start_ms: 209865
+        end_ms: 209987
+      - text: "takin' "
+        start_ms: 209987
+        end_ms: 210215
+      - text: "no "
+        start_ms: 210215
+        end_ms: 210428
+      - text: "prisoner"
+        start_ms: 210428
+        end_ms: 210805
+  - text: "Last year, y'all fucked up all the listener"
+    start_ms: 210805
+    end_ms: 212552
+    words:
+      - text: "Last "
+        start_ms: 210805
+        end_ms: 211047
+      - text: "year, "
+        start_ms: 211047
+        end_ms: 211301
+      - text: "y'all "
+        start_ms: 211301
+        end_ms: 211512
+      - text: "fucked "
+        start_ms: 211512
+        end_ms: 211762
+      - text: "up "
+        start_ms: 211762
+        end_ms: 211890
+      - text: "all "
+        start_ms: 211890
+        end_ms: 212099
+      - text: "the "
+        start_ms: 212099
+        end_ms: 212231
+      - text: "listener"
+        start_ms: 212231
+        end_ms: 212552
+  - text: "Who went platinum? I call that a visitor"
+    start_ms: 212637
+    end_ms: 214301
+    words:
+      - text: "Who "
+        start_ms: 212637
+        end_ms: 212851
+      - text: "went "
+        start_ms: 212851
+        end_ms: 213052
+      - text: "platinum? "
+        start_ms: 213052
+        end_ms: 213425
+      - text: "I "
+        start_ms: 213425
+        end_ms: 213534
+      - text: "call "
+        start_ms: 213534
+        end_ms: 213758
+      - text: "that "
+        start_ms: 213758
+        end_ms: 213867
+      - text: "a "
+        start_ms: 213867
+        end_ms: 213986
+      - text: "visitor"
+        start_ms: 213986
+        end_ms: 214301
+  - text: "Who the fuck backin' 'em? All been falsified"
+    start_ms: 214372
+    end_ms: 216326
+    words:
+      - text: "Who "
+        start_ms: 214372
+        end_ms: 214559
+      - text: "the "
+        start_ms: 214559
+        end_ms: 214667
+      - text: "fuck "
+        start_ms: 214667
+        end_ms: 214889
+      - text: "backin' "
+        start_ms: 214889
+        end_ms: 215100
+      - text: "'em? "
+        start_ms: 215100
+        end_ms: 215275
+      - text: "All "
+        start_ms: 215341
+        end_ms: 215555
+      - text: "been "
+        start_ms: 215555
+        end_ms: 215757
+      - text: "falsified"
+        start_ms: 215757
+        end_ms: 216326
+  - text: "The facts mean this a vaccine and the game need me to survive"
+    start_ms: 216326
+    end_ms: 219046
+    words:
+      - text: "The "
+        start_ms: 216326
+        end_ms: 216434
+      - text: "facts "
+        start_ms: 216434
+        end_ms: 216726
+      - text: "mean "
+        start_ms: 216726
+        end_ms: 217033
+      - text: "this "
+        start_ms: 217033
+        end_ms: 217249
+      - text: "a "
+        start_ms: 217249
+        end_ms: 217355
+      - text: "vaccine "
+        start_ms: 217355
+        end_ms: 217793
+      - text: "and "
+        start_ms: 217793
+        end_ms: 217921
+      - text: "the "
+        start_ms: 217921
+        end_ms: 218029
+      - text: "game "
+        start_ms: 218029
+        end_ms: 218234
+      - text: "need "
+        start_ms: 218234
+        end_ms: 218460
+      - text: "me "
+        start_ms: 218460
+        end_ms: 218586
+      - text: "to "
+        start_ms: 218586
+        end_ms: 218693
+      - text: "survive"
+        start_ms: 218693
+        end_ms: 219046
+  - text: "The Elohim, the rebirth"
+    start_ms: 219046
+    end_ms: 220374
+    words:
+      - text: "The "
+        start_ms: 219046
+        end_ms: 219166
+      - text: "Elohim, "
+        start_ms: 219166
+        end_ms: 219678
+      - text: "the "
+        start_ms: 219678
+        end_ms: 219845
+      - text: "rebirth"
+        start_ms: 219845
+        end_ms: 220374
+  - text: "Before you get to the Father, you gotta holla at me first, bitch"
+    start_ms: 220410
+    end_ms: 222827
+    words:
+      - text: "Before "
+        start_ms: 220410
+        end_ms: 220742
+      - text: "you "
+        start_ms: 220742
+        end_ms: 220857
+      - text: "get "
+        start_ms: 220857
+        end_ms: 221002
+      - text: "to "
+        start_ms: 221002
+        end_ms: 221115
+      - text: "the "
+        start_ms: 221115
+        end_ms: 221239
+      - text: "Father, "
+        start_ms: 221239
+        end_ms: 221441
+      - text: "you "
+        start_ms: 221441
+        end_ms: 221584
+      - text: "gotta "
+        start_ms: 221584
+        end_ms: 221742
+      - text: "holla "
+        start_ms: 221742
+        end_ms: 221951
+      - text: "at "
+        start_ms: 221951
+        end_ms: 222098
+      - text: "me "
+        start_ms: 222098
+        end_ms: 222293
+      - text: "first, "
+        start_ms: 222293
+        end_ms: 222493
+      - text: "bitch"
+        start_ms: 222493
+        end_ms: 222827
+  - text: "Smokin' on top fives"
+    start_ms: 222827
+    end_ms: 224062
+    words:
+      - text: "Smokin' "
+        start_ms: 222827
+        end_ms: 223139
+      - text: "on "
+        start_ms: 223139
+        end_ms: 223366
+      - text: "top "
+        start_ms: 223366
+        end_ms: 223592
+      - text: "fives"
+        start_ms: 223592
+        end_ms: 224062
+  - text: "Motherfuck that album, fuck that single"
+    start_ms: 224451
+    end_ms: 226331
+    words:
+      - text: "Motherfuck "
+        start_ms: 224451
+        end_ms: 224919
+      - text: "that "
+        start_ms: 224919
+        end_ms: 225147
+      - text: "album, "
+        start_ms: 225147
+        end_ms: 225587
+      - text: "fuck "
+        start_ms: 225587
+        end_ms: 225817
+      - text: "that "
+        start_ms: 225817
+        end_ms: 226016
+      - text: "single"
+        start_ms: 226016
+        end_ms: 226331
+  - text: "Burn that hard drive, ain't nobody safe"
+    start_ms: 226331
+    end_ms: 228852
+    words:
+      - text: "Burn "
+        start_ms: 226331
+        end_ms: 226628
+      - text: "that "
+        start_ms: 226628
+        end_ms: 226842
+      - text: "hard "
+        start_ms: 226842
+        end_ms: 227019
+      - text: "drive, "
+        start_ms: 227019
+        end_ms: 227548
+      - text: "ain't "
+        start_ms: 228041
+        end_ms: 228269
+      - text: "nobody "
+        start_ms: 228269
+        end_ms: 228627
+      - text: "safe"
+        start_ms: 228627
+        end_ms: 228852
+  - text: "(Burn that shit)"
+    start_ms: 227325
+    end_ms: 228031
+    words:
+      - text: "(Burn "
+        start_ms: 227325
+        end_ms: 227549
+      - text: "that "
+        start_ms: 227549
+        end_ms: 227784
+      - text: "shit)"
+        start_ms: 227784
+        end_ms: 228031
+  - text: "When I come up killin' everybody that's outside"
+    start_ms: 228850
+    end_ms: 231008
+    words:
+      - text: "When "
+        start_ms: 228850
+        end_ms: 228987
+      - text: "I "
+        start_ms: 228987
+        end_ms: 229188
+      - text: "come "
+        start_ms: 229188
+        end_ms: 229393
+      - text: "up "
+        start_ms: 229393
+        end_ms: 229595
+      - text: "killin' "
+        start_ms: 229595
+        end_ms: 229817
+      - text: "everybody "
+        start_ms: 229817
+        end_ms: 230242
+      - text: "that's "
+        start_ms: 230242
+        end_ms: 230457
+      - text: "outside"
+        start_ms: 230457
+        end_ms: 231008
+  - text: "(Who you with?)"
+    start_ms: 230961
+    end_ms: 231589
+    words:
+      - text: "(Who "
+        start_ms: 230961
+        end_ms: 231121
+      - text: "you "
+        start_ms: 231121
+        end_ms: 231326
+      - text: "with?)"
+        start_ms: 231326
+        end_ms: 231589
+  - text: "Yeah, Kanye changed his life"
+    start_ms: 231599
+    end_ms: 232880
+    words:
+      - text: "Yeah, "
+        start_ms: 231599
+        end_ms: 231832
+      - text: "Kanye "
+        start_ms: 231832
+        end_ms: 232272
+      - text: "changed "
+        start_ms: 232272
+        end_ms: 232472
+      - text: "his "
+        start_ms: 232472
+        end_ms: 232675
+      - text: "life"
+        start_ms: 232675
+        end_ms: 232880
+  - text: "But me, I'm still an old-school Gemini"
+    start_ms: 232880
+    end_ms: 234609
+    words:
+      - text: "But "
+        start_ms: 232880
+        end_ms: 233139
+      - text: "me, "
+        start_ms: 233139
+        end_ms: 233244
+      - text: "I'm "
+        start_ms: 233244
+        end_ms: 233363
+      - text: "still "
+        start_ms: 233363
+        end_ms: 233521
+      - text: "an "
+        start_ms: 233521
+        end_ms: 233653
+      - text: "old-"
+        start_ms: 233653
+        end_ms: 233852
+      - text: "school "
+        start_ms: 233852
+        end_ms: 234059
+      - text: "Gemini"
+        start_ms: 234059
+        end_ms: 234609
+  - text: "(Lil' bitch)"
+    start_ms: 234525
+    end_ms: 235163
+    words:
+      - text: "(Lil' "
+        start_ms: 234525
+        end_ms: 234717
+      - text: "bitch)"
+        start_ms: 234896
+        end_ms: 235163
+  - text: "Let me jump in this bitch"
+    start_ms: 235163
+    end_ms: 236021
+    words:
+      - text: "Let "
+        start_ms: 235163
+        end_ms: 235288
+      - text: "me "
+        start_ms: 235288
+        end_ms: 235414
+      - text: "jump "
+        start_ms: 235414
+        end_ms: 235567
+      - text: "in "
+        start_ms: 235567
+        end_ms: 235670
+      - text: "this "
+        start_ms: 235670
+        end_ms: 235896
+      - text: "bitch"
+        start_ms: 235896
+        end_ms: 236021
+  - text: "Let me jump in this bitch"
+    start_ms: 236031
+    end_ms: 236997
+    words:
+      - text: "Let "
+        start_ms: 236031
+        end_ms: 236211
+      - text: "me "
+        start_ms: 236211
+        end_ms: 236333
+      - text: "jump "
+        start_ms: 236333
+        end_ms: 236465
+      - text: "in "
+        start_ms: 236465
+        end_ms: 236567
+      - text: "this "
+        start_ms: 236567
+        end_ms: 236783
+      - text: "bitch"
+        start_ms: 236783
+        end_ms: 236997
+  - text: "Two phones, but I only bring one in this bitch"
+    start_ms: 236997
+    end_ms: 238799
+    words:
+      - text: "Two "
+        start_ms: 236997
+        end_ms: 237201
+      - text: "phones, "
+        start_ms: 237201
+        end_ms: 237467
+      - text: "but "
+        start_ms: 237467
+        end_ms: 237574
+      - text: "I "
+        start_ms: 237574
+        end_ms: 237691
+      - text: "only "
+        start_ms: 237691
+        end_ms: 237907
+      - text: "bring "
+        start_ms: 237907
+        end_ms: 238171
+      - text: "one "
+        start_ms: 238171
+        end_ms: 238301
+      - text: "in "
+        start_ms: 238301
+        end_ms: 238412
+      - text: "this "
+        start_ms: 238412
+        end_ms: 238630
+      - text: "bitch"
+        start_ms: 238630
+        end_ms: 238799
+  - text: "One daughter, but they all my sons in this bitch"
+    start_ms: 238799
+    end_ms: 240567
+    words:
+      - text: "One "
+        start_ms: 238799
+        end_ms: 239013
+      - text: "daughter, "
+        start_ms: 239013
+        end_ms: 239374
+      - text: "but "
+        start_ms: 239374
+        end_ms: 239500
+      - text: "they "
+        start_ms: 239500
+        end_ms: 239634
+      - text: "all "
+        start_ms: 239634
+        end_ms: 239760
+      - text: "my "
+        start_ms: 239760
+        end_ms: 239965
+      - text: "sons "
+        start_ms: 239965
+        end_ms: 240103
+      - text: "in "
+        start_ms: 240103
+        end_ms: 240246
+      - text: "this "
+        start_ms: 240246
+        end_ms: 240421
+      - text: "bitch"
+        start_ms: 240421
+        end_ms: 240567
+  - text: "No hoes, ain't shit gettin' done in this bitch"
+    start_ms: 240577
+    end_ms: 242347
+    words:
+      - text: "No "
+        start_ms: 240577
+        end_ms: 240781
+      - text: "hoes, "
+        start_ms: 240781
+        end_ms: 241024
+      - text: "ain't "
+        start_ms: 241024
+        end_ms: 241248
+      - text: "shit "
+        start_ms: 241248
+        end_ms: 241453
+      - text: "gettin' "
+        start_ms: 241453
+        end_ms: 241679
+      - text: "done "
+        start_ms: 241679
+        end_ms: 241888
+      - text: "in "
+        start_ms: 241888
+        end_ms: 242029
+      - text: "this "
+        start_ms: 242029
+        end_ms: 242208
+      - text: "bitch"
+        start_ms: 242208
+        end_ms: 242347
+  - text: "I'm scary, I got a gun in this bitch"
+    start_ms: 242357
+    end_ms: 244306
+    words:
+      - text: "I'm "
+        start_ms: 242357
+        end_ms: 242586
+      - text: "scary, "
+        start_ms: 242586
+        end_ms: 243079
+      - text: "I "
+        start_ms: 243079
+        end_ms: 243218
+      - text: "got "
+        start_ms: 243218
+        end_ms: 243384
+      - text: "a "
+        start_ms: 243384
+        end_ms: 243536
+      - text: "gun "
+        start_ms: 243536
+        end_ms: 243681
+      - text: "in "
+        start_ms: 243681
+        end_ms: 243817
+      - text: "this "
+        start_ms: 243817
+        end_ms: 243990
+      - text: "bitch"
+        start_ms: 243990
+        end_ms: 244306
+  - text: "Smokin' on top fives, stop playin', I'm that guy"
+    start_ms: 244306
+    end_ms: 247186
+    words:
+      - text: "Smokin' "
+        start_ms: 244306
+        end_ms: 244610
+      - text: "on "
+        start_ms: 244610
+        end_ms: 244849
+      - text: "top "
+        start_ms: 244849
+        end_ms: 245060
+      - text: "fives, "
+        start_ms: 245060
+        end_ms: 245464
+      - text: "stop "
+        start_ms: 245901
+        end_ms: 246195
+      - text: "playin', "
+        start_ms: 246195
+        end_ms: 246410
+      - text: "I'm "
+        start_ms: 246410
+        end_ms: 246649
+      - text: "that "
+        start_ms: 246649
+        end_ms: 246873
+      - text: "guy"
+        start_ms: 246873
+        end_ms: 247186
+  - text: "Number two DM'ing my bitch"
+    start_ms: 247705
+    end_ms: 249220
+    words:
+      - text: "Number "
+        start_ms: 247705
+        end_ms: 247990
+      - text: "two "
+        start_ms: 247990
+        end_ms: 248186
+      - text: "DM'ing "
+        start_ms: 248186
+        end_ms: 248642
+      - text: "my "
+        start_ms: 248642
+        end_ms: 248896
+      - text: "bitch"
+        start_ms: 248896
+        end_ms: 249220
+  - text: "That's cool, I don't ask why"
+    start_ms: 249506
+    end_ms: 250751
+    words:
+      - text: "That's "
+        start_ms: 249506
+        end_ms: 249754
+      - text: "cool, "
+        start_ms: 249754
+        end_ms: 249998
+      - text: "I "
+        start_ms: 249998
+        end_ms: 250136
+      - text: "don't "
+        start_ms: 250136
+        end_ms: 250249
+      - text: "ask "
+        start_ms: 250249
+        end_ms: 250452
+      - text: "why"
+        start_ms: 250452
+        end_ms: 250751
+
+plain: |
+  Jump in that, summon that bitch (Hah, hah)
+  Jump in that, jump in that fire, jump in that bitch (Hah, hah, hah)
+  Hittin' that fire, jump in that whip, thumbin' that bitch
+  Cum in that bitch, drummin' that (Ho, hah, hah)
+  Drummin' that bitch
+
+  Choppa doin' circles, it's a bird, bird
+  Take him to the party, he's a nerd, pop out
+  I seen **** hit corners in the motherfuckin' 'burbs, huh, pop out
+  Done politickin' with the competition, what's the word? Yeah
+  Put that on my mama, ****, eight in the process, **** tryna tippy-toe through the progress
+  Tongue-tied when the truth is an object, what's the pros and the cons of this next check?
+  Wasn't nobody 'round, I was independent, in the '90s, sittin' bum with the windows tinted
+  Heard a bum got a strap in the party, who the fuck let this **** in the party?
+  Beat 'em up, beat 'em up, beat 'em up, beat 'em up (Ah)
+  I was seein' double in the projects, mad at myself when I put it to the side
+  Mama had to cater for the coupe that we rode after school on the way to Popeyes
+  And **** wanna play both sides, it's a red dot, don't get on the wrong red eye
+  It's a headshot, Damien Kane, woo, them guys, fuck around and bury two of them guys
+
+  I'm OD in Paris, I'm OD in France
+  I thought that I told you, I need the advance
+  Put down your IG and look through my lens
+  A million to grandma, who did I offend?
+  The girl of your dreams to me is a fan
+  I netted ten million and did a lil' dance
+  I'm fuckin' the world, I unzip my pants
+  My uncle G told me that I had a chance
+  So then I popped out and did it again
+  And did it again and did it again
+  I can not respect them, where did he begin?
+  Advice from the council, let nobody in
+  Been swervin' through rumors, avoidin' the trends
+  And duckin' the hoes
+  I'm duckin' the loonies that come with the shows
+  I'm grateful to Man-Man, he opened up doors
+  A bunk on the tour bus to come and compose
+  I reach to the stars on my tippy-toes
+  This greatest success where most **** fold
+  I tell you my past, that shit don't get old
+  But how could you ask like I don't be writin' my raps?
+  These critics got everyone tapped
+  You gotta relax, the city where nobody sleep
+  Just tap in and ask where I'm at, ho
+
+  Smoking on your top five tonight, yeah, tonight
+  Yeah, I'm smokin' on your, what's his name, tonight, tonight
+  Smokin' on you, shores, ain't two-nine, yeah, two
+
+  I am the omega, pgLang, Rollie gang, SIE
+  Don't you address me unless it's with four letters, I thought you'd known better
+  I been duckin' the pandemic, I been, social gimmicks, I been duckin' the overnight activists, yeah
+  I'm not a trending topic, I'm a, hold on, y'all **** playin' with me, man
+
+  I am the omega, pgLang, Rollie gang, SIE
+  Don't you address me unless it's with four letters, bitch, I thought you'd known better
+  I been duckin' the pandemic, I been duckin' the social gimmicks
+  I been duckin' the overnight activists, yeah
+  I'm not a trending topic, I'm a prophet, I answer to Metatron and Gabriel
+  Bitch, looking for a better me, I am a legacy, I come from the seventy
+  The Al Green offspring, guns and the melody, the big shot, wrist on cryotherapy
+  Soon as I press that button, **** better get right like the ambulance comin'
+  Us two ain't alike, he ain't been through nothin', Dave Free got at least one B in the oven
+  I'm trippin', I'm juugin', my mental is amazing, brother, pop off, only on occasions, brother
+  Rich ****, momma know I made it, brother, go figure, never caught cases, brother
+  Face it, brother, gracious brother, new flows comin', be patient, brother
+  Show my ass and take y'all to class, I can multitask like Megan, brother
+
+  2021, I ain't takin' no prisoner
+  Last year, y'all fucked up all the listener
+  Who went platinum? I call that a visitor
+  Who the fuck backin' 'em? All been falsified
+  The facts mean this a vaccine and the game need me to survive
+  The Elohim, the rebirth
+  Before you get to the Father, you gotta holla at me first, bitch
+  Smokin' on top fives
+  Motherfuck that album, fuck that single
+  Burn that hard drive, ain't nobody safe (Burn that shit)
+  When I come up killin' everybody that's outside (Who you with?)
+  Yeah, Kanye changed his life
+  But me, I'm still an old-school Gemini (Lil' bitch)
+  Let me jump in this bitch
+
+  Let me jump in this bitch
+  Two phones, but I only bring one in this bitch
+  One daughter, but they all my sons in this bitch
+  No hoes, ain't shit gettin' done in this bitch
+  I'm scary, I got a gun in this bitch
+  Smokin' on top fives, stop playin', I'm that guy
+  Number two DM'ing my bitch
+  That's cool, I don't ask why

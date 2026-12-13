@@ -1,24 +1,42 @@
 package server
 
 import (
+	"context"
 	"fmt"
+	"hash/fnv"
+	"math/rand"
 	"net/http"
+	"net/url"
 	"sort"
 	"strconv"
+	"strings"
+	"unicode"
 
-	"github.com/ctag07/Lyra/internal/db"
-	"github.com/ctag07/Lyra/internal/subsonic"
-	"github.com/ctag07/Lyra/internal/types"
+	"github.com/rapidfuge/onzoku/internal/db"
+	"github.com/rapidfuge/onzoku/internal/subsonic"
+	"github.com/rapidfuge/onzoku/internal/types"
 )
+
+func hasLibraryAccess(user *types.User, libraryID int) bool {
+	for _, id := range user.Folder {
+		if id == libraryID {
+			return true
+		}
+	}
+	return false
+}
 
 func (s *Server) getMusicFoldersHandler(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	user := subsonic.UserFromContext(ctx)
-	libs, _ := s.store.Core.GetAllLibraries(ctx)
+	libs, err := s.store.Core.GetAllLibraries(ctx)
+	if err != nil {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+		return
+	}
 
 	var folders []types.MusicFolder
 	for _, l := range libs {
-		// Filter based on user access
 		for _, allowedID := range user.Folder {
 			if l.ID == allowedID {
 				folders = append(folders, l.ToAPI())
@@ -36,15 +54,39 @@ func (s *Server) getIndexesHandler(w http.ResponseWriter, r *http.Request) {
 	user := subsonic.UserFromContext(ctx)
 	libID, _ := strconv.Atoi(r.Form.Get("musicFolderId"))
 
-	// OpenSubsonic contract: without musicFolderId, index the user's
-	// accessible libraries (mirrors getMusicDirectory with empty id).
 	var models []*db.FolderModel
-	if libID > 0 {
-		models, _ = s.store.Core.GetRootFolders(ctx, libID)
-	} else {
+	var err error
+	if libID > 0 && hasLibraryAccess(user, libID) {
+		models, err = s.store.Core.GetRootFolders(ctx, libID)
+	} else if libID == 0 {
 		for _, fid := range user.Folder {
-			folders, _ := s.store.Core.GetRootFolders(ctx, fid)
+			folders, ferr := s.store.Core.GetRootFolders(ctx, fid)
+			if ferr != nil {
+				err = ferr
+				break
+			}
 			models = append(models, folders...)
+		}
+	}
+	if err != nil {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+		return
+	}
+
+	var lastModified int64
+	for _, m := range models {
+		if ms := m.ModifiedAt.UnixMilli(); ms > lastModified {
+			lastModified = ms
+		}
+	}
+
+	if v := r.Form.Get("ifModifiedSince"); v != "" {
+		since, perr := strconv.ParseInt(v, 10, 64)
+		if perr == nil && lastModified <= since {
+			resp := subsonic.NewResponse(nil)
+			resp.Indexes = &types.Indexes{LastModified: lastModified, IgnoredArticles: "The"}
+			s.respond(w, r, resp)
+			return
 		}
 	}
 
@@ -55,6 +97,7 @@ func (s *Server) getIndexesHandler(w http.ResponseWriter, r *http.Request) {
 
 	resp := subsonic.NewResponse(nil)
 	resp.Indexes = &types.Indexes{
+		LastModified:    lastModified,
 		IgnoredArticles: "The",
 		Child:           children,
 	}
@@ -71,7 +114,6 @@ func (s *Server) getMusicDirectoryHandler(w http.ResponseWriter, r *http.Request
 	var tracks []*db.TrackModel
 
 	if id == "" {
-		// OpenSubsonic contract: empty id = library root(s).
 		for _, fid := range user.Folder {
 			folders, _ := s.store.Core.GetRootFolders(ctx, fid)
 			subDirs = append(subDirs, folders...)
@@ -79,7 +121,7 @@ func (s *Server) getMusicDirectoryHandler(w http.ResponseWriter, r *http.Request
 		dir = &db.FolderModel{ID: "", Name: ""}
 	} else {
 		var err error
-		dir, err = s.store.Core.GetFolder(ctx, id)
+		dir, err = s.store.Core.GetFolder(ctx, user.ID, id)
 		if err != nil {
 			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 			return
@@ -88,7 +130,7 @@ func (s *Server) getMusicDirectoryHandler(w http.ResponseWriter, r *http.Request
 			s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
 			return
 		}
-		subDirs, _ = s.store.Core.GetFoldersByParent(ctx, id)
+		subDirs, _ = s.store.Core.GetFoldersByParent(ctx, user.ID, id)
 		tracks, _ = s.store.Tracks.GetTracksByFolder(ctx, user.ID, id)
 	}
 
@@ -112,11 +154,29 @@ func (s *Server) getMusicDirectoryHandler(w http.ResponseWriter, r *http.Request
 func (s *Server) getGenresHandler(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	user := subsonic.UserFromContext(ctx)
-	genres, _ := s.store.Tracks.GetGenreStats(ctx, user.ID)
+	genres, err := s.store.Tracks.GetGenreStats(ctx, user.ID)
+	if err != nil {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+		return
+	}
 
 	resp := subsonic.NewResponse(nil)
 	resp.Genres = &types.Genres{Genre: genres}
 	s.respond(w, r, resp)
+}
+
+func indexLetter(name string) string {
+	if name == "" {
+		return "#"
+	}
+	r := []rune(name)[0]
+	if r >= 'a' && r <= 'z' {
+		return string(unicode.ToUpper(r))
+	}
+	if (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') {
+		return string(r)
+	}
+	return "#"
 }
 
 func (s *Server) getArtistsHandler(w http.ResponseWriter, r *http.Request) {
@@ -124,20 +184,18 @@ func (s *Server) getArtistsHandler(w http.ResponseWriter, r *http.Request) {
 	user := subsonic.UserFromContext(ctx)
 	libID, _ := strconv.Atoi(r.Form.Get("musicFolderId"))
 
-	artists, _ := s.store.Artists.GetArtists(ctx, user.ID, libID, "name")
+	var artists []*db.ArtistModel
+	if libID == 0 || hasLibraryAccess(user, libID) {
+		artists, _ = s.store.Artists.GetArtists(ctx, user.ID, libID, "name")
+	}
 
 	indicesMap := make(map[string][]types.ArtistID3)
 	for _, a := range artists {
-		firstChar := " "
-		if len(a.Name) > 0 {
-			firstChar = string(a.Name[0])
-		}
-		indicesMap[firstChar] = append(indicesMap[firstChar], a.ToAPI())
+		letter := indexLetter(a.Name)
+		indicesMap[letter] = append(indicesMap[letter], a.ToAPI())
 	}
 
 	var indices []types.IndexID3
-	// Map iteration is unordered; OpenSubsonic clients rely on the
-	// index being sorted by its letter.
 	keys := make([]string, 0, len(indicesMap))
 	for k := range indicesMap {
 		keys = append(keys, k)
@@ -156,6 +214,10 @@ func (s *Server) getArtistHandler(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	user := subsonic.UserFromContext(ctx)
 	id := r.Form.Get("id")
+	if id == "" {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrMissingParameter))
+		return
+	}
 
 	cacheKey := fmt.Sprintf("artist:%s:%s", user.ID, id)
 	if cached, ok := s.cache.Metadata.Get(cacheKey); ok {
@@ -165,13 +227,21 @@ func (s *Server) getArtistHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	artist, _ := s.store.Artists.GetArtist(ctx, user.ID, id)
+	artist, err := s.store.Artists.GetArtist(ctx, user.ID, id)
+	if err != nil {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+		return
+	}
 	if artist == nil {
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
 		return
 	}
 
-	albums, _ := s.store.Albums.GetAlbumsByArtist(ctx, user.ID, id)
+	albums, err := s.store.Albums.GetAlbumsByArtist(ctx, user.ID, id)
+	if err != nil {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+		return
+	}
 	apiAlbums := make([]types.AlbumID3, len(albums))
 	for i, al := range albums {
 		apiAlbums[i] = al.ToAPI()
@@ -193,6 +263,10 @@ func (s *Server) getAlbumHandler(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	user := subsonic.UserFromContext(ctx)
 	id := r.Form.Get("id")
+	if id == "" {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrMissingParameter))
+		return
+	}
 
 	cacheKey := fmt.Sprintf("album:%s:%s", user.ID, id)
 	if cached, ok := s.cache.Metadata.Get(cacheKey); ok {
@@ -202,13 +276,21 @@ func (s *Server) getAlbumHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	album, _ := s.store.Albums.GetAlbum(ctx, user.ID, id)
+	album, err := s.store.Albums.GetAlbum(ctx, user.ID, id)
+	if err != nil {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+		return
+	}
 	if album == nil {
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
 		return
 	}
 
-	tracks, _ := s.store.Tracks.GetTracksByAlbum(ctx, user.ID, id)
+	tracks, err := s.store.Tracks.GetTracksByAlbum(ctx, user.ID, id)
+	if err != nil {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+		return
+	}
 	apiTracks := make([]types.Child, len(tracks))
 	for i, t := range tracks {
 		apiTracks[i] = t.ToAPI()
@@ -230,6 +312,10 @@ func (s *Server) getSongHandler(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	user := subsonic.UserFromContext(ctx)
 	id := r.Form.Get("id")
+	if id == "" {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrMissingParameter))
+		return
+	}
 
 	cacheKey := fmt.Sprintf("track:%s:%s", user.ID, id)
 	if cached, ok := s.cache.Metadata.Get(cacheKey); ok {
@@ -240,8 +326,13 @@ func (s *Server) getSongHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	track, _ := s.store.Tracks.GetTrack(ctx, user.ID, id)
+	track, err := s.store.Tracks.GetTrack(ctx, user.ID, id)
+	if err != nil {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+		return
+	}
 	if track == nil {
+		s.log.Debug("getsong: get track (DBG no row)", "id", id, "user", user.ID)
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
 		return
 	}
@@ -256,63 +347,717 @@ func (s *Server) getSongHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) getTopSongsHandler(w http.ResponseWriter, r *http.Request) {
-	// TODO: Implement external metadata provider (Last.fm) to fetch global top tracks for an artist
+	ctx := r.Context()
+	user := subsonic.UserFromContext(ctx)
+	q := r.Form
+
+	count, _ := strconv.Atoi(q.Get("count"))
+	if count <= 0 {
+		count = 50
+	}
+
+	var (
+		artist *db.ArtistModel
+		err    error
+	)
+	switch {
+	case q.Get("id") != "":
+		artist, err = s.store.Artists.GetArtist(ctx, user.ID, q.Get("id"))
+		if err != nil {
+			s.log.Debug("getTopSongs: artist lookup", "id", q.Get("id"), "err", err)
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+			return
+		}
+	case q.Get("artist") != "":
+		artist, err = s.store.Artists.GetArtistByName(ctx, user.ID, q.Get("artist"))
+		if err != nil {
+			s.log.Debug("getTopSongs: artist lookup", "artist", q.Get("artist"), "err", err)
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+			return
+		}
+	}
+	if artist == nil && (q.Get("id") != "" || q.Get("artist") != "") {
+		s.log.Debug("getTopSongs: unknown artist", "id", q.Get("id"), "artist", q.Get("artist"))
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
+		return
+	}
+
+	var models []*db.TrackModel
+	if artist != nil {
+		models, err = s.artistTopSongs(ctx, user, artist, count)
+	} else {
+		models, err = s.store.Tracks.GetTopSongs(ctx, user.ID, count)
+	}
+	if err != nil {
+		s.log.Debug("getTopSongs: query", "user", user.ID, "err", err)
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+		return
+	}
+
+	songs := make([]types.Child, 0, len(models))
+	for _, m := range models {
+		songs = append(songs, m.ToAPI())
+	}
 	resp := subsonic.NewResponse(nil)
-	resp.TopSongs = &types.TopSongs{Song: []types.Child{}}
+	resp.TopSongs = &types.TopSongs{Song: songs}
 	s.respond(w, r, resp)
 }
 
+func (s *Server) artistTopSongs(ctx context.Context, user *types.User, artist *db.ArtistModel, count int) ([]*db.TrackModel, error) {
+	if s.listenBz != nil && artist.MusicBrainzArtistID != "" {
+		remote, rerr := s.listenBz.TopRecordingsForArtist(ctx, artist.MusicBrainzArtistID)
+		if rerr != nil {
+			s.log.Debug("getTopSongs: listenbrainz popularity", "artist", artist.Name, "err", rerr)
+		} else if len(remote) > 0 {
+			local, lerr := s.store.Tracks.GetTracksByArtist(ctx, user.ID, artist.ID, 0)
+			if lerr != nil {
+				return nil, lerr
+			}
+			byMBID := make(map[string]*db.TrackModel, len(local))
+			byTitle := make(map[string]*db.TrackModel, len(local))
+			for _, t := range local {
+				if t.MusicBrainzRecordingID != "" {
+					if _, ok := byMBID[t.MusicBrainzRecordingID]; !ok {
+						byMBID[t.MusicBrainzRecordingID] = t
+					}
+				}
+				k := normTitle(t.Title)
+				if _, ok := byTitle[k]; !ok {
+					byTitle[k] = t
+				}
+			}
+			var out []*db.TrackModel
+			seen := make(map[string]bool)
+			for _, rt := range remote {
+				var t *db.TrackModel
+				if rt.RecordingMBID != "" {
+					t = byMBID[rt.RecordingMBID]
+				}
+				if t == nil && rt.RecordingName != "" {
+					t = byTitle[normTitle(rt.RecordingName)]
+				}
+				if t != nil && !seen[t.ID] {
+					seen[t.ID] = true
+					out = append(out, t)
+				}
+			}
+			if len(out) > 0 {
+				if len(out) > count {
+					out = out[:count]
+				}
+				return out, nil
+			}
+		}
+	}
+	if models, perr := s.store.Tracks.GetTopSongsByArtist(ctx, user.ID, artist.ID, count); perr != nil {
+		return nil, perr
+	} else if len(models) > 0 {
+		return models, nil
+	}
+	return s.store.Tracks.GetArtistTracksAlbumOrder(ctx, user.ID, artist.ID, count)
+}
+
+func normTitle(s string) string {
+	return strings.ToLower(strings.TrimSpace(s))
+}
+
 func (s *Server) getSimilarSongsHandler(w http.ResponseWriter, r *http.Request) {
-	// TODO: Implement recommendation logic or external API lookup (Last.fm)
+	ctx := r.Context()
+	user := subsonic.UserFromContext(ctx)
+	id := r.Form.Get("id")
+	if id == "" {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrMissingParameter))
+		return
+	}
+	count := r.Form.Get("count")
+	if count == "" {
+		count = "50"
+	}
+	n, _ := strconv.Atoi(count)
+	if n <= 0 {
+		n = 50
+	}
+
+	anchor, err := s.store.Tracks.GetTrack(ctx, user.ID, id)
+	if err != nil || anchor == nil {
+		artist, aerr := s.store.Artists.GetArtist(ctx, user.ID, id)
+		if aerr != nil || artist == nil {
+			s.log.Debug("getSimilarSongs: unknown song/artist id", "id", id, "user", user.ID, "err", err)
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
+			return
+		}
+		songs, serr := s.similarForArtist(ctx, user, id, n, "")
+		if serr != nil {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
+			return
+		}
+		resp := subsonic.NewResponse(nil)
+		resp.SimilarSongs = &types.SimilarSongs{Song: songs}
+		s.respond(w, r, resp)
+		return
+	}
+
+	songs, err := s.similarSongsForTrack(ctx, user, anchor, n)
+	if err != nil {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
+		return
+	}
+
 	resp := subsonic.NewResponse(nil)
-	resp.SimilarSongs = &types.SimilarSongs{Song: []types.Child{}}
+	resp.SimilarSongs = &types.SimilarSongs{Song: songs}
 	s.respond(w, r, resp)
 }
 
 func (s *Server) getSimilarSongs2Handler(w http.ResponseWriter, r *http.Request) {
-	// TODO: Implement recommendation logic or external API lookup (Last.fm)
+	ctx := r.Context()
+	user := subsonic.UserFromContext(ctx)
+	id := r.Form.Get("id")
+	if id == "" {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrMissingParameter))
+		return
+	}
+	count := r.Form.Get("count")
+	if count == "" {
+		count = "50"
+	}
+	n, _ := strconv.Atoi(count)
+	if n <= 0 {
+		n = 50
+	}
+
+	artist, err := s.store.Artists.GetArtist(ctx, user.ID, id)
+	if err != nil || artist == nil {
+		anchor, terr := s.store.Tracks.GetTrack(ctx, user.ID, id)
+		if terr != nil || anchor == nil {
+			s.log.Debug("getSimilarSongs2: unknown artist/song id", "id", id, "user", user.ID, "err", err)
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
+			return
+		}
+		songs, serr := s.similarSongsForTrack(ctx, user, anchor, n)
+		if serr != nil {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
+			return
+		}
+		resp := subsonic.NewResponse(nil)
+		resp.SimilarSongs2 = &types.SimilarSongs2{Song: songs}
+		s.respond(w, r, resp)
+		return
+	}
+
+	songs, err := s.similarForArtist(ctx, user, id, n, "")
+	if err != nil {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
+		return
+	}
+
 	resp := subsonic.NewResponse(nil)
-	resp.SimilarSongs2 = &types.SimilarSongs2{Song: []types.Child{}}
+	resp.SimilarSongs2 = &types.SimilarSongs2{Song: songs}
 	s.respond(w, r, resp)
 }
 
+func (s *Server) similarForArtist(ctx context.Context, user *types.User, artistID string, count int, anchorID string) ([]types.Child, error) {
+	limit := count
+	if anchorID != "" {
+		limit++
+	}
+	own, err := s.store.Tracks.GetTracksByArtist(ctx, user.ID, artistID, limit)
+	if err != nil {
+		return nil, err
+	}
+	genres := genresOf(own)
+	if anchorID != "" {
+		own = removeID(own, anchorID)
+	}
+
+	var fill []*db.TrackModel
+	if len(own) < count && len(genres) > 0 {
+		fill, err = s.store.Tracks.GetTracksByGenresExcludingArtist(ctx, user.ID, genres, artistID, count)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	var out []types.Child
+	for _, t := range rankSimilar(own, fill, count) {
+		if t.ID == anchorID {
+			continue
+		}
+		out = append(out, t.ToAPI())
+	}
+	if out == nil {
+		out = []types.Child{}
+	}
+	return out, nil
+}
+
+func removeID(tracks []*db.TrackModel, id string) []*db.TrackModel {
+	out := make([]*db.TrackModel, 0, len(tracks))
+	for _, t := range tracks {
+		if t.ID != id {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+type similarScored struct {
+	t     *db.TrackModel
+	score float64
+}
+
+func (s *Server) similarSongsForTrack(ctx context.Context, user *types.User, anchor *db.TrackModel, count int) ([]types.Child, error) {
+	pool, err := s.store.Tracks.GetVisibleTracks(ctx, user.ID)
+	if err != nil {
+		return nil, err
+	}
+
+	boosts := make(map[string]float64)
+	if s.listenBz != nil && anchor.MusicBrainzRecordingID != "" {
+		if sims, serr := s.listenBz.SimilarRecordings(ctx, anchor.MusicBrainzRecordingID); serr != nil {
+			s.log.Debug("getSimilarSongs: listenbrainz similar-recordings", "err", serr)
+		} else if len(sims) > 0 {
+			poolMBID := make(map[string]string, len(pool))
+			poolKey := make(map[string]string, len(pool))
+			for _, t := range pool {
+				if t.MusicBrainzRecordingID != "" {
+					poolMBID[t.MusicBrainzRecordingID] = t.ID
+				}
+				poolKey[normTitle(t.Artist)+"|"+normTitle(t.Title)] = t.ID
+			}
+			for _, sim := range sims {
+				id := poolMBID[sim.RecordingMBID]
+				if id == "" && sim.ArtistName != "" && sim.RecordingName != "" {
+					id = poolKey[normTitle(sim.ArtistName)+"|"+normTitle(sim.RecordingName)]
+				}
+				if id != "" {
+					if b := sim.Score; b > boosts[id] {
+						boosts[id] = b
+					}
+				}
+			}
+		}
+	}
+
+	scored := make([]similarScored, 0, len(pool))
+	for _, t := range pool {
+		if t.ID == anchor.ID {
+			continue
+		}
+		scored = append(scored, similarScored{t, trackSimilarity(anchor, t) + boosts[t.ID]})
+	}
+
+	mixed := buildSimilarMix(scored, user.ID+"|"+anchor.ID, count)
+	out := make([]types.Child, 0, len(mixed))
+	for _, t := range mixed {
+		out = append(out, t.ToAPI())
+	}
+	return out, nil
+}
+
+func trackSimilarity(base, cand *db.TrackModel) float64 {
+	var score float64
+
+	if bg := normTitle(base.Genre); bg != "" && bg == normTitle(cand.Genre) {
+		score += 20
+	} else if len(base.GenresJSON) > 0 && len(cand.GenresJSON) > 0 {
+	outer:
+		for _, g1 := range base.GenresJSON {
+			for _, g2 := range cand.GenresJSON {
+				if normTitle(g1.Name) != "" && normTitle(g1.Name) == normTitle(g2.Name) {
+					score += 15
+					break outer
+				}
+			}
+		}
+	}
+
+	baseSet, candSet := artistSet(base), artistSet(cand)
+	common := 0
+	for id := range baseSet {
+		if candSet[id] {
+			common++
+		}
+	}
+	if common > 0 {
+		score += 4
+		if common == len(baseSet) {
+			score += 2
+		}
+	}
+
+	if base.AlbumID.Valid && cand.AlbumID.Valid && base.AlbumID.String == cand.AlbumID.String {
+		score += 2
+	}
+
+	if base.BPM > 0 && cand.BPM > 0 {
+		switch d := absInt(base.BPM - cand.BPM); {
+		case d <= 5:
+			score += 12
+		case d <= 10:
+			score += 8
+		case d <= 20:
+			score += 4
+		}
+	}
+	if base.Year > 0 && cand.Year > 0 {
+		switch d := absInt(base.Year - cand.Year); {
+		case d <= 3:
+			score += 8
+		case d <= 7:
+			score += 5
+		case d <= 15:
+			score += 2
+		}
+	}
+	if base.StarredAt.Valid && cand.StarredAt.Valid {
+		score += 25
+	}
+	if base.UserRating != 0 && cand.UserRating != 0 {
+		switch d := absInt(base.UserRating - cand.UserRating); {
+		case d == 0:
+			score += 20
+		case d <= 1:
+			score += 15
+		case d <= 2:
+			score += 8
+		}
+	}
+	if base.PlayCount > 0 && cand.PlayCount > 0 {
+		d := absInt(int(base.PlayCount) - int(cand.PlayCount))
+		if b := 20 - float64(d)/5; b > 0 {
+			score += b
+		}
+	}
+	return score
+}
+
+func absInt(v int) int {
+	if v < 0 {
+		return -v
+	}
+	return v
+}
+
+func artistSet(t *db.TrackModel) map[string]bool {
+	set := make(map[string]bool)
+	if t.ArtistID.Valid {
+		set[t.ArtistID.String] = true
+	}
+	if len(t.ArtistsJSON) > 0 {
+		for _, a := range t.ArtistsJSON {
+			if a.ID != "" {
+				set[a.ID] = true
+			} else if a.Name != "" {
+				set["n:"+normTitle(a.Name)] = true
+			}
+		}
+	}
+	return set
+}
+
+func buildSimilarMix(scored []similarScored, seed string, count int) []*db.TrackModel {
+	if len(scored) == 0 || count <= 0 {
+		return nil
+	}
+	maxScore := 0.0
+	for _, it := range scored {
+		if it.score > maxScore {
+			maxScore = it.score
+		}
+	}
+	var tiers [4][]*db.TrackModel
+	for _, it := range scored {
+		switch {
+		case it.score == 0:
+			tiers[3] = append(tiers[3], it.t)
+		case maxScore > 0 && it.score >= maxScore*0.6:
+			tiers[0] = append(tiers[0], it.t)
+		case maxScore > 0 && it.score >= maxScore*0.25:
+			tiers[1] = append(tiers[1], it.t)
+		default:
+			tiers[2] = append(tiers[2], it.t)
+		}
+	}
+	rng := rand.New(rand.NewSource(int64(fnvHash64(seed))))
+	for i := range tiers {
+		rng.Shuffle(len(tiers[i]), func(a, b int) {
+			tiers[i][a], tiers[i][b] = tiers[i][b], tiers[i][a]
+		})
+	}
+	var ordered []*db.TrackModel
+	for i := range tiers {
+		ordered = append(ordered, interleaveArtists(tiers[i])...)
+	}
+
+	const minArtistGap = 3
+	result := make([]*db.TrackModel, 0, count)
+	pending := ordered
+	for len(result) < count && len(pending) > 0 {
+		placed := false
+		for i, t := range pending {
+			if !artistTooClose(t, result, minArtistGap) {
+				result = append(result, t)
+				pending = append(pending[:i], pending[i+1:]...)
+				placed = true
+				break
+			}
+		}
+		if !placed {
+			result = append(result, pending[0])
+			pending = pending[1:]
+		}
+	}
+	return result
+}
+
+func interleaveArtists(tracks []*db.TrackModel) []*db.TrackModel {
+	idx := make(map[string]int)
+	var queues [][]*db.TrackModel
+	for _, t := range tracks {
+		key := ""
+		if t.ArtistID.Valid {
+			key = t.ArtistID.String
+		} else {
+			key = "n:" + normTitle(t.Artist)
+		}
+		i, ok := idx[key]
+		if !ok {
+			i = len(queues)
+			idx[key] = i
+			queues = append(queues, nil)
+		}
+		queues[i] = append(queues[i], t)
+	}
+	out := make([]*db.TrackModel, 0, len(tracks))
+	round := 0
+	for len(out) < len(tracks) {
+		added := false
+		for q := 0; q < len(queues); q++ {
+			i := (q + round) % len(queues)
+			if len(queues[i]) > 0 {
+				out = append(out, queues[i][0])
+				queues[i] = queues[i][1:]
+				added = true
+			}
+		}
+		if !added {
+			break
+		}
+		round++
+	}
+	return out
+}
+
+func artistTooClose(t *db.TrackModel, placed []*db.TrackModel, minArtistGap int) bool {
+	set := artistSet(t)
+	back := minArtistGap
+	if back > len(placed) {
+		back = len(placed)
+	}
+	for b := 1; b <= back; b++ {
+		other := artistSet(placed[len(placed)-b])
+		for k := range set {
+			if other[k] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func fnvHash64(s string) uint64 {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(s))
+	return h.Sum64()
+}
+
+func (s *Server) resolveArtistForInfo(ctx context.Context, user *types.User, id string) *db.ArtistModel {
+	if a, err := s.store.Artists.GetArtist(ctx, user.ID, id); err == nil && a != nil {
+		return a
+	}
+	if a, err := s.store.Artists.GetArtistByName(ctx, user.ID, id); err == nil && a != nil {
+		return a
+	}
+	if al, err := s.store.Albums.GetAlbum(ctx, user.ID, id); err == nil && al != nil && al.AlbumArtistID.Valid {
+		if a, err := s.store.Artists.GetArtist(ctx, user.ID, al.AlbumArtistID.String); err == nil && a != nil {
+			return a
+		}
+	}
+	if t, err := s.store.Tracks.GetTrack(ctx, user.ID, id); err == nil && t != nil && t.ArtistID.Valid {
+		if a, err := s.store.Artists.GetArtist(ctx, user.ID, t.ArtistID.String); err == nil && a != nil {
+			return a
+		}
+	}
+	return nil
+}
+
+func (s *Server) publicCoverURL(ctx context.Context, r *http.Request, userID, coverID string, size int) string {
+	tok, err := s.store.Interactions.GetOrCreateCoverShare(ctx, coverID, userID)
+	if err != nil || tok == "" {
+		return ""
+	}
+	base := strings.TrimRight(s.config.PublicURLBase(), "/")
+	if base == "" {
+		scheme := "http"
+		if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+			scheme = "https"
+		}
+		base = scheme + "://" + r.Host
+	}
+	u := base + "/rest/publicCover.view?id=" + url.QueryEscape(coverID) + "&token=" + url.QueryEscape(tok)
+	if size > 0 {
+		u += "&size=" + strconv.Itoa(size)
+	}
+	return u
+}
+
+func parseSimilarParams(q url.Values) (int, bool) {
+	count := 0
+	if v := q.Get("count"); v != "" {
+		if c, err := strconv.Atoi(v); err == nil && c > 0 {
+			count = c
+		}
+	}
+	includeNotPresent := false
+	if v := q.Get("includeNotPresent"); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			includeNotPresent = b
+		}
+	}
+	return count, includeNotPresent
+}
+
+func (s *Server) fillSimilarArtists(ctx context.Context, user *types.User, a *db.ArtistModel, count int, includeNotPresent bool) []types.ArtistID3 {
+	out := make([]types.ArtistID3, 0, len(a.SimilarArtists))
+	for _, n := range a.SimilarArtists {
+		if sa, err := s.store.Artists.GetArtistByName(ctx, user.ID, n); err == nil && sa != nil {
+			out = append(out, sa.ToAPI())
+		} else if includeNotPresent {
+			out = append(out, types.ArtistID3{Name: n})
+		}
+		if count > 0 && len(out) >= count {
+			break
+		}
+	}
+	return out
+}
+
 func (s *Server) getArtistInfoHandler(w http.ResponseWriter, r *http.Request) {
-	// TODO: Implement Last.fm/MusicBrainz fetcher for artist biography and images
+	ctx := r.Context()
+	user := subsonic.UserFromContext(ctx)
+	id := strings.TrimPrefix(r.Form.Get("id"), "ar-")
+	if id == "" {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrMissingParameter))
+		return
+	}
+	a := s.resolveArtistForInfo(ctx, user, id)
+	if a == nil {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
+		return
+	}
+	info := &types.ArtistInfo{}
+	if a.Biography != "" {
+		info.Biography = a.Biography
+	}
+	info.MusicBrainzID = a.MusicBrainzArtistID
+	if a.LargeImageURL != "" {
+		info.LargeImageURL = s.publicCoverURL(ctx, r, user.ID, "ar-"+a.ID, 0)
+	}
+	s.artistInfo.Enqueue(ctx, a.ID)
 	resp := subsonic.NewResponse(nil)
-	resp.ArtistInfo = &types.ArtistInfo{}
+	resp.ArtistInfo = info
 	s.respond(w, r, resp)
 }
 
 func (s *Server) getArtistInfo2Handler(w http.ResponseWriter, r *http.Request) {
-	// TODO: Implement Last.fm/MusicBrainz fetcher for artist biography and images
+	ctx := r.Context()
+	user := subsonic.UserFromContext(ctx)
+	id := strings.TrimPrefix(r.Form.Get("id"), "ar-")
+	if id == "" {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrMissingParameter))
+		return
+	}
+	a := s.resolveArtistForInfo(ctx, user, id)
+	if a == nil {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
+		return
+	}
+	info := &types.ArtistInfo2{}
+	if a.Biography != "" {
+		info.Biography = a.Biography
+	}
+	info.MusicBrainzID = a.MusicBrainzArtistID
+	if a.LargeImageURL != "" {
+		info.LargeImageURL = s.publicCoverURL(ctx, r, user.ID, "ar-"+a.ID, 0)
+	}
+	count, includeNotPresent := parseSimilarParams(r.Form)
+	info.SimilarArtist = s.fillSimilarArtists(ctx, user, a, count, includeNotPresent)
+	s.artistInfo.Enqueue(ctx, a.ID)
 	resp := subsonic.NewResponse(nil)
-	resp.ArtistInfo2 = &types.ArtistInfo2{}
+	resp.ArtistInfo2 = info
 	s.respond(w, r, resp)
 }
 
 func (s *Server) getAlbumInfoHandler(w http.ResponseWriter, r *http.Request) {
-	// TODO: Implement Last.fm/MusicBrainz fetcher for album notes and images
-	resp := subsonic.NewResponse(nil)
-	resp.AlbumInfo = &types.AlbumInfo{}
-	s.respond(w, r, resp)
+	s.respondAlbumInfo(w, r)
 }
 
 func (s *Server) getAlbumInfo2Handler(w http.ResponseWriter, r *http.Request) {
-	// TODO: Implement Last.fm/MusicBrainz fetcher for album notes and images
+	s.respondAlbumInfo(w, r)
+}
+
+func (s *Server) respondAlbumInfo(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	user := subsonic.UserFromContext(ctx)
+	id := strings.TrimPrefix(r.Form.Get("id"), "al-")
+	if id == "" {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrMissingParameter))
+		return
+	}
+	a, err := s.store.Albums.GetAlbum(ctx, user.ID, id)
+	if err != nil {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+		return
+	}
+	if a == nil {
+		if t, terr := s.store.Tracks.GetTrack(ctx, user.ID, id); terr == nil && t != nil && t.AlbumID.Valid {
+			a, err = s.store.Albums.GetAlbum(ctx, user.ID, t.AlbumID.String)
+			if err != nil {
+				s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+				return
+			}
+		}
+	}
+	if a == nil {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
+		return
+	}
+	info := &types.AlbumInfo{}
+	if a.Description != "" {
+		info.Notes = a.Description
+	}
+	info.MusicBrainzID = a.MusicBrainzAlbumID
+	if a.SmallImageURL != "" {
+		info.SmallImageURL = s.publicCoverURL(ctx, r, user.ID, "al-"+a.ID, 120)
+	}
+	if a.MediumImageURL != "" {
+		info.MediumImageURL = s.publicCoverURL(ctx, r, user.ID, "al-"+a.ID, 220)
+	}
+	if a.LargeImageURL != "" {
+		info.LargeImageURL = s.publicCoverURL(ctx, r, user.ID, "al-"+a.ID, 384)
+	}
+	s.albumInfo.Enqueue(ctx, a.ID)
 	resp := subsonic.NewResponse(nil)
-	resp.AlbumInfo = &types.AlbumInfo{}
+	resp.AlbumInfo = info
 	s.respond(w, r, resp)
 }
 
 func (s *Server) getVideosHandler(w http.ResponseWriter, r *http.Request) {
-	// Videos are explicitly not supported in Lyra.
-	// Return an empty list to allow clients to behave gracefully.
 	resp := subsonic.NewResponse(nil)
 	resp.Videos = &types.Videos{Video: []types.Child{}}
 	s.respond(w, r, resp)
 }
 
 func (s *Server) getVideoInfoHandler(w http.ResponseWriter, r *http.Request) {
-	// Videos are explicitly not supported in Lyra.
 	s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
 }

@@ -1,0 +1,11 @@
+ALTER TABLE media_file ADD COLUMN groupings_json jsonb default '[]' not null;
+ALTER TABLE media_file ADD COLUMN work varchar(255) default '' not null;
+ALTER TABLE media_file ADD COLUMN mbz_work_id varchar default '' not null;
+ALTER TABLE media_file ADD COLUMN movement_name varchar(255) default '' not null;
+ALTER TABLE media_file ADD COLUMN movement_number bigint default 0 not null;
+ALTER TABLE media_file ADD COLUMN movement_count bigint default 0 not null;
+ALTER TABLE media_file ADD COLUMN disc_subtitle varchar(255) default '' not null;
+ALTER TABLE media_file ADD COLUMN disc_art_path varchar(255) default '' not null;
+ALTER TABLE media_file ADD COLUMN disambiguation varchar(255) default '' not null;
+ALTER TABLE artist ADD COLUMN disambiguation varchar default '' not null;
+ALTER TABLE internet_radio ADD COLUMN cover_art varchar(255) default '' not null;

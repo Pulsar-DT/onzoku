@@ -1,7 +1,10 @@
 package scanner
 
 import (
+	"errors"
 	"testing"
+
+	"github.com/rapidfuge/onzoku/internal/db"
 )
 
 func TestClassify(t *testing.T) {
@@ -21,13 +24,11 @@ func TestClassify(t *testing.T) {
 }
 
 func TestSplitArtists(t *testing.T) {
-	// Single artist, no markers.
 	got := splitArtists("Radiohead")
 	if len(got) != 1 || got[0].Name != "Radiohead" || got[0].Role != "" {
 		t.Errorf("single: %+v", got)
 	}
 
-	// feat. marker.
 	got = splitArtists("A feat. B")
 	if len(got) != 2 {
 		t.Fatalf("feat: len=%d %+v", len(got), got)
@@ -39,7 +40,6 @@ func TestSplitArtists(t *testing.T) {
 		t.Errorf("feat second: %+v", got[1])
 	}
 
-	// Multiple markers, mixed.
 	got = splitArtists("A feat. B with C")
 	if len(got) != 3 {
 		t.Fatalf("multi: len=%d %+v", len(got), got)
@@ -51,27 +51,90 @@ func TestSplitArtists(t *testing.T) {
 		t.Errorf("multi roles: %+v", got)
 	}
 
-	// ft. marker.
 	got = splitArtists("X ft. Y")
 	if len(got) != 2 || got[1].Role != "ft" {
 		t.Errorf("ft: %+v", got)
 	}
 
-	// Case-insensitive marker.
 	got = splitArtists("A Feat. B")
 	if len(got) != 2 || got[0].Name != "A" {
 		t.Errorf("case: %+v", got)
 	}
 }
 
+func TestSplitArtistsSeparators(t *testing.T) {
+	got := splitArtists("Lady Gaga; Bruno Mars")
+	if len(got) != 2 || got[0].Name != "Lady Gaga" || got[1].Name != "Bruno Mars" {
+		t.Fatalf("semicolon: %+v", got)
+	}
+
+	got = splitArtists("DJ A / DJ B")
+	if len(got) != 2 || got[0].Name != "DJ A" || got[1].Name != "DJ B" {
+		t.Fatalf("slash: %+v", got)
+	}
+
+	got = splitArtists("A; B feat. C")
+	if len(got) != 3 || got[0].Name != "A" || got[1].Name != "B" || got[2].Name != "C" {
+		t.Fatalf("combo: %+v", got)
+	}
+	if got[2].Role != "feat" {
+		t.Errorf("combo role = %q, want feat", got[2].Role)
+	}
+
+	got = splitArtists("Lady Gaga; lady gaga; Bruno Mars")
+	if len(got) != 2 || got[0].Name != "Lady Gaga" || got[1].Name != "Bruno Mars" {
+		t.Fatalf("dedupe: %+v", got)
+	}
+
+	got = splitArtists("A; ; B")
+	if len(got) != 2 {
+		t.Fatalf("empty segments: %+v", got)
+	}
+}
+
+func TestFormatDisplayArtists(t *testing.T) {
+	if got := formatDisplayArtists(nil); got != "Unknown Artist" {
+		t.Errorf("empty = %q, want Unknown Artist", got)
+	}
+	if got := formatDisplayArtists([]string{"Radiohead"}); got != "Radiohead" {
+		t.Errorf("single = %q, want Radiohead", got)
+	}
+	if got := formatDisplayArtists([]string{"Lady Gaga", "Bruno Mars"}); got != "Lady Gaga & Bruno Mars" {
+		t.Errorf("two = %q, want Lady Gaga & Bruno Mars", got)
+	}
+	if got := formatDisplayArtists([]string{"A", "B", "C"}); got != "A, B & C" {
+		t.Errorf("three = %q, want A, B & C", got)
+	}
+}
+
+func TestComposerNames(t *testing.T) {
+	if got := formatDisplayNames(composerNames(nil)); got != "" {
+		t.Errorf("absent = %q, want empty (absence is real)", got)
+	}
+	if got := formatDisplayNames(composerNames([]string{"Composer One"})); got != "Composer One" {
+		t.Errorf("single = %q, want Composer One", got)
+	}
+	one := []string{"Brian Thompson; Charles Miller; Harold Ray Brown"}
+	if got := formatDisplayNames(composerNames(one)); got != "Brian Thompson, Charles Miller & Harold Ray Brown" {
+		t.Errorf("multi = %q, want 'A, B & C'", got)
+	}
+	multi := []string{"A / B; a", "C"}
+	if got := composerNames(multi); len(got) != 3 || got[0] != "A" || got[1] != "B" || got[2] != "C" {
+		t.Errorf("split+dedupe = %v, want [A B C]", got)
+	}
+	if got := composerNames([]string{";  X  ; ;"}); len(got) != 1 || got[0] != "X" {
+		t.Errorf("trim = %v, want [X]", got)
+	}
+}
+
 func TestStripLeadingArticle(t *testing.T) {
 	cases := map[string]string{
-		"The Wire":     "the Wire",
-		"A Day":        "a Day",
-		"An Hour":      "an Hour",
-		"El Paso":      "el Paso",
-		"No Article":   "No Article",
-		"The":          "The", // only the article, no-op
+		"The Wire":      "the Wire",
+		"A Day":         "a Day",
+		"An Hour":       "an Hour",
+		"El Paso":       "el Paso",
+		"No Article":    "No Article",
+		"The":           "The",
 		"the lowercase": "the lowercase",
 	}
 	for in, want := range cases {
@@ -98,19 +161,92 @@ func TestParseTrackNumber(t *testing.T) {
 
 func TestParseYear(t *testing.T) {
 	cases := map[string]int{
-		"2001":   2001,
+		"2001":      2001,
 		"2001/2002": 2001,
-		"1999-":  1999,
-		"":       0,
-		"25":     0, // too short
-		"9999":   0, // > 2100
-		"2100":   2100,
-		"1234":   0, // < 1900
+		"1999-":     1999,
+		"":          0,
+		"25":        0,
+		"9999":      0,
+		"2100":      2100,
+		"1234":      0,
 	}
 	for in, want := range cases {
 		if got := parseYear(in); got != want {
 			t.Errorf("parseYear(%q) = %d, want %d", in, got, want)
 		}
+	}
+}
+
+func TestParseDateValue(t *testing.T) {
+	cases := map[string]string{
+		"2021-06-15":         "2021-06-15",
+		"2021-06":            "2021-06",
+		"2021":               "2021",
+		"1964-11":            "1964-11",
+		"2021/6/7":           "2021-06-07",
+		"2021.06.07":         "2021-06-07",
+		"2021 6 7":           "2021-06-07",
+		" 2021 ":             "2021",
+		"2001/2002":          "",
+		"2021-13":            "",
+		"2021-00":            "",
+		"2021-06-32":         "",
+		"2021-06-00":         "",
+		"999-06":             "",
+		"10000":              "",
+		"2021-06-15-extra":   "",
+		"abc":                "",
+		"":                   "",
+		"2021-06-15/2022-01": "",
+	}
+	for in, want := range cases {
+		if got := parseDateValue(in); got != want {
+			t.Errorf("parseDateValue(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestPickDateMode(t *testing.T) {
+	rows := []db.NameCount{
+		{AlbumID: "a", Name: "2021", Count: 10},
+		{AlbumID: "a", Name: "2021-06-15", Count: 1},
+	}
+	m, err := pickDateMode(rows, nil)
+	if err != nil || m["a"] != "2021" {
+		t.Errorf("majority: got %v err %v, want 2021", m, err)
+	}
+
+	rows = []db.NameCount{
+		{AlbumID: "b", Name: "2021", Count: 5},
+		{AlbumID: "b", Name: "2021-06", Count: 5},
+	}
+	m, _ = pickDateMode(rows, nil)
+	if m["b"] != "2021-06" {
+		t.Errorf("precision tie-break: got %q, want 2021-06", m["b"])
+	}
+
+	rows = []db.NameCount{
+		{AlbumID: "c", Name: "2021-06", Count: 3},
+		{AlbumID: "c", Name: "2021-07", Count: 3},
+	}
+	m, _ = pickDateMode(rows, nil)
+	if m["c"] != "2021-07" {
+		t.Errorf("later-date tie-break: got %q, want 2021-07", m["c"])
+	}
+
+	rows = []db.NameCount{
+		{AlbumID: "c", Name: "2021-07", Count: 3},
+		{AlbumID: "d", Name: "1999", Count: 1},
+	}
+	m, _ = pickDateMode(rows, nil)
+	if m["c"] != "2021-07" || m["d"] != "1999" {
+		t.Errorf("per-album: got %v", m)
+	}
+	if _, err := pickDateMode(nil, errors.New("x")); err == nil {
+		t.Error("err not passed through")
+	}
+	if m, _ := pickDateMode(nil, nil); len(m) != 0 {
+		t.Errorf("empty rows: got %v", m)
 	}
 }
 
@@ -160,22 +296,46 @@ func TestMoodsForGenre(t *testing.T) {
 }
 
 func TestStableIDs(t *testing.T) {
-	// Deterministic: a fixed input maps to a fixed non-empty id.
 	a1 := artistID("Foo")
 	a2 := artistID("Foo")
 	if a1 == "" || a1 != a2 {
 		t.Errorf("artistID not stable: %q vs %q", a1, a2)
 	}
-	// Case-insensitive.
 	if artistID("Foo") != artistID("foo") {
 		t.Error("artistID should be case-insensitive")
 	}
-	// Album id differs by artist.
-	if albumID("A", "X") == albumID("B", "X") {
+	if albumID("A", "X", "D") == albumID("B", "X", "D") {
 		t.Error("albumID should differ by artist")
 	}
-	// Different entities don't collide.
-	if artistID("A") == albumID("A", "X") {
+	if albumID("A", "X", "A") == albumID("A", "X", "A/X (2026)") {
+		t.Error("albumID should differ by directory")
+	}
+	if albumID("A", "X", "a") == albumID("A", "X", "A") {
+		t.Error("albumID should treat directories verbatim")
+	}
+	if artistID("A") == albumID("A", "X", "D") {
 		t.Error("artist and album id should not collide")
+	}
+}
+
+func TestAlbumDirFor(t *testing.T) {
+	cases := map[string]string{
+		"/music/Monsune/Sure.flac":                 "/music/Monsune",
+		"/music/Monsune/Sure (2026)/02. Sure.flac": "/music/Monsune/Sure (2026)",
+		"/music/Artist/Album [E]/CD 1/01. A.flac":  "/music/Artist/Album [E]",
+		"/music/Artist/Album/CD 2/02. B.flac":      "/music/Artist/Album",
+		"/music/Artist/Album/disc 2/02. B.flac":    "/music/Artist/Album",
+		"/music/Artist/Album/Disk3/02. B.flac":     "/music/Artist/Album",
+		"/music/Artist/Album/1/02. B.flac":         "/music/Artist/Album",
+		"/music/Artist/Deluxe/02. B.flac":          "/music/Artist/Deluxe",
+		"/music/Artist/CDs/02. B.flac":             "/music/Artist/CDs",
+		"/music/Artist/Compact Disc 1/01. A.flac":  "/music/Artist/Compact Disc 1",
+		"/music/Artist/CD/01. A.flac":              "/music/Artist/CD",
+		"/music/Artist/Album CD 1 of 2/01. A.flac": "/music/Artist/Album CD 1 of 2",
+	}
+	for in, want := range cases {
+		if got := albumDirFor(in); got != want {
+			t.Errorf("albumDirFor(%q) = %q, want %q", in, got, want)
+		}
 	}
 }

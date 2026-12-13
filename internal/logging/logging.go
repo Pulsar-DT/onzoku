@@ -1,9 +1,4 @@
-// Package logging provides Lyra's structured logging (tech-spec §4.3,
-// locked format: docs/milestones/m0-foundation.md §3).
-//
-// Every line carries time, level, component, message and key-values in
-// slog text format, fanned out to (a) stdout, (b) $DATA/logs/lyra.log,
-// and (c) an in-memory ring buffer consumed by the M7 admin API.
+// Package logging provides Onzoku's structured logging.
 package logging
 
 import (
@@ -19,19 +14,20 @@ import (
 
 // Entry is one ring-buffer line.
 type Entry struct {
+	Seq   int64
 	Time  time.Time
 	Level slog.Level
 	Line  string
 }
 
-// Ring is a fixed-capacity, thread-safe FIFO log ring (oldest evicted
-// first once full).
+// Ring is a fixed-capacity, thread-safe FIFO log ring (oldest evicted first once full).
 type Ring struct {
 	mu    sync.Mutex
 	buf   []Entry
 	cap   int
-	next  int // next write slot
+	next  int
 	count int
+	seq   int64
 }
 
 func NewRing(capacity int) *Ring {
@@ -43,6 +39,8 @@ func NewRing(capacity int) *Ring {
 
 func (r *Ring) Append(e Entry) {
 	r.mu.Lock()
+	e.Seq = r.seq
+	r.seq++
 	r.buf[r.next] = e
 	r.next = (r.next + 1) % r.cap
 	if r.count < r.cap {
@@ -66,12 +64,6 @@ func (r *Ring) Entries() []Entry {
 // Capacity returns the configured ring size.
 func (r *Ring) Capacity() int { return r.cap }
 
-// capture is a slog.Handler that delegates all formatting to a standard
-// text handler (canonical slog text style) writing into a shared,
-// mutex-protected buffer, then fans the captured line out to the
-// persistent sinks and the ring. WithAttrs/WithGroup copies of the
-// handler share the same buffer; Handle resets it atomically, so
-// concurrent records are safe.
 type capture struct {
 	mu    *sync.Mutex
 	buf   *bytes.Buffer
@@ -120,8 +112,7 @@ type Logger struct {
 	file *os.File
 }
 
-// New builds the logger: the given level, stdout + $DATA/logs/lyra.log
-// sinks, and a ring of the given capacity.
+// New builds the logger: the given level, stdout + $DATA/logs/onzoku.log sinks, and a ring of the given capacity.
 func New(level string, logFile string, ringCapacity int) (*Logger, error) {
 	var lvl slog.Level
 	switch level {
@@ -155,13 +146,12 @@ func New(level string, logFile string, ringCapacity int) (*Logger, error) {
 	return &Logger{Logger: slog.New(handler), ring: ring, file: f}, nil
 }
 
-// With returns a logger carrying a component tag for all subsequent
-// records (slog With semantics).
+// With returns a logger carrying a component tag for all subsequent records (slog With semantics).
 func (l *Logger) With(component string) *slog.Logger {
 	return l.Logger.With(slog.String("component", component))
 }
 
-// Ring exposes the buffer for the admin API (M7).
+// Ring exposes the buffer for the admin API.
 func (l *Logger) Ring() *Ring { return l.ring }
 
 // Close flushes and closes the log file.

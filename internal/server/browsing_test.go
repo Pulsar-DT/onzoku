@@ -1,0 +1,283 @@
+package server
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/rapidfuge/onzoku/internal/db"
+	"github.com/rapidfuge/onzoku/internal/integrations"
+	"github.com/rapidfuge/onzoku/internal/subsonic"
+	"github.com/rapidfuge/onzoku/internal/types"
+)
+
+const testQS = "v=1.16.1&c=test&f=json"
+
+func decodeSubsonic(t *testing.T, body []byte) *types.SubsonicResponse {
+	t.Helper()
+	var env struct {
+		Subsonic *types.SubsonicResponse `json:"subsonic-response"`
+	}
+	if err := json.Unmarshal(body, &env); err != nil || env.Subsonic == nil {
+		t.Fatalf("invalid Subsonic JSON (%v): %q", err, string(body))
+	}
+	return env.Subsonic
+}
+
+func callREST(t *testing.T, srv *Server, method, pathAndQuery string) *types.SubsonicResponse {
+	t.Helper()
+	req, err := http.NewRequest(method, "http://localhost/rest/"+strings.TrimPrefix(pathAndQuery, "/rest/"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	srv.Router().ServeHTTP(w, req)
+	return decodeSubsonic(t, w.Body.Bytes())
+}
+
+func seedLibraryUser(t *testing.T, srv *Server, name string, admin bool) (userID, apiKey string, libID int) {
+	t.Helper()
+	ctx := context.Background()
+	now := time.Now()
+	pass, err := subsonic.EncryptPassword(name + "-pass")
+	if err != nil {
+		t.Fatal(err)
+	}
+	u := &db.UserModel{
+		ID: subsonic.GenerateID(), UserName: name, Name: name,
+		Password: pass, RoleStream: true, RoleDownload: true, RoleShare: true, RoleJukebox: true, RoleAdmin: admin,
+		CreatedAt: now, UpdatedAt: now,
+	}
+	if err := srv.store.Users.CreateUser(ctx, u); err != nil {
+		t.Fatal(err)
+	}
+	apiKey = name + "-key"
+	if err := srv.store.Users.CreateAPIKey(ctx, &db.APIKeyModel{
+		ID: subsonic.GenerateID(), UserID: u.ID, Name: name,
+		APIKeyHash: subsonic.HashAPIKey(apiKey), CreatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	libPath := t.TempDir()
+	libID, err = srv.store.Scanner.UpsertLibrary(ctx, name+"-lib", libPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.store.Scanner.UpsertFolder(ctx, libPath, libID, "", filepath.Base(libPath)); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.store.Users.GrantLibraryAccess(ctx, u.ID, libID); err != nil {
+		t.Fatal(err)
+	}
+	return u.ID, apiKey, libID
+}
+
+func seedSingleTrack(t *testing.T, srv *Server, libID int) (trackID, albumID, artistID string) {
+	t.Helper()
+	ctx := context.Background()
+	now := time.Now()
+	artistID = subsonic.GenerateID()
+	if err := srv.store.Scanner.UpsertArtist(ctx, artistID, "Test Artist", "Test Artist"); err != nil {
+		t.Fatal(err)
+	}
+	albumID = subsonic.GenerateID()
+	if err := srv.store.Scanner.CreateAlbum(ctx, albumID, libID, "Album One", "Album One"); err != nil {
+		t.Fatal(err)
+	}
+	trackID = "t-" + subsonic.GenerateID()
+	tm := &db.TrackModel{
+		ID: trackID, LibraryID: sql.NullInt64{Int64: int64(libID), Valid: true},
+		FolderID: "/lib/album1", Path: "/lib/album1/" + trackID + ".flac",
+		Title: "Zebrafruit", Artist: "Test Artist",
+		ArtistID: sql.NullString{String: artistID, Valid: true},
+		Album:    "Album One", AlbumID: sql.NullString{String: albumID, Valid: true},
+		AlbumArtist: "Test Artist", Genre: "Pop", Year: 2024, TrackNumber: 1, DiscNumber: 1,
+		SortTitle: "Zebrafruit", SortName: "Zebrafruit",
+		DisplayArtist: "Test Artist", DisplayAlbumArtist: "Test Artist",
+		Suffix: "flac", Size: 1000, Duration: 2.0, BitRate: 900,
+		SampleRate: 44100, Channels: 1, BitDepth: 16,
+		BirthTime: sql.NullTime{Time: now, Valid: true}, Lyrics: []byte("[]"),
+	}
+	if err := srv.store.Tracks.CreateTrack(ctx, tm); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.store.Scanner.SetTrackArtists(ctx, tm.ID, []db.ArtistRole{{ArtistID: artistID}}); err != nil {
+		t.Fatal(err)
+	}
+	return trackID, albumID, artistID
+}
+
+func TestAlbumAndArtistInfoEmitFetchablePublicCoverURL(t *testing.T) {
+	srv := newTestServer(t)
+	_, apiKey, libID := seedLibraryUser(t, srv, "carol", true)
+	_, albumID, artistID := seedSingleTrack(t, srv, libID)
+
+	artFile := filepath.Join(t.TempDir(), "cover.png")
+	pngBytes := []byte("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde")
+	if err := os.WriteFile(artFile, pngBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if err := srv.store.Scanner.SetAlbumCover(ctx, albumID, artFile, "", artFile, artFile, "local"); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.store.Artists.SetArtistExternalInfo(ctx, artistID, "Bio", "https://musicbrainz.org/artist/x", "mbid", nil, artFile); err != nil {
+		t.Fatal(err)
+	}
+
+	env := callREST(t, srv, http.MethodGet, "getAlbumInfo2?"+testQS+"&apiKey="+apiKey+"&id="+albumID)
+	if env.Status != "ok" || env.AlbumInfo == nil {
+		t.Fatalf("getAlbumInfo2 = %+v", env)
+	}
+	if !strings.Contains(env.AlbumInfo.SmallImageURL, "/rest/publicCover.view?") || !strings.Contains(env.AlbumInfo.SmallImageURL, "token=") {
+		t.Fatalf("smallImageUrl = %q, want unauthenticated publicCover URL", env.AlbumInfo.SmallImageURL)
+	}
+	if env.AlbumInfo.MediumImageURL != "" {
+		t.Errorf("mediumImageUrl = %q, want omitted when unstored", env.AlbumInfo.MediumImageURL)
+	}
+	if env.AlbumInfo.LastFmURL != "" {
+		t.Errorf("lastFmUrl = %q, want omitted", env.AlbumInfo.LastFmURL)
+	}
+
+	u, err := url.Parse(env.AlbumInfo.LargeImageURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, _ := http.NewRequest(http.MethodGet, u.RequestURI(), nil)
+	w := httptest.NewRecorder()
+	srv.Router().ServeHTTP(w, req)
+	if w.Code != http.StatusOK || !strings.HasPrefix(w.Header().Get("Content-Type"), "image/") {
+		t.Fatalf("publicCover fetch = HTTP %d (%q), body=%q", w.Code, w.Header().Get("Content-Type"), w.Body.String())
+	}
+
+	arEnv := callREST(t, srv, http.MethodGet, "getArtistInfo2?"+testQS+"&apiKey="+apiKey+"&id=ar-"+artistID)
+	if arEnv.Status != "ok" || arEnv.ArtistInfo2 == nil || !strings.Contains(arEnv.ArtistInfo2.LargeImageURL, "/rest/publicCover.view?") {
+		t.Fatalf("getArtistInfo2 = %+v", arEnv)
+	}
+}
+
+func TestTopSongsListenBrainzChain(t *testing.T) {
+	srv := newTestServer(t)
+	_, apiKey, _ := seedLibraryUser(t, srv, "frank", true)
+	for _, f := range []string{"track-a.flac", "track-b.ogg"} {
+		data := readFixture(t, filepath.Join("album1", f))
+		env := postUpload(t, srv, apiKey, "", f, data)
+		if env.Status != "ok" {
+			t.Fatalf("upload %s: %+v", f, env)
+		}
+	}
+
+	topTitles := func() []string {
+		env := callREST(t, srv, http.MethodGet, "getTopSongs.view?"+testQS+"&apiKey="+apiKey+"&artist="+url.QueryEscape("Test Artist"))
+		if env.Error != nil {
+			t.Fatalf("getTopSongs: %+v", env.Error)
+		}
+		var titles []string
+		if env.TopSongs != nil {
+			for _, s := range env.TopSongs.Song {
+				titles = append(titles, s.Title)
+			}
+		}
+		return titles
+	}
+
+	if got := topTitles(); !reflect.DeepEqual(got, []string{"Track A", "Track B"}) {
+		t.Fatalf("fallback top songs = %v, want [Track A Track B]", got)
+	}
+
+	ctx := context.Background()
+	ar, err := srv.store.Artists.GetArtistByName(ctx, "", "Test Artist")
+	if err != nil || ar == nil {
+		users, _ := srv.store.Users.GetAllUsers(ctx)
+		ar, _ = srv.store.Artists.GetArtistByName(ctx, users[len(users)-1].ID, "Test Artist")
+	}
+	_ = srv.store.Scanner.SetArtistMBIDIfEmpty(ctx, ar.ID, "mb-ar-test")
+
+	lbSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/1/popularity/top-recordings-for-artist/mb-ar-test" {
+			_ = json.NewEncoder(w).Encode([]integrations.LBTopRecording{
+				{RecordingName: "Track B", TotalListenCount: 999},
+				{RecordingName: "Not Local", TotalListenCount: 500},
+			})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer lbSrv.Close()
+	srv.listenBz = integrations.NewListenBrainzClient(lbSrv.URL)
+
+	if got := topTitles(); !reflect.DeepEqual(got, []string{"Track B"}) {
+		t.Fatalf("LB top songs = %v, want [Track B]", got)
+	}
+}
+
+func TestBrowsingValidationAndCoreEndpoints(t *testing.T) {
+	srv := newTestServer(t)
+	_, apiKey, libID := seedLibraryUser(t, srv, "browse", true)
+	trackID, _, artistID := seedSingleTrack(t, srv, libID)
+
+	ext := callREST(t, srv, http.MethodGet, "getOpenSubsonicExtensions?"+testQS)
+	if ext.Status != "ok" || len(ext.Extensions) == 0 {
+		t.Fatalf("getOpenSubsonicExtensions = %+v", ext)
+	}
+
+	sr := callREST(t, srv, http.MethodGet, "search3?"+testQS+"&apiKey="+apiKey+"&query=Zebrafruit")
+	if sr.SearchResult3 == nil || len(sr.SearchResult3.Song) != 1 || sr.SearchResult3.Song[0].Parent != "/lib/album1" {
+		t.Fatalf("search3 = %+v", sr.SearchResult3)
+	}
+
+	_ = callREST(t, srv, http.MethodGet, "star?"+testQS+"&apiKey="+apiKey+"&artistId="+artistID+"&id="+trackID)
+	st := callREST(t, srv, http.MethodGet, "getStarred2?"+testQS+"&apiKey="+apiKey)
+	if st.Starred2 == nil || len(st.Starred2.Artist) != 1 || len(st.Starred2.Song) != 1 {
+		t.Fatalf("getStarred2 = %+v", st.Starred2)
+	}
+
+	if err := validateAlbumListType("byYear", "2026", "0", ""); err != nil {
+		t.Fatalf("toYear=0 rejected: %v", err)
+	}
+	if err := validateAlbumListType("byYear", "2026", "", ""); err == nil {
+		t.Fatalf("missing toYear accepted")
+	}
+
+	_ = callREST(t, srv, http.MethodGet, "savePlayQueue?"+testQS+"&apiKey="+apiKey+"&id="+trackID+"&current="+trackID+"&position=4200")
+	srv.queue = NewQueueManager()
+	srv.queue.SetStore(srv.store)
+	pq := callREST(t, srv, http.MethodGet, "getPlayQueue?"+testQS+"&apiKey="+apiKey)
+	if pq.PlayQueue == nil || len(pq.PlayQueue.Entry) != 1 || pq.PlayQueue.Current != trackID || pq.PlayQueue.Position != 4200 {
+		t.Fatalf("getPlayQueue after restart = %+v", pq.PlayQueue)
+	}
+	form := url.Values{"mediaId": {trackID}, "mediaType": {"song"}, "positionMs": {"500"}, "state": {"playing"}}
+	req, _ := http.NewRequest(http.MethodPost, "http://localhost/rest/reportPlayback.view?"+testQS+"&apiKey="+apiKey, strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	w := httptest.NewRecorder()
+	srv.Router().ServeHTTP(w, req)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"ok"`) {
+		t.Fatalf("reportPlayback = %d %q", w.Code, w.Body.String())
+	}
+	np := callREST(t, srv, http.MethodGet, "getNowPlaying?"+testQS+"&apiKey="+apiKey)
+	if np.NowPlaying == nil || len(np.NowPlaying.Entry) != 1 {
+		t.Fatalf("getNowPlaying = %+v", np.NowPlaying)
+	}
+
+	jb := callREST(t, srv, http.MethodGet, "jukeboxControl?"+testQS+"&apiKey="+apiKey+"&action=set&id="+trackID)
+	if jb.Status != "ok" || jb.JukeboxStatus == nil {
+		t.Fatalf("jukeboxControl set = %+v", jb)
+	}
+	jbGet := callREST(t, srv, http.MethodGet, "jukeboxControl?"+testQS+"&apiKey="+apiKey+"&action=get")
+	if jbGet.Status != "ok" || jbGet.JukeboxPlaylist == nil || len(jbGet.JukeboxPlaylist.Entry) != 1 {
+		t.Fatalf("jukeboxControl get = %+v", jbGet)
+	}
+	bad := callREST(t, srv, http.MethodGet, "getCoverArt?"+testQS+"&apiKey="+apiKey)
+	if bad.Status != "failed" || bad.Error == nil || bad.Error.Code != 10 {
+		t.Fatalf("missing id = %+v, want error 10", bad)
+	}
+}

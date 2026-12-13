@@ -8,10 +8,10 @@ not silent changes.
 
 ## 1. Configuration — precedence
 
-**CLI flags > `LYRA_*` env vars > config file (JSON, optional) > defaults.**
+**CLI flags > `ONZOKU_*` env vars > config file (JSON, optional) > defaults.**
 
 - The config file is **optional**. Its path: `--config` flag, else
-  `$LYRA_CONFIG`, else `config.json` in the working directory **if it
+  `$ONZOKU_CONFIG`, else `config.json` in the working directory **if it
   exists**. A missing file is not an error (unlike the old code, which
   auto-generated one).
 - Env vars only override when set; unset = inherit file/default.
@@ -21,24 +21,24 @@ not silent changes.
 
 | Setting | Env | Flag | Default | Notes |
 |---|---|---|---|---|
-| Listen host | `LYRA_HOST` | `--host` | `0.0.0.0` | |
-| Listen port | `LYRA_PORT` | `--port` | **4100** | 1–65535 |
-| Data dir (DB, caches, logs) | `LYRA_DATA` | `--data` | `./data` | created if missing |
-| Libraries (initial) | `LYRA_LIBRARIES` | — | — | comma-separated absolute paths; DB is source of truth after first run |
-| Log level | `LYRA_LOG_LEVEL` | `--log-level` | `info` | `debug/info/warn/error` |
-| Scan workers | `LYRA_SCAN_WORKERS` | — | CPU count | 0 = CPU count |
-| Auto-scan interval (s) | `LYRA_SCAN_INTERVAL` | — | `0` (off) | consumed by M2 |
-| Inotify watcher | `LYRA_INOTIFY` | — | `off` | `on/off/true/false`; consumed by M2 |
-| FFmpeg path | `LYRA_FFMPEG_PATH` | — | `ffmpeg` | consumed by M3 |
-| Transcode cache dir | `LYRA_TRANS_CACHE_DIR` | — | `$DATA/transcode` | created |
-| Transcode cache size (MB) | `LYRA_TRANS_CACHE_SIZE` | — | `1024` | LRU by age |
-| Cover cache size (MB) | `LYRA_COVER_CACHE_SIZE` | — | `512` | in-memory |
-| Log ring buffer (lines) | `LYRA_LOG_RING` | — | `5000` | §8.4, consumed by M7 admin API |
+| Listen host | `ONZOKU_HOST` | `--host` | `0.0.0.0` | |
+| Listen port | `ONZOKU_PORT` | `--port` | **4100** | 1–65535 |
+| Data dir (DB, caches, logs) | `ONZOKU_DATA` | `--data` | `./data` | created if missing |
+| Libraries (initial) | `ONZOKU_LIBRARIES` | — | — | comma-separated absolute paths; DB is source of truth after first run |
+| Log level | `ONZOKU_LOG_LEVEL` | `--log-level` | `info` | `debug/info/warn/error` |
+| Scan workers | `ONZOKU_SCAN_WORKERS` | — | CPU count | 0 = CPU count |
+| Auto-scan interval (s) | `ONZOKU_SCAN_INTERVAL` | — | `0` (off) | consumed by M2 |
+| Inotify watcher | `ONZOKU_INOTIFY` | — | `off` | `on/off/true/false`; consumed by M2 |
+| FFmpeg path | `ONZOKU_FFMPEG_PATH` | — | `ffmpeg` | consumed by M3 |
+| Transcode cache dir | `ONZOKU_TRANS_CACHE_DIR` | — | `$DATA/transcode` | created |
+| Transcode cache size (MB) | `ONZOKU_TRANS_CACHE_SIZE` | — | `1024` | LRU by age |
+| Cover cache size (MB) | `ONZOKU_COVER_CACHE_SIZE` | — | `512` | in-memory |
+| Log ring buffer (lines) | `ONZOKU_LOG_RING` | — | `5000` | §8.4, consumed by M7 admin API |
 
-Derived paths (not settable): `DB = $DATA/lyra.db`,
-`logs = $DATA/logs/lyra.log`.
+Derived paths (not settable): `DB = $DATA/onzoku.db`,
+`logs = $DATA/logs/onzoku.log`.
 
-**Out of the config table (decision, logged here):** `LYRA_MASTER_KEY`
+**Out of the config table (decision, logged here):** `ONZOKU_MASTER_KEY`
 stays env-var-only (read in `internal/subsonic/auth.go` as today) — it is
 secret material, not config-file material, for 1.0.
 
@@ -80,9 +80,9 @@ Errors during shutdown are logged; a clean-shutdown path exits 0.
   `time=2026-11-02T10:00:00.000Z level=INFO msg="..." component=server`).
   That is the canonical format; it is boring, greppable, and what Docker
   shows.
-- Sinks: **(a) stdout** (always), **(b) file** `$DATA/logs/lyra.log`
+- Sinks: **(a) stdout** (always), **(b) file** `$DATA/logs/onzoku.log`
   (always, created), **(c) in-memory ring buffer** (fixed capacity
-  `LYRA_LOG_RING`, FIFO eviction). The ring stores `time + level + line`
+  `ONZOKU_LOG_RING`, FIFO eviction). The ring stores `time + level + line`
   per entry, oldest→newest, for the M7 admin API (level filter / search /
   `.log` download happen in the admin API, not in the ring).
 - Per-package component via `logger.With("server")` etc. (slog `With`).
@@ -96,9 +96,9 @@ shell + `curl` + `jq` (both present on the owner's machine; JSONP/XML
 checks use grep). No Go, no framework.
 
 - Entry point: `docs/conformance/conformance.sh <core|sweep|all>`
-- Server address: `$LYRA_URL` (default `http://localhost:4100`),
-  credentials: `$LYRA_USER`/`LYRA_PASS` (default `admin`/`password`) or
-  `$LYRA_APIKEY`.
+- Server address: `$ONZOKU_URL` (default `http://localhost:4100`),
+  credentials: `$ONZOKU_USER`/`ONZOKU_PASS` (default `admin`/`password`) or
+  `$ONZOKU_APIKEY`.
 - **`core` (the M0 gate):** `ping` / `getLicense` / `tokenInfo`, each in
   **XML, JSON, JSONP**; then the error-code matrix — wrong password →
   `40`, missing credentials → `10`, unknown `apiKey` → `44`,

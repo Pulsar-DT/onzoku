@@ -8,14 +8,12 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/ctag07/Lyra/internal/db"
-	"github.com/ctag07/Lyra/internal/types"
+	"go.senan.xyz/taglib"
+
+	"github.com/rapidfuge/onzoku/internal/db"
+	"github.com/rapidfuge/onzoku/internal/types"
 )
 
-// fixturesDir locates the committed M1 fixture set (m1-scanner.md §7).
-// The test is skipped when the fixtures are absent (e.g. pruned Docker
-// builds); the harness regenerates them with
-// `sh test/data/fixtures/generate.sh`.
 func fixturesDir(t *testing.T) string {
 	t.Helper()
 	p := filepath.Join("..", "..", "test", "data", "fixtures")
@@ -25,9 +23,6 @@ func fixturesDir(t *testing.T) string {
 	return p
 }
 
-// TestFixturesPerFormat is the per-format tag round-trip (m1-scanner.md §7):
-// each of the 11 supported formats is read through the real parseFile path
-// and asserted against the exact tag values the fixture generator wrote.
 func TestFixturesPerFormat(t *testing.T) {
 	dir := fixturesDir(t)
 
@@ -41,7 +36,6 @@ func TestFixturesPerFormat(t *testing.T) {
 		genera      []string
 		moods       []string
 		sampleRate  int
-		// artistRoles[i] is the role expected for artists[i] ('' = main).
 		artistRoles []string
 	}
 	cases := []struct {
@@ -57,7 +51,7 @@ func TestFixturesPerFormat(t *testing.T) {
 		{rel: "album1/track-b.ogg", want: expect{
 			title: "Track B", artist: "Test Artist", album: "Album One",
 			albumArtist: "Test Artist", year: 2020, trackNo: 2,
-			genera: []string{"Rock"}, moods: []string{"energetic"}, // genre map fallback
+			genera: []string{"Rock"}, moods: []string{"energetic"},
 			sampleRate: 44100,
 		}},
 		{rel: "album1/track-c.opus", want: expect{
@@ -95,7 +89,7 @@ func TestFixturesPerFormat(t *testing.T) {
 		{rel: "album1/track-k.mp3", want: expect{
 			title: "Track K", artist: "Test Artist", album: "Album One",
 			albumArtist: "Test Artist", year: 2020, trackNo: 11, sampleRate: 44100,
-			artistRoles: []string{"", "feat"}, // "Test Artist feat. Guest One"
+			artistRoles: []string{"", "feat"},
 		}},
 		{rel: "album2/track-a.flac", want: expect{
 			title: "Track A", artist: "Test Artist", album: "Album Two",
@@ -166,9 +160,6 @@ func TestFixturesPerFormat(t *testing.T) {
 	}
 }
 
-// TestFixturesFullFile asserts the exact values on the "full" fixture
-// (TMOO, replay gain, embedded lyrics, ISRC, explicit, BPM, composer,
-// comment, embedded cover) — m1-scanner.md §7 spot-checks.
 func TestFixturesFullFile(t *testing.T) {
 	pf, err := parseFile(filepath.Join(fixturesDir(t), "album1", "track-a.flac"))
 	if err != nil {
@@ -181,8 +172,8 @@ func TestFixturesFullFile(t *testing.T) {
 	if tr.BPM != 120 {
 		t.Errorf("bpm = %d, want 120", tr.BPM)
 	}
-	if tr.DisplayComposer != "Composer One" {
-		t.Errorf("composer = %q, want Composer One", tr.DisplayComposer)
+	if tr.DisplayComposer != "Composer One & Composer Two" {
+		t.Errorf("composer = %q, want 'Composer One & Composer Two'", tr.DisplayComposer)
 	}
 	if tr.Comment != "fixture comment" {
 		t.Errorf("comment = %q, want fixture comment", tr.Comment)
@@ -213,8 +204,6 @@ func TestFixturesFullFile(t *testing.T) {
 	}
 }
 
-// TestFixturesArtists asserts the feat. split produces the main artist plus
-// a featured role (m1-scanner.md §4).
 func TestFixturesArtists(t *testing.T) {
 	pf, err := parseFile(filepath.Join(fixturesDir(t), "album1", "track-k.mp3"))
 	if err != nil {
@@ -240,11 +229,56 @@ func TestFixturesArtists(t *testing.T) {
 	}
 }
 
-// TestParseFileConcurrent runs the full fixture set through the worker-pool
-// shape the scanner uses (goroutines over a jobs channel) and checks the
-// results against a sequential baseline. Under `go test -race` this proves
-// the TagLib path is safe for concurrent per-file handles — the property
-// the multi-threaded scan relies on (spec §5.1.3).
+func TestParseFileMultiArtistTPE2(t *testing.T) {
+	src := filepath.Join(fixturesDir(t), "album1", "track-k.mp3")
+	data, err := os.ReadFile(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dst := filepath.Join(t.TempDir(), "track-k-aa.mp3")
+	if err := os.WriteFile(dst, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	existing, err := taglib.ReadTags(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	existing["ALBUMARTIST"] = []string{"Lady Gaga; Bruno Mars"}
+	existing["GENRE"] = []string{"Pop; Dance; pop"}
+	if err := taglib.WriteTags(dst, existing, taglib.Clear); err != nil {
+		t.Fatal(err)
+	}
+	pf, err := parseFile(dst)
+	if err != nil {
+		t.Fatalf("parseFile: %v", err)
+	}
+	tr := pf.Track
+	if tr.DisplayArtist != "Test Artist & Guest One" {
+		t.Errorf("displayArtist = %q, want Test Artist & Guest One", tr.DisplayArtist)
+	}
+	if tr.AlbumArtist != "Lady Gaga; Bruno Mars" {
+		t.Errorf("albumArtist = %q, want Lady Gaga; Bruno Mars", tr.AlbumArtist)
+	}
+	if tr.DisplayAlbumArtist != "Lady Gaga & Bruno Mars" {
+		t.Errorf("displayAlbumArtist = %q, want Lady Gaga & Bruno Mars", tr.DisplayAlbumArtist)
+	}
+	if len(tr.AlbumArtistsJSON) != 2 ||
+		tr.AlbumArtistsJSON[0].Name != "Lady Gaga" ||
+		tr.AlbumArtistsJSON[1].Name != "Bruno Mars" {
+		t.Errorf("albumArtistsJSON = %+v, want [Lady Gaga Bruno Mars]", tr.AlbumArtistsJSON)
+	}
+	if pf.Album.AlbumArtist != "Lady Gaga; Bruno Mars" || len(pf.Album.Artists) != 2 {
+		t.Errorf("albumRef = %+v, want TPE2 credit + parts", pf.Album)
+	}
+	if tr.Genre != "Pop" {
+		t.Errorf("genre = %q, want Pop", tr.Genre)
+	}
+	if len(tr.GenresJSON) != 2 ||
+		tr.GenresJSON[0].Name != "Pop" || tr.GenresJSON[1].Name != "Dance" {
+		t.Errorf("genresJSON = %+v, want [Pop Dance]", tr.GenresJSON)
+	}
+}
+
 func TestParseFileConcurrent(t *testing.T) {
 	dir := fixturesDir(t)
 	var paths []string
@@ -261,7 +295,6 @@ func TestParseFileConcurrent(t *testing.T) {
 		t.Fatalf("expected >=10 audio fixtures, found %d", len(paths))
 	}
 
-	// Sequential baseline (single-threaded ground truth).
 	base := make(map[string]*db.TrackModel, len(paths))
 	for _, p := range paths {
 		pf, err := parseFile(p)
@@ -271,8 +304,6 @@ func TestParseFileConcurrent(t *testing.T) {
 		base[p] = pf.Track
 	}
 
-	// Concurrent pass: every file parsed concurrently, repeated to make
-	// the interleaving denser.
 	for round := 0; round < 3; round++ {
 		jobs := make(chan string, runtime.NumCPU()*2)
 		var wg sync.WaitGroup
@@ -302,8 +333,6 @@ func TestParseFileConcurrent(t *testing.T) {
 		wg.Wait()
 	}
 }
-
-// --- helpers ---
 
 func genreNames(gs []types.ItemGenre) []string {
 	out := make([]string, 0, len(gs))

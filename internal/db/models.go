@@ -5,9 +5,11 @@ import (
 	"database/sql/driver"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
+	"strings"
 	"time"
 
-	"github.com/ctag07/Lyra/internal/types"
+	"github.com/rapidfuge/onzoku/internal/types"
 )
 
 type JSONSlice[T any] []T
@@ -17,8 +19,6 @@ func (j *JSONSlice[T]) Scan(value interface{}) error {
 		*j = make([]T, 0)
 		return nil
 	}
-	// mattn/go-sqlite3 returns TEXT/JSON columns as string, BLOB as
-	// []byte; accept both.
 	var bytes []byte
 	switch v := value.(type) {
 	case []byte:
@@ -31,9 +31,6 @@ func (j *JSONSlice[T]) Scan(value interface{}) error {
 	return json.Unmarshal(bytes, j)
 }
 
-// Value uses a value receiver so both JSONSlice[T] and *JSONSlice[T]
-// satisfy driver.Valuer: database/sql converts bound arguments by value,
-// and a pointer-receiver method is invisible on the field itself.
 func (j JSONSlice[T]) Value() (driver.Value, error) {
 	if j == nil {
 		return "[]", nil
@@ -62,6 +59,7 @@ type LibraryModel struct {
 	ID                 int
 	Name               string
 	Path               string
+	UserID             string
 	LastScanAt         time.Time
 	FullScanInProgress bool
 	TotalSongs         int
@@ -88,7 +86,6 @@ type FolderModel struct {
 	NumAudioFiles int
 	ModifiedAt    time.Time
 	CreatedAt     time.Time
-	// Potential joined fields for getMusicDirectory
 	StarredAt     sql.NullTime
 	UserRating    int
 	AverageRating float64
@@ -104,7 +101,7 @@ func (m *FolderModel) ToAPI() types.Child {
 		Created:    m.CreatedAt.Format(time.RFC3339),
 		UserRating: m.UserRating,
 		PlayCount:  m.PlayCount,
-		Type:       "music", // Strictly music
+		Type:       "music",
 	}
 
 	if m.StarredAt.Valid {
@@ -126,13 +123,13 @@ type ArtistModel struct {
 	OrderArtistName       string
 	SortArtistName        string
 	MusicBrainzArtistID   string
+	Disambiguation        string
 	Missing               bool
-	SimilarArtists        JSONSlice[string] // Defined in models.go already
+	SimilarArtists        JSONSlice[string]
 	ExternalInfoUpdatedAt sql.NullTime
 	CreatedAt             sql.NullTime
 	UpdatedAt             sql.NullTime
 
-	// Joined/Calculated fields
 	AlbumCount int
 	StarredAt  sql.NullTime
 	UserRating int
@@ -147,6 +144,7 @@ func (m *ArtistModel) ToAPI() types.ArtistID3 {
 		AlbumCount:     m.AlbumCount,
 		UserRating:     m.UserRating,
 		MusicBrainzID:  m.MusicBrainzArtistID,
+		Disambiguation: m.Disambiguation,
 		SortName:       m.SortArtistName,
 	}
 
@@ -170,8 +168,8 @@ type AlbumModel struct {
 	DisplayArtist             string
 	MinYear                   int
 	MaxYear                   int
-	OriginalReleaseDate       string // YYYY-MM-DD
-	ReleaseDate               string // YYYY-MM-DD
+	OriginalReleaseDate       string
+	ReleaseDate               string
 	CreatedAt                 sql.NullTime
 	UpdatedAt                 sql.NullTime
 	PlayedAt                  sql.NullTime
@@ -186,6 +184,7 @@ type AlbumModel struct {
 	SmallImageURL             string
 	MediumImageURL            string
 	LargeImageURL             string
+	ExternalURL               string
 	SongCount                 int
 	Duration                  float64
 	Size                      int64
@@ -197,36 +196,56 @@ type AlbumModel struct {
 	SortAlbumArtistName       string
 	ExplicitStatus            string
 	DiscTitlesJSON            JSONSlice[types.DiscTitle]
+	EnrichedReleaseType       string
+	EnrichedReleaseTypeSource string
 
-	// Joined fields from interactions
 	StarredAt sql.NullTime
 }
 
 func (m *AlbumModel) ToAPI() types.AlbumID3 {
+	releaseTypes := m.ReleaseTypesJSON
+	if len(releaseTypes) > 0 {
+		tagged := false
+		for _, rt := range releaseTypes {
+			if strings.TrimSpace(rt) != "" {
+				tagged = true
+				break
+			}
+		}
+		if !tagged {
+			releaseTypes = nil
+		}
+	}
+	if len(releaseTypes) == 0 && m.EnrichedReleaseType != "" {
+		releaseTypes = []string{m.EnrichedReleaseType}
+	}
 	album := types.AlbumID3{
-		ID:             m.ID,
-		Name:           m.Name,
-		Version:        m.Version,
-		Artist:         m.AlbumArtist,
-		ArtistID:       m.AlbumArtistID.String,
-		CoverArt:       "al-" + m.ID,
-		SongCount:      m.SongCount,
-		Duration:       int(m.Duration),
-		PlayCount:      m.PlayCount,
-		Year:           m.MaxYear,
-		Genre:          m.Genre,
-		UserRating:     m.UserRating,
-		RecordLabels:   m.RecordLabelsJSON,
-		MusicBrainzID:  m.MusicBrainzAlbumID,
-		Genres:         m.GenresJSON,
-		Artists:        m.ArtistsJSON,
-		DisplayArtist:  m.DisplayArtist,
-		ReleaseTypes:   m.ReleaseTypesJSON,
-		Moods:          m.MoodsJSON,
-		SortName:       m.SortAlbumName,
-		IsCompilation:  m.Compilation,
-		ExplicitStatus: m.ExplicitStatus,
-		DiscTitles:     m.DiscTitlesJSON,
+		ID:                        m.ID,
+		Name:                      m.Name,
+		Version:                   m.Version,
+		Artist:                    m.AlbumArtist,
+		ArtistID:                  m.AlbumArtistID.String,
+		CoverArt:                  "al-" + m.ID,
+		SongCount:                 m.SongCount,
+		Duration:                  int(m.Duration),
+		PlayCount:                 m.PlayCount,
+		Year:                      m.MaxYear,
+		Genre:                     m.Genre,
+		UserRating:                m.UserRating,
+		RecordLabels:              m.RecordLabelsJSON,
+		MusicBrainzID:             m.MusicBrainzAlbumID,
+		Genres:                    m.GenresJSON,
+		Artists:                   m.ArtistsJSON,
+		DisplayArtist:             m.DisplayArtist,
+		ReleaseTypes:              releaseTypes,
+		Moods:                     m.MoodsJSON,
+		SortName:                  m.SortAlbumName,
+		IsCompilation:             m.Compilation,
+		ExplicitStatus:            m.ExplicitStatus,
+		DiscTitles:                m.DiscTitlesJSON,
+		LibraryID:                 m.LibraryID,
+		EnrichedReleaseType:       m.EnrichedReleaseType,
+		EnrichedReleaseTypeSource: m.EnrichedReleaseTypeSource,
 	}
 
 	if m.CreatedAt.Valid {
@@ -239,17 +258,30 @@ func (m *AlbumModel) ToAPI() types.AlbumID3 {
 		album.Starred = m.StarredAt.Time.Format(time.RFC3339)
 	}
 
-	// Helper to parse YYYY-MM-DD into ItemDate
 	parseDate := func(s string) *types.ItemDate {
-		if len(s) < 4 {
+		var t time.Time
+		var err error
+		switch {
+		case len(s) >= 10:
+			t, err = time.Parse("2006-01-02", s[:10])
+		case len(s) >= 7:
+			t, err = time.Parse("2006-01", s[:7])
+		case len(s) >= 4:
+			t, err = time.Parse("2006", s[:4])
+		default:
 			return nil
 		}
-		t, err := time.Parse("2006-01-02", s)
 		if err != nil {
-			// Fallback for year only
-			t, _ = time.Parse("2006", s[:4])
+			return nil
 		}
-		return &types.ItemDate{Year: t.Year(), Month: int(t.Month()), Day: t.Day()}
+		d := &types.ItemDate{Year: t.Year()}
+		if len(s) >= 7 {
+			d.Month = int(t.Month())
+		}
+		if len(s) >= 10 {
+			d.Day = t.Day()
+		}
+		return d
 	}
 
 	album.OriginalReleaseDate = parseDate(m.OriginalReleaseDate)
@@ -287,6 +319,12 @@ type TrackModel struct {
 	AlbumID                sql.NullString
 	Genre                  string
 	Year                   int
+	ReleaseDate            string
+	OriginalReleaseDate    string
+	Version                string
+	MBZReleaseGroupID      string
+	Label                  string
+	ReleaseType            string
 	GenresJSON             JSONSlice[types.ItemGenre]
 	ArtistsJSON            JSONSlice[types.ArtistID3]
 	AlbumArtistsJSON       JSONSlice[types.ArtistID3]
@@ -298,27 +336,42 @@ type TrackModel struct {
 	OrderTitle             string
 	SortTitle              string
 	SortName               string
-	Lyrics                 []byte // Raw JSON
+	Lyrics                 []byte
 	Comment                string
 	MusicBrainzRecordingID string
 	MusicBrainzTrackID     string
+	MBZAlbumReleaseID      string
 	ExplicitStatus         string
 	DisplayArtist          string
 	DisplayAlbumArtist     string
 	DisplayComposer        string
+	GroupingsJSON          JSONSlice[string]
+	Work                   string
+	MBZWorkID              string
+	MovementName           string
+	MovementNumber         int
+	MovementCount          int
+	DiscSubtitle           string
+	DiscArtPath            string
+	Disambiguation         string
 	CreatedAt              sql.NullTime
 	UpdatedAt              sql.NullTime
 	PlayedAt               sql.NullTime
 
-	// Joined fields from interactions
 	StarredAt  sql.NullTime
 	UserRating int
+	PlayCount  int64
+	PlayDate   sql.NullTime
 }
 
 func (m *TrackModel) ToAPI() types.Child {
+	parent := m.AlbumID.String
+	if m.Path != "" {
+		parent = filepath.Dir(m.Path)
+	}
 	c := types.Child{
 		ID:                 m.ID,
-		Parent:             m.AlbumID.String, // In ID3 browsing, parent is usually the AlbumID
+		Parent:             parent,
 		IsDir:              false,
 		Title:              m.Title,
 		Album:              m.Album,
@@ -336,8 +389,9 @@ func (m *TrackModel) ToAPI() types.Child {
 		SamplingRate:       m.SampleRate,
 		ChannelCount:       m.Channels,
 		Path:               m.Path,
-		IsVideo:            false, // Strictly music
+		IsVideo:            false,
 		UserRating:         m.UserRating,
+		PlayCount:          m.PlayCount,
 		DiscNumber:         m.DiscNumber,
 		AlbumID:            m.AlbumID.String,
 		ArtistID:           m.ArtistID.String,
@@ -365,11 +419,21 @@ func (m *TrackModel) ToAPI() types.Child {
 	if m.StarredAt.Valid {
 		c.Starred = m.StarredAt.Time.Format(time.RFC3339)
 	}
-	if m.PlayedAt.Valid {
+	if m.Work != "" {
+		c.Works = []types.Work{{Name: m.Work, MusicBrainzID: m.MBZWorkID}}
+	}
+	if m.MovementName != "" || m.MovementNumber > 0 || m.MovementCount > 0 {
+		c.Movements = []types.Movement{{Name: m.MovementName, Number: m.MovementNumber, Count: m.MovementCount}}
+	}
+	if len(m.GroupingsJSON) > 0 {
+		c.Groupings = m.GroupingsJSON
+	}
+	if m.PlayDate.Valid {
+		c.Played = m.PlayDate.Time.Format(time.RFC3339)
+	} else if m.PlayedAt.Valid {
 		c.Played = m.PlayedAt.Time.Format(time.RFC3339)
 	}
 
-	// ReplayGain mapping
 	if m.RGTrackGain.Valid || m.RGAlbumGain.Valid {
 		c.ReplayGain = &types.ReplayGain{
 			TrackGain:    m.RGTrackGain.Float64,
@@ -438,6 +502,9 @@ func (m *UserModel) ToAPI(folderIDs []int, scrobblingEnabled bool) types.User {
 	if m.AvatarLastChanged.Valid {
 		u.AvatarLastChanged = m.AvatarLastChanged.Time.Format(time.RFC3339)
 	}
+	if m.LastLoginAt.Valid {
+		u.LastLoggedIn = m.LastLoginAt.Time.Format(time.RFC3339)
+	}
 
 	return u
 }
@@ -465,12 +532,11 @@ type PlaylistModel struct {
 	Public    bool
 	Path      string
 	Sync      bool
-	Duration  int
+	Duration  float64
 	SongCount int
 	Size      int64
 	CreatedAt sql.NullTime
 	UpdatedAt sql.NullTime
-	// Joined field
 	OwnerName string
 }
 
@@ -482,7 +548,7 @@ func (m *PlaylistModel) ToAPI() types.Playlist {
 		Owner:     m.OwnerName,
 		Public:    m.Public,
 		SongCount: m.SongCount,
-		Duration:  m.Duration,
+		Duration:  int(m.Duration),
 	}
 
 	if m.CreatedAt.Valid {
@@ -508,7 +574,7 @@ func (m *BookmarkModel) ToAPI(entry types.Child) types.Bookmark {
 	return types.Bookmark{
 		Entry:    entry,
 		Position: int64(m.Position),
-		Username: "", // Set by handler if needed
+		Username: "",
 		Comment:  m.Comment,
 		Created:  m.CreatedAt.Format(time.RFC3339),
 		Changed:  m.UpdatedAt.Format(time.RFC3339),
@@ -536,6 +602,7 @@ type ShareModel struct {
 	UserID      string
 	UserName    string
 	Description string
+	Password    string
 	VisitCount  int
 	Expires     sql.NullTime
 	LastVisited sql.NullTime
@@ -545,7 +612,7 @@ type ShareModel struct {
 func (m *ShareModel) ToAPI(entries []types.Child) types.Share {
 	s := types.Share{
 		ID:          m.ID,
-		URL:         "", // Formed by server (e.g., config.BaseURL + "/share.view?id=" + m.ID)
+		URL:         "",
 		Description: m.Description,
 		Username:    m.UserName,
 		Created:     m.CreatedAt.Format(time.RFC3339),
@@ -558,6 +625,7 @@ func (m *ShareModel) ToAPI(entries []types.Child) types.Share {
 	if m.LastVisited.Valid {
 		s.LastVisited = m.LastVisited.Time.Format(time.RFC3339)
 	}
+	s.HasPassword = m.Password != ""
 	return s
 }
 
@@ -567,25 +635,30 @@ type StarredID struct {
 
 type SearchResultModel struct {
 	ItemID   string
-	ItemType string // 'artist', 'album', or 'track'
+	ItemType string
 }
 
 type RadioStationModel struct {
-	ID          string
-	Name        string
-	StreamURL   string
-	HomepageURL string
-	CreatedAt   time.Time
-	UpdatedAt   time.Time
+	ID           string
+	Name         string
+	StreamURL    string
+	HomepageURL  string
+	CoverArtPath string
+	CreatedAt    time.Time
+	UpdatedAt    time.Time
 }
 
 func (m *RadioStationModel) ToAPI() types.InternetRadioStation {
-	return types.InternetRadioStation{
-		ID:          m.ID,
-		Name:        m.Name,
-		StreamURL:   m.StreamURL,
-		HomePageURL: m.HomepageURL,
+	s := types.InternetRadioStation{
+		ID:        m.ID,
+		Name:      m.Name,
+		StreamURL: m.StreamURL,
+		HomeURL:   m.HomepageURL,
 	}
+	if m.CoverArtPath != "" {
+		s.CoverArt = "ir-" + m.ID
+	}
+	return s
 }
 
 type PodcastChannelModel struct {
@@ -627,21 +700,21 @@ type PodcastEpisodeModel struct {
 	Duration    int
 	FileSize    int64
 	CreatedAt   time.Time
+	Enclosure   string
 }
 
 func (m *PodcastEpisodeModel) ToAPI() types.PodcastEpisode {
-	// Podcast episodes inherit from Child in the API
 	ep := types.PodcastEpisode{
 		Child: types.Child{
 			ID:          m.ID,
-			Parent:      m.ChannelID, // Channel acts as parent
+			Parent:      m.ChannelID,
 			IsDir:       false,
 			Title:       m.Title,
 			CoverArt:    "pod-" + m.ChannelID,
 			Size:        m.FileSize,
 			Duration:    m.Duration,
 			Type:        "podcast",
-			MediaType:   "song", // API treats downloaded podcasts as songs
+			MediaType:   "song",
 			ContentType: "audio/mpeg",
 		},
 		StreamID:    m.StreamID,

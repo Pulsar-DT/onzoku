@@ -6,22 +6,18 @@ import (
 	"fmt"
 )
 
-//goland:noinspection SqlResolve
 const (
-	// querySearch matches the query string against the FTS5 index.
-	// We order by 'rank' to get the most relevant hits first.
 	querySearch = `
 		SELECT item_id, item_type 
 		FROM search_index 
-		WHERE search_index MATCH ? 
+		WHERE text_content MATCH ? 
 		ORDER BY rank 
 		LIMIT ? OFFSET ?`
 
-	// querySearchByType allows filtering search to just tracks, albums, or artists.
 	querySearchByType = `
 		SELECT item_id, item_type 
 		FROM search_index 
-		WHERE search_index MATCH ? AND item_type = ?
+		WHERE text_content MATCH ? AND item_type = ?
 		ORDER BY rank 
 		LIMIT ? OFFSET ?`
 )
@@ -71,7 +67,6 @@ func (r *SearchRepo) Search(ctx context.Context, query string, limit, offset int
 	stmt := ResolveStmt(r.db, r.stmtSearch)
 
 	// SQLite FTS5 MATCH requires a specific format for prefix searching.
-	// We append '*' to the query to allow partial word matching (e.g., "Meta" matches "Metallica").
 	formattedQuery := fmt.Sprintf("%s*", query)
 
 	rows, err := stmt.QueryContext(ctx, formattedQuery, limit, offset)
@@ -95,13 +90,11 @@ func (r *SearchRepo) Search(ctx context.Context, query string, limit, offset int
 }
 
 // SearchByType allows the caller to restrict results to a specific category (artist/album/track).
-// This is useful for search2/search3 which return categorized results.
 func (r *SearchRepo) SearchByType(ctx context.Context, query string, itemType string, limit, offset int) ([]string, error) {
 	if query == "" {
 		return nil, nil
 	}
 
-	// Internal validation of the type string
 	validType := false
 	for _, t := range []string{"artist", "album", "track"} {
 		if itemType == t {

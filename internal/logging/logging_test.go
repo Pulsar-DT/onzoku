@@ -16,7 +16,6 @@ func TestRingEvictionOldestFirst(t *testing.T) {
 	if r.Capacity() != 3 {
 		t.Fatalf("Capacity = %d, want 3", r.Capacity())
 	}
-	// Oldest evicted: only the last three remain, in order.
 	got := r.Entries()
 	if len(got) != 3 {
 		t.Fatalf("len(Entries) = %d, want 3", len(got))
@@ -40,7 +39,7 @@ func TestRingNotFull(t *testing.T) {
 
 func TestLoggerFileAndLevelFilter(t *testing.T) {
 	dir := t.TempDir()
-	logFile := filepath.Join(dir, "lyra.log")
+	logFile := filepath.Join(dir, "onzoku.log")
 	l, err := New("info", logFile, 100)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -51,7 +50,6 @@ func TestLoggerFileAndLevelFilter(t *testing.T) {
 	l.Debug("hidden debug")
 	l.Warn("a warning")
 
-	// Ring holds exactly the two lines above info.
 	entries := l.Ring().Entries()
 	if len(entries) != 2 {
 		t.Fatalf("ring len = %d, want 2 (debug filtered)", len(entries))
@@ -66,7 +64,6 @@ func TestLoggerFileAndLevelFilter(t *testing.T) {
 		t.Errorf("canonical format missing: %q", entries[0].Line)
 	}
 
-	// File sink got the same lines.
 	raw, err := os.ReadFile(logFile)
 	if err != nil {
 		t.Fatal(err)
@@ -81,7 +78,7 @@ func TestLoggerFileAndLevelFilter(t *testing.T) {
 
 func TestLoggerComponent(t *testing.T) {
 	dir := t.TempDir()
-	l, err := New("debug", filepath.Join(dir, "lyra.log"), 100)
+	l, err := New("debug", filepath.Join(dir, "onzoku.log"), 100)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}

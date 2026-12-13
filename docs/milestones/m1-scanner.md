@@ -269,7 +269,7 @@ embedded Wasm via wazero; pure Go). See tech-spec §5.4.
 
 ## 8. Owner test gate (your part)
 
-- **Dino + dino-desktop:** add the Lyra server (all 3 auth modes, once
+- **Dino + dino-desktop:** add the Onzoku server (all 3 auth modes, once
   each) → scan your real `~/Music` → browse → **music plays** → covers show.
 - **curl:** scan status during a scan shows real `processed/total` and
   completes; `getScanStatus` consistent after restart; a stream `Range`
@@ -344,7 +344,7 @@ fast; good baseline before a bigger library.
 **Background.** The owner asked for a single- vs multithreaded scan
 comparison. Finding first: the worker pool was **already implemented
 in M1 exactly per spec §5.1.3** (`parse()` = N goroutines over a jobs
-channel, `LYRA_SCAN_WORKERS` wired through config, default CPU count,
+channel, `ONZOKU_SCAN_WORKERS` wired through config, default CPU count,
 single-writer commit funnel, batches ~50). The "sequential parse"
 note in the M1 handoff was a misread of the code, not a deviation.
 This addendum therefore adds the measurement story, not new threading.
@@ -356,7 +356,7 @@ This addendum therefore adds the measurement story, not new threading.
   commit batches (the serial single-writer share).
 - `test/scan-bench.sh`: worker-count sweep harness
   (`sh test/scan-bench.sh [LIBRARY]`). Per worker count: fresh
-  throwaway `LYRA_DATA` (a real one is never touched), first-boot
+  throwaway `ONZOKU_DATA` (a real one is never touched), first-boot
   auto-scan discarded as warmup, then an explicit `startScan` timed
   from the scan row's `started_at`/`finished_at` (ns precision, no
   poll jitter) plus process CPU time — `cpu/wall > 1` proves the
@@ -371,7 +371,7 @@ This addendum therefore adds the measurement story, not new threading.
 **Results (2026-11-03, 12-core box, warm page cache; rescan of an
 already-scanned DB, which is the steady-state case).**
 
-Head-to-head — single-threaded (`LYRA_SCAN_WORKERS=1`) vs
+Head-to-head — single-threaded (`ONZOKU_SCAN_WORKERS=1`) vs
 multi-threaded (12 workers = CPU count = the server default):
 
 | library       | single-threaded | multi-threaded | speedup |

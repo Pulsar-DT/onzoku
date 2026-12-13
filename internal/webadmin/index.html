@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Onzoku — Admin</title>
+<link rel="icon" type="image/png" href="/admin/icon.png">
+<link rel="stylesheet" href="/admin/style.css">
+</head>
+<body>
+<header id="chrome">
+  <img src="/admin/icon.png" alt="Onzoku" width="22" height="22">
+  <span class="wordmark">Onzoku</span>
+  <a id="exit" href="#">‹ Exit admin</a>
+  <span id="version-chip" class="chip" hidden></span>
+</header>
+
+<nav id="tabs" hidden>
+  <a href="#/overview" data-route="overview" data-admin>Overview</a>
+  <a href="#/scan" data-route="scan" data-admin>Scan</a>
+  <a href="#/upload" data-route="upload">Upload</a>
+  <a href="#/lyrics" data-route="lyrics">Lyrics</a>
+  <a href="#/integrations" data-route="integrations">Integrations</a>
+  <a href="#/users" data-route="users" data-admin>Users</a>
+  <a href="#/keys" data-route="keys" data-admin>Keys</a>
+  <a href="#/logs" data-route="logs" data-admin>Logs</a>
+</nav>
+
+<main id="main" hidden></main>
+
+<div id="login" class="card login" hidden>
+  <h1>Onzoku admin</h1>
+  <p class="muted">Sign in with your Onzoku account or an API key. Admins get every tab; other accounts get the user-level tabs (Upload, Lyrics, Integrations).</p>
+  <label>Username <input id="login-user" type="text" autocomplete="username"></label>
+  <label>Password <input id="login-pass" type="password" autocomplete="current-password"></label>
+  <label>API key <input id="login-key" type="text" autocomplete="off" spellcheck="false"></label>
+  <button id="login-btn">Sign in</button>
+  <p id="login-err" class="error" hidden></p>
+</div>
+
+<div id="toast" class="toast" hidden></div>
+<script src="/admin/app.js"></script>
+</body>
+</html>
