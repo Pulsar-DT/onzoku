@@ -1,0 +1,49 @@
+# Example Docker Compose stack running both Onzoku and PostgreSQL.
+#
+# Quick start:
+#   cp docker-compose.example.yml docker-compose.yml
+#   # Edit POSTGRES_PASSWORD, ONZOKU_DB_DSN, and the /music volume path below.
+#   docker compose up -d
+#
+# Onzoku will be available at http://localhost:4100
+# (admin UI at http://localhost:4100/admin/).
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: onzoku
+      POSTGRES_PASSWORD: change-me-in-production
+      POSTGRES_DB: onzoku
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U onzoku -d onzoku"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  onzoku:
+    image: ghcr.io/rapidfuge/onzoku:latest
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "4100:4100"
+    environment:
+      ONZOKU_HOST: "0.0.0.0"
+      ONZOKU_PORT: "4100"
+      ONZOKU_DB: postgres
+      ONZOKU_DB_DSN: "postgres://onzoku:change-me-in-production@postgres:5432/onzoku?sslmode=disable"
+      ONZOKU_LIBRARIES: /music
+      ONZOKU_DATA: /data
+    volumes:
+      # Mount your music library read-only:
+      - /path/to/your/music:/music:ro
+      # Persistent data (cover cache, transcode cache, logs, jukebox state):
+      - onzoku_data:/data
+
+volumes:
+  pgdata:
+  onzoku_data:

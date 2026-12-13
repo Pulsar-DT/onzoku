@@ -204,6 +204,7 @@ func (s *Server) Init() (err error) {
 	s.scanner.SetContext(s.bgCtx)
 	s.scanner.SetCAABase(s.config.CAABase)
 	s.scanner.SetAudioMuse(s.config.AudioMuseURL, s.config.AudioMuseToken)
+	s.scanner.SetReplayGain(s.config.ComputeReplayGain, s.config.FFmpegPath)
 	s.scanner.OnTracksCommitted = s.transcoder.InvalidateTracks
 	s.scanner.OnIngest = s.invalidateIngested
 	if err := os.MkdirAll(s.config.TranscodeDir, 0o755); err != nil {

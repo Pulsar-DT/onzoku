@@ -29,9 +29,10 @@ type Config struct {
 	DBDSN         string
 	ScanWorkers   int
 	ScanBatch     int
-	ScanInterval  int
-	Inotify       bool
-	FFmpegPath    string
+	ScanInterval      int
+	Inotify           bool
+	ComputeReplayGain bool
+	FFmpegPath        string
 	TranscodeDir  string
 	TranscodeWork int
 	LogRing       int
@@ -98,6 +99,7 @@ func defaults() *Config {
 		ScanBatch:           0,
 		ScanInterval:        0,
 		Inotify:             false,
+		ComputeReplayGain:   true,
 		FFmpegPath:          "ffmpeg",
 		TranscodeDir:        "",
 		TranscodeWork:       runtime.NumCPU(),
@@ -140,10 +142,11 @@ type fileConfig struct {
 		Ring  *int    `json:"ring"`
 	} `json:"logging"`
 	Scan struct {
-		Workers  *int  `json:"workers"`
-		Interval *int  `json:"interval"`
-		Inotify  *bool `json:"inotify"`
-		Batch    *int  `json:"batch"`
+		Workers           *int  `json:"workers"`
+		Interval          *int  `json:"interval"`
+		Inotify           *bool `json:"inotify"`
+		Batch             *int  `json:"batch"`
+		ComputeReplayGain *bool `json:"computeReplayGain"`
 	} `json:"scan"`
 	Cache struct {
 		AuthSize     *int   `json:"authSize"`
@@ -234,6 +237,9 @@ func (f *fileConfig) apply(cfg *Config) {
 	}
 	if f.Scan.Batch != nil {
 		cfg.ScanBatch = *f.Scan.Batch
+	}
+	if f.Scan.ComputeReplayGain != nil {
+		cfg.ComputeReplayGain = *f.Scan.ComputeReplayGain
 	}
 	if f.Cache.AuthSize != nil {
 		cfg.Cache.AuthSize = *f.Cache.AuthSize
@@ -395,6 +401,13 @@ func applyEnv(cfg *Config) error {
 			return fmt.Errorf("ONZOKU_INOTIFY: %w", err)
 		}
 		cfg.Inotify = on
+	}
+	if v := os.Getenv("ONZOKU_COMPUTE_REPLAYGAIN"); v != "" {
+		on, err := parseBoolEnv(v)
+		if err != nil {
+			return fmt.Errorf("ONZOKU_COMPUTE_REPLAYGAIN: %w", err)
+		}
+		cfg.ComputeReplayGain = on
 	}
 	if v := os.Getenv("ONZOKU_FFMPEG_PATH"); v != "" {
 		cfg.FFmpegPath = v

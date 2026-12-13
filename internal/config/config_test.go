@@ -10,7 +10,7 @@ import (
 var onzokuEnv = []string{
 	"ONZOKU_HOST", "ONZOKU_PORT", "ONZOKU_DATA", "ONZOKU_LIBRARIES", "ONZOKU_LOG_LEVEL",
 	"ONZOKU_DB", "ONZOKU_DB_DSN",
-	"ONZOKU_SCAN_WORKERS", "ONZOKU_SCAN_INTERVAL", "ONZOKU_INOTIFY", "ONZOKU_SCAN_BATCH", "ONZOKU_FFMPEG_PATH",
+	"ONZOKU_SCAN_WORKERS", "ONZOKU_SCAN_INTERVAL", "ONZOKU_INOTIFY", "ONZOKU_SCAN_BATCH", "ONZOKU_COMPUTE_REPLAYGAIN", "ONZOKU_FFMPEG_PATH",
 	"ONZOKU_TRANSCODE_WORKERS", "ONZOKU_TRANS_CACHE_DIR", "ONZOKU_TRANS_CACHE_SIZE", "ONZOKU_COVER_CACHE_SIZE",
 	"ONZOKU_AUTH_CACHE_SIZE", "ONZOKU_METADATA_CACHE_SIZE",
 	"ONZOKU_LOG_RING", "ONZOKU_CONFIG",
@@ -54,8 +54,8 @@ func TestDefaults(t *testing.T) {
 	if cfg.ScanWorkers != runtime.NumCPU() {
 		t.Errorf("ScanWorkers = %d, want NumCPU", cfg.ScanWorkers)
 	}
-	if cfg.ScanInterval != 0 || cfg.Inotify {
-		t.Errorf("Scan defaults: interval=%d inotify=%v, want 0/false", cfg.ScanInterval, cfg.Inotify)
+	if cfg.ScanInterval != 0 || cfg.Inotify || !cfg.ComputeReplayGain {
+		t.Errorf("Scan defaults: interval=%d inotify=%v computeReplayGain=%v, want 0/false/true", cfg.ScanInterval, cfg.Inotify, cfg.ComputeReplayGain)
 	}
 	if cfg.FFmpegPath != "ffmpeg" {
 		t.Errorf("FFmpegPath = %q, want ffmpeg", cfg.FFmpegPath)
@@ -94,6 +94,7 @@ func TestEnvOverrides(t *testing.T) {
 	t.Setenv("ONZOKU_SCAN_WORKERS", "2")
 	t.Setenv("ONZOKU_SCAN_INTERVAL", "30")
 	t.Setenv("ONZOKU_INOTIFY", "on")
+	t.Setenv("ONZOKU_COMPUTE_REPLAYGAIN", "false")
 	t.Setenv("ONZOKU_FFMPEG_PATH", "/usr/bin/ffmpeg")
 	t.Setenv("ONZOKU_TRANS_CACHE_DIR", "/tmp/tc")
 	t.Setenv("ONZOKU_TRANS_CACHE_SIZE", "2048")
@@ -116,8 +117,8 @@ func TestEnvOverrides(t *testing.T) {
 	if cfg.LogLevel != "debug" {
 		t.Errorf("LogLevel = %q", cfg.LogLevel)
 	}
-	if cfg.ScanWorkers != 2 || cfg.ScanInterval != 30 || !cfg.Inotify {
-		t.Errorf("scan = workers %d interval %d inotify %v", cfg.ScanWorkers, cfg.ScanInterval, cfg.Inotify)
+	if cfg.ScanWorkers != 2 || cfg.ScanInterval != 30 || !cfg.Inotify || cfg.ComputeReplayGain {
+		t.Errorf("scan = workers %d interval %d inotify %v computeReplayGain %v", cfg.ScanWorkers, cfg.ScanInterval, cfg.Inotify, cfg.ComputeReplayGain)
 	}
 	if cfg.FFmpegPath != "/usr/bin/ffmpeg" {
 		t.Errorf("FFmpegPath = %q", cfg.FFmpegPath)
@@ -140,7 +141,7 @@ func TestFileApplied(t *testing.T) {
 		"paths":   { "data": "/tmp/onzoku-file-data", "transcode": "/tmp/onzoku-file-tc" },
 		"libraries": ["/lib/a"],
 		"logging": { "level": "warn", "ring": 2000 },
-		"scan":    { "workers": 4, "interval": 60, "inotify": true },
+		"scan":    { "workers": 4, "interval": 60, "inotify": true, "computeReplayGain": false },
 		"cache":   { "authSize": 111, "metadataSize": 222, "coverMB": 111, "transcodeMB": 222 }
 	}`
 	if err := os.WriteFile("config.json", []byte(file), 0o644); err != nil {
@@ -162,7 +163,7 @@ func TestFileApplied(t *testing.T) {
 	if cfg.LogLevel != "warn" || cfg.LogRing != 2000 {
 		t.Errorf("logging = %q %d", cfg.LogLevel, cfg.LogRing)
 	}
-	if cfg.ScanWorkers != 4 || cfg.ScanInterval != 60 || !cfg.Inotify {
+	if cfg.ScanWorkers != 4 || cfg.ScanInterval != 60 || !cfg.Inotify || cfg.ComputeReplayGain {
 		t.Errorf("scan = %+v", cfg)
 	}
 	if cfg.Cache.AuthSize != 111 || cfg.Cache.MetadataSize != 222 ||
@@ -345,6 +346,7 @@ func TestValidation(t *testing.T) {
 		{"bad log level", map[string]string{"ONZOKU_LOG_LEVEL": "verbose"}},
 		{"ring too small", map[string]string{"ONZOKU_LOG_RING": "10"}},
 		{"bad inotify", map[string]string{"ONZOKU_INOTIFY": "maybe"}},
+		{"bad compute replaygain", map[string]string{"ONZOKU_COMPUTE_REPLAYGAIN": "maybe"}},
 		{"negative workers", map[string]string{"ONZOKU_SCAN_WORKERS": "-1"}},
 		{"cover mb zero", map[string]string{"ONZOKU_COVER_CACHE_SIZE": "0"}},
 	}

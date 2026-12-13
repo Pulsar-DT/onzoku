@@ -217,7 +217,7 @@ func ffmpegArgs(src string, profileID, format string, bitrateKbps int, srcCodec 
 	if seekSec > 0 {
 		args = append(args, "-ss", strconv.FormatFloat(seekSec, 'f', 3, 64))
 	}
-	args = append(args, "-i", src)
+	args = append(args, "-i", src, "-map_metadata", "0")
 	switch format {
 	case "opus":
 		args = append(args, "-c:a", "libopus", "-b:a", fmt.Sprintf("%dk", bitrateKbps))

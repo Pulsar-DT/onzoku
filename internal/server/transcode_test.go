@@ -337,6 +337,9 @@ func TestFFmpegArgsLowLatencyFlags(t *testing.T) {
 		if !hasFlagPair(args, "-flush_packets", "1") {
 			t.Errorf("format %s missing -flush_packets 1: %v", format, args)
 		}
+		if !hasFlagPair(args, "-map_metadata", "0") {
+			t.Errorf("format %s missing -map_metadata 0: %v", format, args)
+		}
 		switch format {
 		case "opus", "ogg":
 			if !hasFlagPair(args, "-page_duration", "100000") {

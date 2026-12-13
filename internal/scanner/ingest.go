@@ -30,6 +30,7 @@ func (e *Engine) IngestOneWithID(ctx context.Context, absPath string, libID int,
 	if b, rerr := os.ReadFile(absPath + ".lrc"); rerr == nil {
 		pf.SidecarText = string(b)
 	}
+	e.maybeComputeReplayGain(ctx, pf)
 
 	if len(pf.ArtBytes) > 0 {
 		artPath, err := extractArt(e.dataDir, pf.Track.ID, pf.ArtExt, pf.ArtBytes)
@@ -339,6 +340,7 @@ func (e *Engine) finalizeAlbum(ctx context.Context, albumID string, libID int, p
 		return err
 	}
 
+	e.fillAlbumReplayGain(ctx, albumID)
 	if err := e.resolveAlbumCover(ctx, albumID); err != nil {
 		return err
 	}

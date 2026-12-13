@@ -28,7 +28,7 @@ Onzoku is a standalone OpenSubsonic v1.16.1 music server engineered for large se
 
 - **OpenSubsonic v1.16.1 API** — full core Subsonic coverage plus OpenSubsonic extensions (`getLyricProviders` / `setLyricProviders`, `getQuickPicks`, enhanced **word-level sync** lyrics, transcode decisions, play queues, chat, bookmarks, shares, `getOpenSubsonicExtensions`).
 - **Multi-source lyrics engine** — LRCLIB, **lrc.red** (including TTML multi-artist/duet roles, per-word timing, and a per-user `byModel` toggle to include or exclude AI-generated lyrics), NetEase Cloud Music, and embedded audio tags with tiered per-user priority ordering and disk caching.
-- **Postgres or SQLite** — single repository layer with per-engine DDL and SQL dialect parity (`postgres` primary via `docker-compose.yml`; `sqlite` with FTS5 as zero-dependency fallback).
+- **Postgres or SQLite** — single repository layer with per-engine DDL and SQL dialect parity (`postgres` primary via `docker-compose.example.yml`; `sqlite` with FTS5 as zero-dependency fallback).
 - **Parallel incremental scanner** — concurrent directory walk, database diffing, tuned batch commits, optional `inotify` watcher, auto-rescan intervals, and crash-safe scan resume.
 - **Full-text search, quick picks & artwork** — FTS5 / Postgres FTS across tracks, artists, albums, genres, and years, personalized `getQuickPicks` recommendations, embedded art, local folder covers, and Cover Art Archive fallback.
 - **Transcoding & caches** — external FFmpeg pipeline (pre-installed in the Alpine runtime container alongside `mpv`) with per-user profiles and bounded transcode / cover / metadata / auth caches.
@@ -50,9 +50,10 @@ make docker-full   # -> bundles Kikite Web SPA into the runtime image
 make docker-debug  # -> minimal Alpine 3.22 image with shell for inspection
 ```
 
-With PostgreSQL (`docker-compose.yml`):
+With PostgreSQL (`docker-compose.example.yml`):
 
 ```sh
+cp docker-compose.example.yml docker-compose.yml
 docker compose up -d
 ```
 

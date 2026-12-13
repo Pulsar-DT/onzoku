@@ -79,6 +79,10 @@ type Engine struct {
 	albumInfoHook func(ctx context.Context)
 	abHookMu      sync.Mutex
 	abHookRunning bool
+
+	computeReplayGain bool
+	ffmpegPath        string
+	computeRGFn       func(ctx context.Context, ffmpegBin, filePath string) (float64, float64, bool)
 }
 
 // SetListenBrainzSyncHook registers (nil = clear) the post-scan ListenBrainz loved-sync callback.
@@ -947,6 +951,7 @@ func (e *Engine) execParse(ctx context.Context, scanID int, plan *Plan, walk *wa
 						} else if id := tracks[path]; id != "" {
 							pf.Track.ID = id
 						}
+						e.maybeComputeReplayGain(parseCtx, pf)
 					}
 					select {
 					case results <- result{path: path, pf: pf, err: err}:
@@ -1497,6 +1502,9 @@ func (e *Engine) finalize(ctx context.Context, scanID int, walk *walkResult, err
 			return nil
 		}); err != nil {
 			return err
+		}
+		for i := range batch {
+			e.fillAlbumReplayGain(ctx, batch[i].agg.ID)
 		}
 	}
 
