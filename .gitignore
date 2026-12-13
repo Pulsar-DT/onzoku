@@ -34,4 +34,6 @@ bin
 dist/
 /internal/webclient/dist/
 config.json
+docker-compose.yml
 /data/
+.DS_Store

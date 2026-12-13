@@ -1,217 +1,200 @@
 <div align="center">
-  <img src="icon/onzoku-icon-badge.png" width="112" height="112" alt="Onzoku">
-
+  <img src="icon/onzoku-icon.png" alt="Onzoku" width="84" height="84" />
   <h1>Onzoku</h1>
-
-  <p><strong>A fast OpenSubsonic music server written in Go, built for Postgres &amp; SQLite.</strong></p>
+  <p><strong>A fast, self-hosted OpenSubsonic music server written in Go — with a bundled web player, real-time watcher, smart playlists, and visual MusicBrainz tagging.</strong></p>
 
   <p>
-    <a href="#features">Features</a> &bull;
-    <a href="#installation">Installation</a> &bull;
-    <a href="#configuration">Configuration</a> &bull;
-    <a href="#api--admin-panel">API &amp; Admin</a> &bull;
-    <a href="https://github.com/rapidfuge/kikite">Kikite Client</a>
+    <a href="https://github.com/RapidFuge/onzoku/releases"><img src="https://img.shields.io/github/v/release/RapidFuge/onzoku?include_prereleases&style=flat-square&color=2dd4bf" alt="Release" /></a>
+    <a href="https://github.com/RapidFuge/onzoku/actions"><img src="https://img.shields.io/github/actions/workflow/status/RapidFuge/onzoku/release.yml?style=flat-square&label=CI" alt="CI" /></a>
+    <img src="https://img.shields.io/badge/docker-amd64%20%7C%20arm64-2496ed?style=flat-square&logo=docker&logoColor=white" alt="Docker Multi-Arch" />
+    <img src="https://img.shields.io/badge/OpenSubsonic-1.16.1-2dd4bf?style=flat-square" alt="OpenSubsonic" />
+    <a href="LICENSE"><img src="https://img.shields.io/github/license/RapidFuge/onzoku?style=flat-square" alt="License" /></a>
+  </p>
+
+  <p>
+    <a href="#features">Features</a> •
+    <a href="#quick-start">Quick Start</a> •
+    <a href="#configuration">Configuration</a> •
+    <a href="#development">Development</a> •
+    <a href="https://github.com/RapidFuge/kikite">Kikite Client</a>
   </p>
 </div>
 
-<hr>
-
-## Overview
-
-Onzoku is a standalone OpenSubsonic v1.16.1 music server engineered for large self-hosted libraries. It compiles to a single static Go binary, ships as a lean Alpine Linux Docker image (`alpine:3.22`) pre-bundled with `ffmpeg` and `mpv`, supports PostgreSQL as its primary database alongside zero-dependency SQLite FTS5, and pairs directly with [**Kikite**](https://github.com/rapidfuge/kikite) (mobile, desktop, and embeddable Web SPA).
-
-> Status: pre-1.0 — M1–M7 shipped, hardening & polish in progress.
+<p align="center">
+  <img src="docs/images/admin-overview.jpg" alt="Onzoku Admin Dashboard Overview" width="100%" />
+</p>
 
 ---
 
 ## Features
 
-- **OpenSubsonic v1.16.1 API** — full core Subsonic coverage plus OpenSubsonic extensions (`getLyricProviders` / `setLyricProviders`, `getQuickPicks`, enhanced **word-level sync** lyrics, transcode decisions, play queues, chat, bookmarks, shares, `getOpenSubsonicExtensions`).
-- **Multi-source lyrics engine** — LRCLIB, **lrc.red** (including TTML multi-artist/duet roles, per-word timing, and a per-user `byModel` toggle to include or exclude AI-generated lyrics), NetEase Cloud Music, and embedded audio tags with tiered per-user priority ordering and disk caching.
-- **Postgres or SQLite** — single repository layer with per-engine DDL and SQL dialect parity (`postgres` primary via `docker-compose.example.yml`; `sqlite` with FTS5 as zero-dependency fallback).
-- **Parallel incremental scanner** — concurrent directory walk, database diffing, tuned batch commits, optional `inotify` watcher, auto-rescan intervals, and crash-safe scan resume.
-- **Full-text search, quick picks & artwork** — FTS5 / Postgres FTS across tracks, artists, albums, genres, and years, personalized `getQuickPicks` recommendations, embedded art, local folder covers, and Cover Art Archive fallback.
-- **Transcoding & caches** — external FFmpeg pipeline (pre-installed in the Alpine runtime container alongside `mpv`) with per-user profiles and bounded transcode / cover / metadata / auth caches.
-- **Podcasts, radio & uploads** — RSS podcast refresh/downloads, internet radio stations, and authenticated `upload.view` ingestion supporting single tracks and archives with deduplication, path-traversal/ZIP-bomb guards, and configurable packed/unpacked size caps.
-- **Metadata enrichment & scrobbling** — MusicBrainz artist/album enrichment, ListenBrainz scrobbling and play-history sync, optional AudioMuse-AI sonic similarity, play counts, starred items, ratings, avatars, and playback sessions.
-- **Built-in Web Admin & embedded SPA** — native `/admin/` management UI (Overview, Scan, Upload, Lyrics, Transcode, Integrations, Users, API Keys, and live server Logs) plus optional embedded or external [**Kikite Web**](https://github.com/rapidfuge/kikite) frontend served at `/`.
+- **Full OpenSubsonic API (`1.16.1`)** — Compatible with [Kikite](https://github.com/RapidFuge/kikite), Symfonium, Feishin, Tempo, Amperfy, and standard Subsonic clients, plus Onzoku extensions (`getQuickPicks`, `smartPlaylists`, `stats`, `tagger`, `upload.view`, lyrics preferences).
+- **Bundled Kikite Web Player** — Official GHCR Docker images ship with the [Kikite](https://github.com/RapidFuge/kikite) web SPA embedded at `/`, ready to stream out of the box alongside the built-in `/admin/` dashboard.
+- **PostgreSQL & SQLite** — Production-ready PostgreSQL backend and zero-dependency SQLite (FTS5) backend with full schema and query parity.
+- **Fast Scanner & Real-Time Watcher** — Concurrent multi-worker metadata/artwork scanner, optional real-time filesystem watching (`ONZOKU_WATCH=true` via `fsnotify` with configurable debounce), and automatic **EBU R128 ReplayGain** computation (`ONZOKU_COMPUTE_REPLAYGAIN=true`).
+- **Visual Beets MusicBrainz Tagger (`/admin/#/tagger`)** — Optional, on-demand installable Python `beets` + Chromaprint (`fpcalc`) auto-tagger with a visual review queue, confidence badges, Before → After track diff previews, path templates, and automatic upload tagging.
+- **Smart / Dynamic Playlists** — Rule-based playlists (genre, rating, play count, year, artist, starred, added date, duration, etc.) exposed seamlessly through standard `getPlaylists` / `getPlaylist` endpoints.
+- **Listening Stats API** — Per-user listening hours, total plays, top artists/albums/tracks, and daily activity breakdowns (`7d`, `30d`, `90d`, `365d`, `all`).
+- **On-Demand Transcoding & Jukebox** — FFmpeg-powered transcoding with bounded disk cache, range-seek support, and `mpv`-backed server jukebox mode pre-installed in the Alpine Docker image.
+- **Multi-Source Synced Lyrics** — Embedded tags, sidecar `.lrc` files, LRCLib, **lrc.red** (with per-user `byModel` AI-lyrics opt-in/out), and NetEase Cloud Music, normalized to OpenSubsonic `getLyricsBySongId` including word-level timing.
+- **Rich Ecosystem Integrations** — MusicBrainz artist/album enrichment, ListenBrainz scrobbling & play-history sync mirror, AudioMuse-AI sonic similarity (`getSimilarSongs`), Podcasts, Internet Radio, authenticated Uploads, and Public Shares.
+
+### Visual Beets MusicBrainz Tagger
+
+<p align="center">
+  <img src="docs/images/admin-tagger.jpg" alt="Onzoku Visual Beets MusicBrainz Tagger" width="100%" />
+</p>
 
 ---
 
-## Installation
+## Quick Start
 
-### Docker (Recommended)
+### Option 1: Docker Compose (Recommended — PostgreSQL + Bundled Kikite Web)
 
-The default `runtime` image is based on **Alpine 3.22** with `ca-certificates`, `tzdata`, **`ffmpeg`**, and **`mpv`** pre-installed, running as the non-root `onzoku` user (UID/GID `1000`).
+Multi-arch images (`linux/amd64` and `linux/arm64`) are published to GHCR with `ffmpeg`, `mpv`, `python3`, `chromaprint`, and the Kikite Web SPA pre-bundled:
 
-```sh
-make docker        # -> onzoku:local (Alpine 3.22 + ffmpeg + mpv)
-make docker-full   # -> bundles Kikite Web SPA into the runtime image
-make docker-debug  # -> minimal Alpine 3.22 image with shell for inspection
-```
-
-With PostgreSQL (`docker-compose.example.yml`):
-
-```sh
+```bash
+curl -O https://raw.githubusercontent.com/RapidFuge/onzoku/main/docker-compose.example.yml
 cp docker-compose.example.yml docker-compose.yml
+# Edit POSTGRES_PASSWORD, ONZOKU_DB_DSN, and your /music volume path
 docker compose up -d
 ```
 
-Standalone with SQLite:
+Once running:
+- **Web Player (Kikite):** `http://localhost:4100/`
+- **Admin Dashboard:** `http://localhost:4100/admin/` (first-run bootstrap creates your admin account)
+- **OpenSubsonic API:** `http://localhost:4100/rest/`
 
-```sh
-docker run -d --name onzoku \
+### Option 2: Single Container (SQLite)
+
+```bash
+docker run -d \
+  --name onzoku \
   -p 4100:4100 \
-  -v /path/to/music:/music:ro \
-  -v /path/to/data:/data \
+  -e ONZOKU_DB=sqlite \
   -e ONZOKU_LIBRARIES=/music \
   -e ONZOKU_DATA=/data \
-  -e ONZOKU_DB=sqlite \
-  -e ONZOKU_MASTER_KEY=your-16-24-or-32-byte-key \
-  onzoku:local
+  -e ONZOKU_WATCH=true \
+  -v /path/to/music:/music:ro \
+  -v onzoku_data:/data \
+  ghcr.io/rapidfuge/onzoku:latest
 ```
 
-### Standalone Binary
+### Option 3: Build from Source
 
-```sh
-make build       # -> dist/onzoku (API + /admin/)
-make build-full  # -> dist/onzoku (also embeds Kikite Web SPA at /)
-./dist/onzoku
+Requires **Go 1.24+** (with CGO enabled for SQLite FTS5) and **FFmpeg** on `PATH` for transcoding and ReplayGain computation.
+
+```bash
+git clone https://github.com/RapidFuge/onzoku.git
+cd onzoku
+make build
+./onzoku --data ./data
 ```
 
-To serve an external Web build during development:
+To embed a pre-built [Kikite](https://github.com/RapidFuge/kikite) web bundle into the Go binary:
 
-```sh
-ONZOKU_WEB_DIR=../kikite/build/web ./dist/onzoku
+```bash
+cp -r /path/to/kikite/build/web/* internal/webclient/dist/
+CGO_ENABLED=1 go build -tags "sqlite_fts5 webclient_embed" -o onzoku ./cmd/main
 ```
 
 ---
 
 ## Configuration
 
-Settings resolve in order: **CLI flags > `ONZOKU_*` env vars > JSON config file > defaults**.
+Configuration is resolved in order: **CLI flags → environment variables (`ONZOKU_*`) → JSON config file → defaults**.
+See [`config.example.json`](config.example.json) for a full JSON template.
+
+| CLI Flag | Description |
+|---|---|
+| `--config <path>` | Path to JSON config file (default: `config.json` if present) |
+| `--host <addr>` | Bind address (default: `0.0.0.0`) |
+| `--port <n>` | HTTP port (default: `4100`) |
+| `--data <dir>` | Persistent data directory (default: `./data`) |
+| `--log-level <lvl>` | `debug`, `info`, `warn`, `error` (default: `info`) |
 
 <details>
-<summary><strong>Environment variables</strong></summary>
+<summary><strong>All Environment Variables (<code>ONZOKU_*</code>)</strong></summary>
 
-| Variable | Description | Default |
-| --- | --- | --- |
-| `ONZOKU_CONFIG` | Config file path (env/flag only) | `config.json` if present |
-| `ONZOKU_HOST` | Listen host | `0.0.0.0` |
-| `ONZOKU_PORT` | Listen port | `4100` |
-| `ONZOKU_DATA` | Data dir (database, caches, logs) | `./data` |
-| `ONZOKU_LIBRARIES` | Initial library paths, comma-separated | — |
-| `ONZOKU_DB` | Database engine (`postgres` \| `sqlite`) | `postgres` |
-| `ONZOKU_DB_DSN` | Postgres DSN | `postgres://onzoku:onzoku@localhost:5432/onzoku` |
-| `ONZOKU_LOG_LEVEL` | Log level (`debug` / `info` / `warn` / `error`) | `info` |
-| `ONZOKU_LOG_RING` | In-memory log ring buffer, lines (min `100`) | `5000` |
-| `ONZOKU_SCAN_WORKERS` | Scanner parallelism | CPU count |
-| `ONZOKU_SCAN_BATCH` | Files per commit transaction (`0` = auto) | `0` (Postgres 50 / SQLite 1 000) |
-| `ONZOKU_SCAN_INTERVAL` | Auto-rescan interval in seconds | `0` (off) |
-| `ONZOKU_INOTIFY` | Filesystem watcher (`on`/`off`, `true`/`false`, `1`/`0`) | `off` |
-| `ONZOKU_FFMPEG_PATH` | FFmpeg binary | `ffmpeg` (`PATH`) |
-| `ONZOKU_TRANSCODE_WORKERS` | Concurrent encodes (min `1`) | CPU count |
-| `ONZOKU_TRANS_CACHE_DIR` | Transcode cache dir | `$ONZOKU_DATA/transcode` |
-| `ONZOKU_TRANS_CACHE_SIZE` | Transcode cache size, MB | `1024` |
-| `ONZOKU_COVER_CACHE_SIZE` | Cover art cache size, MB | `512` |
-| `ONZOKU_AUTH_CACHE_SIZE` | Auth token cache, entries | `1000` |
-| `ONZOKU_METADATA_CACHE_SIZE` | Metadata cache, entries | `5000` |
-| `ONZOKU_MASTER_KEY` | AES-GCM key (16 / 24 / 32 bytes) — **keep stable** | ephemeral per boot |
-| `ONZOKU_PUBLIC_URL` | Base URL used in share links | derived from host:port |
-| `ONZOKU_WEB_DIR` | External Kikite Web SPA dir served at `/` | embedded (`embed_web`) |
-| `ONZOKU_UPLOAD_MAX_MB` | Music upload cap, MB (min `1`) | `500` |
-| `ONZOKU_UPLOAD_MAX_UNPACKED_MB` | Unpacked archive upload cap, MB (min `1`) | `4096` |
-| `ONZOKU_UPLOAD_FOLDER` | Upload destination folder | `Uploads` |
-| `ONZOKU_PODCAST_MAX_MB` | Podcast episode download cap, MB (min `1`) | `500` |
-| `ONZOKU_MUSICBRAINZ_BASE` | MusicBrainz API endpoint override | default |
-| `ONZOKU_MUSICBRAINZ_ARTISTINFO_AFTER_SCAN` | Enrich artist info from MusicBrainz after scan | `off` |
-| `ONZOKU_MUSICBRAINZ_ALBUMINFO_AFTER_SCAN` | Enrich album info from MusicBrainz after scan | `off` |
-| `ONZOKU_MUSICBRAINZ_RATE` | MusicBrainz request rate limit (req/s) | `1` |
-| `ONZOKU_LISTENBRAINZ_BASE` | ListenBrainz endpoint override | default |
-| `ONZOKU_LISTENBRAINZ_SYNC_MIRROR` | Mirror ListenBrainz play history | `off` |
-| `ONZOKU_LISTENBRAINZ_SYNC_AFTER_SCAN` | Sync ListenBrainz history after library scan | `off` |
-| `ONZOKU_AUDIOMUSE_URL` | AudioMuse-AI server URL for sonic similarity | off |
-| `ONZOKU_AUDIOMUSE_API_TOKEN` | AudioMuse-AI API token | off |
-| `ONZOKU_LRCLIB_BASE` | LRCLIB endpoint override | `https://lrclib.net/api/get` |
-| `ONZOKU_LRARED_BASE` | lrc.red endpoint override | `https://lrc.red` |
-| `ONZOKU_NETEASE_BASE` | NetEase Cloud Music lyrics endpoint override | default |
-| `ONZOKU_CAA_BASE` | Cover Art Archive endpoint override | CAA release endpoint |
+#### Core & Storage
+| Variable | Default | Description |
+|---|---|---|
+| `ONZOKU_CONFIG` | `config.json` | JSON config file path |
+| `ONZOKU_HOST` | `0.0.0.0` | HTTP bind address |
+| `ONZOKU_PORT` | `4100` | HTTP listen port |
+| `ONZOKU_DATA` | `./data` | Data directory (SQLite DB, caches, tagger venv, logs) |
+| `ONZOKU_LIBRARIES` | — | Comma-separated music library root paths |
+| `ONZOKU_DB` | `postgres` | Database engine (`postgres` or `sqlite`) |
+| `ONZOKU_DB_DSN` | `postgres://...` | PostgreSQL connection string |
+| `ONZOKU_PUBLIC_URL` | — | External base URL for share links & redirects |
+| `ONZOKU_MASTER_KEY` | — | Encryption key for stored integration tokens (auto-persisted if unset) |
+| `ONZOKU_WEB_DIR` | — | Serve a custom web frontend directory instead of the embedded SPA |
 
-</details>
+#### Scanning, Watcher & Audio
+| Variable | Default | Description |
+|---|---|---|
+| `ONZOKU_SCAN_WORKERS` | NumCPU | Concurrent scanner worker count |
+| `ONZOKU_SCAN_INTERVAL` | `0` | Periodic scan interval in minutes (`0` = disabled) |
+| `ONZOKU_WATCH` | `false` | Enable cross-platform `fsnotify` real-time library watcher |
+| `ONZOKU_WATCH_DEBOUNCE` | `5s` | Debounce window before triggering an incremental scan |
+| `ONZOKU_COMPUTE_REPLAYGAIN` | `true` | Compute EBU R128 ReplayGain tags via FFmpeg when missing |
+| `ONZOKU_FFMPEG_PATH` | `ffmpeg` | Path to FFmpeg binary |
+| `ONZOKU_TRANSCODE_DIR` | `<data>/transcode` | Transcode cache directory |
+| `ONZOKU_TRANSCODE_WORKERS` | NumCPU | Concurrent FFmpeg transcode workers |
 
-<details>
-<summary><strong>Master key notes</strong></summary>
+#### Uploads, Caches & Logging
+| Variable | Default | Description |
+|---|---|---|
+| `ONZOKU_UPLOAD_FOLDER` | `Uploads` | Upload destination (relative to library root or absolute path) |
+| `ONZOKU_UPLOAD_MAX_MB` | `500` | Max single upload size (MB) |
+| `ONZOKU_UPLOAD_MAX_UNPACKED_MB` | `4096` | Max unpacked archive size (MB, ZIP-slip & bomb protected) |
+| `ONZOKU_PODCAST_MAX_MB` | `500` | Max podcast episode download size (MB) |
+| `ONZOKU_CACHE_COVER_MB` | `512` | Cover art disk cache cap (MB) |
+| `ONZOKU_CACHE_TRANSCODE_MB` | `1024` | Transcode disk cache cap (MB) |
+| `ONZOKU_LOG_LEVEL` | `info` | Log verbosity (`debug`, `info`, `warn`, `error`) |
+| `ONZOKU_LOG_RING` | `5000` | In-memory log ring buffer lines for `/admin/#/logs` |
 
-`ONZOKU_MASTER_KEY` (or `masterKey` in JSON config) encrypts stored user passwords with AES-GCM. Use a fixed **16, 24, or 32 byte** key across restarts — changing it prevents existing passwords from decrypting until restored or reset. When omitted, Onzoku generates a random ephemeral key per boot.
-
-</details>
-
-<details>
-<summary><strong>Command line flags</strong></summary>
-
-```text
--config     path to JSON config file (default: $ONZOKU_CONFIG, else config.json)
--host       listen host (default: $ONZOKU_HOST, else 0.0.0.0)
--port       listen port (default: $ONZOKU_PORT, else 4100)
--data       data dir (default: $ONZOKU_DATA, else ./data)
--log-level  debug/info/warn/error (default: $ONZOKU_LOG_LEVEL, else info)
-```
-
-</details>
-
-<details>
-<summary><strong>Config file (JSON schema)</strong></summary>
-
-Every field is optional; see [`config.example.json`](config.example.json).
-
-```json
-{
-  "server": { "host": "0.0.0.0", "port": 4100, "ffmpegPath": "ffmpeg" },
-  "paths": { "data": "./data", "transcode": "./data/transcode", "web": "" },
-  "libraries": ["/media/music"],
-  "logging": { "level": "info", "ring": 5000 },
-  "db": { "engine": "postgres", "dsn": "postgres://onzoku:onzoku@localhost:5432/onzoku" },
-  "scan": { "workers": 0, "interval": 0, "inotify": false, "batch": 0 },
-  "transcode": { "workers": 0 },
-  "cache": { "authSize": 1000, "metadataSize": 5000, "coverMB": 512, "transcodeMB": 1024 },
-  "masterKey": "0123456789abcdef",
-  "publicUrl": "",
-  "upload": { "maxMB": 500, "maxUnpackedMB": 4096, "folder": "Uploads" },
-  "podcast": { "maxMB": 500 },
-  "musicbrainz": { "base": "", "artistInfoAfterScan": false, "albumInfoAfterScan": false, "rate": 1 },
-  "listenbrainz": { "base": "", "syncMirror": false, "syncAfterScan": false },
-  "audiomuse": { "url": "", "apiToken": "" },
-  "lyrics": { "lrclibBase": "", "lraredBase": "", "neteaseBase": "" },
-  "coverArt": { "base": "" }
-}
-```
+#### Integrations & Lyrics
+| Variable | Default | Description |
+|---|---|---|
+| `ONZOKU_MUSICBRAINZ_ARTIST_INFO_AFTER_SCAN` | `false` | Enrich artist bios/images after scan |
+| `ONZOKU_MUSICBRAINZ_ALBUM_INFO_AFTER_SCAN` | `false` | Enrich album metadata after scan |
+| `ONZOKU_LISTENBRAINZ_SYNC_MIRROR` | `false` | Mirror ListenBrainz play history |
+| `ONZOKU_LISTENBRAINZ_SYNC_AFTER_SCAN` | `false` | Sync ListenBrainz after library scans |
+| `ONZOKU_AUDIOMUSE_URL` | — | AudioMuse-AI base URL for sonic similarity |
+| `ONZOKU_AUDIOMUSE_TOKEN` | — | AudioMuse-AI API token |
+| `ONZOKU_LRCLIB_BASE` | — | Custom LRCLib API base URL |
+| `ONZOKU_LRARED_BASE` | — | Custom lrc.red API base URL |
+| `ONZOKU_NETEASE_BASE` | — | Custom NetEase lyrics API base URL |
 
 </details>
 
 ---
 
-## API & Admin Panel
+## Development
 
-- **Subsonic / OpenSubsonic endpoint:** `http://<host>:4100/rest/...` (point [**Kikite**](https://github.com/rapidfuge/kikite) or any OpenSubsonic client here). Includes `/rest/onzoku/getQuickPicks` for personalized recommendations and `upload.view` for authenticated music uploads.
-- **Web Admin Panel:** `http://<host>:4100/admin/` — manage users & API keys, library scans, uploads, per-user lyrics source order (including the lrc.red `byModel` toggle), `#/transcode` (FFmpeg status, cache stats, and clear cache), ListenBrainz / MusicBrainz / AudioMuse-AI integrations, live server logs, and statistics.
-- **Lyrics inspection tool:** [`tools/lyrics-test.html`](tools/lyrics-test.html) renders exact raw server lyric payloads (word cues, TTML agents, provider trace).
+```bash
+# Run unit tests (SQLite FTS5)
+make test
 
----
+# Run full race-detected test suite (set ONZOKU_TEST_PG_DSN to include Postgres parity tests)
+make test-full
 
-## Development & Testing
-
-Specs and milestone slices live in [`docs/tech-spec.md`](docs/tech-spec.md) and [`docs/milestones/`](docs/milestones/).
-
-```sh
-make test       # unit + integration tests with -race (sqlite_fts5)
-make test-full  # full test suite with embedded web SPA and -race
-make vet        # go vet (sqlite_fts5)
-make lint       # golangci-lint with sqlite_fts5 build tags
-make smoke      # container boot / ping / SIGTERM smoke test
+# Run golangci-lint with sqlite_fts5 build tags
+make lint
 ```
 
+### Architecture & Documentation
+- Technical specification: [`docs/tech-spec.md`](docs/tech-spec.md)
+- Changelog: [`CHANGELOG.md`](CHANGELOG.md)
+- Conformance scripts: [`docs/conformance/`](docs/conformance/)
+
 ---
+
+## Companion Client
+
+Looking for a native client across **Android, iOS, macOS, Windows, Linux, Android Auto, Apple CarPlay, and Web**? Check out **[Kikite](https://github.com/RapidFuge/kikite)**.
 
 ## License
 
-Onzoku is licensed under the [**GNU General Public License v3 (GPLv3)**](LICENSE).
+Licensed under the terms in [`LICENSE`](LICENSE).

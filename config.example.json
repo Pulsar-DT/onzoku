@@ -22,7 +22,10 @@
     "workers": 0,
     "interval": 0,
     "inotify": false,
-    "batch": 0
+    "watch": false,
+    "watchDebounce": "5s",
+    "batch": 0,
+    "computeReplayGain": true
   },
   "transcode": {
     "workers": 0
