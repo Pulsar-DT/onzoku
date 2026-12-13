@@ -275,7 +275,7 @@ func (r *UserRepo) GetAPIKeysByUserID(ctx context.Context, userID string) ([]*AP
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var keys []*APIKeyModel
 	for rows.Next() {
 		k := &APIKeyModel{}
@@ -318,7 +318,7 @@ func (r *UserRepo) ListAllAPIKeys(ctx context.Context) ([]APIKeyRecord, error) {
 	if err != nil {
 		return nil, fmt.Errorf("list api keys: %w", err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var keys []APIKeyRecord
 	for rows.Next() {
 		var k APIKeyRecord

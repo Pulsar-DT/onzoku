@@ -963,7 +963,7 @@ func getJSON[T any](client *http.Client, ctx context.Context, rawURL string, max
 	if err != nil {
 		return zero, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		return zero, &statusError{code: resp.StatusCode}
 	}

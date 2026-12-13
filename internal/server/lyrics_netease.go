@@ -115,7 +115,7 @@ func (p *lyricsProvider) neteasePost(ctx context.Context, endpoint string, bodyO
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		return nil, &statusError{code: resp.StatusCode}
 	}

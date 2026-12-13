@@ -444,90 +444,90 @@ func startProviderMock(t *testing.T) (string, *atomic.Int64, *atomic.Int64) {
 	mux.HandleFunc("/api/get", func(w http.ResponseWriter, r *http.Request) {
 		lrcHits.Add(1)
 		if r.URL.Query().Get("track_name") == "Track T" {
-			w.Write([]byte(`{"trackName":"Track T","artistName":"Test Artist",` +
+			_, _ = w.Write([]byte(`{"trackName":"Track T","artistName":"Test Artist",` +
 				`"syncedLyrics":"[00:00.50] t line","plainLyrics":"t plain","instrumental":false}`))
 			return
 		}
-		w.Write([]byte(`{"trackName":"Track E","artistName":"Test Artist",` +
+		_, _ = w.Write([]byte(`{"trackName":"Track E","artistName":"Test Artist",` +
 			`"syncedLyrics":"[00:00.50] e line one\n[00:01.25] e line two",` +
 			`"plainLyrics":"e plain","instrumental":false}`))
 	})
 	mux.HandleFunc("/search.json", func(w http.ResponseWriter, r *http.Request) {
 		redHits.Add(1)
 		if r.URL.Query().Get("q") == "Test Artist Track T" {
-			w.Write([]byte(`{"hits":[{"isrc":"TESTLINE0001","title":"Track T",` +
+			_, _ = w.Write([]byte(`{"hits":[{"isrc":"TESTLINE0001","title":"Track T",` +
 				`"artist":"Test Artist","duration":2.0}],"next":null}`))
 			return
 		}
-		w.Write([]byte(`{"hits":[{"isrc":"TESTWORD0001","title":"Track E",` +
+		_, _ = w.Write([]byte(`{"hits":[{"isrc":"TESTWORD0001","title":"Track E",` +
 			`"artist":"Test Artist","duration":2.0}],"next":null}`))
 	})
 	mux.HandleFunc("/s/TESTWORD0001.json", func(w http.ResponseWriter, r *http.Request) {
 		redHits.Add(1)
-		w.Write([]byte(`{"isrc":"TESTWORD0001","title":"Track E","artist":"Test Artist",` +
+		_, _ = w.Write([]byte(`{"isrc":"TESTWORD0001","title":"Track E","artist":"Test Artist",` +
 			`"sync":"word","page":"/s/TESTWORD0001","files":{` +
 			`"lrc":"/s/TESTWORD0001.lrc","lyricsfile":"/s/TESTWORD0001.lyricsfile.yaml"}}`))
 	})
 	mux.HandleFunc("/s/TESTWORD0001.lrc", func(w http.ResponseWriter, r *http.Request) {
 		redHits.Add(1)
-		w.Write([]byte("[00:00.50]<00:00.50>e <00:00.75>line <00:01.00>one\n[00:01.25] e line two\n"))
+		_, _ = w.Write([]byte("[00:00.50]<00:00.50>e <00:00.75>line <00:01.00>one\n[00:01.25] e line two\n"))
 	})
 	mux.HandleFunc("/s/TESTWORD0001.lyricsfile.yaml", func(w http.ResponseWriter, r *http.Request) {
 		redHits.Add(1)
-		w.Write([]byte(wordFile))
+		_, _ = w.Write([]byte(wordFile))
 	})
 	mux.HandleFunc("/s/TESTWORD0001.song.json", func(w http.ResponseWriter, r *http.Request) {
 		redHits.Add(1)
-		w.Write([]byte(`{"isrc":"TESTWORD0001","byModel":null}`))
+		_, _ = w.Write([]byte(`{"isrc":"TESTWORD0001","byModel":null}`))
 	})
 	mux.HandleFunc("/s/TESTLINE0001.json", func(w http.ResponseWriter, r *http.Request) {
 		redHits.Add(1)
-		w.Write([]byte(`{"isrc":"TESTLINE0001","title":"Track T","artist":"Test Artist",` +
+		_, _ = w.Write([]byte(`{"isrc":"TESTLINE0001","title":"Track T","artist":"Test Artist",` +
 			`"duration":10.0,"sync":"line","page":"/s/TESTLINE0001","files":{"lrc":"/s/TESTLINE0001.lrc"}}`))
 	})
 	mux.HandleFunc("/s/TESTLINE0001.lrc", func(w http.ResponseWriter, r *http.Request) {
 		redHits.Add(1)
-		w.Write([]byte("[00:00.50] t line red\n"))
+		_, _ = w.Write([]byte("[00:00.50] t line red\n"))
 	})
 	mux.HandleFunc("/s/TESTLINE0001.song.json", func(w http.ResponseWriter, r *http.Request) {
 		redHits.Add(1)
-		w.Write([]byte(`{"isrc":"TESTLINE0001","byModel":false}`))
+		_, _ = w.Write([]byte(`{"isrc":"TESTLINE0001","byModel":false}`))
 	})
 	mux.HandleFunc("/s/TESTBYMODEL1.json", func(w http.ResponseWriter, r *http.Request) {
 		redHits.Add(1)
-		w.Write([]byte(`{"isrc":"TESTBYMODEL1","title":"Track E","artist":"Test Artist",` +
+		_, _ = w.Write([]byte(`{"isrc":"TESTBYMODEL1","title":"Track E","artist":"Test Artist",` +
 			`"duration":2.0,"sync":"word","page":"/s/TESTBYMODEL1","files":{` +
 			`"lrc":"/s/TESTBYMODEL1.lrc","lyricsfile":"/s/TESTBYMODEL1.lyricsfile.yaml"}}`))
 	})
 	mux.HandleFunc("/s/TESTBYMODEL1.song.json", func(w http.ResponseWriter, r *http.Request) {
 		redHits.Add(1)
-		w.Write([]byte(`{"isrc":"TESTBYMODEL1","byModel":true}`))
+		_, _ = w.Write([]byte(`{"isrc":"TESTBYMODEL1","byModel":true}`))
 	})
 	mux.HandleFunc("/s/TESTBYMODEL1.lrc", func(w http.ResponseWriter, r *http.Request) {
 		redHits.Add(1)
-		w.Write([]byte("[00:00.50] model line\n"))
+		_, _ = w.Write([]byte("[00:00.50] model line\n"))
 	})
 	mux.HandleFunc("/s/TESTBRACKET1.json", func(w http.ResponseWriter, r *http.Request) {
 		redHits.Add(1)
-		w.Write([]byte(`{"isrc":"TESTBRACKET1","title":"Track E (alt)","artist":"Test Artist",` +
+		_, _ = w.Write([]byte(`{"isrc":"TESTBRACKET1","title":"Track E (alt)","artist":"Test Artist",` +
 			`"duration":2.0,"sync":"word","page":"/s/TESTBRACKET1","files":{` +
 			`"lrc":"/s/TESTBRACKET1.lrc","lyricsfile":"/s/TESTBRACKET1.lyricsfile.yaml"}}`))
 	})
 	mux.HandleFunc("/s/TESTBRACKET1.lrc", func(w http.ResponseWriter, r *http.Request) {
 		redHits.Add(1)
-		w.Write([]byte("[00:00.50]<00:00.50>e <00:00.75>line <00:01.00>one\n[00:01.25] e line two\n"))
+		_, _ = w.Write([]byte("[00:00.50]<00:00.50>e <00:00.75>line <00:01.00>one\n[00:01.25] e line two\n"))
 	})
 	mux.HandleFunc("/s/TESTBRACKET1.lyricsfile.yaml", func(w http.ResponseWriter, r *http.Request) {
 		redHits.Add(1)
-		w.Write([]byte(wordFile))
+		_, _ = w.Write([]byte(wordFile))
 	})
 	mux.HandleFunc("/s/TESTBRACKET1.song.json", func(w http.ResponseWriter, r *http.Request) {
 		redHits.Add(1)
-		w.Write([]byte(`{"isrc":"TESTBRACKET1","byModel":null}`))
+		_, _ = w.Write([]byte(`{"isrc":"TESTBRACKET1","byModel":null}`))
 	})
 	mux.HandleFunc("/s/", func(w http.ResponseWriter, r *http.Request) {
 		redHits.Add(1)
-		w.Write([]byte(`{"message":"Not in the catalog."}`))
+		_, _ = w.Write([]byte(`{"message":"Not in the catalog."}`))
 	})
 	mux.HandleFunc("/eapi/", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNotFound)
@@ -726,10 +726,10 @@ func TestNeteaseYRCAndTrashStripping(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/get", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNotFound) })
 	mux.HandleFunc("/s/", func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte(`{"message":"Not in the catalog."}`))
+		_, _ = w.Write([]byte(`{"message":"Not in the catalog."}`))
 	})
 	mux.HandleFunc("/search/track", func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte(`[]`))
+		_, _ = w.Write([]byte(`[]`))
 	})
 	mux.HandleFunc("/eapi/cloudsearch/pc", func(w http.ResponseWriter, r *http.Request) {
 		signPath, body := decryptParams(t, r)
@@ -1421,17 +1421,17 @@ func TestLRcRedByModelToggle(t *testing.T) {
 		w.WriteHeader(http.StatusNotFound)
 	})
 	mux.HandleFunc("/search.json", func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte(`{"hits":[{"isrc":"TESTBYMODEL1","title":"Model Track","artist":"Model Artist","duration":2.0}],"next":null}`))
+		_, _ = w.Write([]byte(`{"hits":[{"isrc":"TESTBYMODEL1","title":"Model Track","artist":"Model Artist","duration":2.0}],"next":null}`))
 	})
 	mux.HandleFunc("/s/TESTBYMODEL1.json", func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte(`{"isrc":"TESTBYMODEL1","title":"Model Track","artist":"Model Artist","duration":2.0,"sync":"line","page":"/s/TESTBYMODEL1","files":{"lrc":"/s/TESTBYMODEL1.lrc"}}`))
+		_, _ = w.Write([]byte(`{"isrc":"TESTBYMODEL1","title":"Model Track","artist":"Model Artist","duration":2.0,"sync":"line","page":"/s/TESTBYMODEL1","files":{"lrc":"/s/TESTBYMODEL1.lrc"}}`))
 	})
 	mux.HandleFunc("/s/TESTBYMODEL1.song.json", func(w http.ResponseWriter, r *http.Request) {
 		songJSONHits.Add(1)
-		w.Write([]byte(`{"isrc":"TESTBYMODEL1","byModel":true}`))
+		_, _ = w.Write([]byte(`{"isrc":"TESTBYMODEL1","byModel":true}`))
 	})
 	mux.HandleFunc("/s/TESTBYMODEL1.lrc", func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte("[00:00.50] model line\n"))
+		_, _ = w.Write([]byte("[00:00.50] model line\n"))
 	})
 	mux.HandleFunc("/eapi/", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNotFound)
