@@ -27,6 +27,7 @@ func (s *Server) getOpenSubsonicExtensionsHandler(w http.ResponseWriter, r *http
 		{Name: "indexBasedQueue", Versions: []int{1}},
 		{Name: "lyricsTrace", Versions: []int{1}},
 		{Name: "playbackReport", Versions: []int{1}},
+		{Name: "sharedSessions", Versions: []int{1}},
 		{Name: "songLyrics", Versions: []int{1, 2}},
 		{Name: "transcodeOffset", Versions: []int{1}},
 		{Name: "transcoding", Versions: []int{1}},
@@ -37,7 +38,7 @@ func (s *Server) getOpenSubsonicExtensionsHandler(w http.ResponseWriter, r *http
 			ServerVersion: subsonic.Version,
 			Capabilities: []string{
 				"apiKey", "integrations", "library", "logs",
-				"scan", "server", "transcodeProfile", "transcodeStats",
+				"scan", "server", "sharedSessions", "transcodeProfile", "transcodeStats",
 			},
 		},
 	}

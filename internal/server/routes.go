@@ -155,6 +155,13 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	view(mux, "/rest/onzoku/stats", s.authenticated(subsonic.PermNone, s.onzokuStatsHandler))
 	view(mux, "/rest/onzoku/smartPlaylist", s.authenticated(subsonic.PermNone, s.onzokuSmartPlaylistHandler))
 
+	view(mux, "/rest/onzoku/sessions", s.authenticated(subsonic.PermNone, s.onzokuSessionsListHandler))
+	view(mux, "/rest/onzoku/sessions/create", s.authenticated(subsonic.PermNone, s.onzokuSessionsCreateHandler))
+	view(mux, "/rest/onzoku/sessions/join", s.authenticated(subsonic.PermNone, s.onzokuSessionsJoinHandler))
+	view(mux, "/rest/onzoku/sessions/leave", s.authenticated(subsonic.PermNone, s.onzokuSessionsLeaveHandler))
+	view(mux, "/rest/onzoku/sessions/command", s.authenticated(subsonic.PermNone, s.onzokuSessionsCommandHandler))
+	view(mux, "/rest/onzoku/sessions/events", s.authenticated(subsonic.PermNone, s.onzokuSessionsEventsHandler))
+
 	view(mux, "/rest/onzoku/tagger/status", s.authenticated(subsonic.PermAdmin, s.taggerStatusHandler))
 	view(mux, "/rest/onzoku/tagger/install", s.authenticated(subsonic.PermAdmin, s.taggerInstallHandler))
 	view(mux, "/rest/onzoku/tagger/uninstall", s.authenticated(subsonic.PermAdmin, s.taggerUninstallHandler))
