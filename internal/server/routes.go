@@ -162,6 +162,13 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	view(mux, "/rest/onzoku/sessions/command", s.authenticated(subsonic.PermNone, s.onzokuSessionsCommandHandler))
 	view(mux, "/rest/onzoku/sessions/events", s.authenticated(subsonic.PermNone, s.onzokuSessionsEventsHandler))
 
+	view(mux, "/rest/onzoku/sessions/guest/join", http.HandlerFunc(s.onzokuSessionsGuestJoinHandler))
+	view(mux, "/rest/onzoku/sessions/guest/events", http.HandlerFunc(s.onzokuSessionsGuestEventsHandler))
+	view(mux, "/rest/onzoku/sessions/guest/command", http.HandlerFunc(s.onzokuSessionsGuestCommandHandler))
+	view(mux, "/rest/onzoku/sessions/guest/leave", http.HandlerFunc(s.onzokuSessionsGuestLeaveHandler))
+	view(mux, "/rest/onzoku/sessions/guest/stream", http.HandlerFunc(s.onzokuSessionsGuestStreamHandler))
+	view(mux, "/rest/onzoku/sessions/guest/track", http.HandlerFunc(s.onzokuSessionsGuestTrackHandler))
+
 	view(mux, "/rest/onzoku/tagger/status", s.authenticated(subsonic.PermAdmin, s.taggerStatusHandler))
 	view(mux, "/rest/onzoku/tagger/install", s.authenticated(subsonic.PermAdmin, s.taggerInstallHandler))
 	view(mux, "/rest/onzoku/tagger/uninstall", s.authenticated(subsonic.PermAdmin, s.taggerUninstallHandler))

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/rapidfuge/onzoku/internal/subsonic"
+	"github.com/rapidfuge/onzoku/internal/types"
 )
 
 var sharedSessionSSEPingInterval = 20 * time.Second
@@ -174,33 +175,7 @@ func writeSSEEvent(w http.ResponseWriter, rc *http.ResponseController, event str
 	return nil
 }
 
-func (s *Server) onzokuSessionsEventsHandler(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		writeOnzokuError(w, http.StatusMethodNotAllowed, "method not allowed")
-		return
-	}
-	user := subsonic.UserFromContext(r.Context())
-	if user == nil {
-		writeOnzokuError(w, http.StatusUnauthorized, "unauthorized")
-		return
-	}
-
-	sessionID := strings.TrimSpace(r.URL.Query().Get("sessionId"))
-	if sessionID == "" {
-		sessionID = strings.TrimSpace(r.Form.Get("sessionId"))
-	}
-	deviceID := strings.TrimSpace(r.URL.Query().Get("deviceId"))
-	if deviceID == "" {
-		deviceID = strings.TrimSpace(r.Form.Get("deviceId"))
-	}
-
-	snap, ch, unsub, serverNowMs, err := s.sharedSessions.Subscribe(sessionID, user.Username, deviceID)
-	if err != nil {
-		writeSessionError(w, err)
-		return
-	}
-	defer unsub()
-
+func (s *Server) streamSessionSSE(w http.ResponseWriter, r *http.Request, sessionID string, snap SharedSession, ch <-chan SharedSession, serverNowMs int64, touch func() int64) {
 	rc := http.NewResponseController(w)
 	_ = rc.SetWriteDeadline(time.Time{})
 
@@ -240,7 +215,7 @@ func (s *Server) onzokuSessionsEventsHandler(w http.ResponseWriter, r *http.Requ
 				return
 			}
 		case <-ticker.C:
-			nowMs := s.sharedSessions.TouchDevice(sessionID, user.Username, deviceID)
+			nowMs := touch()
 			if err := writeSSEEvent(w, rc, "ping", map[string]any{
 				"serverNowMs": nowMs,
 			}); err != nil {
@@ -248,4 +223,194 @@ func (s *Server) onzokuSessionsEventsHandler(w http.ResponseWriter, r *http.Requ
 			}
 		}
 	}
+}
+
+func (s *Server) onzokuSessionsEventsHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeOnzokuError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	user := subsonic.UserFromContext(r.Context())
+	if user == nil {
+		writeOnzokuError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	sessionID := strings.TrimSpace(r.URL.Query().Get("sessionId"))
+	if sessionID == "" {
+		sessionID = strings.TrimSpace(r.Form.Get("sessionId"))
+	}
+	deviceID := strings.TrimSpace(r.URL.Query().Get("deviceId"))
+	if deviceID == "" {
+		deviceID = strings.TrimSpace(r.Form.Get("deviceId"))
+	}
+
+	snap, ch, unsub, serverNowMs, err := s.sharedSessions.Subscribe(sessionID, user.Username, deviceID)
+	if err != nil {
+		writeSessionError(w, err)
+		return
+	}
+	defer unsub()
+
+	s.streamSessionSSE(w, r, sessionID, snap, ch, serverNowMs, func() int64 {
+		return s.sharedSessions.TouchDevice(sessionID, user.Username, deviceID)
+	})
+}
+
+func (s *Server) onzokuSessionsGuestJoinHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeOnzokuError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var req GuestJoinRequest
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeSessionError(w, fmt.Errorf("%w: invalid JSON body", errSessionBadRequest))
+		return
+	}
+	sess, guestToken, serverNowMs, err := s.sharedSessions.JoinGuest(req)
+	if err != nil {
+		writeSessionError(w, err)
+		return
+	}
+	writeOnzokuJSON(w, http.StatusOK, map[string]any{
+		"session":     sess,
+		"guestToken":  guestToken,
+		"serverNowMs": serverNowMs,
+	})
+}
+
+func (s *Server) onzokuSessionsGuestEventsHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeOnzokuError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	q := r.URL.Query()
+	sessionID := strings.TrimSpace(q.Get("sessionId"))
+	deviceID := strings.TrimSpace(q.Get("deviceId"))
+	code := strings.TrimSpace(q.Get("code"))
+	guestToken := strings.TrimSpace(q.Get("guestToken"))
+
+	snap, ch, unsub, serverNowMs, err := s.sharedSessions.SubscribeGuest(sessionID, deviceID, code, guestToken)
+	if err != nil {
+		writeSessionError(w, err)
+		return
+	}
+	defer unsub()
+
+	s.streamSessionSSE(w, r, sessionID, snap, ch, serverNowMs, func() int64 {
+		return s.sharedSessions.TouchGuestDevice(sessionID, deviceID, code)
+	})
+}
+
+func (s *Server) onzokuSessionsGuestCommandHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeOnzokuError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var req GuestCommandRequest
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeSessionError(w, fmt.Errorf("%w: invalid JSON body", errSessionBadRequest))
+		return
+	}
+	sess, serverNowMs, err := s.sharedSessions.ExecuteGuestCommand(req)
+	if err != nil {
+		writeSessionError(w, err)
+		return
+	}
+	writeOnzokuJSON(w, http.StatusOK, map[string]any{
+		"session":     sess,
+		"serverNowMs": serverNowMs,
+	})
+}
+
+func (s *Server) onzokuSessionsGuestLeaveHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeOnzokuError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var req GuestLeaveRequest
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeSessionError(w, fmt.Errorf("%w: invalid JSON body", errSessionBadRequest))
+		return
+	}
+	sess, deleted, serverNowMs, err := s.sharedSessions.LeaveGuest(req)
+	if err != nil {
+		writeSessionError(w, err)
+		return
+	}
+	resp := map[string]any{
+		"ok":          true,
+		"deleted":     deleted,
+		"serverNowMs": serverNowMs,
+	}
+	if sess != nil {
+		resp["session"] = sess
+	}
+	writeOnzokuJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) onzokuSessionsGuestStreamHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		writeOnzokuError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	ctx := r.Context()
+	q := r.URL.Query()
+	sessionID := strings.TrimSpace(q.Get("sessionId"))
+	code := strings.TrimSpace(q.Get("code"))
+	trackID := strings.TrimSpace(q.Get("id"))
+
+	ownerUsername, _, err := s.sharedSessions.ValidateGuestTrackAccess(sessionID, code, trackID)
+	if err != nil {
+		writeSessionError(w, err)
+		return
+	}
+
+	ownerModel, err := s.store.Users.GetUserByUsername(ctx, ownerUsername)
+	if err != nil || ownerModel == nil {
+		writeSessionError(w, errSessionNotFound)
+		return
+	}
+	track, err := s.store.Tracks.GetTrack(ctx, ownerModel.ID, trackID)
+	if err != nil || track == nil {
+		writeSessionError(w, errSessionNotFound)
+		return
+	}
+
+	owner := &types.User{ID: ownerModel.ID, StreamRole: true}
+	s.serveMedia(w, r, ctx, owner, track, false)
+}
+
+func (s *Server) onzokuSessionsGuestTrackHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeOnzokuError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	ctx := r.Context()
+	q := r.URL.Query()
+	sessionID := strings.TrimSpace(q.Get("sessionId"))
+	code := strings.TrimSpace(q.Get("code"))
+	trackID := strings.TrimSpace(q.Get("id"))
+
+	ownerUsername, serverNowMs, err := s.sharedSessions.ValidateGuestTrackAccess(sessionID, code, trackID)
+	if err != nil {
+		writeSessionError(w, err)
+		return
+	}
+
+	ownerModel, err := s.store.Users.GetUserByUsername(ctx, ownerUsername)
+	if err != nil || ownerModel == nil {
+		writeSessionError(w, errSessionNotFound)
+		return
+	}
+	track, err := s.store.Tracks.GetTrack(ctx, ownerModel.ID, trackID)
+	if err != nil || track == nil {
+		writeSessionError(w, errSessionNotFound)
+		return
+	}
+
+	writeOnzokuJSON(w, http.StatusOK, map[string]any{
+		"track":       track.ToAPI(),
+		"serverNowMs": serverNowMs,
+	})
 }

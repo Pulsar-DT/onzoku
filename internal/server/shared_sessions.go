@@ -3,6 +3,8 @@ package server
 import (
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"math/big"
@@ -19,6 +21,10 @@ const (
 	sharedSessionReapInterval = 30 * time.Second
 	sharedSessionJoinCodeLen  = 6
 	sharedSessionJoinAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+	GuestAccessListen  = "listen"
+	GuestAccessControl = "control"
+	GuestAccessQueue   = "queue"
 )
 
 var (
@@ -41,6 +47,7 @@ type SessionDevice struct {
 	Name           string            `json:"name"`
 	Platform       string            `json:"platform"`
 	Username       string            `json:"username"`
+	IsGuest        bool              `json:"isGuest"`
 	AudioOutputs   []AudioOutputInfo `json:"audioOutputs"`
 	ActiveOutputID string            `json:"activeOutputId"`
 	IsOutputActive bool              `json:"isOutputActive"`
@@ -55,6 +62,7 @@ type SharedSession struct {
 	OwnerUsername     string          `json:"ownerUsername"`
 	JoinCode          string          `json:"joinCode"`
 	AllowOthers       bool            `json:"allowOthers"`
+	GuestAccess       string          `json:"guestAccess"`
 	Revision          int64           `json:"revision"`
 	Queue             []string        `json:"queue"`
 	CurrentIndex      int             `json:"currentIndex"`
@@ -164,8 +172,56 @@ func normalizeRepeatMode(mode string) (string, bool) {
 	}
 }
 
+func normalizeGuestAccess(access string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(access)) {
+	case "", GuestAccessListen:
+		return GuestAccessListen, true
+	case GuestAccessControl:
+		return GuestAccessControl, true
+	case GuestAccessQueue:
+		return GuestAccessQueue, true
+	default:
+		return "", false
+	}
+}
+
+func guestCommandAllowed(tier, cmd string) (allowed bool, known bool) {
+	if tier == "" {
+		tier = GuestAccessListen
+	}
+	switch cmd {
+	case "heartbeat", "setOutput", "setDeviceVolume":
+		return true, true
+	case "play", "pause", "toggle", "seek", "next", "previous", "jump",
+		"removeAt", "move", "setShuffle", "setRepeat":
+		return tier == GuestAccessControl || tier == GuestAccessQueue, true
+	case "enqueue", "setQueue", "clearQueue":
+		return tier == GuestAccessQueue, true
+	case "setShareable":
+		return false, true
+	default:
+		return false, false
+	}
+}
+
+func constantTimeEqual(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
+}
+
+func generateGuestToken() (string, error) {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
+}
+
 type sessionSubscriber struct {
 	deviceID string
+	isGuest  bool
 	ch       chan SharedSession
 	closed   bool
 }
@@ -173,6 +229,7 @@ type sessionSubscriber struct {
 type sessionEntry struct {
 	session     *SharedSession
 	subscribers map[*sessionSubscriber]struct{}
+	guestTokens map[string]string
 }
 
 // CreateSessionRequest is the payload for creating or updating a shared session.
@@ -191,6 +248,7 @@ type CreateSessionRequest struct {
 	RepeatMode     string            `json:"repeatMode"`
 	Volume         *float64          `json:"volume"`
 	AllowOthers    *bool             `json:"allowOthers"`
+	GuestAccess    string            `json:"guestAccess"`
 }
 
 // JoinSessionRequest is the payload for joining an existing shared session.
@@ -231,10 +289,40 @@ type SessionCommandRequest struct {
 	AudioOutputID  string            `json:"audioOutputId"`
 	Volume         *float64          `json:"volume"`
 	AllowOthers    *bool             `json:"allowOthers"`
+	GuestAccess    string            `json:"guestAccess"`
 	DeviceID       string            `json:"deviceId"`
 	DeviceName     string            `json:"deviceName"`
 	AudioOutputs   []AudioOutputInfo `json:"audioOutputs"`
 	ActiveOutputID string            `json:"activeOutputId"`
+}
+
+// GuestJoinRequest is the payload for an unauthenticated guest joining a shared session by code.
+type GuestJoinRequest struct {
+	Code           string            `json:"code"`
+	JoinCode       string            `json:"joinCode"`
+	DeviceID       string            `json:"deviceId"`
+	DeviceName     string            `json:"deviceName"`
+	Platform       string            `json:"platform"`
+	AudioOutputs   []AudioOutputInfo `json:"audioOutputs"`
+	ActiveOutputID string            `json:"activeOutputId"`
+	Volume         *float64          `json:"volume"`
+}
+
+// GuestCommandRequest is the payload for a guest issuing a session command.
+type GuestCommandRequest struct {
+	SessionCommandRequest
+	Code       string `json:"code"`
+	JoinCode   string `json:"joinCode"`
+	GuestToken string `json:"guestToken"`
+}
+
+// GuestLeaveRequest is the payload for a guest leaving a shared session.
+type GuestLeaveRequest struct {
+	SessionID  string `json:"sessionId"`
+	DeviceID   string `json:"deviceId"`
+	Code       string `json:"code"`
+	JoinCode   string `json:"joinCode"`
+	GuestToken string `json:"guestToken"`
 }
 
 // SharedSessionHub manages in-memory shared sessions, stale-device reaping, and SSE fan-out.
@@ -326,6 +414,7 @@ func (h *SharedSessionHub) reapLocked(nowMs int64) {
 			if activeSubs[d.DeviceID] || nowMs-d.LastSeenMs <= h.staleTimeoutMs {
 				kept = append(kept, d)
 			} else {
+				delete(entry.guestTokens, d.DeviceID)
 				removed = true
 			}
 		}
@@ -431,6 +520,10 @@ func (h *SharedSessionHub) Create(username string, req CreateSessionRequest) (Sh
 	if !ok {
 		return SharedSession{}, 0, fmt.Errorf("%w: invalid repeatMode", errSessionBadRequest)
 	}
+	guestAccess, ok := normalizeGuestAccess(req.GuestAccess)
+	if !ok {
+		return SharedSession{}, 0, fmt.Errorf("%w: invalid guestAccess", errSessionBadRequest)
+	}
 
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -461,6 +554,11 @@ func (h *SharedSessionHub) Create(username string, req CreateSessionRequest) (Sh
 		}
 		if req.AllowOthers != nil {
 			sess.AllowOthers = *req.AllowOthers
+		}
+		if strings.TrimSpace(req.GuestAccess) != "" {
+			sess.GuestAccess = guestAccess
+		} else if sess.GuestAccess == "" {
+			sess.GuestAccess = GuestAccessListen
 		}
 		if req.Queue != nil {
 			sess.Queue = make([]string, len(req.Queue))
@@ -578,6 +676,7 @@ func (h *SharedSessionHub) Create(username string, req CreateSessionRequest) (Sh
 		OwnerUsername:     username,
 		JoinCode:          joinCode,
 		AllowOthers:       allowOthers,
+		GuestAccess:       guestAccess,
 		Revision:          1,
 		Queue:             queue,
 		CurrentIndex:      curIdx,
@@ -592,6 +691,7 @@ func (h *SharedSessionHub) Create(username string, req CreateSessionRequest) (Sh
 				Name:           deviceName,
 				Platform:       strings.TrimSpace(req.Platform),
 				Username:       username,
+				IsGuest:        false,
 				AudioOutputs:   cloneAudioOutputs(req.AudioOutputs),
 				ActiveOutputID: req.ActiveOutputID,
 				IsOutputActive: true,
@@ -606,6 +706,7 @@ func (h *SharedSessionHub) Create(username string, req CreateSessionRequest) (Sh
 	entry := &sessionEntry{
 		session:     sess,
 		subscribers: make(map[*sessionSubscriber]struct{}),
+		guestTokens: make(map[string]string),
 	}
 	h.sessions[sess.ID] = entry
 	h.byJoinCode[sess.JoinCode] = sess.ID
@@ -724,6 +825,7 @@ func (h *SharedSessionHub) Leave(username string, req LeaveSessionRequest) (*Sha
 	}
 
 	sess.Devices = append(sess.Devices[:idx], sess.Devices[idx+1:]...)
+	delete(entry.guestTokens, deviceID)
 	if len(sess.Devices) == 0 {
 		h.deleteSessionLocked(sessionID, entry)
 		return nil, true, nowMs, nil
@@ -758,6 +860,12 @@ func (h *SharedSessionHub) ExecuteCommand(username string, req SessionCommandReq
 		return SharedSession{}, nowMs, errSessionForbidden
 	}
 
+	return h.applyCommandLocked(entry, username, req, nowMs)
+}
+
+func (h *SharedSessionHub) applyCommandLocked(entry *sessionEntry, username string, req SessionCommandRequest, nowMs int64) (SharedSession, int64, error) {
+	sess := entry.session
+	cmd := strings.TrimSpace(req.Command)
 	broadcast := true
 
 	switch cmd {
@@ -997,10 +1105,32 @@ func (h *SharedSessionHub) ExecuteCommand(username string, req SessionCommandReq
 		if sess.OwnerUsername != username {
 			return SharedSession{}, nowMs, errSessionForbidden
 		}
-		if req.AllowOthers == nil {
-			return SharedSession{}, nowMs, fmt.Errorf("%w: allowOthers is required", errSessionBadRequest)
+		if req.AllowOthers == nil && strings.TrimSpace(req.GuestAccess) == "" {
+			return SharedSession{}, nowMs, fmt.Errorf("%w: allowOthers or guestAccess is required", errSessionBadRequest)
 		}
-		sess.AllowOthers = *req.AllowOthers
+		if strings.TrimSpace(req.GuestAccess) != "" {
+			access, ok := normalizeGuestAccess(req.GuestAccess)
+			if !ok {
+				return SharedSession{}, nowMs, fmt.Errorf("%w: guestAccess must be 'listen', 'control', or 'queue'", errSessionBadRequest)
+			}
+			sess.GuestAccess = access
+		} else if sess.GuestAccess == "" {
+			sess.GuestAccess = GuestAccessListen
+		}
+		if req.AllowOthers != nil {
+			sess.AllowOthers = *req.AllowOthers
+			if !sess.AllowOthers {
+				for sub := range entry.subscribers {
+					if sub.isGuest {
+						if !sub.closed {
+							sub.closed = true
+							close(sub.ch)
+						}
+						delete(entry.subscribers, sub)
+					}
+				}
+			}
+		}
 
 	case "heartbeat":
 		deviceID := strings.TrimSpace(req.DeviceID)
@@ -1106,4 +1236,323 @@ func (h *SharedSessionHub) TouchDevice(sessionID, username, deviceID string) int
 		}
 	}
 	return nowMs
+}
+
+func resolveGuestCode(code, joinCode string) string {
+	c := strings.ToUpper(strings.TrimSpace(code))
+	if c == "" {
+		c = strings.ToUpper(strings.TrimSpace(joinCode))
+	}
+	return c
+}
+
+func (h *SharedSessionHub) verifyGuestEntryLocked(sessionID, code string) (*sessionEntry, error) {
+	entry := h.sessions[sessionID]
+	if entry == nil {
+		return nil, errSessionNotFound
+	}
+	sess := entry.session
+	if !sess.AllowOthers || !constantTimeEqual(sess.JoinCode, code) {
+		return nil, errSessionForbidden
+	}
+	return entry, nil
+}
+
+func (h *SharedSessionHub) verifyGuestDeviceLocked(entry *sessionEntry, deviceID, guestToken string) (int, error) {
+	idx := entry.session.deviceIndex(deviceID)
+	if idx < 0 {
+		return -1, errDeviceNotFound
+	}
+	if !entry.session.Devices[idx].IsGuest {
+		return -1, errSessionForbidden
+	}
+	if token := strings.TrimSpace(guestToken); token != "" {
+		stored := entry.guestTokens[deviceID]
+		if stored == "" || !constantTimeEqual(stored, token) {
+			return -1, errSessionForbidden
+		}
+	}
+	return idx, nil
+}
+
+// JoinGuest adds (or updates) an unauthenticated guest device on an existing shareable session by join code.
+func (h *SharedSessionHub) JoinGuest(req GuestJoinRequest) (SharedSession, string, int64, error) {
+	code := resolveGuestCode(req.Code, req.JoinCode)
+	if code == "" {
+		return SharedSession{}, "", 0, fmt.Errorf("%w: code is required", errSessionBadRequest)
+	}
+	deviceID := strings.TrimSpace(req.DeviceID)
+	if deviceID == "" {
+		return SharedSession{}, "", 0, fmt.Errorf("%w: deviceId is required", errSessionBadRequest)
+	}
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	nowMs := h.nowMs()
+	h.reapLocked(nowMs)
+
+	sessionID, ok := h.byJoinCode[code]
+	if !ok {
+		return SharedSession{}, "", nowMs, errSessionNotFound
+	}
+	entry := h.sessions[sessionID]
+	if entry == nil {
+		return SharedSession{}, "", nowMs, errSessionNotFound
+	}
+	sess := entry.session
+	if !sess.AllowOthers {
+		return SharedSession{}, "", nowMs, errSessionForbidden
+	}
+
+	deviceName := strings.TrimSpace(req.DeviceName)
+	if deviceName == "" {
+		deviceName = deviceID
+	}
+	guestUsername := "guest:" + deviceName
+
+	if idx := sess.deviceIndex(deviceID); idx >= 0 {
+		d := &sess.Devices[idx]
+		if !d.IsGuest {
+			return SharedSession{}, "", nowMs, errSessionForbidden
+		}
+		if strings.TrimSpace(req.DeviceName) != "" {
+			d.Name = deviceName
+			d.Username = guestUsername
+		}
+		if p := strings.TrimSpace(req.Platform); p != "" {
+			d.Platform = p
+		}
+		if req.AudioOutputs != nil {
+			d.AudioOutputs = cloneAudioOutputs(req.AudioOutputs)
+		}
+		if req.ActiveOutputID != "" {
+			d.ActiveOutputID = req.ActiveOutputID
+		}
+		if req.Volume != nil {
+			d.Volume = clampVolume(*req.Volume)
+		}
+		d.LastSeenMs = nowMs
+	} else {
+		vol := 1.0
+		if req.Volume != nil {
+			vol = clampVolume(*req.Volume)
+		}
+		sess.Devices = append(sess.Devices, SessionDevice{
+			DeviceID:       deviceID,
+			Name:           deviceName,
+			Platform:       strings.TrimSpace(req.Platform),
+			Username:       guestUsername,
+			IsGuest:        true,
+			AudioOutputs:   cloneAudioOutputs(req.AudioOutputs),
+			ActiveOutputID: req.ActiveOutputID,
+			IsOutputActive: false,
+			Volume:         vol,
+			LastSeenMs:     nowMs,
+		})
+	}
+
+	token, err := generateGuestToken()
+	if err != nil {
+		return SharedSession{}, "", nowMs, err
+	}
+	if entry.guestTokens == nil {
+		entry.guestTokens = make(map[string]string)
+	}
+	entry.guestTokens[deviceID] = token
+
+	sess.Revision++
+	sess.UpdatedAtMs = nowMs
+	h.broadcastLocked(entry)
+	return sess.clone(), token, nowMs, nil
+}
+
+// ExecuteGuestCommand validates guest credentials and enforces the session's GuestAccess policy before running a command.
+func (h *SharedSessionHub) ExecuteGuestCommand(req GuestCommandRequest) (SharedSession, int64, error) {
+	sessionID := strings.TrimSpace(req.SessionID)
+	deviceID := strings.TrimSpace(req.DeviceID)
+	code := resolveGuestCode(req.Code, req.JoinCode)
+	cmd := strings.TrimSpace(req.Command)
+	if sessionID == "" || deviceID == "" || code == "" || cmd == "" {
+		return SharedSession{}, 0, fmt.Errorf("%w: sessionId, deviceId, code, and command are required", errSessionBadRequest)
+	}
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	nowMs := h.nowMs()
+	h.reapLocked(nowMs)
+
+	entry, err := h.verifyGuestEntryLocked(sessionID, code)
+	if err != nil {
+		return SharedSession{}, nowMs, err
+	}
+	idx, err := h.verifyGuestDeviceLocked(entry, deviceID, req.GuestToken)
+	if err != nil {
+		return SharedSession{}, nowMs, err
+	}
+
+	sess := entry.session
+	allowed, known := guestCommandAllowed(sess.GuestAccess, cmd)
+	if !known {
+		return SharedSession{}, nowMs, fmt.Errorf("%w: unknown command %q", errSessionBadRequest, cmd)
+	}
+	if !allowed {
+		return SharedSession{}, nowMs, errSessionForbidden
+	}
+
+	cmdReq := req.SessionCommandRequest
+	switch cmd {
+	case "setOutput":
+		if cmdReq.Exclusive {
+			return SharedSession{}, nowMs, errSessionForbidden
+		}
+		targetID := strings.TrimSpace(cmdReq.TargetDeviceID)
+		if targetID == "" {
+			targetID = deviceID
+			cmdReq.TargetDeviceID = deviceID
+		}
+		if targetID != deviceID {
+			return SharedSession{}, nowMs, errSessionForbidden
+		}
+	case "setDeviceVolume":
+		targetID := strings.TrimSpace(cmdReq.TargetDeviceID)
+		if targetID == "" {
+			targetID = deviceID
+			cmdReq.TargetDeviceID = deviceID
+		}
+		if targetID != deviceID {
+			return SharedSession{}, nowMs, errSessionForbidden
+		}
+	}
+
+	guestUsername := sess.Devices[idx].Username
+	return h.applyCommandLocked(entry, guestUsername, cmdReq, nowMs)
+}
+
+// LeaveGuest removes a guest device from a session and deletes the session if no devices remain.
+func (h *SharedSessionHub) LeaveGuest(req GuestLeaveRequest) (*SharedSession, bool, int64, error) {
+	sessionID := strings.TrimSpace(req.SessionID)
+	deviceID := strings.TrimSpace(req.DeviceID)
+	code := resolveGuestCode(req.Code, req.JoinCode)
+	if sessionID == "" || deviceID == "" || code == "" {
+		return nil, false, 0, fmt.Errorf("%w: sessionId, deviceId, and code are required", errSessionBadRequest)
+	}
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	nowMs := h.nowMs()
+	h.reapLocked(nowMs)
+
+	entry, err := h.verifyGuestEntryLocked(sessionID, code)
+	if err != nil {
+		return nil, false, nowMs, err
+	}
+	idx, err := h.verifyGuestDeviceLocked(entry, deviceID, req.GuestToken)
+	if err != nil {
+		return nil, false, nowMs, err
+	}
+
+	sess := entry.session
+	sess.Devices = append(sess.Devices[:idx], sess.Devices[idx+1:]...)
+	delete(entry.guestTokens, deviceID)
+	if len(sess.Devices) == 0 {
+		h.deleteSessionLocked(sessionID, entry)
+		return nil, true, nowMs, nil
+	}
+
+	sess.Revision++
+	sess.UpdatedAtMs = nowMs
+	h.broadcastLocked(entry)
+	snap := sess.clone()
+	return &snap, false, nowMs, nil
+}
+
+// SubscribeGuest registers an SSE subscriber for a joined guest device.
+func (h *SharedSessionHub) SubscribeGuest(sessionID, deviceID, code, guestToken string) (SharedSession, <-chan SharedSession, func(), int64, error) {
+	sessionID = strings.TrimSpace(sessionID)
+	deviceID = strings.TrimSpace(deviceID)
+	code = strings.ToUpper(strings.TrimSpace(code))
+	if sessionID == "" || deviceID == "" || code == "" {
+		return SharedSession{}, nil, nil, 0, fmt.Errorf("%w: sessionId, deviceId, and code are required", errSessionBadRequest)
+	}
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	nowMs := h.nowMs()
+	h.reapLocked(nowMs)
+
+	entry, err := h.verifyGuestEntryLocked(sessionID, code)
+	if err != nil {
+		return SharedSession{}, nil, nil, nowMs, err
+	}
+	idx, err := h.verifyGuestDeviceLocked(entry, deviceID, guestToken)
+	if err != nil {
+		return SharedSession{}, nil, nil, nowMs, err
+	}
+
+	sess := entry.session
+	sess.Devices[idx].LastSeenMs = nowMs
+
+	sub := &sessionSubscriber{
+		deviceID: deviceID,
+		isGuest:  true,
+		ch:       make(chan SharedSession, 16),
+	}
+	entry.subscribers[sub] = struct{}{}
+
+	var unsubOnce sync.Once
+	unsub := func() {
+		unsubOnce.Do(func() {
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			if cur, ok := h.sessions[sessionID]; ok {
+				delete(cur.subscribers, sub)
+			}
+		})
+	}
+
+	return sess.clone(), sub.ch, unsub, nowMs, nil
+}
+
+// TouchGuestDevice refreshes LastSeenMs for a guest device during active SSE ping intervals.
+func (h *SharedSessionHub) TouchGuestDevice(sessionID, deviceID, code string) int64 {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	nowMs := h.nowMs()
+	if deviceID == "" {
+		return nowMs
+	}
+	code = strings.ToUpper(strings.TrimSpace(code))
+	if entry, err := h.verifyGuestEntryLocked(sessionID, code); err == nil {
+		if idx := entry.session.deviceIndex(deviceID); idx >= 0 && entry.session.Devices[idx].IsGuest {
+			entry.session.Devices[idx].LastSeenMs = nowMs
+		}
+	}
+	return nowMs
+}
+
+// ValidateGuestTrackAccess verifies that a shareable session matches code and that trackID is currently in session.Queue.
+// It returns the session owner's username on success.
+func (h *SharedSessionHub) ValidateGuestTrackAccess(sessionID, code, trackID string) (string, int64, error) {
+	sessionID = strings.TrimSpace(sessionID)
+	code = strings.ToUpper(strings.TrimSpace(code))
+	trackID = strings.TrimSpace(trackID)
+	if sessionID == "" || code == "" || trackID == "" {
+		return "", 0, fmt.Errorf("%w: sessionId, code, and id are required", errSessionBadRequest)
+	}
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	nowMs := h.nowMs()
+	h.reapLocked(nowMs)
+
+	entry, err := h.verifyGuestEntryLocked(sessionID, code)
+	if err != nil {
+		return "", nowMs, err
+	}
+	for _, qid := range entry.session.Queue {
+		if qid == trackID {
+			return entry.session.OwnerUsername, nowMs, nil
+		}
+	}
+	return "", nowMs, errSessionForbidden
 }
