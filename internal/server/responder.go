@@ -14,6 +14,23 @@ import (
 
 var validJSONPCallback = regexp.MustCompile(`^[A-Za-z_$][0-9A-Za-z_$.]*$`)
 
+func init() {
+	for ext, typ := range map[string]string{
+		".flac": "audio/flac",
+		".m4a":  "audio/mp4",
+		".mp3":  "audio/mpeg",
+		".ogg":  "audio/ogg",
+		".opus": "audio/ogg",
+		".aac":  "audio/aac",
+		".wav":  "audio/wav",
+		".aiff": "audio/aiff",
+		".wv":   "audio/wavpack",
+		".dsf":  "audio/dsf",
+	} {
+		_ = mime.AddExtensionType(ext, typ)
+	}
+}
+
 func (s *Server) respond(w http.ResponseWriter, r *http.Request, data *types.SubsonicResponse) {
 	params := subsonic.ParamsFromContext(r.Context())
 	format := "xml"

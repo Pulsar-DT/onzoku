@@ -600,3 +600,112 @@ func TestInstallFailureRecordsError(t *testing.T) {
 		t.Fatalf("expected error details in status, got lastError=%q log=%q", st.LastError, st.InstallLog)
 	}
 }
+
+func TestAutoTagEnabledAndAlbumBatch(t *testing.T) {
+	dir := t.TempDir()
+	var rescannedLib int
+	m := NewManager(dir, discardLogger(), func(_ context.Context, libraryID int) {
+		rescannedLib = libraryID
+	})
+
+	// Initially disabled and no venv -> false.
+	if m.AutoTagEnabled() {
+		t.Fatal("expected AutoTagEnabled=false by default")
+	}
+
+	cfg := DefaultConfig()
+	cfg.Enabled = true
+	cfg.AutoApplyThreshold = 0.85
+	cfg.ReviewAll = false
+	if _, err := m.UpdateConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	// Enabled, but venv python does not exist yet -> false.
+	if m.AutoTagEnabled() {
+		t.Fatal("expected AutoTagEnabled=false when venv python is missing")
+	}
+
+	// Create fake venv python -> true.
+	if err := os.MkdirAll(filepath.Dir(m.VenvPython()), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(m.VenvPython(), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if !m.AutoTagEnabled() {
+		t.Fatal("expected AutoTagEnabled=true when enabled and venv exists")
+	}
+
+	var capturedIdentify identifyInput
+	var capturedApply applyInput
+	m.SetRunner(&fakeRunner{
+		fn: func(_ context.Context, _ string, args []string, stdin []byte) ([]byte, []byte, error) {
+			if len(args) >= 2 && args[1] == "identify" {
+				if err := json.Unmarshal(stdin, &capturedIdentify); err != nil {
+					return nil, nil, err
+				}
+				b, _ := json.Marshal(identifyOutput{
+					CurrentTags: []TrackTags{
+						{Path: "/music/Uploads/01.flac", Title: "Track 1"},
+						{Path: "/music/Uploads/02.flac", Title: "Track 2"},
+					},
+					Candidates: []Candidate{
+						{
+							ID:         "mb-album-1",
+							DataSource: "MusicBrainz",
+							Album:      "Midnight Echoes",
+							Artist:     "Neon Drift",
+							Year:       2025,
+							Confidence: 96.0,
+							Tracks: []TrackMatch{
+								{
+									SourcePath: "/music/Uploads/01.flac",
+									After:      TrackTags{Path: "/music/Uploads/01.flac", Title: "Intro", Artist: "Neon Drift", Album: "Midnight Echoes", AlbumArtist: "Neon Drift", Year: 2025, Track: 1},
+								},
+								{
+									SourcePath: "/music/Uploads/02.flac",
+									After:      TrackTags{Path: "/music/Uploads/02.flac", Title: "Drive", Artist: "Neon Drift", Album: "Midnight Echoes", AlbumArtist: "Neon Drift", Year: 2025, Track: 2},
+								},
+							},
+						},
+					},
+				})
+				return b, nil, nil
+			}
+			if len(args) >= 2 && args[1] == "apply" {
+				if err := json.Unmarshal(stdin, &capturedApply); err != nil {
+					return nil, nil, err
+				}
+				b, _ := json.Marshal(applyOutput{
+					AppliedPaths: []string{
+						"/music/Neon Drift/Midnight Echoes (2025)/01 - Intro.flac",
+						"/music/Neon Drift/Midnight Echoes (2025)/02 - Drive.flac",
+					},
+				})
+				return b, nil, nil
+			}
+			return nil, nil, errors.New("unexpected command")
+		},
+	})
+
+	batchFiles := []string{"/music/Uploads/01.flac", "/music/Uploads/02.flac"}
+	item, err := m.EnqueueUpload(context.Background(), 9, "/music", batchFiles)
+	if err != nil {
+		t.Fatalf("EnqueueUpload: %v", err)
+	}
+	m.Wait()
+
+	if len(capturedIdentify.Files) != 2 {
+		t.Fatalf("expected 2 files in album identify batch, got %v", capturedIdentify.Files)
+	}
+	if capturedIdentify.TargetDir != "/music" || capturedApply.TargetDir != "/music" {
+		t.Fatalf("expected targetDir=/music, got identify=%q apply=%q", capturedIdentify.TargetDir, capturedApply.TargetDir)
+	}
+	got, ok := m.GetQueueItem(item.ID)
+	if !ok || got.Status != QueueStatusApplied {
+		t.Fatalf("expected applied queue item, got %+v (ok=%v)", got, ok)
+	}
+	if rescannedLib != 9 {
+		t.Fatalf("expected rescan for library 9, got %d", rescannedLib)
+	}
+}

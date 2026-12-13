@@ -661,6 +661,11 @@ func (s *Server) onzokuLibraryHandler(w http.ResponseWriter, r *http.Request) {
 			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 			return
 		}
+		if s.watcher != nil {
+			if werr := s.watcher.AddTarget(id, abs); werr != nil {
+				s.log.Warn("watcher: add target", "libraryId", id, "path", abs, "err", werr)
+			}
+		}
 		resp := subsonic.NewResponse(nil)
 		resp.OnzokuLibraries = &types.OnzokuLibraries{Library: []types.OnzokuLibrary{
 			{ID: lib.ID, Name: lib.Name, Path: lib.Path, Scanning: lib.FullScanInProgress},

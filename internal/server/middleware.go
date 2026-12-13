@@ -225,7 +225,10 @@ func (s *Server) authenticated(requiredRole subsonic.Permission, next http.Handl
 
 		maxBody := int64(1 << 20)
 		if r.URL.Path == "/rest/upload" || r.URL.Path == "/rest/upload.view" {
-			uploadMB := s.config.UploadMaxMB
+			uploadMB := s.config.UploadMaxUnpackedMB
+			if uploadMB < s.config.UploadMaxMB {
+				uploadMB = s.config.UploadMaxMB
+			}
 			if uploadMB <= 0 {
 				uploadMB = 100
 			}
@@ -366,7 +369,7 @@ func cors(next http.Handler) http.Handler {
 			h.Set("Referrer-Policy", "no-referrer")
 		}
 		h.Set("Access-Control-Allow-Origin", "*")
-		h.Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+		h.Set("Access-Control-Allow-Methods", "GET, HEAD, POST, OPTIONS")
 		h.Set("Access-Control-Allow-Headers", "Range, Content-Type")
 		h.Set("Access-Control-Expose-Headers", "Accept-Ranges, Content-Range, Content-Length")
 		if r.Method == http.MethodOptions {

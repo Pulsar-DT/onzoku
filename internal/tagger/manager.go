@@ -135,6 +135,18 @@ func (m *Manager) Config() Config {
 	return m.config
 }
 
+// AutoTagEnabled reports whether auto-tagging of uploads is enabled and the managed venv exists.
+func (m *Manager) AutoTagEnabled() bool {
+	m.mu.RLock()
+	enabled := m.config.Enabled
+	m.mu.RUnlock()
+	if !enabled {
+		return false
+	}
+	_, err := os.Stat(m.VenvPython())
+	return err == nil
+}
+
 // UpdateConfig normalizes and atomically persists the tagger configuration.
 func (m *Manager) UpdateConfig(cfg Config) (Config, error) {
 	cfg.Normalize()

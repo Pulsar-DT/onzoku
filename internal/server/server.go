@@ -76,6 +76,9 @@ type Server struct {
 	podcastWorker *podcast.Worker
 	tagger        *tagger.Manager
 
+	uploadBatchMu sync.Mutex
+	uploadBatches map[string]*uploadBatch
+
 	shareVisitMu sync.Mutex
 	shareVisits  map[string]time.Time
 
@@ -101,10 +104,11 @@ func NewServer(conf *config.Config, logger *logging.Logger) (*Server, error) {
 		jukebox:   newJukeboxState(),
 		log:       logger.With("server"),
 		logger:    logger,
-		startedAt: time.Now(),
-		bgCtx:     bgCtx,
-		bgCancel:  bgCancel,
-		lyricProv: newLyricsProvider(logger.With("lyrics"), conf.DataDir),
+		startedAt:     time.Now(),
+		bgCtx:         bgCtx,
+		bgCancel:      bgCancel,
+		uploadBatches: make(map[string]*uploadBatch),
+		lyricProv:     newLyricsProvider(logger.With("lyrics"), conf.DataDir),
 		transcoder: newTranscoder(conf.FFmpegPath, conf.TranscodeDir, conf.Cache.TranscodeMB,
 			conf.TranscodeWork, logger.With("transcode")),
 	}
@@ -349,21 +353,19 @@ func (s *Server) resolveTrackMeta(ctx context.Context, userID, trackID string) (
 func (s *Server) startScanTriggers() {
 	if s.config.Watch {
 		targets := s.collectWatchTargets()
-		if len(targets) > 0 {
-			w := scanner.NewWatcher(targets, s.config.WatchDebounce, s.log.With("scope", "watcher"), func(libraryID int) {
-				if s.scanner == nil {
-					return
-				}
-				if _, _, err := s.scanner.Trigger(s.bgCtx, libraryID); err != nil {
-					s.log.Debug("watch-triggered rescan", "libraryId", libraryID, "err", err)
-				}
-			})
-			if err := w.Start(); err != nil {
-				s.log.Warn("realtime watcher start", "err", err)
-			} else {
-				s.watcher = w
-				s.log.Info("realtime filesystem watcher enabled", "targets", len(targets), "debounce", s.config.WatchDebounce)
+		w := scanner.NewWatcher(targets, s.config.WatchDebounce, s.log.With("scope", "watcher"), func(libraryID int) {
+			if s.scanner == nil {
+				return
 			}
+			if _, _, err := s.scanner.Trigger(s.bgCtx, libraryID); err != nil {
+				s.log.Debug("watch-triggered rescan", "libraryId", libraryID, "err", err)
+			}
+		})
+		if err := w.Start(); err != nil {
+			s.log.Warn("realtime watcher start", "err", err)
+		} else {
+			s.watcher = w
+			s.log.Info("realtime filesystem watcher enabled", "targets", len(targets), "debounce", s.config.WatchDebounce)
 		}
 	}
 	if len(s.config.Libraries) == 0 {

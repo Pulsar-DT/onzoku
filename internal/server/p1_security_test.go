@@ -411,12 +411,12 @@ func TestP1NonAdminCannotUploadToSharedLibrarySubfolder(t *testing.T) {
 		t.Fatalf("expected non-admin upload to shared subfolder %q to be rejected", sharedSub)
 	}
 
-	// Non-admin targeting shared library ID gets redirected into their own per-user subfolder.
+	// Non-admin targeting shared library ID gets redirected into the library's upload landing folder.
 	gotPath, gotLib, err := srv.resolveUploadFolder(ctx, &userAPI, strconv.Itoa(libID))
 	if err != nil {
 		t.Fatalf("resolveUploadFolder(shared libID): %v", err)
 	}
-	wantSub := filepath.Join(sharedRoot, srv.config.UploadFolder, userAPI.Username)
+	wantSub := filepath.Join(sharedRoot, srv.config.UploadFolder)
 	if gotLib != libID || gotPath != wantSub {
 		t.Fatalf("got (%q, %d), want (%q, %d)", gotPath, gotLib, wantSub, libID)
 	}

@@ -468,16 +468,26 @@ async function renderTranscode(gen) {
   bindTranscodeActions();
 }
 
-function apiUpload(file, onProgress) {
+function apiUpload(file, opts, onProgress) {
   const auth = CRED.key ? { apiKey: CRED.key } : { u: CRED.user, p: CRED.pass };
-  return new Promise((resolve, reject) => {
+  const qs = new URLSearchParams();
+  for (const [k, v] of Object.entries({
+    v: "1.16.1",
+    c: "onzoku-admin",
+    f: "json",
+    ...auth,
+    sid: opts?.sid,
+    relativePath: opts?.relativePath,
+    batchId: opts?.batchId,
+    batchComplete: opts?.batchComplete,
+  })) {
+    if (v !== undefined && v !== null && v !== "") qs.set(k, String(v));
+  }
+  const xhr = new XMLHttpRequest();
+  const promise = new Promise((resolve, reject) => {
     const fd = new FormData();
-    for (const [k, v] of Object.entries({ v: "1.16.1", c: "onzoku-admin", f: "json", ...auth })) {
-      if (v !== undefined && v !== null && v !== "") fd.append(k, v);
-    }
     fd.append("file", file);
-    const xhr = new XMLHttpRequest();
-    xhr.open("POST", "/rest/upload.view");
+    xhr.open("POST", "/rest/upload.view?" + qs.toString());
     xhr.upload.onprogress = (e) => onProgress(e.loaded, e.total);
     xhr.upload.onload = () => onProgress(-1, 0);
     xhr.onload = () => {
@@ -490,8 +500,69 @@ function apiUpload(file, onProgress) {
       resolve(r.upload);
     };
     xhr.onerror = () => reject(new Error("network error"));
+    xhr.onabort = () => {
+      const err = new Error("cancelled");
+      err.cancelled = true;
+      reject(err);
+    };
     xhr.send(fd);
   });
+  return { promise, abort: () => xhr.abort() };
+}
+
+async function collectDroppedItems(dataTransfer) {
+  const out = [];
+  const items = [...(dataTransfer?.items || [])];
+  const walkEntry = (entry, prefix) =>
+    new Promise((resolve) => {
+      if (entry.isFile) {
+        entry.file(
+          (file) => {
+            const rel = prefix ? `${prefix}/${file.name}` : file.name;
+            out.push({ file, relativePath: prefix ? rel : "" });
+            resolve();
+          },
+          () => resolve()
+        );
+      } else if (entry.isDirectory) {
+        const reader = entry.createReader();
+        const nextPrefix = prefix ? `${prefix}/${entry.name}` : entry.name;
+        const readBatch = () => {
+          reader.readEntries(
+            async (entries) => {
+              if (!entries.length) { resolve(); return; }
+              for (const child of entries) await walkEntry(child, nextPrefix);
+              readBatch();
+            },
+            () => resolve()
+          );
+        };
+        readBatch();
+      } else {
+        resolve();
+      }
+    });
+  if (items.length && typeof items[0].webkitGetAsEntry === "function") {
+    for (const item of items) {
+      const entry = item.webkitGetAsEntry();
+      if (entry) await walkEntry(entry, "");
+    }
+    return out;
+  }
+  for (const file of [...(dataTransfer?.files || [])]) {
+    out.push({ file, relativePath: file.webkitRelativePath || "" });
+  }
+  return out;
+}
+
+async function fetchTargetLibraries() {
+  try {
+    const r = await api("getMusicFolders");
+    if (r.error) return [];
+    return r.musicFolders?.musicFolder || [];
+  } catch {
+    return [];
+  }
 }
 
 async function fetchUploadLibs() {
@@ -512,7 +583,7 @@ function uploadLibRowsHtml(rows) {
         (l) =>
           `<tr><td>${esc(l.name)}</td><td>${esc(l.owner)}</td><td class="wrap"><code>${esc(l.path)}</code></td><td>${l.songs || 0}</td><td class="wrap"><button type="button" class="ghost" data-uplib="scan" data-lib="${l.id}" aria-label="Scan ${esc(l.name)}">Scan</button> <button type="button" class="ghost" data-uplib="share" data-lib="${l.id}" aria-label="Make ${esc(l.name)} visible to all">Visible to all</button> <button type="button" class="ghost" data-uplib="private" data-lib="${l.id}" aria-label="Make ${esc(l.name)} private">Private</button>${ADMIN ? ` <button type="button" class="ghost danger" data-uplib="remove" data-lib="${l.id}" aria-label="Remove ${esc(l.name)}">Remove</button>` : ""}</td></tr>`
       )
-      .join("") || `<tr><td colspan="5" class="muted">None yet — a user's first upload creates theirs.</td></tr>`
+      .join("") || `<tr><td colspan="5" class="muted">None.</td></tr>`
   );
 }
 
@@ -557,43 +628,101 @@ async function refreshUploadLibs() {
 }
 
 async function renderUpload(gen) {
-  const rows = await fetchUploadLibs();
+  const [rows, libs] = await Promise.all([fetchUploadLibs(), fetchTargetLibraries()]);
   if (gen !== pollGen) return;
+  const libOpts = [`<option value="">Auto (first writable library)</option>`]
+    .concat(libs.map((l) => `<option value="${esc(l.id)}">${esc(l.name)}</option>`))
+    .join("");
   document.querySelector("#main").innerHTML = `
     <div class="card">
-      <p class="muted">Files are uploaded to your own <b>private upload library</b> (created on first upload, invisible to other users until shared using the visibility buttons below or from the Users tab) and ingested immediately — parsed, tagged, and searchable. Per-file cap: <code>ONZOKU_UPLOAD_MAX_MB</code> (default 500 MB). Never overwrites: duplicates become <code>name (1).ext</code>. Archives (<code>.zip .tar .tgz .tbz2</code>) unpack into the same target with their folder structure preserved — audio is ingested per file, art and <code>.lrc</code> sidecars are kept, everything else is reported skipped — and are deleted only on full success. Unpacked-size cap: <code>ONZOKU_UPLOAD_MAX_UNPACKED_MB</code> (default 4096 MB).</p>
+      <p class="muted">Files land in the target library's upload folder (<code>ONZOKU_UPLOAD_FOLDER</code>, default <code>Uploads</code>), preserving dropped folder structure and companion files (<code>.jpg .png .webp .lrc .txt</code>). When Beets auto-tagging is enabled, multi-file selections are batched for album identification and automatically organized into the library. Otherwise files are ingested immediately — re-uploading a matched track replaces it in place, while unrelated filename collisions become <code>name (1).ext</code>. Per-file cap: <code>ONZOKU_UPLOAD_MAX_MB</code> (default 500 MB). Archives (<code>.zip .tar .tar.gz .tgz .tar.bz2 .tbz2</code>) unpack with folder structure preserved; unpacked-size cap: <code>ONZOKU_UPLOAD_MAX_UNPACKED_MB</code> (default 4096 MB).</p>
       <form id="up-form">
-        <label>Files <input id="up-files" type="file" multiple accept=".flac,.mp3,.ogg,.opus,.m4a,.aac,.wav,.aiff,.ape,.wv,.dsf,.zip,.tar,.tgz,.tbz2,audio/*"></label>
-        <button id="up-btn" type="submit">Upload</button>
+        <label>Target library <select id="up-lib">${libOpts}</select></label>
+        <div id="up-drop" style="border:2px dashed var(--border, #555);border-radius:8px;padding:24px;text-align:center;margin:12px 0;cursor:pointer;">
+          <div style="font-weight:600">Drop audio files, folders, or archives here</div>
+          <div class="muted" style="margin-top:4px">or click to choose files</div>
+        </div>
+        <label>Files <input id="up-files" type="file" multiple accept=".flac,.mp3,.ogg,.opus,.m4a,.aac,.wav,.aiff,.ape,.wv,.dsf,.zip,.tar,.tar.gz,.tgz,.tar.bz2,.tbz2,.jpg,.jpeg,.png,.webp,.lrc,.txt,audio/*"></label>
+        <div style="display:flex;gap:8px;align-items:center;margin-top:8px">
+          <button id="up-btn" type="submit">Upload</button>
+          <button id="up-cancel" type="button" class="ghost danger" style="display:none">Cancel</button>
+        </div>
       </form>
       <div id="up-status"></div>
     </div>
-    <h2>${ADMIN ? "Per-user upload libraries" : "Your upload library"}</h2>
-    <div class="card"><div class="table-wrap"><table><thead><tr><th scope="col">Name</th><th scope="col">Owner</th><th scope="col">Path</th><th scope="col">Songs</th><th scope="col">Actions</th></tr></thead><tbody id="uplib-tbody">${uploadLibRowsHtml(rows)}</tbody></table></div></div>`;
+    ${rows.length ? `<h2>${ADMIN ? "Legacy per-user upload libraries" : "Your upload library"}</h2>
+    <div class="card"><div class="table-wrap"><table><thead><tr><th scope="col">Name</th><th scope="col">Owner</th><th scope="col">Path</th><th scope="col">Songs</th><th scope="col">Actions</th></tr></thead><tbody id="uplib-tbody">${uploadLibRowsHtml(rows)}</tbody></table></div></div>` : ""}`;
   bindUploadLibButtons($("uplib-tbody"));
-  $("up-form").onsubmit = async (e) => {
-    e.preventDefault();
-    const files = [...$("up-files").files];
-    if (!files.length) { toast("Pick at least one audio file.", true); return; }
-    $("up-btn").disabled = true;
-    $("up-status").innerHTML = files
-      .map((f, i) => `<div class="card" id="up-row-${i}"><b>${esc(f.name)}</b> <span class="muted">${bytes(f.size)}</span> — <span class="pill accent" id="up-state-${i}">queued</span></div>`)
+
+  let uploading = false;
+  let cancelled = false;
+  let activeAbort = null;
+
+  const startBatchUpload = async (items) => {
+    if (uploading) { toast("An upload is already in progress.", true); return; }
+    if (!items.length) { toast("Pick at least one file.", true); return; }
+    uploading = true;
+    cancelled = false;
+    activeAbort = null;
+    const btn = $("up-btn");
+    const cancelBtn = $("up-cancel");
+    const sid = $("up-lib")?.value || "";
+    if (btn) btn.disabled = true;
+    if (cancelBtn) { cancelBtn.style.display = ""; cancelBtn.disabled = false; }
+
+    $("up-status").innerHTML = items
+      .map((it, i) => `<div class="card" id="up-row-${i}"><b>${esc(it.relativePath || it.file.name)}</b> <span class="muted">${bytes(it.file.size)}</span> — <span class="pill accent" id="up-state-${i}">queued</span></div>`)
       .join("");
+
+    const batchId = items.length > 1
+      ? (typeof crypto !== "undefined" && crypto.randomUUID
+          ? crypto.randomUUID()
+          : `batch-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`)
+      : "";
+
     let ok = 0;
-    for (let i = 0; i < files.length; i++) {
+    let lastTaggerStatus = "";
+    let lastQueueId = "";
+    for (let i = 0; i < items.length; i++) {
       const row = $("up-row-" + i), state = $("up-state-" + i);
+      if (cancelled) {
+        if (state && state.isConnected) {
+          state.textContent = "cancelled";
+          state.className = "pill warn";
+        }
+        continue;
+      }
+      const opts = {
+        sid,
+        relativePath: items[i].relativePath || "",
+        batchId,
+        batchComplete: batchId ? (i === items.length - 1 ? "true" : "false") : "",
+      };
       try {
-        const up = await apiUpload(files[i], (loaded, total) => {
+        const req = apiUpload(items[i].file, opts, (loaded, total) => {
           if (state && state.isConnected) {
             state.textContent = loaded === -1
-              ? "ingesting…"
+              ? "processing…"
               : total ? `uploading ${Math.round((100 * loaded) / total)}%` : "uploading…";
           }
         });
+        activeAbort = req.abort;
+        const up = await req.promise;
+        activeAbort = null;
         ok++;
+        if (up?.taggerStatus) lastTaggerStatus = up.taggerStatus;
+        if (up?.taggerQueueId) lastQueueId = up.taggerQueueId;
         if (state && state.isConnected) {
-          state.textContent = "done";
-          state.className = "pill";
+          if (up?.taggerStatus === "batching") {
+            state.textContent = "staged for tagger";
+            state.className = "pill accent";
+          } else if (up?.taggerStatus === "queued") {
+            state.textContent = "queued for tagger";
+            state.className = "pill accent";
+          } else {
+            state.textContent = "done";
+            state.className = "pill";
+          }
         }
         if (row && row.isConnected) {
           const entries = up?.upload || [];
@@ -606,9 +735,13 @@ async function renderUpload(gen) {
             e.suffix ? esc(e.suffix) : "",
             bytes(e.size),
           ].filter(Boolean).join(" · ");
+          const taggerNote = up?.taggerStatus === "queued"
+            ? `<div class="muted wrap">Beets tagger queued${up.taggerQueueId ? ` (<code>${esc(up.taggerQueueId)}</code>)` : ""}${ADMIN ? ` — <a href="#/tagger">open Tagger</a>` : ""}</div>`
+            : "";
           row.innerHTML +=
+            taggerNote +
             entries
-              .map((e) => `<div class="muted wrap">track <code>${esc(e.id)}</code> — ${bitsFor(e) || "no id3 tags"}</div>`)
+              .map((e) => `<div class="muted wrap">${e.id ? `track <code>${esc(e.id)}</code> — ` : ""}${bitsFor(e) || "no id3 tags"}</div>`)
               .join("") +
             (skipped.length
               ? `<div class="table-wrap"><table><thead><tr><th scope="col">skipped</th><th scope="col">reason</th></tr></thead><tbody>${skipped
@@ -617,19 +750,59 @@ async function renderUpload(gen) {
               : "");
         }
       } catch (e) {
+        activeAbort = null;
         if (state && state.isConnected) {
-          state.textContent = "failed";
+          state.textContent = e?.cancelled ? "cancelled" : "failed";
           state.className = "pill warn";
         }
-        if (row && row.isConnected) {
+        if (row && row.isConnected && !e?.cancelled) {
           row.innerHTML += `<div class="error wrap">${esc(e.message || e)}</div>`;
         }
       }
     }
-    toast(`Uploaded ${ok}/${files.length} file(s).`, ok < files.length);
+
+    if (cancelled) {
+      toast(`Upload cancelled (${ok}/${items.length} completed).`, true);
+    } else if (lastTaggerStatus === "queued") {
+      toast(`Uploaded ${ok}/${items.length} file(s) — queued for Beets tagger${lastQueueId ? ` (${lastQueueId})` : ""}.`);
+    } else {
+      toast(`Uploaded ${ok}/${items.length} file(s).`, ok < items.length);
+    }
+    uploading = false;
+    activeAbort = null;
     if ($("up-btn")) $("up-btn").disabled = false;
+    if ($("up-cancel")) $("up-cancel").style.display = "none";
     if ($("up-files")) $("up-files").value = "";
     if (ok > 0) await refreshUploadLibs();
+  };
+
+  const drop = $("up-drop");
+  if (drop) {
+    drop.onclick = () => $("up-files")?.click();
+    drop.ondragover = (e) => { e.preventDefault(); drop.style.borderColor = "var(--accent, #58a6ff)"; };
+    drop.ondragleave = () => { drop.style.borderColor = "var(--border, #555)"; };
+    drop.ondrop = async (e) => {
+      e.preventDefault();
+      drop.style.borderColor = "var(--border, #555)";
+      const items = await collectDroppedItems(e.dataTransfer);
+      await startBatchUpload(items);
+    };
+  }
+  const cancelBtn = $("up-cancel");
+  if (cancelBtn) {
+    cancelBtn.onclick = () => {
+      cancelled = true;
+      cancelBtn.disabled = true;
+      if (activeAbort) activeAbort();
+    };
+  }
+  $("up-form").onsubmit = async (e) => {
+    e.preventDefault();
+    const files = [...$("up-files").files].map((file) => ({
+      file,
+      relativePath: file.webkitRelativePath || "",
+    }));
+    await startBatchUpload(files);
   };
 }
 

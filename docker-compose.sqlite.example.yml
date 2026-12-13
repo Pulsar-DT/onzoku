@@ -26,8 +26,9 @@ services:
       # Optional: customize upload destination
       # ONZOKU_UPLOAD_FOLDER: Uploads
     volumes:
-      # Mount your music library read-only (or :rw if using uploads/tagger):
-      - /path/to/your/music:/music:ro
+      # Mount your music library read-write so Uploads and the Beets Tagger can write/organize files
+      # (add :ro only if you do not use Uploads or the Beets Tagger):
+      - /path/to/your/music:/music
       # Persistent data (SQLite DB, cover cache, transcode cache, tagger venv, logs):
       - onzoku_data:/data
 

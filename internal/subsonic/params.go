@@ -21,31 +21,42 @@ type Params struct {
 	Format   string
 }
 
-func ParseParams(r *http.Request) (*Params, *types.Error) {
+func isMultipartUpload(r *http.Request) bool {
+	if r.URL.Path != "/rest/upload" && r.URL.Path != "/rest/upload.view" {
+		return false
+	}
+	return strings.HasPrefix(strings.ToLower(r.Header.Get("Content-Type")), "multipart/form-data")
+}
 
-	if err := r.ParseMultipartForm(4 << 20); err != nil && !errors.Is(err, http.ErrNotMultipart) {
-		var maxErr *http.MaxBytesError
-		if errors.As(err, &maxErr) {
-			e := NewError(ErrGeneric)
-			e.Message = "Request body too large"
-			return nil, e
+func ParseParams(r *http.Request) (*Params, *types.Error) {
+	q := r.URL.Query()
+	queryHasAuth := q.Has("apiKey") || (q.Has("u") && (q.Has("p") || (q.Has("t") && q.Has("s"))))
+
+	if !isMultipartUpload(r) || !queryHasAuth {
+		if err := r.ParseMultipartForm(4 << 20); err != nil && !errors.Is(err, http.ErrNotMultipart) {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				e := NewError(ErrGeneric)
+				e.Message = "Request body too large"
+				return nil, e
+			}
+			return nil, NewError(ErrGeneric)
 		}
-		return nil, NewError(ErrGeneric)
-	}
-	if err := r.ParseForm(); err != nil {
-		var maxErr *http.MaxBytesError
-		if errors.As(err, &maxErr) {
-			e := NewError(ErrGeneric)
-			e.Message = "Request body too large"
-			return nil, e
+		if err := r.ParseForm(); err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				e := NewError(ErrGeneric)
+				e.Message = "Request body too large"
+				return nil, e
+			}
+			return nil, NewError(ErrGeneric)
 		}
-		return nil, NewError(ErrGeneric)
-	}
-	q := r.Form
-	if r.MultipartForm != nil {
-		for k, vs := range r.MultipartForm.Value {
-			if _, ok := q[k]; !ok {
-				q[k] = vs
+		q = r.Form
+		if r.MultipartForm != nil {
+			for k, vs := range r.MultipartForm.Value {
+				if _, ok := q[k]; !ok {
+					q[k] = vs
+				}
 			}
 		}
 	}

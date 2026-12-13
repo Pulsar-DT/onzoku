@@ -121,6 +121,41 @@ func (w *Watcher) Stop() {
 	w.wg.Wait()
 }
 
+// AddTarget dynamically registers a library root with the watcher so newly
+// created libraries are monitored without restarting the server.
+func (w *Watcher) AddTarget(libID int, root string) error {
+	if strings.TrimSpace(root) == "" {
+		return nil
+	}
+	abs, err := filepath.Abs(root)
+	if err != nil {
+		return err
+	}
+	abs = filepath.Clean(abs)
+
+	w.mu.Lock()
+	for i, r := range w.roots {
+		if r.Path == abs {
+			if r.ID == 0 && libID != 0 {
+				w.roots[i].ID = libID
+			}
+			w.mu.Unlock()
+			return nil
+		}
+	}
+	target := LibraryWatchTarget{ID: libID, Path: abs}
+	w.targets = append(w.targets, target)
+	w.roots = append(w.roots, target)
+	fsw := w.w
+	stopped := w.stopped
+	w.mu.Unlock()
+
+	if fsw != nil && !stopped {
+		return w.watchTree(fsw, abs)
+	}
+	return nil
+}
+
 func (w *Watcher) watchTree(fsw *fsnotify.Watcher, root string) error {
 	return filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
