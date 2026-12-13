@@ -176,7 +176,9 @@ const (
 		UPDATE album SET
 			name = ?, album_artist = ?, album_artist_id = ?, artists_json = ?, display_artist = ?,
 			mbz_album_id = ?,
-			min_year = ?, max_year = ?, embed_art_path = ?, compilation = ?,
+			min_year = ?, max_year = ?,
+			embed_art_path = CASE WHEN cover_source = '' THEN ? ELSE embed_art_path END,
+			compilation = ?,
 			genre = ?, genres_json = ?, moods_json = ?,
 			original_release_date = ?, release_date = ?, version = ?, mbz_release_group_id = ?,
 			record_labels_json = ?, release_types_json = ?, explicit_status = ?,

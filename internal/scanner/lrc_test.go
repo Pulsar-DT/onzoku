@@ -149,3 +149,101 @@ func TestScanSidecarLRCStemAndLegacy(t *testing.T) {
 		}
 	}
 }
+
+func TestCaseInsensitiveSidecarLRCBatchAndIngestOne(t *testing.T) {
+	fix := fixturesDir(t)
+	ctx := context.Background()
+	data := t.TempDir()
+	libDir := filepath.Join(data, "lib")
+	albumDir := filepath.Join(libDir, "Album Case")
+
+	// Batch scan: Track01.flac + track01.LRC
+	batchTrack := filepath.Join(albumDir, "Track01.flac")
+	batchLRC := filepath.Join(albumDir, "track01.LRC")
+	copyTestFile(t, filepath.Join(fix, "album1", "track-a.flac"), batchTrack)
+	const batchLyrics = "[00:05.00]Case-insensitive batch lyrics"
+	if err := os.WriteFile(batchLRC, []byte(batchLyrics), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	dbh, err := dbsqlite.Open(filepath.Join(data, "scan.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = dbh.Close() })
+	if err := dbsqlite.Apply(dbh, log); err != nil {
+		t.Fatal(err)
+	}
+	store, err := db.NewStore(dbh)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	eng := New(store, []string{libDir}, 1, 100, data, log)
+	if _, err := eng.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	eng.Wait()
+
+	raw, err := store.Scanner.GetLyrics(ctx, trackID(batchTrack))
+	if err != nil {
+		t.Fatalf("GetLyrics(batch): %v", err)
+	}
+	entries := lyricsOf(raw)
+	if len(entries) == 0 || !strings.Contains(entries[0].Text, batchLyrics) || entries[0].Source != lyricSource(batchLRC) {
+		t.Fatalf("batch lyrics = %+v, want %q from %q", entries, batchLyrics, lyricSource(batchLRC))
+	}
+
+	// Incremental edit of track01.LRC
+	const batchLyricsV2 = "[00:06.00]Updated uppercase LRC"
+	if err := os.WriteFile(batchLRC, []byte(batchLyricsV2), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	future := time.Now().Add(2 * time.Second)
+	if err := os.Chtimes(batchLRC, future, future); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.Start(ctx); err != nil {
+		t.Fatalf("incremental rescan: %v", err)
+	}
+	eng.Wait()
+
+	raw, err = store.Scanner.GetLyrics(ctx, trackID(batchTrack))
+	if err != nil {
+		t.Fatalf("GetLyrics(batch v2): %v", err)
+	}
+	entries = lyricsOf(raw)
+	if len(entries) == 0 || !strings.Contains(entries[0].Text, batchLyricsV2) {
+		t.Fatalf("batch v2 lyrics = %+v, want %q", entries, batchLyricsV2)
+	}
+
+	// Single-file IngestOne: Track02.flac + track02.LRC
+	ingestTrack := filepath.Join(albumDir, "Track02.flac")
+	ingestLRC := filepath.Join(albumDir, "track02.LRC")
+	copyTestFile(t, filepath.Join(fix, "album1", "track-a.flac"), ingestTrack)
+	const ingestLyrics = "[00:07.00]Case-insensitive ingest lyrics"
+	if err := os.WriteFile(ingestLRC, []byte(ingestLyrics), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	libID, err := store.Scanner.LibraryIDByPath(ctx, libDir)
+	if err != nil || libID <= 0 {
+		t.Fatalf("LibraryIDByPath: %d, %v", libID, err)
+	}
+	pf, err := eng.IngestOne(ctx, ingestTrack, libID)
+	if err != nil {
+		t.Fatalf("IngestOne: %v", err)
+	}
+	if pf.SidecarPath != ingestLRC || pf.SidecarText != ingestLyrics {
+		t.Fatalf("IngestOne sidecar = (%q, %q), want (%q, %q)", pf.SidecarPath, pf.SidecarText, ingestLRC, ingestLyrics)
+	}
+	raw, err = store.Scanner.GetLyrics(ctx, pf.Track.ID)
+	if err != nil {
+		t.Fatalf("GetLyrics(ingest): %v", err)
+	}
+	entries = lyricsOf(raw)
+	if len(entries) == 0 || !strings.Contains(entries[0].Text, ingestLyrics) || entries[0].Source != lyricSource(ingestLRC) {
+		t.Fatalf("ingest lyrics = %+v, want %q from %q", entries, ingestLyrics, lyricSource(ingestLRC))
+	}
+}

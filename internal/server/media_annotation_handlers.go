@@ -611,7 +611,7 @@ func (s *Server) reportPlaybackHandler(w http.ResponseWriter, r *http.Request) {
 
 	sess := s.playback.Report(user.ID, mediaID, mediaType, state, posMS, rate, noScrobble, hasIgnore, durationMS)
 
-	if state == playbackStateStopped && mediaType == "song" && !sess.noScrobble {
+	if state == playbackStateStopped && mediaType == "song" && sess.shouldScrobble() {
 		if _, err := s.scrobbleTrack(ctx, user, mediaID, time.Now()); err != nil {
 			s.log.Debug("reportPlayback: scrobble failed", "err", err, "id", mediaID)
 		}

@@ -19,7 +19,11 @@ var playbackStates = map[string]bool{
 	playbackStateStopped:  true,
 }
 
-const playbackGCWindow = 30 * time.Minute
+const (
+	playbackGCWindow            = 30 * time.Minute
+	scrobbleMaxThresholdMS      = 240_000 // 4 minutes
+	scrobbleFallbackThresholdMS = 30_000  // 30s fallback when duration is unknown
+)
 
 type playbackSession struct {
 	userID    string
@@ -33,6 +37,45 @@ type playbackSession struct {
 	noScrobble bool
 
 	durationMS int64
+	playedMS   int64
+}
+
+func scrobbleThresholdMS(durationMS int64) int64 {
+	if durationMS <= 0 {
+		return scrobbleFallbackThresholdMS
+	}
+	half := durationMS / 2
+	if half > scrobbleMaxThresholdMS {
+		return scrobbleMaxThresholdMS
+	}
+	return half
+}
+
+func (s *playbackSession) shouldScrobble() bool {
+	return !s.noScrobble && s.playedMS >= scrobbleThresholdMS(s.durationMS)
+}
+
+func (s *playbackSession) accumulatePlayed(now time.Time) {
+	if s.state != playbackStatePlaying || s.lastAt.IsZero() {
+		return
+	}
+	elapsed := now.Sub(s.lastAt)
+	if elapsed <= 0 {
+		return
+	}
+	r := s.rate
+	if r <= 0 {
+		r = 1.0
+	}
+	deltaMS := int64(elapsed.Seconds() * r * 1000)
+	maxDelta := int64(playbackGCWindow / time.Millisecond)
+	if s.durationMS > 0 && s.durationMS < maxDelta {
+		maxDelta = s.durationMS
+	}
+	if deltaMS > maxDelta {
+		deltaMS = maxDelta
+	}
+	s.playedMS += deltaMS
 }
 
 func (s *playbackSession) positionAt(now time.Time) int64 {
@@ -62,10 +105,21 @@ func (s *playbackSession) expireAt() time.Time {
 type PlaybackManager struct {
 	mu       sync.Mutex
 	sessions map[string]*playbackSession
+	now      func() time.Time
 }
 
 func NewPlaybackManager() *PlaybackManager {
-	return &PlaybackManager{sessions: make(map[string]*playbackSession)}
+	return &PlaybackManager{
+		sessions: make(map[string]*playbackSession),
+		now:      time.Now,
+	}
+}
+
+func (m *PlaybackManager) currentTime() time.Time {
+	if m.now != nil {
+		return m.now()
+	}
+	return time.Now()
 }
 
 func playbackKey(userID, mediaID string) string {
@@ -74,7 +128,7 @@ func playbackKey(userID, mediaID string) string {
 
 // Report applies one reportPlayback event and returns the session.
 func (m *PlaybackManager) Report(userID, mediaID, mediaType, state string, posMS int64, rate float64, noScrobble bool, hasIgnore bool, durationMS int64) *playbackSession {
-	now := time.Now()
+	now := m.currentTime()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.sweepLocked(now)
@@ -98,6 +152,10 @@ func (m *PlaybackManager) Report(userID, mediaID, mediaType, state string, posMS
 		}
 		m.sessions[key] = sess
 	}
+	if durationMS > 0 {
+		sess.durationMS = durationMS
+	}
+	sess.accumulatePlayed(now)
 	sess.state = state
 	sess.posMS = posMS
 	if rate > 0 {
@@ -107,16 +165,16 @@ func (m *PlaybackManager) Report(userID, mediaID, mediaType, state string, posMS
 	if hasIgnore {
 		sess.noScrobble = noScrobble
 	}
-	if durationMS > 0 {
-		sess.durationMS = durationMS
-	}
 	cp := *sess
+	if state == playbackStateStopped {
+		sess.playedMS = 0
+	}
 	return &cp
 }
 
 // Snapshot returns a copy of the live sessions (expired ones dropped).
 func (m *PlaybackManager) Snapshot() map[string]*playbackSession {
-	now := time.Now()
+	now := m.currentTime()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.sweepLocked(now)

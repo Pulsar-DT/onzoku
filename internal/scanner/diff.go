@@ -17,6 +17,7 @@ const (
 	WorkMove
 	WorkDelete
 	WorkLyrics
+	WorkCover
 )
 
 // WorkItem is one unit of work produced by the diff.
@@ -51,12 +52,13 @@ type Plan struct {
 	Move      []WorkItem
 	Delete    []WorkItem
 	Lyrics    []WorkItem
+	Cover     []WorkItem
 	Ambiguous []MoveGroup
 	Skipped   int
 }
 
 func (p *Plan) total() int {
-	return len(p.Add) + len(p.Reparse) + len(p.Move) + len(p.Delete) + len(p.Lyrics)
+	return len(p.Add) + len(p.Reparse) + len(p.Move) + len(p.Delete) + len(p.Lyrics) + len(p.Cover)
 }
 
 type smtime struct {
@@ -179,23 +181,33 @@ func diff(old, new []db.ScanFileRow, tracks map[string]string) *Plan {
 		plan.Add = append(plan.Add, path)
 	}
 
-	audioByStem := map[string][]string{}
+	audioByPathLower := map[string][]string{}
+	audioByStemLower := map[string][]string{}
 	for path, r := range newByPath {
 		if r.Type != "audio" {
 			continue
 		}
-		stem := strings.TrimSuffix(path, filepath.Ext(path))
-		audioByStem[stem] = append(audioByStem[stem], path)
+		lowPath := strings.ToLower(path)
+		audioByPathLower[lowPath] = append(audioByPathLower[lowPath], path)
+		stem := strings.ToLower(strings.TrimSuffix(path, filepath.Ext(path)))
+		audioByStemLower[stem] = append(audioByStemLower[stem], path)
 	}
-	for stem := range audioByStem {
-		sort.Strings(audioByStem[stem])
+	for k := range audioByPathLower {
+		sort.Strings(audioByPathLower[k])
+	}
+	for stem := range audioByStemLower {
+		sort.Strings(audioByStemLower[stem])
 	}
 	lrcTargets := func(lrcPath string) []string {
 		base := strings.TrimSuffix(lrcPath, filepath.Ext(lrcPath))
 		if newByPath[base].Type == "audio" {
 			return []string{base}
 		}
-		return audioByStem[base]
+		lowBase := strings.ToLower(base)
+		if exact := audioByPathLower[lowBase]; len(exact) > 0 {
+			return exact
+		}
+		return audioByStemLower[lowBase]
 	}
 
 	for path, r := range oldByPath {
@@ -225,6 +237,25 @@ func diff(old, new []db.ScanFileRow, tracks map[string]string) *Plan {
 		}
 	}
 
+	for path, r := range oldByPath {
+		if r.Type != "art" || !isCoverName(filepath.Base(path)) {
+			continue
+		}
+		if _, ok := newByPath[path]; ok {
+			continue
+		}
+		plan.Cover = append(plan.Cover, WorkItem{Kind: WorkCover, Path: path, Present: false})
+	}
+	for path, r := range newByPath {
+		if r.Type != "art" || !isCoverName(filepath.Base(path)) {
+			continue
+		}
+		or, ok := oldByPath[path]
+		if !ok || or.Size != r.Size || or.Mtime != r.Mtime {
+			plan.Cover = append(plan.Cover, WorkItem{Kind: WorkCover, Path: path, Present: true})
+		}
+	}
+
 	sort.Strings(plan.Add)
 	sort.Strings(plan.Reparse)
 	sort.Slice(plan.Lyrics, func(i, j int) bool {
@@ -233,6 +264,7 @@ func diff(old, new []db.ScanFileRow, tracks map[string]string) *Plan {
 		}
 		return plan.Lyrics[i].Track < plan.Lyrics[j].Track
 	})
+	sort.Slice(plan.Cover, func(i, j int) bool { return plan.Cover[i].Path < plan.Cover[j].Path })
 	sort.Slice(plan.Delete, func(i, j int) bool { return plan.Delete[i].Path < plan.Delete[j].Path })
 	return plan
 }

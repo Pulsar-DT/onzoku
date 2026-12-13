@@ -33,20 +33,72 @@ func sidecarLRCPaths(audioPath string) []string {
 	return []string{stem, legacy}
 }
 
-// readSidecarLRC returns the first readable sidecar .lrc file for audioPath.
+// addLRCFile indexes a discovered .lrc path by its lowercased path -> actual disk path.
+func addLRCFile(index map[string]string, path string) {
+	low := strings.ToLower(path)
+	if cur, ok := index[low]; !ok || path < cur {
+		index[low] = path
+	}
+}
+
+// readSidecarLRC returns the first readable sidecar .lrc file for audioPath,
+// falling back to a case-insensitive directory scan for single-file ingestion.
 func readSidecarLRC(audioPath string) (lrcPath, text string, ok bool) {
-	return readSidecarLRCKnown(audioPath, nil)
+	cands := sidecarLRCPaths(audioPath)
+	for _, p := range cands {
+		if b, err := os.ReadFile(p); err == nil {
+			return p, string(b), true
+		}
+	}
+	dir := filepath.Dir(audioPath)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return "", "", false
+	}
+	byLower := make(map[string]string)
+	for _, en := range entries {
+		if en.IsDir() {
+			continue
+		}
+		name := en.Name()
+		if !strings.EqualFold(filepath.Ext(name), ".lrc") {
+			continue
+		}
+		low := strings.ToLower(name)
+		if cur, exists := byLower[low]; !exists || name < cur {
+			byLower[low] = name
+		}
+	}
+	for _, p := range cands {
+		if name, found := byLower[strings.ToLower(filepath.Base(p))]; found {
+			actual := filepath.Join(dir, name)
+			if b, err := os.ReadFile(actual); err == nil {
+				return actual, string(b), true
+			}
+		}
+	}
+	return "", "", false
 }
 
 // readSidecarLRCKnown returns the first readable sidecar .lrc file for audioPath.
-// When lrcFiles is non-nil, only candidate paths present in lrcFiles are read from disk.
-func readSidecarLRCKnown(audioPath string, lrcFiles map[string]bool) (lrcPath, text string, ok bool) {
+// When lrcFiles is non-nil (mapping lowercased path -> actual disk path), only
+// candidate paths present in lrcFiles are read from disk.
+func readSidecarLRCKnown(audioPath string, lrcFiles map[string]string) (lrcPath, text string, ok bool) {
+	if lrcFiles == nil {
+		return readSidecarLRC(audioPath)
+	}
 	for _, p := range sidecarLRCPaths(audioPath) {
-		if lrcFiles != nil && !lrcFiles[p] {
+		actual, found := lrcFiles[strings.ToLower(p)]
+		if !found {
 			continue
 		}
-		if b, err := os.ReadFile(p); err == nil {
-			return p, string(b), true
+		if actual != p {
+			if b, err := os.ReadFile(p); err == nil {
+				return p, string(b), true
+			}
+		}
+		if b, err := os.ReadFile(actual); err == nil {
+			return actual, string(b), true
 		}
 	}
 	return "", "", false

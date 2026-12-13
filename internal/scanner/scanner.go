@@ -564,9 +564,13 @@ func (e *Engine) run(scanID int, root string, forced bool) {
 		return
 	}
 	tracksMine := make(map[string]string, len(tracksAll))
+	albumByTrackID := make(map[string]string, len(tracksAll))
 	for p, t := range tracksAll {
 		if underRoot(p, root) {
 			tracksMine[p] = t.ID
+			if t.AlbumID.Valid && t.AlbumID.String != "" {
+				albumByTrackID[t.ID] = t.AlbumID.String
+			}
 		}
 	}
 
@@ -606,7 +610,7 @@ func (e *Engine) run(scanID int, root string, forced bool) {
 	e.log.Info("work items", "id", scanID,
 		"add", len(plan.Add), "reparse", len(plan.Reparse),
 		"moved", len(plan.Move), "deleted", len(plan.Delete),
-		"lyrics", len(plan.Lyrics), "skipped", plan.Skipped)
+		"lyrics", len(plan.Lyrics), "covers", len(plan.Cover), "skipped", plan.Skipped)
 
 	keepFiles := make(map[string]bool, len(walk.files))
 	for p := range walk.files {
@@ -638,11 +642,20 @@ func (e *Engine) run(scanID int, root string, forced bool) {
 		if err := e.finalize(ctx, scanID, walk, errs, albums); err != nil {
 			e.log.Error("scan finalize failed", "id", scanID, "err", err)
 		}
-		if tripped := e.coversPhase(ctx, scanID); tripped {
+		var dirtyAlbums map[string]bool
+		if !forced {
+			dirtyAlbums = e.collectDirtyAlbums(ctx, plan, albums, tracksAll, albumByTrackID)
+		}
+		if tripped := e.coversPhase(ctx, scanID, dirtyAlbums); tripped {
 			e.writeMu.Lock()
 			e.pauseScan(ctx, scanID)
 			e.writeMu.Unlock()
 			return
+		}
+		if len(plan.Cover) > 0 {
+			e.writeMu.Lock()
+			_ = e.store.Scanner.BumpProcessed(ctx, scanID, len(plan.Cover))
+			e.writeMu.Unlock()
 		}
 	} else {
 		e.writeMu.Lock()
@@ -672,6 +685,49 @@ func (e *Engine) run(scanID int, root string, forced bool) {
 	e.StartReleaseTypeEnrich()
 }
 
+func (e *Engine) collectDirtyAlbums(ctx context.Context, plan *Plan, parsedAlbums map[string]AlbumRef, tracksAll map[string]db.TrackRef, albumByTrackID map[string]string) map[string]bool {
+	dirty := make(map[string]bool, len(parsedAlbums))
+	for id := range parsedAlbums {
+		if id != "" {
+			dirty[id] = true
+		}
+	}
+	for _, p := range plan.Reparse {
+		if t, ok := tracksAll[p]; ok && t.AlbumID.Valid && t.AlbumID.String != "" {
+			dirty[t.AlbumID.String] = true
+		}
+	}
+	for _, m := range plan.Move {
+		if id := albumByTrackID[m.TrackID]; id != "" {
+			dirty[id] = true
+		}
+	}
+	for _, d := range plan.Delete {
+		if id := albumByTrackID[d.TrackID]; id != "" {
+			dirty[id] = true
+		}
+	}
+	if len(plan.Cover) > 0 {
+		dirs := make(map[string]bool, len(plan.Cover))
+		for _, c := range plan.Cover {
+			dirs[filepath.Dir(c.Path)] = true
+		}
+		for dir := range dirs {
+			ids, err := e.store.Scanner.AlbumsForFolder(ctx, dir)
+			if err != nil {
+				e.log.Warn("covers: albums for folder", "dir", dir, "err", err)
+				continue
+			}
+			for _, id := range ids {
+				if id != "" {
+					dirty[id] = true
+				}
+			}
+		}
+	}
+	return dirty
+}
+
 func (e *Engine) failScan(ctx context.Context, id int, msg string) {
 	_ = e.store.Scanner.SetErrors(ctx, id, mustJSON([]string{msg}))
 	_ = e.store.Scanner.InterruptScan(ctx, id, time.Now())
@@ -690,14 +746,14 @@ type walkResult struct {
 	dirs      map[string]bool
 	dirCounts map[string]int
 	artByDir  map[string][]string
-	lrcFiles  map[string]bool
+	lrcFiles  map[string]string
 }
 
 func (e *Engine) walk(ctx context.Context, root string) (*walkResult, error) {
 	res := &walkResult{
 		root: root, dirs: map[string]bool{}, dirCounts: map[string]int{},
 		files: map[string]bool{}, artByDir: map[string][]string{},
-		lrcFiles: map[string]bool{},
+		lrcFiles: map[string]string{},
 	}
 
 	libID, err := e.store.Scanner.UpsertLibrary(ctx, filepath.Base(root), root)
@@ -822,7 +878,7 @@ func (e *Engine) walk(ctx context.Context, root string) (*walkResult, error) {
 		case "art":
 			res.artByDir[filepath.Dir(path)] = append(res.artByDir[filepath.Dir(path)], path)
 		case "lrc":
-			res.lrcFiles[path] = true
+			addLRCFile(res.lrcFiles, path)
 		}
 		return nil
 	})
@@ -875,7 +931,7 @@ func extractArt(dataDir, trackID, ext string, data []byte) (string, error) {
 	return p, nil
 }
 
-func (e *Engine) reconcileMetadataMoves(ctx context.Context, libID int, plan *Plan, tracks map[string]string, lrcFiles map[string]bool) (map[string]string, map[string]*ParsedFile) {
+func (e *Engine) reconcileMetadataMoves(ctx context.Context, libID int, plan *Plan, tracks map[string]string, lrcFiles map[string]string) (map[string]string, map[string]*ParsedFile) {
 	reparseIDs := map[string]string{}
 	preParsed := map[string]*ParsedFile{}
 	if libID <= 0 || len(plan.Delete) == 0 || len(plan.Add) == 0 {
@@ -972,10 +1028,10 @@ func (e *Engine) execParse(ctx context.Context, scanID int, plan *Plan, walk *wa
 
 	lrcFiles := walk.lrcFiles
 	if lrcFiles == nil {
-		lrcFiles = make(map[string]bool)
+		lrcFiles = make(map[string]string)
 		for _, row := range walk.rows {
 			if row.Type == "lrc" {
-				lrcFiles[row.Path] = true
+				addLRCFile(lrcFiles, row.Path)
 			}
 		}
 	}

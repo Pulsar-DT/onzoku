@@ -66,11 +66,21 @@ func fileExists(path string) bool {
 	return err == nil && fi.Mode().IsRegular()
 }
 
-func (e *Engine) coversPhase(ctx context.Context, scanID int) bool {
-	ids, err := e.store.Scanner.ListAlbumIDs(ctx)
-	if err != nil {
-		e.log.Error("covers: list albums", "err", err)
-		return false
+func (e *Engine) coversPhase(ctx context.Context, scanID int, dirtyAlbums map[string]bool) bool {
+	var ids []string
+	if dirtyAlbums == nil {
+		var err error
+		ids, err = e.store.Scanner.ListAlbumIDs(ctx)
+		if err != nil {
+			e.log.Error("covers: list albums", "err", err)
+			return false
+		}
+	} else {
+		ids = make([]string, 0, len(dirtyAlbums))
+		for id := range dirtyAlbums {
+			ids = append(ids, id)
+		}
+		sort.Strings(ids)
 	}
 	for _, id := range ids {
 		if e.pauseTripped(scanID) {
@@ -80,8 +90,10 @@ func (e *Engine) coversPhase(ctx context.Context, scanID int) bool {
 			e.log.Warn("covers: album", "album", id, "err", err)
 		}
 	}
-	e.cleanupOrphans(ctx)
-	e.setArtistCovers(ctx)
+	if dirtyAlbums == nil || len(ids) > 0 {
+		e.cleanupOrphans(ctx)
+		e.setArtistCovers(ctx)
+	}
 	return false
 }
 
@@ -151,15 +163,15 @@ func (e *Engine) resolveAlbumCover(ctx context.Context, albumID string) error {
 			source, srcPath = "embedded", emb
 		case folder != "":
 			source, srcPath = "folder", folder
-		case fileExists(info.EmbedArtPath):
+		case info.CoverSource != "embedded" && info.CoverSource != "folder" && fileExists(info.EmbedArtPath):
 			source, srcPath = info.CoverSource, info.EmbedArtPath
 		default:
+			e.removeAlbumArtFiles(info)
 			return e.clearAlbumCover(ctx, albumID)
 		}
 	}
 
-	if source == info.CoverSource && srcPath == info.EmbedArtPath &&
-		fileExists(info.SmallURL) && fileExists(info.MediumURL) && fileExists(info.LargeURL) {
+	if coverUnchanged(source, srcPath, info) {
 		return nil
 	}
 	canonical, small, medium, large, err := e.materializeCover(albumID, srcPath)
@@ -172,7 +184,7 @@ func (e *Engine) resolveAlbumCover(ctx context.Context, albumID string) error {
 	return err
 }
 
-func (e *Engine) materializeCover(albumID, srcPath string) (canonical, small, medium, large string, err error) {
+func canonicalCoverExt(srcPath string) string {
 	ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(srcPath)), ".")
 	switch ext {
 	case "jpg", "jpeg", "png", "gif", "webp", "bmp":
@@ -182,6 +194,65 @@ func (e *Engine) materializeCover(albumID, srcPath string) (canonical, small, me
 	if ext == "jpeg" {
 		ext = "jpg"
 	}
+	return ext
+}
+
+// coverUnchanged reports whether an album's cover source and materialized
+// canonical + tier files are already up to date with srcPath, avoiding
+// redundant image decode/resize/re-encode work.
+func coverUnchanged(source, srcPath string, info *db.AlbumCoverInfo) bool {
+	if info == nil || source != info.CoverSource {
+		return false
+	}
+	if !fileExists(info.EmbedArtPath) ||
+		!fileExists(info.SmallURL) ||
+		!fileExists(info.MediumURL) ||
+		!fileExists(info.LargeURL) {
+		return false
+	}
+	if srcPath == info.EmbedArtPath {
+		return true
+	}
+	canonExt := strings.TrimPrefix(strings.ToLower(filepath.Ext(info.EmbedArtPath)), ".")
+	if canonicalCoverExt(srcPath) != canonExt {
+		return false
+	}
+	srcFi, err := os.Stat(srcPath)
+	if err != nil {
+		return false
+	}
+	canonFi, err := os.Stat(info.EmbedArtPath)
+	if err != nil {
+		return false
+	}
+	if srcFi.Size() != canonFi.Size() {
+		return false
+	}
+	srcData, err := os.ReadFile(srcPath)
+	if err != nil {
+		return false
+	}
+	canonData, err := os.ReadFile(info.EmbedArtPath)
+	if err != nil {
+		return false
+	}
+	return bytes.Equal(srcData, canonData)
+}
+
+func (e *Engine) removeAlbumArtFiles(info *db.AlbumCoverInfo) {
+	if info == nil || e.dataDir == "" {
+		return
+	}
+	albumDir := filepath.Join(e.dataDir, artDirName, "album")
+	for _, p := range []string{info.EmbedArtPath, info.SmallURL, info.MediumURL, info.LargeURL} {
+		if p != "" && underRoot(p, albumDir) {
+			_ = os.Remove(p)
+		}
+	}
+}
+
+func (e *Engine) materializeCover(albumID, srcPath string) (canonical, small, medium, large string, err error) {
+	ext := canonicalCoverExt(srcPath)
 	fi, err := os.Stat(srcPath)
 	if err != nil {
 		return "", "", "", "", fmt.Errorf("stat %q: %w", srcPath, err)

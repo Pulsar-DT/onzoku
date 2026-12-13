@@ -25,6 +25,9 @@ func TestDiffFirstScan(t *testing.T) {
 	if len(plan.Lyrics) != 1 || plan.Lyrics[0].Lrc != "/lib/a.flac.lrc" || !plan.Lyrics[0].Present || plan.Lyrics[0].Track != "/lib/a.flac" {
 		t.Errorf("Lyrics = %+v", plan.Lyrics)
 	}
+	if len(plan.Cover) != 1 || plan.Cover[0].Kind != WorkCover || plan.Cover[0].Path != "/lib/cover.jpg" || !plan.Cover[0].Present {
+		t.Errorf("Cover = %+v", plan.Cover)
+	}
 	if plan.Skipped != 0 || len(plan.Reparse) != 0 || len(plan.Delete) != 0 || len(plan.Move) != 0 || len(plan.Ambiguous) != 0 {
 		t.Errorf("unexpected plan: %+v", plan)
 	}
@@ -190,12 +193,75 @@ func TestDiffLrcWithoutAudio(t *testing.T) {
 	}
 }
 
-func TestDiffArtIgnored(t *testing.T) {
-	old := []db.ScanFileRow{srow("/lib/cover.jpg", "art", 100, 30, "", "")}
-	new := []db.ScanFileRow{srow("/lib/cover.jpg", "art", 101, 31, "", "")}
+func TestDiffNonCoverArtIgnored(t *testing.T) {
+	old := []db.ScanFileRow{srow("/lib/back.jpg", "art", 100, 30, "", "")}
+	new := []db.ScanFileRow{srow("/lib/back.jpg", "art", 101, 31, "", "")}
 	plan := diff(old, new, map[string]string{})
 	if plan.total() != 0 {
 		t.Errorf("work items = %+v", plan)
+	}
+}
+
+func TestDiffCoverArtLifecycle(t *testing.T) {
+	audio := srow("/lib/album/a.flac", "audio", 100, 10, "", "t-a")
+	cover := srow("/lib/album/cover.jpg", "art", 100, 30, "", "")
+
+	// Appeared
+	plan := diff([]db.ScanFileRow{audio}, []db.ScanFileRow{audio, cover}, map[string]string{})
+	if len(plan.Cover) != 1 || plan.Cover[0].Kind != WorkCover || plan.Cover[0].Path != cover.Path || !plan.Cover[0].Present {
+		t.Fatalf("appeared Cover = %+v", plan.Cover)
+	}
+	if plan.total() != 1 {
+		t.Fatalf("appeared total = %d, want 1", plan.total())
+	}
+
+	// Unchanged
+	plan = diff([]db.ScanFileRow{audio, cover}, []db.ScanFileRow{audio, cover}, map[string]string{})
+	if len(plan.Cover) != 0 || plan.total() != 0 {
+		t.Fatalf("unchanged plan = %+v, want 0 work", plan)
+	}
+
+	// Modified (mtime)
+	modMtime := cover
+	modMtime.Mtime = 101
+	plan = diff([]db.ScanFileRow{audio, cover}, []db.ScanFileRow{audio, modMtime}, map[string]string{})
+	if len(plan.Cover) != 1 || !plan.Cover[0].Present || plan.total() != 1 {
+		t.Fatalf("modified mtime plan = %+v", plan)
+	}
+
+	// Modified (size)
+	modSize := cover
+	modSize.Size = 31
+	plan = diff([]db.ScanFileRow{audio, cover}, []db.ScanFileRow{audio, modSize}, map[string]string{})
+	if len(plan.Cover) != 1 || !plan.Cover[0].Present || plan.total() != 1 {
+		t.Fatalf("modified size plan = %+v", plan)
+	}
+
+	// Deleted
+	plan = diff([]db.ScanFileRow{audio, cover}, []db.ScanFileRow{audio}, map[string]string{})
+	if len(plan.Cover) != 1 || plan.Cover[0].Present || plan.Cover[0].Path != cover.Path || plan.total() != 1 {
+		t.Fatalf("deleted plan = %+v", plan)
+	}
+}
+
+func TestDiffLrcCaseInsensitive(t *testing.T) {
+	audio := srow("/lib/Album/Track01.flac", "audio", 100, 10, "", "t-1")
+	lrcStem := srow("/lib/Album/track01.LRC", "lrc", 100, 5, "", "")
+	lrcLegacy := srow("/lib/Album/TRACK01.FLAC.LRC", "lrc", 100, 5, "", "")
+
+	plan := diff([]db.ScanFileRow{audio}, []db.ScanFileRow{audio, lrcStem}, map[string]string{})
+	if len(plan.Lyrics) != 1 || plan.Lyrics[0].Track != audio.Path || plan.Lyrics[0].Lrc != lrcStem.Path || !plan.Lyrics[0].Present {
+		t.Fatalf("stem case-insensitive Lyrics = %+v", plan.Lyrics)
+	}
+
+	plan = diff([]db.ScanFileRow{audio}, []db.ScanFileRow{audio, lrcLegacy}, map[string]string{})
+	if len(plan.Lyrics) != 1 || plan.Lyrics[0].Track != audio.Path || plan.Lyrics[0].Lrc != lrcLegacy.Path || !plan.Lyrics[0].Present {
+		t.Fatalf("legacy case-insensitive Lyrics = %+v", plan.Lyrics)
+	}
+
+	plan = diff([]db.ScanFileRow{audio, lrcStem}, []db.ScanFileRow{audio}, map[string]string{})
+	if len(plan.Lyrics) != 1 || plan.Lyrics[0].Track != audio.Path || plan.Lyrics[0].Lrc != lrcStem.Path || plan.Lyrics[0].Present {
+		t.Fatalf("deleted case-insensitive Lyrics = %+v", plan.Lyrics)
 	}
 }
 
