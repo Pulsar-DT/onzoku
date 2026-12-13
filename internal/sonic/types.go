@@ -1,9 +1,46 @@
 package sonic
 
+import "runtime"
+
+// MaxWorkers returns the maximum supported number of parallel analysis workers.
+func MaxWorkers() int {
+	n := runtime.NumCPU()
+	if n < 1 {
+		return 1
+	}
+	return n
+}
+
+// DefaultWorkers returns the default number of parallel analysis workers: clamp(NumCPU/2, 1, 8).
+func DefaultWorkers() int {
+	w := runtime.NumCPU() / 2
+	if w < 1 {
+		return 1
+	}
+	if w > 8 {
+		return 8
+	}
+	return w
+}
+
+// ClampWorkers normalizes a configured worker count into [1, MaxWorkers()].
+// Non-positive values fall back to DefaultWorkers().
+func ClampWorkers(n int) int {
+	if n <= 0 {
+		return DefaultWorkers()
+	}
+	maxW := MaxWorkers()
+	if n > maxW {
+		return maxW
+	}
+	return n
+}
+
 // Config holds user-configurable settings for the built-in Sonic Analyzer.
 type Config struct {
 	Enabled     bool `json:"enabled"`
 	AutoAnalyze bool `json:"autoAnalyze"`
+	Workers     int  `json:"workers"`
 }
 
 // DefaultConfig returns the default sonic analyzer configuration.
@@ -11,6 +48,7 @@ func DefaultConfig() Config {
 	return Config{
 		Enabled:     false,
 		AutoAnalyze: false,
+		Workers:     DefaultWorkers(),
 	}
 }
 
@@ -22,6 +60,8 @@ type Status struct {
 	FFmpegAvailable bool   `json:"ffmpegAvailable"`
 	Enabled         bool   `json:"enabled"`
 	AutoAnalyze     bool   `json:"autoAnalyze"`
+	Workers         int    `json:"workers"`
+	MaxWorkers      int    `json:"maxWorkers"`
 	Running         bool   `json:"running"`
 	Analyzed        int    `json:"analyzed"`
 	Total           int    `json:"total"`

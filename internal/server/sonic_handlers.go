@@ -493,6 +493,8 @@ func sonicStatusToAPI(st sonic.Status) *types.SonicStatus {
 		FFmpegAvailable: st.FFmpegAvailable,
 		Enabled:         st.Enabled,
 		AutoAnalyze:     st.AutoAnalyze,
+		Workers:         st.Workers,
+		MaxWorkers:      st.MaxWorkers,
 		Running:         st.Running,
 		Analyzed:        st.Analyzed,
 		Total:           st.Total,
@@ -561,6 +563,7 @@ func (s *Server) sonicConfigHandler(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Enabled     *bool `json:"enabled"`
 		AutoAnalyze *bool `json:"autoAnalyze"`
+		Workers     *int  `json:"workers"`
 	}
 	if err := decodeJSONBody(r, &body); err != nil {
 		s.respondError(w, r, &types.Error{
@@ -575,6 +578,9 @@ func (s *Server) sonicConfigHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	if body.AutoAnalyze != nil {
 		cfg.AutoAnalyze = *body.AutoAnalyze
+	}
+	if body.Workers != nil {
+		cfg.Workers = *body.Workers
 	}
 	if _, err := s.sonic.UpdateConfig(cfg); err != nil {
 		s.respondError(w, r, &types.Error{

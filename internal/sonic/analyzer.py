@@ -8,6 +8,7 @@ brightness, and BPM estimates using only numpy and scipy.
 Usage:
     analyzer.py <audio_file_path> [duration_seconds]
     analyzer.py --batch   (reads JSON array of {"id", "path", "duration"} on stdin)
+    analyzer.py --worker  (persistent JSON-lines worker reading {"path", "duration"} on stdin)
 """
 
 from __future__ import annotations
@@ -71,6 +72,8 @@ def decode_audio(path: str, duration: float = 0.0) -> np.ndarray:
         "-v",
         "error",
         "-nostdin",
+        "-threads",
+        "1",
     ]
     if start_sec > 0.0:
         cmd.extend(["-ss", f"{start_sec:.3f}"])
@@ -79,6 +82,8 @@ def decode_audio(path: str, duration: float = 0.0) -> np.ndarray:
         f"{SLICE_SECONDS:.1f}",
         "-i",
         path,
+        "-threads",
+        "1",
         "-ac",
         "1",
         "-ar",
@@ -345,7 +350,39 @@ def analyze_file(path: str, duration: float = 0.0) -> dict[str, Any]:
     return analyze_samples(samples)
 
 
+def run_worker() -> int:
+    """Persistent worker loop reading newline-delimited JSON requests from stdin."""
+    while True:
+        raw_line = sys.stdin.readline()
+        if not raw_line:
+            break
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+            if not isinstance(req, dict):
+                raise ValueError("request must be a JSON object")
+            path = str(req.get("path") or "")
+            if not path:
+                raise ValueError("missing required field 'path'")
+            dur = float(req.get("duration", 0.0) or 0.0)
+            res = analyze_file(path, duration=dur)
+            resp: dict[str, Any] = {"ok": True, "result": res}
+        except Exception as exc:
+            resp = {"ok": False, "error": str(exc)}
+        try:
+            sys.stdout.write(json.dumps(resp) + "\n")
+            sys.stdout.flush()
+        except BrokenPipeError:
+            return 0
+    return 0
+
+
 def main(argv: list[str]) -> int:
+    if len(argv) >= 2 and argv[1] == "--worker":
+        return run_worker()
+
     if len(argv) >= 2 and argv[1] == "--batch":
         raw = sys.stdin.read()
         items = json.loads(raw) if raw.strip() else []

@@ -198,16 +198,17 @@ func TestSonicAdminEndpoints(t *testing.T) {
 	if rawEnv.SubsonicResponse.Status != "ok" || rawEnv.SubsonicResponse.SonicStatus == nil {
 		t.Fatalf("unexpected status response: %s", w.Body.String())
 	}
-	for _, key := range []string{"installed", "installing", "pythonAvailable", "ffmpegAvailable", "enabled", "autoAnalyze", "running", "analyzed", "total"} {
+	for _, key := range []string{"installed", "installing", "pythonAvailable", "ffmpegAvailable", "enabled", "autoAnalyze", "workers", "maxWorkers", "running", "analyzed", "total"} {
 		if _, ok := rawEnv.SubsonicResponse.SonicStatus[key]; !ok {
 			t.Errorf("missing expected JSON key %q in sonicStatus: %v", key, rawEnv.SubsonicResponse.SonicStatus)
 		}
 	}
 
 	// 2. POST /rest/onzoku/sonic/config
-	w = callSonicAdmin(t, srv, http.MethodPost, "config", adminKey, map[string]bool{
+	w = callSonicAdmin(t, srv, http.MethodPost, "config", adminKey, map[string]any{
 		"enabled":     true,
 		"autoAnalyze": true,
+		"workers":     2,
 	})
 	env := decodeSubsonic(t, w.Body.Bytes())
 	if env.Status != "ok" || env.SonicStatus == nil {
@@ -216,8 +217,27 @@ func TestSonicAdminEndpoints(t *testing.T) {
 	if !env.SonicStatus.Enabled || !env.SonicStatus.AutoAnalyze {
 		t.Fatalf("expected enabled=true autoAnalyze=true, got %+v", env.SonicStatus)
 	}
+	if env.SonicStatus.MaxWorkers < 1 {
+		t.Fatalf("expected maxWorkers >= 1, got %+v", env.SonicStatus)
+	}
+	wantWorkers := 2
+	if env.SonicStatus.MaxWorkers < wantWorkers {
+		wantWorkers = env.SonicStatus.MaxWorkers
+	}
+	if env.SonicStatus.Workers != wantWorkers {
+		t.Fatalf("expected workers=%d, got %+v", wantWorkers, env.SonicStatus)
+	}
 	if !srv.sonic.AutoAnalyzeEnabled() {
 		t.Fatalf("expected srv.sonic.AutoAnalyzeEnabled() == true")
+	}
+
+	// Oversized workers value is clamped to maxWorkers.
+	w = callSonicAdmin(t, srv, http.MethodPost, "config", adminKey, map[string]any{
+		"workers": 9999,
+	})
+	env = decodeSubsonic(t, w.Body.Bytes())
+	if env.Status != "ok" || env.SonicStatus == nil || env.SonicStatus.Workers != env.SonicStatus.MaxWorkers {
+		t.Fatalf("expected workers clamped to maxWorkers, got %+v", env.SonicStatus)
 	}
 
 	// 3. POST /rest/onzoku/sonic/install

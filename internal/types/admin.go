@@ -209,6 +209,8 @@ type SonicStatus struct {
 	FFmpegAvailable bool   `json:"ffmpegAvailable" xml:"ffmpegAvailable,attr"`
 	Enabled         bool   `json:"enabled" xml:"enabled,attr"`
 	AutoAnalyze     bool   `json:"autoAnalyze" xml:"autoAnalyze,attr"`
+	Workers         int    `json:"workers" xml:"workers,attr"`
+	MaxWorkers      int    `json:"maxWorkers" xml:"maxWorkers,attr"`
 	Running         bool   `json:"running" xml:"running,attr"`
 	Analyzed        int    `json:"analyzed" xml:"analyzed,attr"`
 	Total           int    `json:"total" xml:"total,attr"`

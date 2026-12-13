@@ -26,7 +26,7 @@ const (
 	configFileName   = "sonic-config.json"
 	analyzerFileName = "sonic-analyzer.py"
 	venvDirName      = "sonic-venv"
-	defaultThrottle  = 50 * time.Millisecond
+	defaultThrottle  = 0
 )
 
 // Runner executes external commands (python3, pip, analyzer.py).
@@ -57,6 +57,7 @@ type Manager struct {
 
 	mu             sync.RWMutex
 	runner         Runner
+	workerStarter  WorkerStarter
 	lookPath       func(string) (string, error)
 	throttle       time.Duration
 	config         Config
@@ -99,6 +100,26 @@ func (m *Manager) SetRunner(r Runner) {
 		return
 	}
 	m.runner = r
+}
+
+// SetWorkerStarter overrides the persistent worker factory (primarily for testing).
+func (m *Manager) SetWorkerStarter(s WorkerStarter) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.workerStarter = s
+}
+
+func (m *Manager) effectiveWorkerStarterLocked() WorkerStarter {
+	if m.workerStarter != nil {
+		return m.workerStarter
+	}
+	if ws, ok := m.runner.(WorkerStarter); ok {
+		return ws
+	}
+	if _, isExec := m.runner.(execRunner); isExec {
+		return execWorkerStarter{}
+	}
+	return runnerWorkerStarter{runner: m.runner}
 }
 
 // SetLookPath overrides PATH lookup (primarily for testing).
@@ -158,6 +179,7 @@ func (m *Manager) AutoAnalyzeEnabled() bool {
 
 // UpdateConfig atomically persists the sonic analyzer configuration.
 func (m *Manager) UpdateConfig(cfg Config) (Config, error) {
+	cfg.Workers = ClampWorkers(cfg.Workers)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.config = cfg
@@ -224,6 +246,8 @@ func (m *Manager) Status(ctx context.Context) Status {
 		FFmpegAvailable: ffErr == nil,
 		Enabled:         m.config.Enabled,
 		AutoAnalyze:     m.config.AutoAnalyze,
+		Workers:         ClampWorkers(m.config.Workers),
+		MaxWorkers:      MaxWorkers(),
 		Running:         m.running,
 		Analyzed:        analyzed,
 		Total:           total,
@@ -440,67 +464,177 @@ func (m *Manager) StartAnalysis(ctx context.Context, force bool) error {
 			m.logger.Error("sonic analysis failed to list tracks", "err", err)
 			return
 		}
+		if len(tracks) == 0 {
+			return
+		}
 
-		for i, tr := range tracks {
-			if bgCtx.Err() != nil {
-				return
-			}
+		m.mu.RLock()
+		workers := ClampWorkers(m.config.Workers)
+		starter := m.effectiveWorkerStarterLocked()
+		m.mu.RUnlock()
 
-			label := formatTrackLabel(tr)
-			m.mu.Lock()
-			m.currentTrack = label
-			throttle := m.throttle
-			m.mu.Unlock()
+		n := workers
+		if n > len(tracks) {
+			n = len(tracks)
+		}
 
-			res, err := m.analyzeWithScript(bgCtx, analyzerPath, tr.Path, tr.Duration)
-			if err != nil {
-				if bgCtx.Err() != nil {
-					return
-				}
-				m.setLastError(fmt.Sprintf("analyze %s: %v", label, err))
-				m.logger.Warn("sonic track analysis failed", "trackId", tr.ID, "path", tr.Path, "err", err)
-				continue
-			}
+		jobs := make(chan db.TrackPathRow, n*2)
+		var poolWG sync.WaitGroup
+		var dbMu sync.Mutex
 
-			emb := &db.SonicEmbedding{
-				MediaFileID: tr.ID,
-				Embedding:   res.Embedding,
-				Mood:        res.Mood,
-				Energy:      res.Energy,
-				Brightness:  res.Brightness,
-				BPM:         res.BPM,
-				AnalyzedAt:  time.Now().UTC(),
-			}
-			if err := m.store.Sonic.Upsert(bgCtx, emb); err != nil {
-				if bgCtx.Err() != nil {
-					return
-				}
-				m.setLastError(fmt.Sprintf("save embedding %s: %v", label, err))
-				m.logger.Warn("failed to save sonic embedding", "trackId", tr.ID, "err", err)
-				continue
-			}
+		for wIdx := 0; wIdx < n; wIdx++ {
+			poolWG.Add(1)
+			go func(workerID int) {
+				defer poolWG.Done()
+				m.runAnalysisWorker(bgCtx, workerID, starter, analyzerPath, jobs, &dbMu)
+			}(wIdx)
+		}
 
-			if res.Mood != "" && len(tr.Moods) == 0 && m.store.Scanner != nil {
-				if err := m.store.Scanner.SetTrackMoods(bgCtx, tr.ID, db.JSONSlice[string]{res.Mood}); err != nil {
-					m.logger.Warn("failed to set track mood from sonic analysis", "trackId", tr.ID, "err", err)
-				} else if tr.AlbumID != "" {
-					m.syncAlbumMoods(bgCtx, tr.AlbumID)
-				}
-			}
-
-			if throttle > 0 && i+1 < len(tracks) {
-				timer := time.NewTimer(throttle)
-				select {
-				case <-bgCtx.Done():
-					timer.Stop()
-					return
-				case <-timer.C:
-				}
+	feedLoop:
+		for _, tr := range tracks {
+			select {
+			case jobs <- tr:
+			case <-bgCtx.Done():
+				break feedLoop
 			}
 		}
+		close(jobs)
+		poolWG.Wait()
 	}()
 
 	return nil
+}
+
+func (m *Manager) runAnalysisWorker(
+	ctx context.Context,
+	workerID int,
+	starter WorkerStarter,
+	analyzerPath string,
+	jobs <-chan db.TrackPathRow,
+	dbMu *sync.Mutex,
+) {
+	var proc WorkerProcess
+	defer func() {
+		if proc != nil {
+			_ = proc.Close()
+		}
+	}()
+
+	venvPy := m.VenvPython()
+	startProc := func() (WorkerProcess, error) {
+		return starter.StartWorker(ctx, venvPy, analyzerPath, workerThreadEnv)
+	}
+
+	for {
+		var (
+			tr db.TrackPathRow
+			ok bool
+		)
+		select {
+		case <-ctx.Done():
+			return
+		case tr, ok = <-jobs:
+			if !ok {
+				return
+			}
+		}
+
+		if ctx.Err() != nil {
+			return
+		}
+
+		label := formatTrackLabel(tr)
+		m.mu.Lock()
+		m.currentTrack = label
+		throttle := m.throttle
+		m.mu.Unlock()
+
+		if proc == nil {
+			var err error
+			proc, err = startProc()
+			if err != nil {
+				if ctx.Err() != nil {
+					return
+				}
+				m.setLastError(fmt.Sprintf("start worker %d for %s: %v", workerID, label, err))
+				m.logger.Warn("sonic worker failed to start", "worker", workerID, "trackId", tr.ID, "err", err)
+				continue
+			}
+		}
+
+		res, err := proc.Analyze(ctx, tr.Path, tr.Duration)
+		if err != nil && errors.Is(err, ErrWorkerCrashed) && ctx.Err() == nil {
+			m.logger.Warn("sonic worker crashed, respawning", "worker", workerID, "trackId", tr.ID, "path", tr.Path, "err", err)
+			_ = proc.Close()
+			proc = nil
+
+			newProc, startErr := startProc()
+			if startErr != nil {
+				if ctx.Err() != nil {
+					return
+				}
+				m.setLastError(fmt.Sprintf("respawn worker %d for %s: %v", workerID, label, startErr))
+				m.logger.Warn("sonic worker failed to respawn", "worker", workerID, "trackId", tr.ID, "err", startErr)
+				continue
+			}
+			proc = newProc
+
+			res, err = proc.Analyze(ctx, tr.Path, tr.Duration)
+			if err != nil && errors.Is(err, ErrWorkerCrashed) {
+				_ = proc.Close()
+				proc = nil
+			}
+		}
+
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			m.setLastError(fmt.Sprintf("analyze %s: %v", label, err))
+			m.logger.Warn("sonic track analysis failed", "worker", workerID, "trackId", tr.ID, "path", tr.Path, "err", err)
+			continue
+		}
+
+		emb := &db.SonicEmbedding{
+			MediaFileID: tr.ID,
+			Embedding:   res.Embedding,
+			Mood:        res.Mood,
+			Energy:      res.Energy,
+			Brightness:  res.Brightness,
+			BPM:         res.BPM,
+			AnalyzedAt:  time.Now().UTC(),
+		}
+
+		dbMu.Lock()
+		saveErr := m.store.Sonic.Upsert(ctx, emb)
+		if saveErr == nil && res.Mood != "" && len(tr.Moods) == 0 && m.store.Scanner != nil {
+			if err := m.store.Scanner.SetTrackMoods(ctx, tr.ID, db.JSONSlice[string]{res.Mood}); err != nil {
+				m.logger.Warn("failed to set track mood from sonic analysis", "trackId", tr.ID, "err", err)
+			} else if tr.AlbumID != "" {
+				m.syncAlbumMoods(ctx, tr.AlbumID)
+			}
+		}
+		dbMu.Unlock()
+
+		if saveErr != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			m.setLastError(fmt.Sprintf("save embedding %s: %v", label, saveErr))
+			m.logger.Warn("failed to save sonic embedding", "trackId", tr.ID, "err", saveErr)
+			continue
+		}
+
+		if throttle > 0 {
+			timer := time.NewTimer(throttle)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+		}
+	}
 }
 
 // StopAnalysis cancels any in-progress background analysis loop.
@@ -605,6 +739,7 @@ func (m *Manager) loadConfig() {
 		m.logger.Warn("failed to parse sonic config, using defaults", "path", cfgPath, "err", err)
 		return
 	}
+	cfg.Workers = ClampWorkers(cfg.Workers)
 	m.config = cfg
 }
 
