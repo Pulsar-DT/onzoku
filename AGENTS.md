@@ -26,7 +26,7 @@ Onzoku is a self-hosted **OpenSubsonic 1.16.1** music server in Go, serving as t
 | `internal/logging/` | Structured logging setup |
 | `internal/types/` | Shared domain models |
 | `internal/webclient/` | Embedded Kikite Web SPA (`embed_web` build tag) or `ONZOKU_WEB_DIR` serving |
-| `docs/` | Architecture spec (`tech-spec.md`), milestones, conformance scripts (`docs/conformance/`) |
+| `docs/` | Domain contracts (`docs/contracts.md`), conformance scripts (`docs/conformance/`) |
 | `test/` | Test fixtures, benchmark scripts (`scan-bench.sh`), test tools |
 
 ## Toolchain & Build Tags

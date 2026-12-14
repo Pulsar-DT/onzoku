@@ -184,7 +184,7 @@ make lint
 
 ### Architecture & Documentation
 - Agent & contributor guide: [`AGENTS.md`](AGENTS.md)
-- Technical specification: [`docs/tech-spec.md`](docs/tech-spec.md)
+- Domain contracts: [`docs/contracts.md`](docs/contracts.md)
 - Changelog: [`CHANGELOG.md`](CHANGELOG.md)
 - Conformance scripts: [`docs/conformance/`](docs/conformance/)
 
