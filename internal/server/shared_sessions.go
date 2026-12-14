@@ -53,6 +53,7 @@ type SessionDevice struct {
 	IsOutputActive bool              `json:"isOutputActive"`
 	Volume         float64           `json:"volume"`
 	LastSeenMs     int64             `json:"lastSeenMs"`
+	RttMs          int64             `json:"rttMs,omitempty"`
 }
 
 // SharedSession holds the synchronized playback, queue, and device state for a session.
@@ -69,6 +70,7 @@ type SharedSession struct {
 	Playing           bool            `json:"playing"`
 	PositionMs        int64           `json:"positionMs"`
 	PositionUpdatedAt int64           `json:"positionUpdatedAtMs"`
+	StartAtMs         int64           `json:"startAtMs,omitempty"`
 	Shuffle           bool            `json:"shuffle"`
 	RepeatMode        string          `json:"repeatMode"`
 	Devices           []SessionDevice `json:"devices"`
@@ -87,6 +89,27 @@ func (s *SharedSession) LivePositionMs(nowMs int64) int64 {
 		}
 		return s.PositionMs
 	}
+	if s.StartAtMs > 0 {
+		if nowMs < s.StartAtMs {
+			if s.PositionMs < 0 {
+				return 0
+			}
+			return s.PositionMs
+		}
+		anchor := s.StartAtMs
+		if s.PositionUpdatedAt > anchor {
+			anchor = s.PositionUpdatedAt
+		}
+		elapsed := nowMs - anchor
+		if elapsed < 0 {
+			elapsed = 0
+		}
+		pos := s.PositionMs + elapsed
+		if pos < 0 {
+			return 0
+		}
+		return pos
+	}
 	elapsed := nowMs - s.PositionUpdatedAt
 	if elapsed < 0 {
 		elapsed = 0
@@ -99,8 +122,97 @@ func (s *SharedSession) LivePositionMs(nowMs int64) int64 {
 }
 
 func (s *SharedSession) snapshotPosition(nowMs int64) {
+	if !s.Playing {
+		if s.PositionMs < 0 {
+			s.PositionMs = 0
+		}
+		s.StartAtMs = 0
+		s.PositionUpdatedAt = nowMs
+		return
+	}
+	if s.StartAtMs > 0 {
+		if nowMs < s.StartAtMs {
+			if s.PositionMs < 0 {
+				s.PositionMs = 0
+			}
+			s.PositionUpdatedAt = nowMs
+			return
+		}
+		anchor := s.StartAtMs
+		if s.PositionUpdatedAt > anchor {
+			anchor = s.PositionUpdatedAt
+		}
+		elapsed := nowMs - anchor
+		if elapsed < 0 {
+			elapsed = 0
+		}
+		s.PositionMs += elapsed
+		if s.PositionMs < 0 {
+			s.PositionMs = 0
+		}
+		s.PositionUpdatedAt = nowMs
+		s.StartAtMs = 0
+		return
+	}
 	s.PositionMs = s.LivePositionMs(nowMs)
 	s.PositionUpdatedAt = nowMs
+}
+
+func syncLeadMsLocked(s *SharedSession) int64 {
+	isFederated := s.IsFederated || s.RemoteDeviceCount > 0
+	if !isFederated {
+		for _, d := range s.Devices {
+			if d.Platform == "onzoku-federation" {
+				isFederated = true
+				break
+			}
+		}
+	}
+	if len(s.Devices) <= 1 && !isFederated {
+		return 0
+	}
+	var maxRttMs int64
+	for _, d := range s.Devices {
+		if d.RttMs > maxRttMs {
+			maxRttMs = d.RttMs
+		}
+	}
+	if maxRttMs > 0 {
+		lead := maxRttMs + 80
+		if isFederated {
+			lead += 100
+			if lead < 150 {
+				return 150
+			}
+			if lead > 1500 {
+				return 1500
+			}
+			return lead
+		}
+		if lead < 100 {
+			return 100
+		}
+		if lead > 1200 {
+			return 1200
+		}
+		return lead
+	}
+	if isFederated {
+		return 400
+	}
+	return 250
+}
+
+func scheduleStartAtLocked(s *SharedSession, nowMs int64) {
+	if !s.Playing {
+		s.StartAtMs = 0
+		return
+	}
+	if lead := syncLeadMsLocked(s); lead > 0 {
+		s.StartAtMs = nowMs + lead
+	} else {
+		s.StartAtMs = 0
+	}
 }
 
 func (s *SharedSession) clone() SharedSession {
@@ -165,6 +277,16 @@ func clampVolume(v float64) float64 {
 	}
 	if v > 1 {
 		return 1
+	}
+	return v
+}
+
+func clampRttMs(v int64) int64 {
+	if v < 0 {
+		return 0
+	}
+	if v > 5000 {
+		return 5000
 	}
 	return v
 }
@@ -273,6 +395,7 @@ type JoinSessionRequest struct {
 	AudioOutputs   []AudioOutputInfo `json:"audioOutputs"`
 	ActiveOutputID string            `json:"activeOutputId"`
 	Volume         *float64          `json:"volume"`
+	RttMs          int64             `json:"rttMs,omitempty"`
 }
 
 // LeaveSessionRequest is the payload for leaving a shared session.
@@ -306,6 +429,7 @@ type SessionCommandRequest struct {
 	DeviceName     string            `json:"deviceName"`
 	AudioOutputs   []AudioOutputInfo `json:"audioOutputs"`
 	ActiveOutputID string            `json:"activeOutputId"`
+	RttMs          int64             `json:"rttMs,omitempty"`
 }
 
 // GuestJoinRequest is the payload for an unauthenticated guest joining a shared session by code.
@@ -318,6 +442,7 @@ type GuestJoinRequest struct {
 	AudioOutputs   []AudioOutputInfo `json:"audioOutputs"`
 	ActiveOutputID string            `json:"activeOutputId"`
 	Volume         *float64          `json:"volume"`
+	RttMs          int64             `json:"rttMs,omitempty"`
 }
 
 // GuestCommandRequest is the payload for a guest issuing a session command.
@@ -611,6 +736,7 @@ func (h *SharedSessionHub) Create(username string, req CreateSessionRequest) (Sh
 			if len(sess.Queue) == 0 {
 				sess.CurrentIndex = 0
 				sess.Playing = false
+				sess.StartAtMs = 0
 			} else if sess.CurrentIndex >= len(sess.Queue) {
 				sess.CurrentIndex = len(sess.Queue) - 1
 			}
@@ -636,10 +762,14 @@ func (h *SharedSessionHub) Create(username string, req CreateSessionRequest) (Sh
 			}
 			sess.PositionMs = pos
 			sess.PositionUpdatedAt = nowMs
+			sess.StartAtMs = 0
 		}
 		if req.Playing != nil {
 			sess.snapshotPosition(nowMs)
 			sess.Playing = *req.Playing && len(sess.Queue) > 0
+			if !sess.Playing {
+				sess.StartAtMs = 0
+			}
 		}
 		if req.Shuffle != nil {
 			sess.Shuffle = *req.Shuffle
@@ -836,6 +966,9 @@ func (h *SharedSessionHub) Join(username string, req JoinSessionRequest) (Shared
 		if req.Volume != nil {
 			d.Volume = clampVolume(*req.Volume)
 		}
+		if req.RttMs > 0 {
+			d.RttMs = clampRttMs(req.RttMs)
+		}
 		d.LastSeenMs = nowMs
 	} else {
 		vol := 1.0
@@ -852,6 +985,7 @@ func (h *SharedSessionHub) Join(username string, req JoinSessionRequest) (Shared
 			IsOutputActive: false,
 			Volume:         vol,
 			LastSeenMs:     nowMs,
+			RttMs:          clampRttMs(req.RttMs),
 		})
 	}
 
@@ -970,17 +1104,21 @@ func (h *SharedSessionHub) applyCommandLocked(entry *sessionEntry, username stri
 	case "play":
 		sess.snapshotPosition(nowMs)
 		sess.Playing = len(sess.Queue) > 0
+		scheduleStartAtLocked(sess, nowMs)
 
 	case "pause":
 		sess.snapshotPosition(nowMs)
 		sess.Playing = false
+		sess.StartAtMs = 0
 
 	case "toggle":
 		sess.snapshotPosition(nowMs)
 		if sess.Playing {
 			sess.Playing = false
+			sess.StartAtMs = 0
 		} else {
 			sess.Playing = len(sess.Queue) > 0
+			scheduleStartAtLocked(sess, nowMs)
 		}
 
 	case "seek":
@@ -993,6 +1131,7 @@ func (h *SharedSessionHub) applyCommandLocked(entry *sessionEntry, username stri
 		}
 		sess.PositionMs = pos
 		sess.PositionUpdatedAt = nowMs
+		scheduleStartAtLocked(sess, nowMs)
 
 	case "next":
 		if len(sess.Queue) == 0 {
@@ -1014,6 +1153,7 @@ func (h *SharedSessionHub) applyCommandLocked(entry *sessionEntry, username stri
 			sess.PositionUpdatedAt = nowMs
 			sess.Playing = false
 		}
+		scheduleStartAtLocked(sess, nowMs)
 
 	case "previous":
 		if len(sess.Queue) == 0 {
@@ -1034,6 +1174,7 @@ func (h *SharedSessionHub) applyCommandLocked(entry *sessionEntry, username stri
 			sess.PositionMs = 0
 			sess.PositionUpdatedAt = nowMs
 		}
+		scheduleStartAtLocked(sess, nowMs)
 
 	case "jump":
 		if req.Index == nil || *req.Index < 0 || *req.Index >= len(sess.Queue) {
@@ -1042,6 +1183,7 @@ func (h *SharedSessionHub) applyCommandLocked(entry *sessionEntry, username stri
 		sess.CurrentIndex = *req.Index
 		sess.PositionMs = 0
 		sess.PositionUpdatedAt = nowMs
+		scheduleStartAtLocked(sess, nowMs)
 
 	case "setQueue":
 		queue := make([]string, len(req.TrackIDs))
@@ -1052,6 +1194,7 @@ func (h *SharedSessionHub) applyCommandLocked(entry *sessionEntry, username stri
 			sess.Playing = false
 			sess.PositionMs = 0
 			sess.PositionUpdatedAt = nowMs
+			sess.StartAtMs = 0
 		} else {
 			idx := 0
 			if req.CurrentIndex != nil {
@@ -1073,6 +1216,7 @@ func (h *SharedSessionHub) applyCommandLocked(entry *sessionEntry, username stri
 				sess.PositionMs = 0
 			}
 			sess.PositionUpdatedAt = nowMs
+			scheduleStartAtLocked(sess, nowMs)
 		}
 
 	case "enqueue":
@@ -1118,6 +1262,7 @@ func (h *SharedSessionHub) applyCommandLocked(entry *sessionEntry, username stri
 			sess.Playing = false
 			sess.PositionMs = 0
 			sess.PositionUpdatedAt = nowMs
+			sess.StartAtMs = 0
 		} else if idx < sess.CurrentIndex {
 			sess.snapshotPosition(nowMs)
 			sess.CurrentIndex--
@@ -1127,6 +1272,7 @@ func (h *SharedSessionHub) applyCommandLocked(entry *sessionEntry, username stri
 			if sess.CurrentIndex >= len(sess.Queue) {
 				sess.CurrentIndex = len(sess.Queue) - 1
 			}
+			scheduleStartAtLocked(sess, nowMs)
 		} else {
 			sess.snapshotPosition(nowMs)
 		}
@@ -1164,6 +1310,7 @@ func (h *SharedSessionHub) applyCommandLocked(entry *sessionEntry, username stri
 		sess.Playing = false
 		sess.PositionMs = 0
 		sess.PositionUpdatedAt = nowMs
+		sess.StartAtMs = 0
 
 	case "setShuffle":
 		if req.Shuffle == nil {
@@ -1259,6 +1406,9 @@ func (h *SharedSessionHub) applyCommandLocked(entry *sessionEntry, username stri
 			return SharedSession{}, nowMs, errSessionForbidden
 		}
 		d.LastSeenMs = nowMs
+		if req.RttMs > 0 {
+			d.RttMs = clampRttMs(req.RttMs)
+		}
 		changed := false
 		if name := strings.TrimSpace(req.DeviceName); name != "" && name != d.Name {
 			d.Name = name
@@ -1447,6 +1597,9 @@ func (h *SharedSessionHub) JoinGuest(req GuestJoinRequest) (SharedSession, strin
 		if req.Volume != nil {
 			d.Volume = clampVolume(*req.Volume)
 		}
+		if req.RttMs > 0 {
+			d.RttMs = clampRttMs(req.RttMs)
+		}
 		d.LastSeenMs = nowMs
 	} else {
 		vol := 1.0
@@ -1464,6 +1617,7 @@ func (h *SharedSessionHub) JoinGuest(req GuestJoinRequest) (SharedSession, strin
 			IsOutputActive: false,
 			Volume:         vol,
 			LastSeenMs:     nowMs,
+			RttMs:          clampRttMs(req.RttMs),
 		})
 	}
 
@@ -1742,6 +1896,7 @@ func (h *SharedSessionHub) RegisterFederatedSession(localSessionID, remoteServer
 		Playing:           remoteSnap.Playing,
 		PositionMs:        remoteSnap.PositionMs,
 		PositionUpdatedAt: posUpdated,
+		StartAtMs:         remoteSnap.StartAtMs,
 		Shuffle:           remoteSnap.Shuffle,
 		RepeatMode:        repeatMode,
 		IsFederated:       true,
@@ -1759,6 +1914,7 @@ func (h *SharedSessionHub) RegisterFederatedSession(localSessionID, remoteServer
 				IsOutputActive: true,
 				Volume:         vol,
 				LastSeenMs:     nowMs,
+				RttMs:          clampRttMs(req.RttMs),
 			},
 		},
 		CreatedAtMs: createdAt,
@@ -1826,6 +1982,9 @@ func (h *SharedSessionHub) JoinExistingFederated(localSessionID, username string
 		if req.Volume != nil {
 			d.Volume = clampVolume(*req.Volume)
 		}
+		if req.RttMs > 0 {
+			d.RttMs = clampRttMs(req.RttMs)
+		}
 		d.LastSeenMs = nowMs
 	} else {
 		vol := 1.0
@@ -1842,6 +2001,7 @@ func (h *SharedSessionHub) JoinExistingFederated(localSessionID, username string
 			IsOutputActive: false,
 			Volume:         vol,
 			LastSeenMs:     nowMs,
+			RttMs:          clampRttMs(req.RttMs),
 		})
 	}
 
@@ -1894,6 +2054,7 @@ func (h *SharedSessionHub) UpdateFederatedState(localSessionID string, remoteSna
 	} else {
 		sess.PositionUpdatedAt = nowMs
 	}
+	sess.StartAtMs = remoteSnap.StartAtMs
 	sess.Shuffle = remoteSnap.Shuffle
 	sess.RemoteDeviceCount = len(remoteSnap.Devices)
 	if remoteSnap.RepeatMode != "" {

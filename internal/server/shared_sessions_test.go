@@ -1411,3 +1411,280 @@ func TestFederatedSessionStaleRevisionIgnored(t *testing.T) {
 		t.Fatalf("stale remote rev regressed local state: %+v", snap)
 	}
 }
+
+func TestSharedSessionScheduledStartAtMs(t *testing.T) {
+	hub := NewSharedSessionHub()
+	defer hub.Close()
+
+	now := time.UnixMilli(1_700_000_000_000)
+	hub.now = func() time.Time { return now }
+
+	// 1. Solo device: StartAtMs stays 0 on play, seek, next.
+	sess, _, err := hub.Create("alice", CreateSessionRequest{
+		DeviceID:   "dev-1",
+		Queue:      []string{"t1", "t2", "t3"},
+		Playing:    boolPtr(false),
+		PositionMs: int64Ptr(1000),
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	for _, cmd := range []SessionCommandRequest{
+		{SessionID: sess.ID, Command: "play"},
+		{SessionID: sess.ID, Command: "seek", PositionMs: int64Ptr(5000)},
+		{SessionID: sess.ID, Command: "next"},
+	} {
+		snap, _, err := hub.ExecuteCommand("alice", cmd)
+		if err != nil {
+			t.Fatalf("solo %s: %v", cmd.Command, err)
+		}
+		if snap.StartAtMs != 0 {
+			t.Fatalf("solo %s: StartAtMs = %d, want 0", cmd.Command, snap.StartAtMs)
+		}
+	}
+
+	// Pause before adding second device.
+	if _, _, err := hub.ExecuteCommand("alice", SessionCommandRequest{
+		SessionID: sess.ID,
+		Command:   "pause",
+	}); err != nil {
+		t.Fatalf("pause: %v", err)
+	}
+
+	// 2. Multi-device local session without RTT: fallback lead is 250ms.
+	if _, _, err := hub.Join("alice", JoinSessionRequest{
+		SessionID: sess.ID,
+		DeviceID:  "dev-2",
+	}); err != nil {
+		t.Fatalf("join dev-2: %v", err)
+	}
+
+	// play -> StartAtMs == now + 250.
+	snap, _, err := hub.ExecuteCommand("alice", SessionCommandRequest{
+		SessionID: sess.ID,
+		Command:   "play",
+	})
+	if err != nil {
+		t.Fatalf("multi play: %v", err)
+	}
+	wantStart := now.UnixMilli() + 250
+	if snap.StartAtMs != wantStart || snap.PositionUpdatedAt != now.UnixMilli() {
+		t.Fatalf("multi play: StartAtMs=%d updatedAt=%d, want %d/%d", snap.StartAtMs, snap.PositionUpdatedAt, wantStart, now.UnixMilli())
+	}
+	startPos := snap.PositionMs
+
+	// Non-transport command (setShuffle) during pre-roll (+100ms) preserves StartAtMs and does not advance PositionMs.
+	now = now.Add(100 * time.Millisecond)
+	if got := snap.LivePositionMs(now.UnixMilli()); got != startPos {
+		t.Fatalf("LivePositionMs during pre-roll = %d, want %d", got, startPos)
+	}
+	snap, _, err = hub.ExecuteCommand("alice", SessionCommandRequest{
+		SessionID: sess.ID,
+		Command:   "setShuffle",
+		Shuffle:   boolPtr(true),
+	})
+	if err != nil {
+		t.Fatalf("setShuffle during pre-roll: %v", err)
+	}
+	if snap.StartAtMs != wantStart || snap.PositionMs != startPos {
+		t.Fatalf("setShuffle during pre-roll: StartAtMs=%d pos=%d, want %d/%d", snap.StartAtMs, snap.PositionMs, wantStart, startPos)
+	}
+
+	// Advance past StartAtMs (+300ms from pre-roll -> 150ms after wantStart).
+	now = time.UnixMilli(wantStart + 150)
+	if got := snap.LivePositionMs(now.UnixMilli()); got != startPos+150 {
+		t.Fatalf("LivePositionMs after start = %d, want %d", got, startPos+150)
+	}
+	snap, _, err = hub.ExecuteCommand("alice", SessionCommandRequest{
+		SessionID:  sess.ID,
+		Command:    "setRepeat",
+		RepeatMode: "all",
+	})
+	if err != nil {
+		t.Fatalf("setRepeat after start: %v", err)
+	}
+	if snap.StartAtMs != 0 || snap.PositionMs != startPos+150 {
+		t.Fatalf("setRepeat after start: StartAtMs=%d pos=%d, want 0/%d", snap.StartAtMs, snap.PositionMs, startPos+150)
+	}
+
+	// seek while playing -> StartAtMs == now + 250.
+	now = now.Add(500 * time.Millisecond)
+	snap, _, err = hub.ExecuteCommand("alice", SessionCommandRequest{
+		SessionID:  sess.ID,
+		Command:    "seek",
+		PositionMs: int64Ptr(12_000),
+	})
+	if err != nil {
+		t.Fatalf("multi seek: %v", err)
+	}
+	if snap.StartAtMs != now.UnixMilli()+250 || snap.PositionMs != 12_000 {
+		t.Fatalf("multi seek: StartAtMs=%d pos=%d, want %d/12000", snap.StartAtMs, snap.PositionMs, now.UnixMilli()+250)
+	}
+
+	// next while playing -> StartAtMs == now + 250.
+	now = now.Add(500 * time.Millisecond)
+	snap, _, err = hub.ExecuteCommand("alice", SessionCommandRequest{
+		SessionID: sess.ID,
+		Command:   "next",
+	})
+	if err != nil {
+		t.Fatalf("multi next: %v", err)
+	}
+	if snap.StartAtMs != now.UnixMilli()+250 || snap.PositionMs != 0 {
+		t.Fatalf("multi next: StartAtMs=%d pos=%d, want %d/0", snap.StartAtMs, snap.PositionMs, now.UnixMilli()+250)
+	}
+
+	// pause clears StartAtMs.
+	snap, _, err = hub.ExecuteCommand("alice", SessionCommandRequest{
+		SessionID: sess.ID,
+		Command:   "pause",
+	})
+	if err != nil {
+		t.Fatalf("multi pause: %v", err)
+	}
+	if snap.Playing || snap.StartAtMs != 0 {
+		t.Fatalf("multi pause: playing=%v StartAtMs=%d, want false/0", snap.Playing, snap.StartAtMs)
+	}
+}
+
+func TestSharedSessionAdaptiveRttLeadTime(t *testing.T) {
+	hub := NewSharedSessionHub()
+	defer hub.Close()
+
+	now := time.UnixMilli(1_700_000_000_000)
+	hub.now = func() time.Time { return now }
+
+	sess, _, err := hub.Create("alice", CreateSessionRequest{
+		DeviceID: "dev-1",
+		Queue:    []string{"t1", "t2"},
+		Playing:  boolPtr(false),
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	// Join dev-2 with LAN rttMs = 10 -> lead = max(100, 10+80) = 100ms.
+	if _, _, err := hub.Join("alice", JoinSessionRequest{
+		SessionID: sess.ID,
+		DeviceID:  "dev-2",
+		RttMs:     10,
+	}); err != nil {
+		t.Fatalf("Join dev-2: %v", err)
+	}
+	snap, _, err := hub.ExecuteCommand("alice", SessionCommandRequest{
+		SessionID: sess.ID,
+		Command:   "play",
+	})
+	if err != nil {
+		t.Fatalf("play LAN: %v", err)
+	}
+	if got := snap.StartAtMs - now.UnixMilli(); got != 100 {
+		t.Fatalf("LAN rtt=10 lead = %dms, want 100ms", got)
+	}
+
+	// Heartbeat updates dev-2 to WAN rttMs = 240 -> lead = 240 + 80 = 320ms.
+	now = now.Add(1 * time.Second)
+	if _, _, err := hub.ExecuteCommand("alice", SessionCommandRequest{
+		SessionID: sess.ID,
+		Command:   "heartbeat",
+		DeviceID:  "dev-2",
+		RttMs:     240,
+	}); err != nil {
+		t.Fatalf("heartbeat WAN: %v", err)
+	}
+	snap, _, err = hub.ExecuteCommand("alice", SessionCommandRequest{
+		SessionID:  sess.ID,
+		Command:    "seek",
+		PositionMs: int64Ptr(4000),
+	})
+	if err != nil {
+		t.Fatalf("seek WAN: %v", err)
+	}
+	if got := snap.StartAtMs - now.UnixMilli(); got != 320 {
+		t.Fatalf("WAN rtt=240 lead = %dms, want 320ms", got)
+	}
+
+	// Extreme rttMs = 2000 -> clamped to 1200ms.
+	now = now.Add(1 * time.Second)
+	if _, _, err := hub.ExecuteCommand("alice", SessionCommandRequest{
+		SessionID: sess.ID,
+		Command:   "heartbeat",
+		DeviceID:  "dev-2",
+		RttMs:     2000,
+	}); err != nil {
+		t.Fatalf("heartbeat extreme: %v", err)
+	}
+	snap, _, err = hub.ExecuteCommand("alice", SessionCommandRequest{
+		SessionID:  sess.ID,
+		Command:    "seek",
+		PositionMs: int64Ptr(8000),
+	})
+	if err != nil {
+		t.Fatalf("seek extreme: %v", err)
+	}
+	if got := snap.StartAtMs - now.UnixMilli(); got != 1200 {
+		t.Fatalf("extreme rtt=2000 lead = %dms, want 1200ms", got)
+	}
+}
+
+func TestFederatedSessionStartAtMsLeadAndMirror(t *testing.T) {
+	hub := NewSharedSessionHub()
+	defer hub.Close()
+
+	now := time.UnixMilli(1_700_000_000_000)
+	hub.now = func() time.Time { return now }
+
+	// 1. Federated fallback lead (no RTT reported) is 400ms; with RTT is maxRtt+80+100 clamped to [150, 1500].
+	fedSess := &SharedSession{
+		IsFederated:       true,
+		RemoteDeviceCount: 2,
+		Devices:           []SessionDevice{{DeviceID: "d1"}},
+	}
+	if got := syncLeadMsLocked(fedSess); got != 400 {
+		t.Fatalf("federated fallback lead = %d, want 400", got)
+	}
+	fedSess.Devices[0].RttMs = 10
+	if got := syncLeadMsLocked(fedSess); got != 190 {
+		t.Fatalf("federated rtt=10 lead = %d, want 190", got)
+	}
+	fedSess.Devices[0].RttMs = 2000
+	if got := syncLeadMsLocked(fedSess); got != 1500 {
+		t.Fatalf("federated rtt=2000 lead = %d, want 1500", got)
+	}
+
+	// 2. RegisterFederatedSession and UpdateFederatedState mirror StartAtMs accurately.
+	localID := "fed-startat-1"
+	initStartAt := now.UnixMilli() + 400
+	regSnap, _ := hub.RegisterFederatedSession(localID, "http://127.0.0.1:9999", SharedSession{
+		ID:                "remote-1",
+		Name:              "Fed Room",
+		JoinCode:          "XYZ987",
+		AllowOthers:       true,
+		Queue:             []string{"r1", "r2"},
+		Playing:           true,
+		PositionMs:        2000,
+		PositionUpdatedAt: now.UnixMilli(),
+		StartAtMs:         initStartAt,
+		Devices:           []SessionDevice{{DeviceID: "host-1"}},
+	}, "bob", JoinSessionRequest{DeviceID: "bob-dev"})
+	if regSnap.StartAtMs != initStartAt {
+		t.Fatalf("RegisterFederatedSession StartAtMs = %d, want %d", regSnap.StartAtMs, initStartAt)
+	}
+
+	nextStartAt := now.UnixMilli() + 1400
+	updSnap, _, ok := hub.UpdateFederatedState(localID, SharedSession{
+		ID:                "remote-1",
+		Queue:             []string{"r1", "r2"},
+		CurrentIndex:      1,
+		Playing:           true,
+		PositionMs:        0,
+		PositionUpdatedAt: now.UnixMilli() + 1000,
+		StartAtMs:         nextStartAt,
+		Devices:           []SessionDevice{{DeviceID: "host-1"}, {DeviceID: "fed-peer"}},
+	})
+	if !ok {
+		t.Fatalf("UpdateFederatedState returned ok=false")
+	}
+	if updSnap.StartAtMs != nextStartAt {
+		t.Fatalf("UpdateFederatedState StartAtMs = %d, want %d", updSnap.StartAtMs, nextStartAt)
+	}
+}
