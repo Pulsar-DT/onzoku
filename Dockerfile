@@ -1,20 +1,24 @@
+# syntax=docker/dockerfile:1
 # Multi-stage static cgo/SQLite FTS5 build with embedded Kikite Web SPA.
 # Kikite Web image only contains static HTML/JS/WASM assets (published as linux/amd64).
 ARG KIKITE_WEB_IMAGE=ghcr.io/rapidfuge/kikite:latest
 FROM --platform=linux/amd64 ${KIKITE_WEB_IMAGE} AS kikite-web
 
 FROM golang:1.26-alpine AS build
-RUN apk add --no-cache gcc musl-dev make
+RUN apk add --no-cache gcc musl-dev
 WORKDIR /src
 COPY go.mod go.sum ./
-RUN go mod download
-COPY . .
+RUN --mount=type=cache,target=/go/pkg/mod \
+    go mod download
 COPY --from=kikite-web /usr/share/nginx/html/ /kikite-web/
+COPY . .
 ARG ONZOKU_TAGS="sqlite_fts5 embed_web"
 ARG ONZOKU_VERSION=dev
 ARG ONZOKU_COMMIT=unknown
 ARG ONZOKU_BUILDDATE=1970-01-01T00:00:00Z
-RUN if [ ! -f internal/webclient/dist/index.html ]; then \
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    if [ ! -f internal/webclient/dist/index.html ]; then \
       rm -rf internal/webclient/dist && cp -r /kikite-web internal/webclient/dist; \
     fi && \
     CGO_ENABLED=1 GOOS=linux go build -tags "${ONZOKU_TAGS}" -trimpath \
@@ -25,11 +29,14 @@ RUN if [ ! -f internal/webclient/dist/index.html ]; then \
     -o /out/onzoku ./cmd/main \
     && mkdir -p /out/data
 
+FROM scratch AS bin
+COPY --from=build /out/onzoku /onzoku
+
 FROM alpine:3.22 AS debug
+RUN addgroup -g 1000 onzoku && adduser -u 1000 -G onzoku -s /sbin/nologin -D onzoku
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=build --chown=1000:1000 /out/onzoku /usr/local/bin/onzoku
 COPY --from=build --chown=1000:1000 /out/data/ /data/
-RUN addgroup -g 1000 onzoku && adduser -u 1000 -G onzoku -s /sbin/nologin -D onzoku
 USER onzoku
 WORKDIR /data
 ENV ONZOKU_DATA=/data

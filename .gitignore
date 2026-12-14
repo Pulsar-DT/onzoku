@@ -21,11 +21,14 @@
 go.work
 go.work.sum
 
-# env file
+# env files
 .env
+.env.*
+!.env.example
 
-# goland
+# editors
 .idea
+.vscode/
 
 # testing stuff here
 bin

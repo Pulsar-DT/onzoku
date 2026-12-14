@@ -46,6 +46,11 @@
   "podcast": {
     "maxMB": 500
   },
+  "federation": {
+    "enabled": false,
+    "allowPrivate": false,
+    "cacheMB": 500
+  },
   "musicbrainz": {
     "base": "",
     "artistInfoAfterScan": false,

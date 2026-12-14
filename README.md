@@ -30,12 +30,12 @@
 
 - **Full OpenSubsonic API (`1.16.1`)** — Compatible with [Kikite](https://github.com/RapidFuge/kikite), Symfonium, Feishin, Tempo, Amperfy, and standard Subsonic clients, plus Onzoku extensions (`getQuickPicks`, `smartPlaylist`, `stats`, `sonicSimilarity`, `tagger`, `transcodeProfile`, `upload.view`, synced lyrics editor, shared sessions, per-user preferences, and server Discord presence).
 - **Shared & Federated Listen-Along Sessions** — Real-time SSE multi-device and opt-in cross-server federated listening sessions with host-configurable guest permissions, adaptive RTT-measured scheduled playback (`startAtMs`), local track prefetching, federated cover art caching (`/rest/onzoku/sessions/guest/coverArt`), and federated synced lyrics.
-- **Server-Side Per-User Discord Gateway Presence** — Connect a Discord account once in Kikite Settings (encrypted with AES-GCM in `user_props`) so Onzoku updates your Discord "Listening to Kikite" status automatically across every device and client, including active listen-along party counts.
-- **Per-User Synced Preferences & User Management** — Sync theme, layout, and player preferences across devices per user (`GET/PUT /rest/onzoku/user/preferences`), with full admin and self-rename support (`newUsername`) without losing auth or preferences.
+- **Server-Side Per-User Discord Gateway Presence & QR Login** — Connect a Discord account once in Kikite Settings via token or **Discord QR remote-auth login** (encrypted with AES-GCM in `user_props`) so Onzoku updates your Discord "Listening to Kikite" status automatically across every device and client, including active listen-along party counts.
+- **Per-User Synced Preferences, Self-Service Accounts & Invite Links** — Sync theme, layout, and player preferences across devices per user (`GET/PUT /rest/onzoku/user/preferences`), with self-service account management (rename via `newUsername`, password & email updates without losing auth or preferences) and admin-generated **one-time user invite and password-reset links**.
 - **In-App Configuration & Auto-Persisted Master Key** — Configure scanning, watcher, ReplayGain, uploads, caching, lyrics, federation, and integrations directly from Kikite's **Server Admin → Settings** tab. If `ONZOKU_MASTER_KEY` is unset, Onzoku automatically generates and persists one in `<data>` so encrypted credentials survive restarts.
 - **Multi-Worker Sonic Analyzer** — One-click optional Python venv (`numpy` + `scipy` + `ffmpeg`) managed from Server Admin with configurable worker concurrency and library analysis stats. Extracts L2-normalized 64-dim acoustic embeddings and 8 mood scores directly into SQLite/PostgreSQL keyed by `media_file_id` (surviving file moves), powering `getSonicSimilarTracks`, `findSonicPath`, `getSimilarSongs`, and sonic Quick Picks.
 - **Multi-Source Synced Lyrics & Sidecar Persistence** — Fetches from embedded tags, `<track>.lrc` / `.ttml` sidecars, LRCLib, **lrc.red** (with per-user `byModel` AI-lyrics opt-in/out), and NetEase Cloud Music. Automatically saves fetched lyrics next to tracks so they persist across plays, and provides a full server API for editing plain, line-synced, and word-synced lyrics plus static timing offsets.
-- **Built for Large Libraries** — PostgreSQL and SQLite (WAL + FTS5 + 256 MiB mmap) backends with scoped FTS triggers, hot query indexes, chunked batch lookups, `singleflight` cover caching, and batched multi-worker scanning.
+- **Built for Large Libraries & Multilingual Fuzzy Search** — PostgreSQL and SQLite (WAL + FTS5 + 256 MiB mmap) backends with scoped FTS triggers, **multilingual fuzzy search**, hot query indexes, chunked batch lookups, `singleflight` cover caching, and batched multi-worker scanning.
 - **Real-Time Watcher & EBU R128 ReplayGain** — Cross-platform `fsnotify` watcher with debounced incremental scans and throttled automatic **EBU R128 ReplayGain** computation.
 - **Unified Uploads & Visual Beets MusicBrainz Tagger** — Streamed single-file, multi-file, folder, and archive uploads land directly in your Uploads folder (preserving relative paths + `cover.jpg`/`.lrc` sidecars). When the optional Python `beets` + Chromaprint (`fpcalc`) tagger is enabled, entire album batches are identified together and sorted cleanly into your music library.
 - **Server-Managed Transcode Profiles & Jukebox** — FFmpeg-powered on-demand transcoding with custom admin-defined profiles (exposed to clients like Kikite in their Streaming Quality picker), atomic-budgeted disk cache, range-seek support, Chromecast-ready CORS/MIME headers, and `mpv`-backed server jukebox mode pre-installed in the Docker image.
@@ -81,7 +81,7 @@ Requires **Go 1.26+** (with CGO enabled for SQLite FTS5) and **FFmpeg** on `PATH
 git clone https://github.com/RapidFuge/onzoku.git
 cd onzoku
 make build
-./onzoku --data ./data
+./dist/onzoku --data ./data
 ```
 
 To embed a pre-built [Kikite](https://github.com/RapidFuge/kikite) web bundle into the Go binary:
@@ -127,31 +127,38 @@ See [`config.example.json`](config.example.json) for a full JSON template.
 | Variable | Default | Description |
 |---|---|---|
 | `ONZOKU_SCAN_WORKERS` | NumCPU | Concurrent scanner worker count |
-| `ONZOKU_SCAN_INTERVAL` | `0` | Periodic scan interval in minutes (`0` = disabled) |
+| `ONZOKU_SCAN_BATCH` | `0` | Scanner DB batch size (`0` = automatic) |
+| `ONZOKU_SCAN_INTERVAL` | `0` | Periodic scan interval in seconds (`0` = disabled) |
+| `ONZOKU_INOTIFY` | `false` | Enable Linux `inotify` watcher (legacy flag) |
 | `ONZOKU_WATCH` | `false` | Enable cross-platform `fsnotify` real-time library watcher |
 | `ONZOKU_WATCH_DEBOUNCE` | `5s` | Debounce window before triggering an incremental scan |
 | `ONZOKU_COMPUTE_REPLAYGAIN` | `true` | Compute EBU R128 ReplayGain tags via FFmpeg when missing |
 | `ONZOKU_FFMPEG_PATH` | `ffmpeg` | Path to FFmpeg binary |
-| `ONZOKU_TRANSCODE_DIR` | `<data>/transcode` | Transcode cache directory |
+| `ONZOKU_TRANS_CACHE_DIR` | `<data>/transcode` | Transcode cache directory |
 | `ONZOKU_TRANSCODE_WORKERS` | NumCPU | Concurrent FFmpeg transcode workers |
 
-#### Uploads, Caches & Logging
+#### Uploads, Caches, Federation & Logging
 | Variable | Default | Description |
 |---|---|---|
 | `ONZOKU_UPLOAD_FOLDER` | `Uploads` | Upload destination (relative to library root or absolute path) |
 | `ONZOKU_UPLOAD_MAX_MB` | `500` | Max single upload size (MB) |
 | `ONZOKU_UPLOAD_MAX_UNPACKED_MB` | `4096` | Max unpacked archive size (MB, ZIP-slip & bomb protected) |
 | `ONZOKU_PODCAST_MAX_MB` | `500` | Max podcast episode download size (MB) |
-| `ONZOKU_CACHE_COVER_MB` | `512` | Cover art disk cache cap (MB) |
-| `ONZOKU_CACHE_TRANSCODE_MB` | `1024` | Transcode disk cache cap (MB) |
+| `ONZOKU_AUTH_CACHE_SIZE` | `1000` | Auth lookup LRU cache entries |
+| `ONZOKU_METADATA_CACHE_SIZE` | `5000` | Metadata lookup LRU cache entries |
+| `ONZOKU_COVER_CACHE_SIZE` | `512` | Cover art disk cache cap (MB) |
+| `ONZOKU_TRANS_CACHE_SIZE` | `1024` | Transcode disk cache cap (MB) |
+| `ONZOKU_FEDERATION` | `false` | Enable cross-server federated listen-along sessions |
+| `ONZOKU_FEDERATION_ALLOW_PRIVATE` | `false` | Allow federation peers on private/LAN IP ranges |
+| `ONZOKU_FEDERATION_CACHE_MB` | `500` | Federated media/cover art cache cap (MB) |
 | `ONZOKU_LOG_LEVEL` | `info` | Log verbosity (`debug`, `info`, `warn`, `error`) |
 | `ONZOKU_LOG_RING` | `5000` | In-memory log ring buffer lines for Server Admin → Logs |
 
 #### Integrations & Lyrics
 | Variable | Default | Description |
 |---|---|---|
-| `ONZOKU_MUSICBRAINZ_ARTIST_INFO_AFTER_SCAN` | `false` | Enrich artist bios/images after scan |
-| `ONZOKU_MUSICBRAINZ_ALBUM_INFO_AFTER_SCAN` | `false` | Enrich album metadata after scan |
+| `ONZOKU_MUSICBRAINZ_ARTISTINFO_AFTER_SCAN` | `false` | Enrich artist bios/images after scan |
+| `ONZOKU_MUSICBRAINZ_ALBUMINFO_AFTER_SCAN` | `false` | Enrich album metadata after scan |
 | `ONZOKU_LISTENBRAINZ_SYNC_MIRROR` | `false` | Mirror ListenBrainz play history |
 | `ONZOKU_LISTENBRAINZ_SYNC_AFTER_SCAN` | `false` | Sync ListenBrainz after library scans |
 | `ONZOKU_LRCLIB_BASE` | — | Custom LRCLib API base URL |
@@ -168,7 +175,7 @@ See [`config.example.json`](config.example.json) for a full JSON template.
 # Run unit tests (SQLite FTS5)
 make test
 
-# Run full race-detected test suite (set ONZOKU_TEST_PG_DSN to include Postgres parity tests)
+# Run full race-detected test suite (set ONZOKU_PARITY_PG_DSN to include Postgres parity tests)
 make test-full
 
 # Run golangci-lint with sqlite_fts5 build tags
@@ -176,6 +183,7 @@ make lint
 ```
 
 ### Architecture & Documentation
+- Agent & contributor guide: [`AGENTS.md`](AGENTS.md)
 - Technical specification: [`docs/tech-spec.md`](docs/tech-spec.md)
 - Changelog: [`CHANGELOG.md`](CHANGELOG.md)
 - Conformance scripts: [`docs/conformance/`](docs/conformance/)

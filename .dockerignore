@@ -16,3 +16,17 @@ bin/
 *.test
 *.out
 coverage.*
+
+# Non-build files (shrinks build context and avoids cache busting on doc/tooling edits)
+test/
+docs/
+tools/
+icon/
+*.md
+LICENSE
+docker-compose.*.yml
+config.example.json
+.golangci.yml
+Makefile
+Dockerfile
+.dockerignore
