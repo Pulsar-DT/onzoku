@@ -81,16 +81,17 @@ func (s *Server) resolveLyrics(ctx context.Context, artist, title, album string,
 				}
 				lineSync := wordSync || hasLRC(text)
 				src := lyricsSource{
-					Source:   "stored:sidecar",
+					Source:   sidecar.effectiveSource(),
 					WordSync: wordSync,
 					LineSync: lineSync,
+					Cached:   sidecar.Provider != "",
 					Ref:      sidecar.primaryPath(),
 					Steps: []providerStep{{
 						Provider:  "sidecar",
 						Consulted: true,
 						Outcome:   "hit",
 						Rank:      rankName(timingRank(file, lineSync, text)),
-						Detail:    sidecar.primaryPath(),
+						Detail:    sidecar.stepDetail(),
 					}},
 				}
 				s.log.Debug("lyrics", "artist", artist, "title", title,
@@ -187,6 +188,7 @@ func (s *Server) resolveLyrics(ctx context.Context, artist, title, album string,
 		}
 		src.Steps = append([]providerStep{storedStep}, provSteps...)
 	}
+	servedFromSidecar := false
 	if sidecarFallbackText != "" {
 		sidecarLineSync := hasLRC(sidecarFallbackText)
 		sidecarRank := timingRank("", sidecarLineSync, sidecarFallbackText)
@@ -198,15 +200,17 @@ func (s *Server) resolveLyrics(ctx context.Context, artist, title, album string,
 					Consulted: true,
 					Outcome:   "hit",
 					Rank:      rankName(sidecarRank),
-					Detail:    sidecar.primaryPath(),
+					Detail:    sidecar.stepDetail(),
 				})
 			}
 			text = sidecarFallbackText
 			file = ""
 			ttml = ""
+			servedFromSidecar = true
 			src = lyricsSource{
-				Source:   "stored:sidecar",
+				Source:   sidecar.effectiveSource(),
 				LineSync: sidecarLineSync,
+				Cached:   sidecar.Provider != "",
 				Ref:      sidecar.primaryPath(),
 				Steps:    prevSteps,
 			}
@@ -218,8 +222,8 @@ func (s *Server) resolveLyrics(ctx context.Context, artist, title, album string,
 	if !strings.HasPrefix(src.Source, "stored:") && text != "" {
 		src.Instrumental = src.Instrumental || !hasLyricLines(text)
 	}
-	if enhanced && track != nil && track.Path != "" && text != "" && !traceOpts.SkipCache && !skipStored && isExternalLyricsProvider(src.Source) {
-		s.autoSaveSidecarLyrics(ctx, track, text, file)
+	if enhanced && !servedFromSidecar && track != nil && track.Path != "" && text != "" && !traceOpts.SkipCache && !skipStored && isExternalLyricsProvider(src.Source) {
+		s.autoSaveSidecarLyrics(ctx, track, text, file, src.Source)
 	}
 	s.log.Debug("lyrics", "artist", artist, "title", title,
 		"source", src.Source, "timing", src.timing(), "cached", src.Cached, "ref", src.Ref)

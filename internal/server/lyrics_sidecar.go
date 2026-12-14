@@ -16,7 +16,11 @@ import (
 	"github.com/pulsar-dt/onzoku/internal/subsonic"
 )
 
-const sidecarLyricFileExt = ".lyricsfile.yaml"
+const (
+	sidecarLyricFileExt      = ".lyricsfile.yaml"
+	sidecarLRCProviderPrefix = "[onzoku-provider:"
+	sidecarYAMLProviderPref  = "# onzoku-provider:"
+)
 
 type sidecarLyrics struct {
 	LRCPath       string
@@ -24,6 +28,108 @@ type sidecarLyrics struct {
 	LyricFilePath string
 	LyricFile     string
 	HasWordSync   bool
+	Provider      string
+}
+
+func (sc sidecarLyrics) effectiveSource() string {
+	if sc.Provider != "" {
+		return sc.Provider
+	}
+	return "stored:sidecar"
+}
+
+func (sc sidecarLyrics) stepDetail() string {
+	p := sc.primaryPath()
+	if sc.Provider == "" {
+		return p
+	}
+	if p == "" {
+		return "cached from " + sc.Provider
+	}
+	return p + " (cached from " + sc.Provider + ")"
+}
+
+func parseLRCProvider(lrc string) string {
+	for _, raw := range strings.Split(strings.ReplaceAll(lrc, "\r\n", "\n"), "\n") {
+		line := strings.TrimSpace(strings.TrimPrefix(raw, "\uFEFF"))
+		if line == "" {
+			continue
+		}
+		if strings.HasPrefix(strings.ToLower(line), sidecarLRCProviderPrefix) && strings.HasSuffix(line, "]") {
+			val := strings.TrimSpace(line[len(sidecarLRCProviderPrefix) : len(line)-1])
+			if isExternalLyricsProvider(val) {
+				return val
+			}
+		}
+	}
+	return ""
+}
+
+func stripLRCProvider(lrc string) string {
+	if lrc == "" {
+		return ""
+	}
+	lines := strings.Split(strings.ReplaceAll(lrc, "\r\n", "\n"), "\n")
+	out := make([]string, 0, len(lines))
+	for _, raw := range lines {
+		trimmed := strings.TrimSpace(strings.TrimPrefix(raw, "\uFEFF"))
+		if strings.HasPrefix(strings.ToLower(trimmed), sidecarLRCProviderPrefix) && strings.HasSuffix(trimmed, "]") {
+			continue
+		}
+		out = append(out, raw)
+	}
+	return strings.TrimLeft(strings.Join(out, "\n"), "\n")
+}
+
+func stampLRCProvider(lrc, provider string) string {
+	clean := stripLRCProvider(lrc)
+	if !isExternalLyricsProvider(provider) || strings.TrimSpace(clean) == "" {
+		return clean
+	}
+	return sidecarLRCProviderPrefix + provider + "]\n" + clean
+}
+
+func parseLyricFileProvider(yamlText string) string {
+	for _, raw := range strings.Split(strings.ReplaceAll(yamlText, "\r\n", "\n"), "\n") {
+		line := strings.TrimSpace(strings.TrimPrefix(raw, "\uFEFF"))
+		if line == "" {
+			continue
+		}
+		if !strings.HasPrefix(line, "#") {
+			break
+		}
+		if strings.HasPrefix(strings.ToLower(line), sidecarYAMLProviderPref) {
+			val := strings.TrimSpace(line[len(sidecarYAMLProviderPref):])
+			if isExternalLyricsProvider(val) {
+				return val
+			}
+		}
+	}
+	return ""
+}
+
+func stripLyricFileProvider(yamlText string) string {
+	if yamlText == "" {
+		return ""
+	}
+	lines := strings.Split(strings.ReplaceAll(yamlText, "\r\n", "\n"), "\n")
+	out := make([]string, 0, len(lines))
+	for _, raw := range lines {
+		trimmed := strings.TrimSpace(strings.TrimPrefix(raw, "\uFEFF"))
+		if strings.HasPrefix(strings.ToLower(trimmed), sidecarYAMLProviderPref) {
+			continue
+		}
+		out = append(out, raw)
+	}
+	return strings.TrimLeft(strings.Join(out, "\n"), "\n")
+}
+
+func stampLyricFileProvider(yamlText, provider string) string {
+	clean := stripLyricFileProvider(yamlText)
+	if !isExternalLyricsProvider(provider) || strings.TrimSpace(clean) == "" {
+		return clean
+	}
+	return sidecarYAMLProviderPref + " " + provider + "\n" + clean
 }
 
 func (sc sidecarLyrics) hasLRC() bool {
@@ -158,6 +264,7 @@ func readSidecarLyrics(audioPath string) sidecarLyrics {
 		if b, err := os.ReadFile(p); err == nil {
 			sc.LRCPath = p
 			sc.LRC = strings.TrimPrefix(string(b), "\uFEFF")
+			sc.Provider = parseLRCProvider(sc.LRC)
 		}
 	}
 	if p := findSidecarLyricFilePath(audioPath); p != "" {
@@ -165,6 +272,9 @@ func readSidecarLyrics(audioPath string) sidecarLyrics {
 			sc.LyricFilePath = p
 			sc.LyricFile = strings.TrimPrefix(string(b), "\uFEFF")
 			sc.HasWordSync = lyricFileHasWords(sc.LyricFile)
+			if yp := parseLyricFileProvider(sc.LyricFile); yp != "" {
+				sc.Provider = yp
+			}
 		}
 	}
 	return sc
@@ -304,7 +414,7 @@ func isPermissionOrROFSError(err error) bool {
 	return os.IsPermission(err) || errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EROFS)
 }
 
-func (s *Server) autoSaveSidecarLyrics(ctx context.Context, track *db.TrackModel, text, lyricFile string) {
+func (s *Server) autoSaveSidecarLyrics(ctx context.Context, track *db.TrackModel, text, lyricFile, source string) {
 	if track == nil || track.Path == "" || strings.TrimSpace(text) == "" {
 		return
 	}
@@ -318,20 +428,22 @@ func (s *Server) autoSaveSidecarLyrics(ctx context.Context, track *db.TrackModel
 	if existing.found() && newRank <= existing.rank() {
 		return
 	}
+	lrcData := stampLRCProvider(text, source)
 	lrcPath := sidecarLRCPath(track.Path)
-	if err := writeSidecarAtomic(lrcPath, []byte(text)); err != nil {
+	if err := writeSidecarAtomic(lrcPath, []byte(lrcData)); err != nil {
 		s.log.Debug("lyrics: sidecar auto-save failed", "path", lrcPath, "err", err)
 		return
 	}
 	if hasWords {
+		yamlData := stampLyricFileProvider(lyricFile, source)
 		yamlPath := sidecarLyricFilePath(track.Path)
-		if err := writeSidecarAtomic(yamlPath, []byte(lyricFile)); err != nil {
+		if err := writeSidecarAtomic(yamlPath, []byte(yamlData)); err != nil {
 			s.log.Debug("lyrics: sidecar lyricsfile auto-save failed", "path", yamlPath, "err", err)
 		}
 	} else {
 		_ = removeSidecarFiles(track.Path, false, true)
 	}
-	s.syncTrackSidecarLyricsInDB(ctx, track, lrcPath, text)
+	s.syncTrackSidecarLyricsInDB(ctx, track, lrcPath, lrcData)
 }
 
 func stripSidecarEntries(raw []byte) []storedLyricEntry {
@@ -470,12 +582,12 @@ func (s *Server) buildRawLyricsPayload(ctx context.Context, track *db.TrackModel
 
 	sidecar := readSidecarLyrics(track.Path)
 	if sidecar.found() {
-		resp.Source = "stored:sidecar"
+		resp.Source = sidecar.effectiveSource()
 		if p := sidecar.primaryPath(); p != "" {
 			resp.Path = p
 		}
-		resp.LRC = sidecar.text()
-		resp.LyricFile = sidecar.LyricFile
+		resp.LRC = stripLRCProvider(sidecar.text())
+		resp.LyricFile = stripLyricFileProvider(sidecar.LyricFile)
 		resp.HasWordSync = sidecar.HasWordSync
 		return resp
 	}
@@ -722,28 +834,30 @@ func (s *Server) onzokuLyricsRefetchHandler(w http.ResponseWriter, r *http.Reque
 		}
 		if track.Path != "" {
 			if st, serr := os.Stat(track.Path); serr == nil && !st.IsDir() {
+				lrcData := stampLRCProvider(text, src.Source)
 				lrcPath := sidecarLRCPath(track.Path)
-				if werr := writeSidecarAtomic(lrcPath, []byte(text)); werr != nil {
+				if werr := writeSidecarAtomic(lrcPath, []byte(lrcData)); werr != nil {
 					s.log.Debug("lyrics: refetch sidecar write failed", "path", lrcPath, "err", werr)
 				} else {
 					if hasWords {
+						yamlData := stampLyricFileProvider(file, src.Source)
 						yamlPath := sidecarLyricFilePath(track.Path)
-						if werr := writeSidecarAtomic(yamlPath, []byte(file)); werr != nil {
+						if werr := writeSidecarAtomic(yamlPath, []byte(yamlData)); werr != nil {
 							s.log.Debug("lyrics: refetch sidecar lyricsfile write failed", "path", yamlPath, "err", werr)
 						}
 					} else {
 						_ = removeSidecarFiles(track.Path, false, true)
 					}
-					s.syncTrackSidecarLyricsInDB(ctx, track, lrcPath, text)
+					s.syncTrackSidecarLyricsInDB(ctx, track, lrcPath, lrcData)
 				}
 			}
 		}
 	} else if prevSidecar.found() {
 		// Keep existing sidecar lyrics if external providers returned nothing or lower-tier timing.
-		text = prevSidecar.text()
-		file = prevSidecar.LyricFile
+		text = stripLRCProvider(prevSidecar.text())
+		file = stripLyricFileProvider(prevSidecar.LyricFile)
 		hasWords = prevSidecar.HasWordSync
-		src.Source = "stored:sidecar"
+		src.Source = prevSidecar.effectiveSource()
 	}
 
 	source := src.Source

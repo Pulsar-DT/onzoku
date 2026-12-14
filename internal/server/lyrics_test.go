@@ -1561,8 +1561,8 @@ func TestSidecarAutoSaveAndServeWithoutRefetch(t *testing.T) {
 	srv.lyricProv = newTestLyricsProvider(base, t.TempDir())
 	lrcBefore, redBefore := lrcHits.Load(), redHits.Load()
 	text2, file2, _, src2 := srv.resolveLyrics(ctx, track.Artist, track.Title, track.Album, track, true, false)
-	if src2.Source != "stored:sidecar" || !src2.WordSync || text2 == "" || !lyricFileHasWords(file2) {
-		t.Fatalf("sidecar serve = text=%q fileLen=%d src=%+v; want stored:sidecar word-sync", text2, len(file2), src2)
+	if src2.Source != "lrc.red" || !src2.Cached || !src2.WordSync || text2 == "" || !lyricFileHasWords(file2) {
+		t.Fatalf("sidecar serve = text=%q fileLen=%d src=%+v; want cached lrc.red word-sync", text2, len(file2), src2)
 	}
 	if lrcHits.Load() != lrcBefore || redHits.Load() != redBefore {
 		t.Fatalf("expected zero provider hits when sidecar exists: lrclib %d->%d lrc.red %d->%d",
@@ -1577,7 +1577,7 @@ func TestSidecarAutoSaveAndServeWithoutRefetch(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(musicDir, "02 - Case.LRC"), []byte("[00:01.00] Upper LRC\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(musicDir, "02 - Case.LYRICSFILE.YAML"), yamlBytes, 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(musicDir, "02 - Case.LYRICSFILE.YAML"), []byte(stripLyricFileProvider(string(yamlBytes))), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	caseTrack := &db.TrackModel{Artist: "Nobody", Title: "No Match", Path: caseAudio}
@@ -1842,8 +1842,11 @@ func TestLyricsEditorEndpointsRawSaveRefetch(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &rawResp); err != nil {
 		t.Fatalf("decode raw after refetch: %v", err)
 	}
-	if rawResp.Source != "stored:sidecar" || !rawResp.HasWordSync || rawResp.LRC == "" || rawResp.LyricFile == "" {
-		t.Fatalf("raw after refetch = %+v; want stored:sidecar with word sync", rawResp)
+	if rawResp.Source != "lrc.red" || !rawResp.HasWordSync || rawResp.LRC == "" || rawResp.LyricFile == "" {
+		t.Fatalf("raw after refetch = %+v; want lrc.red with word sync", rawResp)
+	}
+	if strings.Contains(rawResp.LRC, "onzoku-provider") || strings.Contains(rawResp.LyricFile, "onzoku-provider") {
+		t.Fatalf("raw editor payload should strip internal provider header, got lrc=%q yaml=%q", rawResp.LRC, rawResp.LyricFile)
 	}
 
 	// 7. POST /rest/onzoku/lyrics/refetch preserves existing word-synced sidecar if providers return nothing or lower-tier lyrics.
@@ -1855,8 +1858,8 @@ func TestLyricsEditorEndpointsRawSaveRefetch(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &refetchResp); err != nil {
 		t.Fatalf("decode refetch (provider miss): %v", err)
 	}
-	if refetchResp.Source != "stored:sidecar" || !refetchResp.HasWordSync || refetchResp.LRC == "" || refetchResp.LyricFile == "" {
-		t.Fatalf("refetch on provider miss should preserve existing word-sync sidecar, got: %+v", refetchResp)
+	if refetchResp.Source != "lrc.red" || !refetchResp.HasWordSync || refetchResp.LRC == "" || refetchResp.LyricFile == "" {
+		t.Fatalf("refetch on provider miss should preserve existing word-sync sidecar & provider, got: %+v", refetchResp)
 	}
 
 	// 8. autoSaveSidecarLyrics upgrades a plain sidecar when a higher-tier version is fetched.
@@ -1869,10 +1872,10 @@ func TestLyricsEditorEndpointsRawSaveRefetch(t *testing.T) {
 		t.Fatal(err)
 	}
 	upTrack := &db.TrackModel{ID: trackID, Path: plainAudio}
-	srv.autoSaveSidecarLyrics(ctx, upTrack, "[00:01.00] Upgraded line\n", wordSyncFile)
+	srv.autoSaveSidecarLyrics(ctx, upTrack, "[00:01.00] Upgraded line\n", wordSyncFile, "lrc.red")
 	gotSidecar := readSidecarLyrics(plainAudio)
-	if !gotSidecar.HasWordSync || !strings.Contains(gotSidecar.LRC, "Upgraded line") {
-		t.Fatalf("expected autoSaveSidecarLyrics to upgrade plain sidecar to word-sync, got: %+v", gotSidecar)
+	if !gotSidecar.HasWordSync || !strings.Contains(gotSidecar.LRC, "Upgraded line") || gotSidecar.Provider != "lrc.red" {
+		t.Fatalf("expected autoSaveSidecarLyrics to upgrade plain sidecar to word-sync with lrc.red provenance, got: %+v", gotSidecar)
 	}
 }
 
@@ -1962,8 +1965,20 @@ func TestSidecarEnhancedUpgradeFallbackAndNonEnhancedNoAutoSave(t *testing.T) {
 		t.Fatalf("enhanced request should upgrade line-only sidecar via word-sync provider, got source=%q wordSync=%v", src.Source, src.WordSync)
 	}
 	upgraded := readSidecarLyrics(lrcAudio)
-	if !upgraded.HasWordSync {
-		t.Fatalf("expected sidecar to be upgraded to .lyricsfile.yaml on disk, got: %+v", upgraded)
+	if !upgraded.HasWordSync || upgraded.Provider != "lrc.red" {
+		t.Fatalf("expected sidecar to be upgraded to .lyricsfile.yaml on disk with lrc.red provenance, got: %+v", upgraded)
+	}
+
+	// 5. Subsequent cached read from the auto-saved sidecar preserves original provider ("lrc.red")
+	//    instead of collapsing to "stored:sidecar", and parses cleanly without leaking the header tag.
+	srv.lyricProv = newTestLyricsProvider("http://127.0.0.1:1", t.TempDir())
+	cachedText, cachedFile, _, cachedSrc := srv.resolveLyrics(ctxWord, track2.Artist, track2.Title, "", track2, true, false)
+	if cachedSrc.Source != "lrc.red" || !cachedSrc.Cached || !cachedSrc.WordSync || cachedFile == "" {
+		t.Fatalf("cached sidecar read should preserve provider lrc.red, got source=%q cached=%v wordSync=%v", cachedSrc.Source, cachedSrc.Cached, cachedSrc.WordSync)
+	}
+	sl := buildStructuredLyrics(track2, cachedText, cachedFile, "", true, cachedSrc)
+	if sl == nil || sl.Source != "lrc.red" || len(sl.CueLine) != 1 {
+		t.Fatalf("structured lyrics from cached sidecar = %+v; want source=lrc.red and 1 cue line", sl)
 	}
 }
 
