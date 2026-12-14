@@ -19,10 +19,8 @@ import (
 	"github.com/rapidfuge/onzoku/internal/subsonic"
 )
 
-func boolPtr(v bool) *bool       { return &v }
-func intPtr(v int) *int          { return &v }
-func int64Ptr(v int64) *int64    { return &v }
-func float64Ptr(v float64) *float64 { return &v }
+func boolPtr(v bool) *bool    { return &v }
+func int64Ptr(v int64) *int64 { return &v }
 
 func TestSharedSessionsLifecycleAndAuth(t *testing.T) {
 	srv := newTestServer(t)
@@ -445,7 +443,7 @@ func TestSharedSessionSSEDelivery(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create post: %v", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	var created struct {
 		Session SharedSession `json:"session"`
 	}
@@ -475,7 +473,7 @@ func TestSharedSessionSSEDelivery(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sse connect: %v", err)
 	}
-	defer sseResp.Body.Close()
+	defer func() { _ = sseResp.Body.Close() }()
 	if sseResp.StatusCode != http.StatusOK {
 		t.Fatalf("sse status = %d", sseResp.StatusCode)
 	}
@@ -921,7 +919,7 @@ func TestSharedSessionGuestAccessTiersAndEndpoints(t *testing.T) {
 	if err != nil {
 		t.Fatalf("guest sse connect: %v", err)
 	}
-	defer sseResp.Body.Close()
+	defer func() { _ = sseResp.Body.Close() }()
 	if sseResp.StatusCode != http.StatusOK {
 		t.Fatalf("guest sse status=%d", sseResp.StatusCode)
 	}
