@@ -87,6 +87,7 @@ SQLite and PostgreSQL share repository SQL via a query rewriter:
 
 ## Key Gotchas & Release Rules
 
+- **Release order (Kikite before Onzoku):** Always release **Kikite first** and wait for Kikite's `docker_web` CI job to finish publishing `ghcr.io/rapidfuge/kikite:latest` **before** tagging/releasing Onzoku — `Dockerfile` embeds the Kikite Web SPA from `ghcr.io/rapidfuge/kikite:latest`.
 - **Never force-update or rewrite git tags** — always increment `vX.Y.Z` for every release.
 - **Always run `make test` and `make lint`** before committing.
 - **Keep secrets and tokens out of logs and git** — never commit `config.json`, `.env`, `.env.*`, `/data/`, or real credentials/tokens; redact auth parameters and secrets in log output.
