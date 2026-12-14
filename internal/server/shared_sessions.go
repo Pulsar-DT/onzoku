@@ -1436,7 +1436,6 @@ func (h *SharedSessionHub) applyCommandLocked(entry *sessionEntry, username stri
 		if idx < 0 {
 			return SharedSession{}, nowMs, errDeviceNotFound
 		}
-		sess.snapshotPosition(nowMs)
 		sess.Devices[idx].Volume = clampVolume(*req.Volume)
 
 	case "setShareable":
@@ -1446,7 +1445,6 @@ func (h *SharedSessionHub) applyCommandLocked(entry *sessionEntry, username stri
 		if req.AllowOthers == nil && strings.TrimSpace(req.GuestAccess) == "" {
 			return SharedSession{}, nowMs, fmt.Errorf("%w: allowOthers or guestAccess is required", errSessionBadRequest)
 		}
-		sess.snapshotPosition(nowMs)
 		if strings.TrimSpace(req.GuestAccess) != "" {
 			access, ok := normalizeGuestAccess(req.GuestAccess)
 			if !ok {
@@ -1478,7 +1476,6 @@ func (h *SharedSessionHub) applyCommandLocked(entry *sessionEntry, username stri
 		if req.ShowInDiscordRPC == nil {
 			return SharedSession{}, nowMs, fmt.Errorf("%w: showInDiscordRpc is required", errSessionBadRequest)
 		}
-		sess.snapshotPosition(nowMs)
 		sess.ShowInDiscordRPC = *req.ShowInDiscordRPC
 
 	case "heartbeat":

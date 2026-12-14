@@ -385,6 +385,26 @@ func (s *Server) syncDiscordPresenceForSession(ctx context.Context, snap SharedS
 	}
 }
 
+func (s *Server) notifyDiscordTrackPlaybackAsync(userID, trackID string, posMS int64, playing bool) {
+	if s.discordPresence == nil || s.store == nil {
+		return
+	}
+	if s.bgCtx != nil && s.bgCtx.Err() != nil {
+		return
+	}
+	parentCtx := s.bgCtx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	s.bgWG.Add(1)
+	go func(uid, tid string, pos int64, isPlaying bool) {
+		defer s.bgWG.Done()
+		bgCtx, cancel := context.WithTimeout(parentCtx, 5*time.Second)
+		defer cancel()
+		s.notifyDiscordTrackPlayback(bgCtx, uid, tid, pos, isPlaying)
+	}(userID, trackID, posMS, playing)
+}
+
 func (s *Server) notifyDiscordTrackPlayback(ctx context.Context, userID, trackID string, posMS int64, playing bool) {
 	if s.discordPresence == nil || !s.discordPresence.IsEnabled(ctx, userID) {
 		return

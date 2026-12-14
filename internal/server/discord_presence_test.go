@@ -126,6 +126,7 @@ func TestDiscordPresenceHTTPAndPlaybackHooks(t *testing.T) {
 		"enabled":          true,
 		"token":            secretToken,
 		"showSessionParty": true,
+		"imagePriority":    "none",
 	})
 	if putRec.Code != http.StatusOK {
 		t.Fatalf("PUT status=%d body=%s", putRec.Code, putRec.Body.String())
@@ -236,9 +237,11 @@ func TestSharedSessionShowInDiscordRPCToggleAndSync(t *testing.T) {
 	// Enable Discord presence for admin.
 	enabled := true
 	tok := "discord-sess-token"
+	imgNone := "none"
 	if _, err := srv.discordPresence.SaveConfig(ctx, admin.ID, integrations.DiscordPresenceUpdateRequest{
-		Enabled: &enabled,
-		Token:   &tok,
+		Enabled:       &enabled,
+		Token:         &tok,
+		ImagePriority: &imgNone,
 	}); err != nil {
 		t.Fatalf("SaveConfig: %v", err)
 	}

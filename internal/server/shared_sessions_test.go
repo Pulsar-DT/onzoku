@@ -1119,7 +1119,8 @@ func TestSharedSessionPositionTransitions(t *testing.T) {
 		t.Fatalf("after pause: playing=%v pos=%d updatedAt=%d", snap.Playing, snap.PositionMs, snap.PositionUpdatedAt)
 	}
 
-	// Advance 10s while paused and change volume: position stays frozen at 30_000, updatedAt == now.
+	// Advance 10s while paused and change volume: position and updatedAt stay untouched.
+	pausedAt := snap.PositionUpdatedAt
 	now = now.Add(10 * time.Second)
 	vol := 0.5
 	snap, _, err = hub.ExecuteCommand("alice", SessionCommandRequest{
@@ -1131,8 +1132,8 @@ func TestSharedSessionPositionTransitions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("setDeviceVolume: %v", err)
 	}
-	if snap.PositionMs != 30_000 || snap.PositionUpdatedAt != now.UnixMilli() {
-		t.Fatalf("after setDeviceVolume while paused: pos=%d updatedAt=%d", snap.PositionMs, snap.PositionUpdatedAt)
+	if snap.PositionMs != 30_000 || snap.PositionUpdatedAt != pausedAt {
+		t.Fatalf("after setDeviceVolume while paused: pos=%d updatedAt=%d, want 30000/%d", snap.PositionMs, snap.PositionUpdatedAt, pausedAt)
 	}
 
 	// Next track resets position to 0.
@@ -2143,5 +2144,78 @@ func TestGuestStreamParseFormQueryParams(t *testing.T) {
 	}
 	if req.Form.Get("format") != "raw" || req.Form.Get("maxBitRate") != "128" || req.Form.Get("c") != "web" {
 		t.Fatalf("expected r.ParseForm() to populate query params, got r.Form=%v", req.Form)
+	}
+}
+
+func TestSharedSessionMetadataCommandsDoNotMutatePositionClock(t *testing.T) {
+	hub := NewSharedSessionHub()
+	now := time.Unix(1_700_000_000, 0).UTC()
+	hub.now = func() time.Time { return now }
+
+	sess, _, err := hub.Create("admin", CreateSessionRequest{
+		DeviceID:   "d1",
+		DeviceName: "Desk",
+		Queue:      []string{"track-a"},
+		Playing:    boolPtr(true),
+		PositionMs: int64Ptr(12_000),
+	})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+
+	origPosMs := sess.PositionMs
+	origPosUpdatedAt := sess.PositionUpdatedAt
+
+	// Advance clock while playing, then toggle setDiscordRpc.
+	now = now.Add(5 * time.Second)
+	updated, _, err := hub.ExecuteCommand("admin", SessionCommandRequest{
+		SessionID:        sess.ID,
+		Command:          "setDiscordRpc",
+		ShowInDiscordRPC: boolPtr(true),
+	})
+	if err != nil {
+		t.Fatalf("setDiscordRpc: %v", err)
+	}
+	if !updated.ShowInDiscordRPC {
+		t.Fatalf("expected ShowInDiscordRPC=true")
+	}
+	if updated.PositionMs != origPosMs || updated.PositionUpdatedAt != origPosUpdatedAt {
+		t.Fatalf("setDiscordRpc mutated clock: got pos=%d updatedAt=%d, want pos=%d updatedAt=%d",
+			updated.PositionMs, updated.PositionUpdatedAt, origPosMs, origPosUpdatedAt)
+	}
+
+	// Advance clock further, then toggle setShareable.
+	now = now.Add(4 * time.Second)
+	updated, _, err = hub.ExecuteCommand("admin", SessionCommandRequest{
+		SessionID:   sess.ID,
+		Command:     "setShareable",
+		AllowOthers: boolPtr(true),
+	})
+	if err != nil {
+		t.Fatalf("setShareable: %v", err)
+	}
+	if !updated.AllowOthers {
+		t.Fatalf("expected AllowOthers=true")
+	}
+	if updated.PositionMs != origPosMs || updated.PositionUpdatedAt != origPosUpdatedAt {
+		t.Fatalf("setShareable mutated clock: got pos=%d updatedAt=%d, want pos=%d updatedAt=%d",
+			updated.PositionMs, updated.PositionUpdatedAt, origPosMs, origPosUpdatedAt)
+	}
+
+	// Advance clock further, then change setDeviceVolume.
+	now = now.Add(3 * time.Second)
+	vol := 0.5
+	updated, _, err = hub.ExecuteCommand("admin", SessionCommandRequest{
+		SessionID:      sess.ID,
+		Command:        "setDeviceVolume",
+		TargetDeviceID: "d1",
+		Volume:         &vol,
+	})
+	if err != nil {
+		t.Fatalf("setDeviceVolume: %v", err)
+	}
+	if updated.PositionMs != origPosMs || updated.PositionUpdatedAt != origPosUpdatedAt {
+		t.Fatalf("setDeviceVolume mutated clock: got pos=%d updatedAt=%d, want pos=%d updatedAt=%d",
+			updated.PositionMs, updated.PositionUpdatedAt, origPosMs, origPosUpdatedAt)
 	}
 }
