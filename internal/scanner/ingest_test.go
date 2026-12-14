@@ -2,7 +2,6 @@ package scanner
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
@@ -10,10 +9,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"reflect"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/rapidfuge/onzoku/internal/db"
 	dbsqlite "github.com/rapidfuge/onzoku/internal/db/sqlite"
@@ -354,103 +351,5 @@ func TestReleaseTypeHeuristicAndResolution(t *testing.T) {
 		AlbumID: "a3", ReleaseTypesJSON: `[" ", ""]`, SongCount: 8, Duration: 2400,
 	}); got != "album" || src != rtSourceHeuristic || err != nil {
 		t.Errorf("empty tag fallback = (%q, %q, %v)", got, src, err)
-	}
-}
-
-func TestAudioMuseMoodMapAndEnrichment(t *testing.T) {
-	for _, tc := range []struct {
-		label, want string
-	}{
-		{"Hip-Hop", "energetic"}, {"electronic", "energetic"}, {"indie", "mellow"},
-		{"pop", "happy"}, {"ambient", "chill"}, {"80s", "nostalgic"},
-		{"metal", "aggressive"}, {"Jazz", "chill"}, {"", ""}, {"grindcore", ""},
-	} {
-		if got := AudioMuseMood(tc.label); got != tc.want {
-			t.Errorf("AudioMuseMood(%q) = %q, want %q", tc.label, got, tc.want)
-		}
-	}
-
-	fix := fixturesDir(t)
-	ctx := context.Background()
-	data := t.TempDir()
-	tree := filepath.Join(data, "lib", "Album One")
-	if err := os.MkdirAll(tree, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	for _, name := range []string{"track-a.flac", "track-b.ogg"} {
-		b, err := os.ReadFile(filepath.Join(fix, "album1", name))
-		if err != nil {
-			t.Skipf("fixture missing: %v", err)
-		}
-		if err := os.WriteFile(filepath.Join(tree, name), b, 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	dbh, err := dbsqlite.Open(filepath.Join(data, "enrich.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = dbh.Close() })
-	if err := dbsqlite.Apply(dbh, log); err != nil {
-		t.Fatal(err)
-	}
-	s, err := db.NewStore(dbh)
-	if err != nil {
-		t.Fatal(err)
-	}
-	eng := New(s, nil, 1, 1000, data, log)
-	libID, _ := s.Scanner.UpsertLibrary(ctx, "Lib", filepath.Join(data, "lib"))
-	pfa, err := eng.IngestOne(ctx, filepath.Join(tree, "track-a.flac"), libID)
-	if err != nil {
-		t.Fatalf("IngestOne a: %v", err)
-	}
-	pfb, err := eng.IngestOne(ctx, filepath.Join(tree, "track-b.ogg"), libID)
-	if err != nil {
-		t.Fatalf("IngestOne b: %v", err)
-	}
-
-	mu := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"items": []map[string]any{
-				{"item_id": "x", "title": "Track A", "artist": "Test Artist", "mood_vector": "metal"},
-				{"item_id": "y", "title": "Track B", "artist": "Test Artist", "mood_vector": "grindcore"},
-			},
-			"count": 2,
-		})
-	}))
-	defer mu.Close()
-	eng.SetAudioMuse(mu.URL, "")
-	eng.StartAudioMuseMoods()
-
-	trackMoods := func(id string) db.JSONSlice[string] {
-		var m db.JSONSlice[string]
-		if err := s.DB().QueryRow(`SELECT moods_json FROM media_file WHERE id = ?`, id).Scan(&m); err != nil {
-			t.Fatalf("moods query: %v", err)
-		}
-		return m
-	}
-
-	deadline := time.Now().Add(10 * time.Second)
-	for !reflect.DeepEqual(trackMoods(pfa.Track.ID), db.JSONSlice[string]{"aggressive"}) {
-		if time.Now().After(deadline) {
-			t.Fatalf("enrichment did not land; Track A moods = %v", trackMoods(pfa.Track.ID))
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	if got := trackMoods(pfb.Track.ID); !reflect.DeepEqual(got, db.JSONSlice[string]{"energetic"}) {
-		t.Fatalf("Track B moods after pass = %v, want [energetic]", got)
-	}
-	var albumMoods db.JSONSlice[string]
-	if err := s.DB().QueryRow(`SELECT moods_json FROM album WHERE name = 'Album One'`).Scan(&albumMoods); err != nil {
-		t.Fatalf("album moods query: %v", err)
-	}
-	gotSet := map[string]bool{}
-	for _, x := range albumMoods {
-		gotSet[x] = true
-	}
-	if !gotSet["aggressive"] || !gotSet["energetic"] {
-		t.Fatalf("album moods = %v, want aggressive + energetic", albumMoods)
 	}
 }

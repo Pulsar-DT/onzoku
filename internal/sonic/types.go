@@ -1,6 +1,10 @@
 package sonic
 
-import "runtime"
+import (
+	"runtime"
+
+	"github.com/rapidfuge/onzoku/internal/db"
+)
 
 // MaxWorkers returns the maximum supported number of parallel analysis workers.
 func MaxWorkers() int {
@@ -65,9 +69,10 @@ type Status struct {
 	Running         bool   `json:"running"`
 	Analyzed        int    `json:"analyzed"`
 	Total           int    `json:"total"`
-	CurrentTrack    string `json:"currentTrack,omitempty"`
-	LastError       string `json:"lastError,omitempty"`
-	InstallLog      string `json:"installLog,omitempty"`
+	CurrentTrack    string                `json:"currentTrack,omitempty"`
+	LastError       string                `json:"lastError,omitempty"`
+	InstallLog      string                `json:"installLog,omitempty"`
+	Stats           *db.SonicLibraryStats `json:"stats,omitempty"`
 }
 
 // AnalysisResult is the JSON output returned by analyzer.py for a single track.

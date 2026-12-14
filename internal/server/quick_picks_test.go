@@ -408,39 +408,44 @@ func TestQuickPicksJSONXMLAndJSONPStructure(t *testing.T) {
 	}
 }
 
-func TestQuickPicksAudioMuseSonicIntegrationAndGracefulDegradation(t *testing.T) {
+func TestQuickPicksSonicIntegrationAndLibraryIsolation(t *testing.T) {
 	srv := newTestServer(t)
 	userID, apiKey, libID := seedLibraryUser(t, srv, "sonicuser", false)
-	_, _, otherLibID := seedLibraryUser(t, srv, "otheruser", false)
+	otherUserID, _, otherLibID := seedLibraryUser(t, srv, "otheruser", false)
 	seedRichLibrary(t, srv, userID, libID, "su", 16)
-	seedRichLibrary(t, srv, userID, otherLibID, "other", 6)
+	seedRichLibrary(t, srv, otherUserID, otherLibID, "other", 6)
 
-	// Mock AudioMuse returning both authorized ("su") and unauthorized ("other") tracks.
-	mockAM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/api/search_tracks":
-			title := r.URL.Query().Get("title")
-			artist := r.URL.Query().Get("artist")
-			_ = json.NewEncoder(w).Encode([]map[string]any{
-				{"item_id": "am-" + title, "title": title, "author": artist},
-			})
-		case "/api/similar_tracks":
-			_ = json.NewEncoder(w).Encode([]map[string]any{
-				{"item_id": "am-1", "title": "su Song 001", "author": "su Artist 01", "distance": 0.10},
-				{"item_id": "am-2", "title": "su Song 002", "author": "su Artist 02", "distance": 0.15},
-				{"item_id": "am-3", "title": "su Song 003", "author": "su Artist 03", "distance": 0.20},
-				{"item_id": "am-4", "title": "su Song 004", "author": "su Artist 04", "distance": 0.25},
-				{"item_id": "am-leak", "title": "other Song 000", "author": "other Artist 00", "distance": 0.05},
-			})
-		default:
-			http.NotFound(w, r)
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	// Seed Sonic Analyzer embeddings for both libraries; other-tr-000 is closest to su-tr-000
+	// to verify library isolation prevents cross-user track leakage.
+	for i := 0; i < 6; i++ {
+		if err := srv.store.Sonic.Upsert(ctx, &db.SonicEmbedding{
+			MediaFileID: fmt.Sprintf("su-tr-%03d", i),
+			Embedding:   []float32{1.0 - float32(i)*0.1, float32(i) * 0.1, 0, 0},
+			Mood:        "energetic",
+			Energy:      0.8,
+			Brightness:  0.6,
+			BPM:         120,
+			AnalyzedAt:  now,
+		}); err != nil {
+			t.Fatal(err)
 		}
-	}))
-	defer mockAM.Close()
+	}
+	if err := srv.store.Sonic.Upsert(ctx, &db.SonicEmbedding{
+		MediaFileID: "other-tr-000",
+		Embedding:   []float32{1.0, 0, 0, 0},
+		Mood:        "energetic",
+		Energy:      0.8,
+		Brightness:  0.6,
+		BPM:         120,
+		AnalyzedAt:  now,
+	}); err != nil {
+		t.Fatal(err)
+	}
 
-	srv.config.AudioMuseURL = mockAM.URL
-
-	res := decodeQuickPicksJSON(t, callQuickPicks(t, srv, testQS+"&apiKey="+apiKey+"&seed=am-seed&count=6").Body.Bytes())
+	res := decodeQuickPicksJSON(t, callQuickPicks(t, srv, testQS+"&apiKey="+apiKey+"&seed=sonic-seed&count=6").Body.Bytes())
 	if res.Status != "ok" || res.QuickPicks == nil {
 		t.Fatalf("unexpected response: %+v", res)
 	}
@@ -457,18 +462,6 @@ func TestQuickPicksAudioMuseSonicIntegrationAndGracefulDegradation(t *testing.T)
 		}
 	}
 	if !foundSonic {
-		t.Fatalf("expected a sonic pick card when AudioMuse is configured, got kinds: %+v", res.QuickPicks.Picks)
-	}
-
-	// Now simulate AudioMuse returning 500 -> should gracefully degrade without failing.
-	brokenAM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Error(w, "internal error", http.StatusInternalServerError)
-	}))
-	defer brokenAM.Close()
-	srv.config.AudioMuseURL = brokenAM.URL
-
-	resDegraded := decodeQuickPicksJSON(t, callQuickPicks(t, srv, testQS+"&apiKey="+apiKey+"&seed=am-seed&count=6").Body.Bytes())
-	if resDegraded.Status != "ok" || resDegraded.QuickPicks == nil || len(resDegraded.QuickPicks.Picks) == 0 {
-		t.Fatalf("expected graceful degradation when AudioMuse fails, got: %+v", resDegraded)
+		t.Fatalf("expected a sonic pick card when sonic embeddings exist, got kinds: %+v", res.QuickPicks.Picks)
 	}
 }

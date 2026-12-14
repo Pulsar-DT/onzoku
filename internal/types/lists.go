@@ -68,12 +68,6 @@ type IntegrationStatus struct {
 	Username string `json:"username,omitempty" xml:"username,attr,omitempty"`
 }
 
-// AudioMuseStatus is the AudioMuse server-level link state.
-type AudioMuseStatus struct {
-	Linked   bool   `json:"linked" xml:"linked,attr"`
-	Username string `json:"username,omitempty" xml:"username,attr,omitempty"`
-}
-
 // ListenBrainzSyncStatus is the loved-track (feedback) sync state for a linked user.
 type ListenBrainzSyncStatus struct {
 	Linked      bool   `json:"linked" xml:"linked,attr"`
@@ -109,7 +103,6 @@ type Integrations struct {
 	AlbumInfo        *AlbumInfoStatus        `json:"albumInfo,omitempty" xml:"albumInfo,omitempty"`
 	ListenBrainz     *IntegrationStatus      `json:"listenBrainz,omitempty" xml:"listenBrainz,omitempty"`
 	ListenBrainzSync *ListenBrainzSyncStatus `json:"listenBrainzSync,omitempty" xml:"listenBrainzSync,omitempty"`
-	AudioMuse        *AudioMuseStatus        `json:"audioMuse,omitempty" xml:"audioMuse,omitempty"`
 }
 
 type SonicMatch struct {

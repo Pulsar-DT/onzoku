@@ -55,9 +55,6 @@ type Config struct {
 	ListenBrainzSyncMirror         bool
 	ListenBrainzSyncAfterScan      bool
 
-	AudioMuseURL   string
-	AudioMuseToken string
-
 	PublicURL           string
 	WebDir              string
 	UploadMaxMB         int
@@ -194,10 +191,6 @@ type fileConfig struct {
 		SyncMirror    *bool   `json:"syncMirror"`
 		SyncAfterScan *bool   `json:"syncAfterScan"`
 	} `json:"listenbrainz"`
-	AudioMuse struct {
-		URL      *string `json:"url"`
-		APIToken *string `json:"apiToken"`
-	} `json:"audiomuse"`
 	Lyrics struct {
 		LRCLibBase  *string `json:"lrclibBase"`
 		LRAredBase  *string `json:"lraredBase"`
@@ -327,12 +320,6 @@ func (f *fileConfig) apply(cfg *Config) {
 	}
 	if f.ListenBrainz.SyncAfterScan != nil {
 		cfg.ListenBrainzSyncAfterScan = *f.ListenBrainz.SyncAfterScan
-	}
-	if f.AudioMuse.URL != nil {
-		cfg.AudioMuseURL = *f.AudioMuse.URL
-	}
-	if f.AudioMuse.APIToken != nil {
-		cfg.AudioMuseToken = *f.AudioMuse.APIToken
 	}
 	if f.Lyrics.LRCLibBase != nil {
 		cfg.LRCLibBase = *f.Lyrics.LRCLibBase
@@ -553,12 +540,6 @@ func applyEnv(cfg *Config) error {
 			return fmt.Errorf("ONZOKU_LISTENBRAINZ_SYNC_AFTER_SCAN: %w", err)
 		}
 		cfg.ListenBrainzSyncAfterScan = on
-	}
-	if v := os.Getenv("ONZOKU_AUDIOMUSE_URL"); v != "" {
-		cfg.AudioMuseURL = v
-	}
-	if v := os.Getenv("ONZOKU_AUDIOMUSE_API_TOKEN"); v != "" {
-		cfg.AudioMuseToken = v
 	}
 	if v := os.Getenv("ONZOKU_MASTER_KEY"); v != "" {
 		cfg.MasterKey = v

@@ -21,6 +21,24 @@ type SonicEmbedding struct {
 	AnalyzedAt  time.Time `json:"analyzedAt"`
 }
 
+// SonicMoodCount represents the number of analyzed tracks for a given mood.
+type SonicMoodCount struct {
+	Mood  string `json:"mood"`
+	Count int    `json:"count"`
+}
+
+// SonicLibraryStats holds aggregate acoustic statistics across analyzed tracks.
+type SonicLibraryStats struct {
+	AnalyzedCount int              `json:"analyzedCount"`
+	TotalCount    int              `json:"totalCount"`
+	AvgBPM        float64          `json:"avgBpm"`
+	AvgEnergy     float64          `json:"avgEnergy"`
+	AvgBrightness float64          `json:"avgBrightness"`
+	MinBPM        float64          `json:"minBpm"`
+	MaxBPM        float64          `json:"maxBpm"`
+	MoodCounts    []SonicMoodCount `json:"moodCounts"`
+}
+
 // TrackPathRow is a lightweight track record used by the sonic analyzer.
 type TrackPathRow struct {
 	ID       string
@@ -106,6 +124,23 @@ const (
 
 	querySonicCountAnalyzed = `SELECT COUNT(*) FROM sonic_embedding`
 	querySonicCountTotal    = `SELECT COUNT(*) FROM media_file`
+
+	querySonicAggregateStats = `
+		SELECT
+			COUNT(*),
+			COALESCE(AVG(CASE WHEN bpm > 0 THEN bpm END), 0),
+			COALESCE(AVG(energy), 0),
+			COALESCE(AVG(brightness), 0),
+			COALESCE(MIN(CASE WHEN bpm > 0 THEN bpm END), 0),
+			COALESCE(MAX(CASE WHEN bpm > 0 THEN bpm END), 0)
+		FROM sonic_embedding`
+
+	querySonicMoodCounts = `
+		SELECT mood, COUNT(*) AS cnt
+		FROM sonic_embedding
+		WHERE mood != ''
+		GROUP BY mood
+		ORDER BY cnt DESC, mood ASC`
 
 	querySonicUnanalyzedBase = `
 		SELECT t.id, t.path, t.title, t.artist, COALESCE(t.album_id, ''), t.duration, t.moods_json
@@ -197,6 +232,42 @@ func (r *SonicRepository) CountStats(ctx context.Context) (analyzed int, total i
 		return 0, 0, fmt.Errorf("count total media files: %w", err)
 	}
 	return analyzed, total, nil
+}
+
+// GetStats computes library-wide aggregate acoustic statistics and mood distribution.
+func (r *SonicRepository) GetStats(ctx context.Context) (*SonicLibraryStats, error) {
+	stats := &SonicLibraryStats{
+		MoodCounts: []SonicMoodCount{},
+	}
+	if err := r.db.QueryRowContext(ctx, querySonicAggregateStats).Scan(
+		&stats.AnalyzedCount,
+		&stats.AvgBPM,
+		&stats.AvgEnergy,
+		&stats.AvgBrightness,
+		&stats.MinBPM,
+		&stats.MaxBPM,
+	); err != nil {
+		return nil, fmt.Errorf("aggregate sonic stats: %w", err)
+	}
+	if err := r.db.QueryRowContext(ctx, querySonicCountTotal).Scan(&stats.TotalCount); err != nil {
+		return nil, fmt.Errorf("count total media files: %w", err)
+	}
+	rows, err := r.db.QueryContext(ctx, querySonicMoodCounts)
+	if err != nil {
+		return nil, fmt.Errorf("query sonic mood counts: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var mc SonicMoodCount
+		if err := rows.Scan(&mc.Mood, &mc.Count); err != nil {
+			return nil, fmt.Errorf("scan sonic mood count: %w", err)
+		}
+		stats.MoodCounts = append(stats.MoodCounts, mc)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return stats, nil
 }
 
 // ListUnanalyzed returns tracks that have not yet been analyzed, or all tracks when force is true.

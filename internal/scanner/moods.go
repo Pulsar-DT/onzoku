@@ -71,25 +71,3 @@ func MoodsForGenre(genre string) string {
 	}
 	return ""
 }
-
-var audioMuseExtraMoods = map[string]string{
-	"electronic":       "energetic",
-	"dance":            "energetic",
-	"indie":            "mellow",
-	"rnb":              "mellow",
-	"soul":             "mellow",
-	"female vocalists": "mellow",
-	"80s":              "nostalgic",
-	"chillout":         "chill",
-}
-
-func AudioMuseMood(label string) string {
-	label = strings.ToLower(strings.TrimSpace(label))
-	if label == "" {
-		return ""
-	}
-	if m := MoodsForGenre(label); m != "" {
-		return m
-	}
-	return audioMuseExtraMoods[label]
-}

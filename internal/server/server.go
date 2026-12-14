@@ -77,9 +77,6 @@ type Server struct {
 	artistInfo   *integrations.ArtistInfoEngine
 	albumInfo    *integrations.AlbumInfoEngine
 
-	sonicMu    sync.Mutex
-	sonicCache map[string]*sonicPoolEntry
-
 	podcastWorker *podcast.Worker
 	tagger        *tagger.Manager
 	sonic         *sonic.Manager
@@ -256,7 +253,6 @@ func (s *Server) Init() (err error) {
 	s.scanner = scanner.New(s.store, s.config.Libraries, s.config.ScanWorkers, batch, s.config.DataDir, s.log)
 	s.scanner.SetContext(s.bgCtx)
 	s.scanner.SetCAABase(s.config.CAABase)
-	s.scanner.SetAudioMuse(s.config.AudioMuseURL, s.config.AudioMuseToken)
 	s.scanner.SetReplayGain(s.config.ComputeReplayGain, s.config.FFmpegPath)
 	s.sonic = sonic.NewManager(s.config.DataDir, s.store, s.log.With("scope", "sonic"))
 	s.scanner.OnTracksCommitted = s.transcoder.InvalidateTracks
@@ -341,11 +337,6 @@ func (s *Server) startIntegrations() {
 			s.albumInfo.StartPass(ctx)
 		})
 	}
-
-	if client, ok := s.audioMuseClient(s.bgCtx); ok {
-		s.log.Info("audiomuse enabled", "url", client.BaseURL)
-	}
-	s.scanner.StartAudioMuseMoods()
 
 	s.outbox = integrations.NewOutboxWorker(
 		s.store.Integrations, s.listenBz, s.resolveTrackMeta, s.log.With("scope", "outbox"))

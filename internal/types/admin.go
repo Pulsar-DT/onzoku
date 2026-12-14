@@ -201,20 +201,39 @@ type OnzokuLyricProviders struct {
 	Provider     []OnzokuLyricProvider `json:"provider,omitempty" xml:"provider,omitempty"`
 }
 
-// SonicStatus describes the built-in Sonic Analyzer installation, configuration, and analysis state.
+// SonicMoodCount is one mood bucket in SonicLibraryStats.
+type SonicMoodCount struct {
+	Mood  string `json:"mood" xml:"mood,attr"`
+	Count int    `json:"count" xml:"count,attr"`
+}
+
+// SonicLibraryStats holds aggregate acoustic statistics across analyzed tracks.
+type SonicLibraryStats struct {
+	AnalyzedCount int              `json:"analyzedCount" xml:"analyzedCount,attr"`
+	TotalCount    int              `json:"totalCount" xml:"totalCount,attr"`
+	AvgBPM        float64          `json:"avgBpm" xml:"avgBpm,attr"`
+	AvgEnergy     float64          `json:"avgEnergy" xml:"avgEnergy,attr"`
+	AvgBrightness float64          `json:"avgBrightness" xml:"avgBrightness,attr"`
+	MinBPM        float64          `json:"minBpm" xml:"minBpm,attr"`
+	MaxBPM        float64          `json:"maxBpm" xml:"maxBpm,attr"`
+	MoodCounts    []SonicMoodCount `json:"moodCounts,omitempty" xml:"moodCount,omitempty"`
+}
+
+// SonicStatus describes the Sonic Analyzer installation, configuration, and analysis state.
 type SonicStatus struct {
-	Installed       bool   `json:"installed" xml:"installed,attr"`
-	Installing      bool   `json:"installing" xml:"installing,attr"`
-	PythonAvailable bool   `json:"pythonAvailable" xml:"pythonAvailable,attr"`
-	FFmpegAvailable bool   `json:"ffmpegAvailable" xml:"ffmpegAvailable,attr"`
-	Enabled         bool   `json:"enabled" xml:"enabled,attr"`
-	AutoAnalyze     bool   `json:"autoAnalyze" xml:"autoAnalyze,attr"`
-	Workers         int    `json:"workers" xml:"workers,attr"`
-	MaxWorkers      int    `json:"maxWorkers" xml:"maxWorkers,attr"`
-	Running         bool   `json:"running" xml:"running,attr"`
-	Analyzed        int    `json:"analyzed" xml:"analyzed,attr"`
-	Total           int    `json:"total" xml:"total,attr"`
-	CurrentTrack    string `json:"currentTrack,omitempty" xml:"currentTrack,attr,omitempty"`
-	LastError       string `json:"lastError,omitempty" xml:"lastError,attr,omitempty"`
-	InstallLog      string `json:"installLog,omitempty" xml:"installLog,omitempty"`
+	Installed       bool               `json:"installed" xml:"installed,attr"`
+	Installing      bool               `json:"installing" xml:"installing,attr"`
+	PythonAvailable bool               `json:"pythonAvailable" xml:"pythonAvailable,attr"`
+	FFmpegAvailable bool               `json:"ffmpegAvailable" xml:"ffmpegAvailable,attr"`
+	Enabled         bool               `json:"enabled" xml:"enabled,attr"`
+	AutoAnalyze     bool               `json:"autoAnalyze" xml:"autoAnalyze,attr"`
+	Workers         int                `json:"workers" xml:"workers,attr"`
+	MaxWorkers      int                `json:"maxWorkers" xml:"maxWorkers,attr"`
+	Running         bool               `json:"running" xml:"running,attr"`
+	Analyzed        int                `json:"analyzed" xml:"analyzed,attr"`
+	Total           int                `json:"total" xml:"total,attr"`
+	CurrentTrack    string             `json:"currentTrack,omitempty" xml:"currentTrack,attr,omitempty"`
+	LastError       string             `json:"lastError,omitempty" xml:"lastError,attr,omitempty"`
+	InstallLog      string             `json:"installLog,omitempty" xml:"installLog,omitempty"`
+	Stats           *SonicLibraryStats `json:"stats,omitempty" xml:"stats,omitempty"`
 }

@@ -183,56 +183,6 @@ func (r *IntegrationsRepo) DeleteListenBrainzLink(ctx context.Context, userID st
 	return nil
 }
 
-// AudioMuseLink is the single audio_muse_link row (id = 1): the server-wide AudioMuse endpoint + optional Bearer token.
-type AudioMuseLink struct {
-	URL      string
-	APIToken string
-	LinkedAt time.Time
-}
-
-// GetAudioMuseLink returns the stored server-level link, or nil when no row exists (not linked via the admin API).
-func (r *IntegrationsRepo) GetAudioMuseLink(ctx context.Context) (*AudioMuseLink, error) {
-	var l AudioMuseLink
-	err := r.db.QueryRowContext(ctx,
-		`SELECT url, api_token, linked_at FROM audio_muse_link WHERE id = 1`).
-		Scan(&l.URL, &l.APIToken, &l.LinkedAt)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, fmt.Errorf("get audiomuse link: %w", err)
-	}
-	return &l, nil
-}
-
-// SetAudioMuseLink upserts the single server-level link row.
-func (r *IntegrationsRepo) SetAudioMuseLink(ctx context.Context, l *AudioMuseLink) error {
-	if l.LinkedAt.IsZero() {
-		l.LinkedAt = time.Now()
-	}
-	_, err := r.db.ExecContext(ctx,
-		`INSERT INTO audio_muse_link (id, url, api_token, linked_at)
-		 VALUES (1, ?, ?, ?)
-		 ON CONFLICT(id) DO UPDATE SET
-			url = excluded.url,
-			api_token = excluded.api_token,
-			linked_at = excluded.linked_at`,
-		l.URL, l.APIToken, l.LinkedAt)
-	if err != nil {
-		return fmt.Errorf("set audiomuse link: %w", err)
-	}
-	return nil
-}
-
-// DeleteAudioMuseLink removes the server-level link row.
-func (r *IntegrationsRepo) DeleteAudioMuseLink(ctx context.Context) error {
-	if _, err := r.db.ExecContext(ctx,
-		`DELETE FROM audio_muse_link WHERE id = 1`); err != nil {
-		return fmt.Errorf("delete audiomuse link: %w", err)
-	}
-	return nil
-}
-
 // EnqueueOutbox inserts one row per event; next_attempt_at is set to now so a just-enqueued row is due immediately.
 func (r *IntegrationsRepo) EnqueueOutbox(ctx context.Context, rows []OutboxRow) error {
 	now := time.Now()

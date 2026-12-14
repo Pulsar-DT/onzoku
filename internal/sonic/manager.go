@@ -228,11 +228,15 @@ func (m *Manager) Status(ctx context.Context) Status {
 		m.mu.Unlock()
 	}
 
-	var analyzed, total int
+	var (
+		analyzed, total int
+		stats           *db.SonicLibraryStats
+	)
 	if m.store != nil && m.store.Sonic != nil {
-		if a, tot, err := m.store.Sonic.CountStats(ctx); err == nil {
-			analyzed = a
-			total = tot
+		if st, err := m.store.Sonic.GetStats(ctx); err == nil && st != nil {
+			stats = st
+			analyzed = st.AnalyzedCount
+			total = st.TotalCount
 		}
 	}
 
@@ -254,6 +258,7 @@ func (m *Manager) Status(ctx context.Context) Status {
 		CurrentTrack:    m.currentTrack,
 		LastError:       m.lastError,
 		InstallLog:      m.installLog,
+		Stats:           stats,
 	}
 }
 

@@ -21,7 +21,6 @@ import (
 	"time"
 
 	"github.com/rapidfuge/onzoku/internal/db"
-	"github.com/rapidfuge/onzoku/internal/integrations"
 	"github.com/rapidfuge/onzoku/internal/types"
 )
 
@@ -58,11 +57,6 @@ type Engine struct {
 
 	rtMu      sync.Mutex
 	rtRunning bool
-
-	moodsMu        sync.Mutex
-	moodsRunning   bool
-	audioMuseURL   string
-	audioMuseToken string
 
 	OnTracksCommitted func(trackIDs []string)
 
@@ -244,24 +238,6 @@ func (e *Engine) SetCAABase(base string) {
 	if base != "" {
 		e.caaBase = base
 	}
-}
-
-// SetAudioMuse stores the env/config AudioMuse endpoint; empty keeps whatever was set.
-func (e *Engine) SetAudioMuse(baseURL, apiToken string) {
-	if baseURL != "" {
-		e.audioMuseURL = baseURL
-		e.audioMuseToken = apiToken
-	}
-}
-
-func (e *Engine) audioMuseClient(ctx context.Context) *integrations.AudioMuseClient {
-	url, token := e.audioMuseURL, e.audioMuseToken
-	if url == "" {
-		if link, err := e.store.Integrations.GetAudioMuseLink(ctx); err == nil && link != nil {
-			url, token = link.URL, link.APIToken
-		}
-	}
-	return integrations.NewAudioMuseClient(url, token)
 }
 
 func (e *Engine) Resume(ctx context.Context) (int, error) {
@@ -678,7 +654,6 @@ func (e *Engine) run(scanID int, root string, forced bool) {
 	e.writeMu.Unlock()
 	e.log.Info("scan complete", "id", scanID, "library", root, "ms", time.Since(start).Milliseconds())
 	e.StartCAAFill()
-	e.StartAudioMuseMoods()
 	e.StartListenBrainzSync()
 	e.StartArtistInfo()
 	e.StartAlbumInfo()

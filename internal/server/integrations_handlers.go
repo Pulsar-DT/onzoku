@@ -97,7 +97,6 @@ func (s *Server) onzokuIntegrationsHandler(w http.ResponseWriter, r *http.Reques
 		AlbumInfo:        s.mbAlbumInfoStatus(ctx),
 		ListenBrainz:     lbStatus(lb),
 		ListenBrainzSync: s.listenBrainzSyncStatus(ctx, target.ID, lb),
-		AudioMuse:        s.audioMuseStatus(ctx),
 	}
 	s.respond(w, r, resp)
 }
@@ -237,14 +236,6 @@ func (s *Server) resyncListenBrainz(ctx context.Context) {
 	for _, l := range links {
 		s.listenBzSync.StartUserSync(ctx, l.UserID)
 	}
-}
-
-func (s *Server) audioMuseStatus(ctx context.Context) *types.AudioMuseStatus {
-	client, ok := s.audioMuseClient(ctx)
-	if !ok {
-		return &types.AudioMuseStatus{Linked: false}
-	}
-	return &types.AudioMuseStatus{Linked: true, Username: client.BaseURL}
 }
 
 func lbStatus(lb *db.ListenBrainzLink) *types.IntegrationStatus {

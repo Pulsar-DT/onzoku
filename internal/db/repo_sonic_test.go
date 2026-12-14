@@ -225,3 +225,116 @@ func TestSonicRepository(t *testing.T) {
 		t.Fatalf("after DeleteAll CountStats = (%d, %d, %v), want (0, 2, nil)", analyzed, total, err)
 	}
 }
+
+func TestSonicRepositoryGetStats(t *testing.T) {
+	ctx := context.Background()
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	dbh, err := dbsqlite.Open(filepath.Join(t.TempDir(), "sonic_stats.db"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	t.Cleanup(func() { _ = dbh.Close() })
+	if err := dbsqlite.Apply(dbh, log); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	s, err := NewStore(dbh)
+	if err != nil {
+		t.Fatalf("store: %v", err)
+	}
+
+	libID, err := s.Scanner.UpsertLibrary(ctx, "StatsLib", "/stats")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Scanner.UpsertFolder(ctx, "fs", libID, "", "stats"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Scanner.CreateAlbum(ctx, "al-s", libID, "Stats Album", "Stats Album"); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, id := range []string{"s1", "s2", "s3", "s4", "s5"} {
+		if err := s.Scanner.UpsertTrack(ctx, &TrackModel{
+			ID:        id,
+			LibraryID: sql.NullInt64{Int64: int64(libID), Valid: true},
+			FolderID:  "fs",
+			Path:      "/stats/" + id + ".flac",
+			Title:     "Track " + id,
+			Artist:    "Stats Artist",
+			AlbumID:   sql.NullString{String: "al-s", Valid: true},
+			Duration:  180,
+			Suffix:    "flac",
+			Lyrics:    []byte("[]"),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Empty sonic_embedding table: zero averages/BPMs, TotalCount = 5.
+	emptyStats, err := s.Sonic.GetStats(ctx)
+	if err != nil {
+		t.Fatalf("GetStats empty: %v", err)
+	}
+	if emptyStats.AnalyzedCount != 0 || emptyStats.TotalCount != 5 {
+		t.Fatalf("empty counts = (%d, %d), want (0, 5)", emptyStats.AnalyzedCount, emptyStats.TotalCount)
+	}
+	if emptyStats.AvgBPM != 0 || emptyStats.MinBPM != 0 || emptyStats.MaxBPM != 0 || emptyStats.AvgEnergy != 0 || emptyStats.AvgBrightness != 0 {
+		t.Fatalf("expected zero metrics for empty stats, got %+v", emptyStats)
+	}
+	if len(emptyStats.MoodCounts) != 0 {
+		t.Fatalf("expected empty MoodCounts, got %+v", emptyStats.MoodCounts)
+	}
+
+	// Insert 4 embeddings (leaving s5 unanalyzed); s4 has BPM=0 (should not skew min/avg BPM).
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	entries := []*SonicEmbedding{
+		{MediaFileID: "s1", Embedding: []float32{1, 0}, Mood: "chill", Energy: 0.20, Brightness: 0.40, BPM: 90, AnalyzedAt: now},
+		{MediaFileID: "s2", Embedding: []float32{0, 1}, Mood: "chill", Energy: 0.40, Brightness: 0.60, BPM: 120, AnalyzedAt: now},
+		{MediaFileID: "s3", Embedding: []float32{1, 1}, Mood: "energetic", Energy: 0.80, Brightness: 0.80, BPM: 150, AnalyzedAt: now},
+		{MediaFileID: "s4", Embedding: []float32{0.5, 0.5}, Mood: "ambient", Energy: 0.60, Brightness: 0.20, BPM: 0, AnalyzedAt: now},
+	}
+	for _, e := range entries {
+		if err := s.Sonic.Upsert(ctx, e); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	stats, err := s.Sonic.GetStats(ctx)
+	if err != nil {
+		t.Fatalf("GetStats populated: %v", err)
+	}
+	if stats.AnalyzedCount != 4 || stats.TotalCount != 5 {
+		t.Fatalf("counts = (%d, %d), want (4, 5)", stats.AnalyzedCount, stats.TotalCount)
+	}
+	// BPM stats across positive BPMs: (90 + 120 + 150) / 3 = 120, min = 90, max = 150.
+	if math.Abs(stats.AvgBPM-120) > 1e-6 {
+		t.Fatalf("AvgBPM = %v, want 120", stats.AvgBPM)
+	}
+	if math.Abs(stats.MinBPM-90) > 1e-6 {
+		t.Fatalf("MinBPM = %v, want 90", stats.MinBPM)
+	}
+	if math.Abs(stats.MaxBPM-150) > 1e-6 {
+		t.Fatalf("MaxBPM = %v, want 150", stats.MaxBPM)
+	}
+	// Energy avg = (0.2 + 0.4 + 0.8 + 0.6) / 4 = 0.5; Brightness avg = (0.4 + 0.6 + 0.8 + 0.2) / 4 = 0.5.
+	if math.Abs(stats.AvgEnergy-0.5) > 1e-6 {
+		t.Fatalf("AvgEnergy = %v, want 0.5", stats.AvgEnergy)
+	}
+	if math.Abs(stats.AvgBrightness-0.5) > 1e-6 {
+		t.Fatalf("AvgBrightness = %v, want 0.5", stats.AvgBrightness)
+	}
+	// MoodCounts sorted descending by count, then ascending by mood: chill(2), ambient(1), energetic(1).
+	wantMoods := []SonicMoodCount{
+		{Mood: "chill", Count: 2},
+		{Mood: "ambient", Count: 1},
+		{Mood: "energetic", Count: 1},
+	}
+	if len(stats.MoodCounts) != len(wantMoods) {
+		t.Fatalf("MoodCounts len = %d, want %d: %+v", len(stats.MoodCounts), len(wantMoods), stats.MoodCounts)
+	}
+	for i, want := range wantMoods {
+		if stats.MoodCounts[i] != want {
+			t.Fatalf("MoodCounts[%d] = %+v, want %+v", i, stats.MoodCounts[i], want)
+		}
+	}
+}

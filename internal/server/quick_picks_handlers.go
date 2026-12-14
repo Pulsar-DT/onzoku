@@ -30,7 +30,6 @@ const (
 	quickPicksMinTracksPerPick     = 5
 	quickPicksMaxTracksPerPick     = 50
 	quickPicksForgottenAge         = 30 * 24 * time.Hour
-	quickPicksAudioMuseTimeout     = 4 * time.Second
 )
 
 // quickPicksNow is overridable in tests to verify deterministic daily seeding across dates.
@@ -281,7 +280,7 @@ func (s *Server) buildQuickPicks(
 			recentlyAdded = append(recentlyAdded, t)
 		}
 
-		// Moods (AudioMuse-enriched or scanner tags).
+		// Moods (Sonic Analyzer or scanner tags).
 		seenMood := make(map[string]struct{}, len(t.MoodsJSON))
 		for _, rawMood := range t.MoodsJSON {
 			m := strings.ToLower(strings.TrimSpace(rawMood))
@@ -313,7 +312,7 @@ func (s *Server) buildQuickPicks(
 
 	var candidates []quickPickCard
 
-	// 1. Sonic mixes (local sonic embeddings first, falling back to AudioMuse-AI).
+	// 1. Sonic mixes (Sonic Analyzer embeddings).
 	if sonicCards := s.buildSonicQuickPicks(ctx, userID, visible, starred, played, tracksPerPick, rng); len(sonicCards) > 0 {
 		candidates = append(candidates, sonicCards...)
 	}
@@ -503,25 +502,8 @@ func (s *Server) buildSonicQuickPicks(
 	tracksPerPick int,
 	rng *mathRand.Rand,
 ) []quickPickCard {
-	client, hasAudioMuse := s.audioMuseClient(ctx)
-	hasLocalSonic := s.store != nil && s.store.Sonic != nil
-	if !hasLocalSonic && !hasAudioMuse {
+	if s.store == nil || s.store.Sonic == nil {
 		return nil
-	}
-
-	var (
-		amCtx           context.Context
-		amCancel        context.CancelFunc
-		local           map[string]*db.TrackModel
-		audioMuseBroken bool
-	)
-	if hasAudioMuse {
-		amCtx, amCancel = context.WithTimeout(ctx, quickPicksAudioMuseTimeout)
-		defer amCancel()
-		local = make(map[string]*db.TrackModel, len(visible))
-		for _, t := range visible {
-			local[normTitle(t.Artist)+"|"+normTitle(t.Title)] = t
-		}
 	}
 
 	// Build anchor pool preferring starred + played tracks, falling back to visible.
@@ -558,41 +540,8 @@ func (s *Server) buildSonicQuickPicks(
 			}
 		}
 
-		var cands []sonicCandidate
-		if localCands, ok := s.localSonicSimilar(ctx, userID, anchor.ID, tracksPerPick); ok {
-			cands = localCands
-		} else if hasAudioMuse && !audioMuseBroken {
-			itemID, err := s.resolveAudioMuseItem(amCtx, client, anchor)
-			if err != nil {
-				continue
-			}
-			pool, err := s.sonicOverscanPool(amCtx, client, itemID, tracksPerPick)
-			if err != nil {
-				// If AudioMuse is unreachable, stop trying AudioMuse for further anchors.
-				audioMuseBroken = true
-				continue
-			}
-
-			cands = make([]sonicCandidate, 0, len(pool))
-			seenTrack := map[string]struct{}{anchor.ID: {}}
-			for _, sim := range pool {
-				if sim.ItemID == itemID {
-					continue
-				}
-				t, found := local[normTitle(sim.Author)+"|"+normTitle(sim.Title)]
-				if !found {
-					continue
-				}
-				if _, dup := seenTrack[t.ID]; dup {
-					continue
-				}
-				seenTrack[t.ID] = struct{}{}
-				cands = append(cands, sonicCandidate{t: t, distance: sim.Distance})
-			}
-		} else {
-			continue
-		}
-		if len(cands) == 0 {
+		cands, ok := s.localSonicSimilar(ctx, userID, anchor.ID, tracksPerPick)
+		if !ok || len(cands) == 0 {
 			continue
 		}
 
@@ -811,7 +760,7 @@ func selectDiverseQuickPicks(candidates []quickPickCard, count int, rng *mathRan
 	usedKind := make(map[string]bool)
 	var overflow []quickPickCard
 
-	// Prioritize at least one AudioMuse sonic mix when available.
+	// Prioritize at least one sonic mix when available.
 	for _, c := range filtered {
 		if c.Kind == "sonic" && !usedKind["sonic"] && len(selected) < count {
 			usedKind["sonic"] = true

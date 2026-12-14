@@ -52,9 +52,7 @@ func (s *Server) getOpenSubsonicExtensionsHandler(w http.ResponseWriter, r *http
 			types.OpenSubsonicExtension{Name: "federatedSessions", Versions: []int{1}})
 	}
 	sonicReady := false
-	if client, ok := s.audioMuseClient(r.Context()); ok && client.Enabled() {
-		sonicReady = true
-	} else if s.sonic != nil {
+	if s.sonic != nil {
 		st := s.sonic.Status(r.Context())
 		if st.Enabled || st.Analyzed > 0 {
 			sonicReady = true

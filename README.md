@@ -1,7 +1,7 @@
 <div align="center">
   <img src="icon/onzoku-icon.png" alt="Onzoku" width="84" height="84" />
   <h1>Onzoku</h1>
-  <p><strong>A fast, self-hosted OpenSubsonic music server written in Go — with a bundled Kikite web player, internal sonic similarity analyzer, real-time watcher, smart playlists, and visual MusicBrainz tagging.</strong></p>
+  <p><strong>A fast, self-hosted OpenSubsonic music server written in Go — with a bundled Kikite web player, built-in sonic similarity analyzer, real-time watcher, smart playlists, and visual MusicBrainz tagging.</strong></p>
 
   <p>
     <a href="https://github.com/RapidFuge/onzoku/releases"><img src="https://img.shields.io/github/v/release/RapidFuge/onzoku?include_prereleases&style=flat-square&color=2dd4bf" alt="Release" /></a>
@@ -22,7 +22,7 @@
 </div>
 
 <p align="center">
-  <img src="docs/images/onzoku-overview.jpg" alt="Onzoku Editorial Server Admin & Internal Sonic Analyzer" width="100%" />
+  <img src="docs/images/onzoku-overview.jpg" alt="Onzoku Editorial Server Admin & Sonic Analyzer" width="100%" />
 </p>
 
 ---
@@ -31,7 +31,7 @@
 
 - **Full OpenSubsonic API (`1.16.1`)** — Compatible with [Kikite](https://github.com/RapidFuge/kikite), Symfonium, Feishin, Tempo, Amperfy, and standard Subsonic clients, plus Onzoku extensions (`getQuickPicks`, `smartPlaylist`, `stats`, `sonicSimilarity`, `tagger`, `transcodeProfile`, `upload.view`, lyrics preferences).
 - **Bundled Kikite Web Player & Built-In Server Admin** — Official GHCR multi-arch Docker images ship with the [Kikite](https://github.com/RapidFuge/kikite) web SPA embedded at `/`, giving you both a full music player and a native **Server Admin** panel (Overview, Scan/Libraries, Users, API Keys, Integrations & Sonic Analyzer, Lyrics, Beets Tagger, Transcode, Logs) out of the box.
-- **Internal Optional Sonic Analyzer** — One-click optional Python venv (`numpy` + `scipy` + `ffmpeg`) installed and managed from Server Admin. Extracts L2-normalized 64-dim acoustic embeddings and 8 mood scores directly into your SQLite/PostgreSQL database keyed by `media_file_id` (surviving file moves), powering local-first `getSonicSimilarTracks`, `findSonicPath`, `getSimilarSongs`, and sonic Quick Picks — with optional **AudioMuse-AI** external override.
+- **Sonic Analyzer** — One-click optional Python venv (`numpy` + `scipy` + `ffmpeg`) installed and managed from Server Admin. Extracts L2-normalized 64-dim acoustic embeddings and 8 mood scores directly into your SQLite/PostgreSQL database keyed by `media_file_id` (surviving file moves), powering `getSonicSimilarTracks`, `findSonicPath`, `getSimilarSongs`, and sonic Quick Picks.
 - **Built for Large Libraries** — PostgreSQL and SQLite (WAL + FTS5 + 256 MiB mmap) backends with scoped FTS triggers, hot query indexes, chunked batch lookups, `singleflight` cover caching, and batched multi-worker scanning.
 - **Real-Time Watcher & EBU R128 ReplayGain** — Cross-platform `fsnotify` watcher (`ONZOKU_WATCH=true` with debounced incremental scans) and throttled automatic **EBU R128 ReplayGain** computation (`ONZOKU_COMPUTE_REPLAYGAIN=true`).
 - **Unified Uploads & Visual Beets MusicBrainz Tagger** — Streamed single-file, multi-file, folder, and archive uploads land directly in your Uploads folder (preserving relative paths + `cover.jpg`/`.lrc` sidecars). When the optional Python `beets` + Chromaprint (`fpcalc`) tagger is enabled, entire album batches are identified together and sorted cleanly into your music library.
@@ -159,8 +159,6 @@ See [`config.example.json`](config.example.json) for a full JSON template.
 | `ONZOKU_MUSICBRAINZ_ALBUM_INFO_AFTER_SCAN` | `false` | Enrich album metadata after scan |
 | `ONZOKU_LISTENBRAINZ_SYNC_MIRROR` | `false` | Mirror ListenBrainz play history |
 | `ONZOKU_LISTENBRAINZ_SYNC_AFTER_SCAN` | `false` | Sync ListenBrainz after library scans |
-| `ONZOKU_AUDIOMUSE_URL` | — | Optional AudioMuse-AI base URL (fallback/override for sonic similarity) |
-| `ONZOKU_AUDIOMUSE_TOKEN` | — | Optional AudioMuse-AI API token |
 | `ONZOKU_LRCLIB_BASE` | — | Custom LRCLib API base URL |
 | `ONZOKU_LRARED_BASE` | — | Custom lrc.red API base URL |
 | `ONZOKU_NETEASE_BASE` | — | Custom NetEase lyrics API base URL |

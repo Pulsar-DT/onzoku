@@ -88,8 +88,6 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	view(mux, "/rest/onzoku/integrations/listenBrainz/sync", s.authenticated(subsonic.PermNone, s.listenBrainzSyncHandler))
 	view(mux, "/rest/onzoku/integrations/musicBrainz/artistInfo", s.authenticated(subsonic.PermAdmin, s.musicBrainzArtistInfoHandler))
 	view(mux, "/rest/onzoku/integrations/musicBrainz/albumInfo", s.authenticated(subsonic.PermAdmin, s.musicBrainzAlbumInfoHandler))
-	view(mux, "/rest/onzoku/integrations/audiomuse/link", s.authenticated(subsonic.PermAdmin, s.onzokuAudioMuseLinkHandler))
-	view(mux, "/rest/onzoku/integrations/audiomuse/unlink", s.authenticated(subsonic.PermAdmin, s.onzokuAudioMuseUnlinkHandler))
 
 	view(mux, "/rest/getShares.view", s.authenticated(subsonic.PermShare, s.getSharesHandler))
 	view(mux, "/rest/createShare.view", s.authenticated(subsonic.PermShare, s.createShareHandler))

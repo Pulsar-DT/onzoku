@@ -310,7 +310,7 @@ func TestLocalSonicSimilarityPathAndQuickPicks(t *testing.T) {
 	userID, apiKey, libID := seedLibraryUser(t, srv, "sonicuser", false)
 	ctx := context.Background()
 
-	// Seed 5 tracks with distinct artists/genres and NO AudioMuse-AI configured.
+	// Seed 5 tracks with distinct artists/genres for Sonic Analyzer tests.
 	type seedSpec struct {
 		id    string
 		title string
@@ -388,7 +388,7 @@ func TestLocalSonicSimilarityPathAndQuickPicks(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. getSonicSimilarTracks (local DB only, no AudioMuse-AI)
+	// 1. getSonicSimilarTracks (Sonic Analyzer)
 	w := callRestEndpoint(t, srv, "/rest/getSonicSimilarTracks.view", "id=loc-t0&count=10", apiKey)
 	if w.Code != http.StatusOK {
 		t.Fatalf("getSonicSimilarTracks code = %d, body = %s", w.Code, w.Body.String())
@@ -410,7 +410,7 @@ func TestLocalSonicSimilarityPathAndQuickPicks(t *testing.T) {
 		}
 	}
 
-	// 2. findSonicPath (local DB only, no AudioMuse-AI)
+	// 2. findSonicPath (Sonic Analyzer)
 	w = callRestEndpoint(t, srv, "/rest/findSonicPath.view", "startSongId=loc-t0&endSongId=loc-t4&count=5", apiKey)
 	if w.Code != http.StatusOK {
 		t.Fatalf("findSonicPath code = %d, body = %s", w.Code, w.Body.String())
@@ -448,7 +448,7 @@ func TestLocalSonicSimilarityPathAndQuickPicks(t *testing.T) {
 		}
 	}
 
-	// 4. getQuickPicks (generates sonic mix natively from local embeddings without AudioMuse-AI)
+	// 4. getQuickPicks (generates sonic mix from Sonic Analyzer embeddings)
 	w = callQuickPicks(t, srv, testQS+"&apiKey="+apiKey+"&count=6&tracksPerPick=5&refresh=true")
 	if w.Code != http.StatusOK {
 		t.Fatalf("getQuickPicks code = %d, body = %s", w.Code, w.Body.String())
@@ -469,5 +469,117 @@ func TestLocalSonicSimilarityPathAndQuickPicks(t *testing.T) {
 	}
 	if len(sonicPick.Songs) < 2 {
 		t.Fatalf("expected sonic quick pick to have >= 2 songs, got %d", len(sonicPick.Songs))
+	}
+}
+
+func TestSonicStatusLibraryStats(t *testing.T) {
+	srv := newTestServer(t)
+	_, adminKey, libID := seedLibraryUser(t, srv, "sonicstatsadmin", true)
+	ctx := context.Background()
+
+	if err := srv.store.Scanner.UpsertArtist(ctx, "st-ar-1", "Stats Artist", "Stats Artist"); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.store.Scanner.CreateAlbum(ctx, "st-al-1", libID, "Stats Album", "Stats Album"); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	tracks := []struct {
+		id         string
+		analyzed   bool
+		mood       string
+		energy     float64
+		brightness float64
+		bpm        float64
+	}{
+		{id: "st-tr-1", analyzed: true, mood: "energetic", energy: 0.9, brightness: 0.8, bpm: 140},
+		{id: "st-tr-2", analyzed: true, mood: "energetic", energy: 0.7, brightness: 0.6, bpm: 120},
+		{id: "st-tr-3", analyzed: true, mood: "chill", energy: 0.2, brightness: 0.4, bpm: 80},
+		{id: "st-tr-4", analyzed: false},
+	}
+
+	for _, tr := range tracks {
+		if err := srv.store.Tracks.CreateTrack(ctx, &db.TrackModel{
+			ID:                 tr.id,
+			LibraryID:          sql.NullInt64{Int64: int64(libID), Valid: true},
+			FolderID:           "/stats",
+			Path:               "/stats/" + tr.id + ".flac",
+			Title:              tr.id,
+			Artist:             "Stats Artist",
+			ArtistID:           sql.NullString{String: "st-ar-1", Valid: true},
+			Album:              "Stats Album",
+			AlbumID:            sql.NullString{String: "st-al-1", Valid: true},
+			AlbumArtist:        "Stats Artist",
+			SortTitle:          tr.id,
+			SortName:           tr.id,
+			DisplayArtist:      "Stats Artist",
+			DisplayAlbumArtist: "Stats Artist",
+			Suffix:             "flac",
+			Duration:           180,
+			Lyrics:             []byte("[]"),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if tr.analyzed {
+			if err := srv.store.Sonic.Upsert(ctx, &db.SonicEmbedding{
+				MediaFileID: tr.id,
+				Embedding:   []float32{1, 0, 0, 0},
+				Mood:        tr.mood,
+				Energy:      tr.energy,
+				Brightness:  tr.brightness,
+				BPM:         tr.bpm,
+				AnalyzedAt:  now,
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	w := callSonicAdmin(t, srv, http.MethodGet, "status", adminKey, nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET status code = %d, body = %s", w.Code, w.Body.String())
+	}
+
+	env := decodeSubsonic(t, w.Body.Bytes())
+	if env.Status != "ok" || env.SonicStatus == nil || env.SonicStatus.Stats == nil {
+		t.Fatalf("expected sonicStatus.stats in response, got: %s", w.Body.String())
+	}
+	st := env.SonicStatus.Stats
+	if st.AnalyzedCount != 3 || st.TotalCount != 4 {
+		t.Fatalf("stats counts = (%d, %d), want (3, 4)", st.AnalyzedCount, st.TotalCount)
+	}
+	if st.MinBPM != 80 || st.MaxBPM != 140 {
+		t.Fatalf("BPM range = [%v, %v], want [80, 140]", st.MinBPM, st.MaxBPM)
+	}
+	// avgBPM = (140+120+80)/3 = 113.333..., avgEnergy = (0.9+0.7+0.2)/3 = 0.6, avgBrightness = (0.8+0.6+0.4)/3 = 0.6
+	if diff := st.AvgBPM - (340.0 / 3.0); diff < -1e-6 || diff > 1e-6 {
+		t.Fatalf("AvgBPM = %v, want %v", st.AvgBPM, 340.0/3.0)
+	}
+	if diff := st.AvgEnergy - 0.6; diff < -1e-6 || diff > 1e-6 {
+		t.Fatalf("AvgEnergy = %v, want 0.6", st.AvgEnergy)
+	}
+	if diff := st.AvgBrightness - 0.6; diff < -1e-6 || diff > 1e-6 {
+		t.Fatalf("AvgBrightness = %v, want 0.6", st.AvgBrightness)
+	}
+	if len(st.MoodCounts) != 2 || st.MoodCounts[0].Mood != "energetic" || st.MoodCounts[0].Count != 2 || st.MoodCounts[1].Mood != "chill" || st.MoodCounts[1].Count != 1 {
+		t.Fatalf("MoodCounts = %+v, want [{energetic 2} {chill 1}]", st.MoodCounts)
+	}
+
+	// Verify exact JSON shape of stats object.
+	var raw struct {
+		SubsonicResponse struct {
+			SonicStatus struct {
+				Stats map[string]any `json:"stats"`
+			} `json:"sonicStatus"`
+		} `json:"subsonic-response"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &raw); err != nil {
+		t.Fatalf("unmarshal raw JSON: %v", err)
+	}
+	for _, key := range []string{"analyzedCount", "totalCount", "avgBpm", "avgEnergy", "avgBrightness", "minBpm", "maxBpm", "moodCounts"} {
+		if _, ok := raw.SubsonicResponse.SonicStatus.Stats[key]; !ok {
+			t.Errorf("missing expected JSON key %q in sonicStatus.stats: %v", key, raw.SubsonicResponse.SonicStatus.Stats)
+		}
 	}
 }
