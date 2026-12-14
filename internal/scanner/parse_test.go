@@ -62,6 +62,28 @@ func TestSplitArtists(t *testing.T) {
 	}
 }
 
+func TestSplitFeaturingTurkishI(t *testing.T) {
+	// Turkish capital I with dot (\u0130) expands from 2 bytes to 3 bytes under strings.ToLower.
+	got := splitArtists("İstanbul feat. Artist")
+	if len(got) != 2 {
+		t.Fatalf("len = %d, want 2: %+v", len(got), got)
+	}
+	if got[0].Name != "İstanbul" || got[0].Role != "" {
+		t.Errorf("first = %+v, want İstanbul", got[0])
+	}
+	if got[1].Name != "Artist" || got[1].Role != "feat" {
+		t.Errorf("second = %+v, want Artist (feat)", got[1])
+	}
+
+	got = splitArtists("İİİİ ft. Şarkıcı with İkinci")
+	if len(got) != 3 {
+		t.Fatalf("len = %d, want 3: %+v", len(got), got)
+	}
+	if got[0].Name != "İİİİ" || got[1].Name != "Şarkıcı" || got[1].Role != "ft" || got[2].Name != "İkinci" || got[2].Role != "with" {
+		t.Errorf("multi unicode = %+v", got)
+	}
+}
+
 func TestSplitArtistsSeparators(t *testing.T) {
 	got := splitArtists("Lady Gaga; Bruno Mars")
 	if len(got) != 2 || got[0].Name != "Lady Gaga" || got[1].Name != "Bruno Mars" {

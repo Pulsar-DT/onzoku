@@ -17,6 +17,43 @@ import (
 
 var sharedSessionSSEPingInterval = 20 * time.Second
 
+const (
+	guestAuthMaxFailures = 20
+	guestAuthWindow      = 5 * time.Minute
+)
+
+func (s *Server) guestLimiter() *sharePassRateLimiter {
+	if s.guestAuthLimiter != nil {
+		return s.guestAuthLimiter
+	}
+	return sharePassLimiter
+}
+
+func (s *Server) checkGuestRateLimit(w http.ResponseWriter, r *http.Request) (string, bool) {
+	ip := authClientIP(r)
+	if !s.guestLimiter().allow(ip, time.Now()) {
+		w.Header().Set("Retry-After", strconv.Itoa(int(guestAuthWindow.Seconds())))
+		writeOnzokuJSON(w, http.StatusTooManyRequests, map[string]any{
+			"ok":    false,
+			"code":  subsonic.ErrGeneric,
+			"error": "too many failed guest authentication attempts",
+		})
+		return "", false
+	}
+	return ip, true
+}
+
+func (s *Server) recordGuestAuthResult(ip string, err error) {
+	lim := s.guestLimiter()
+	if err == nil {
+		lim.reset(ip)
+		return
+	}
+	if errors.Is(err, errSessionNotFound) || errors.Is(err, errSessionForbidden) || errors.Is(err, errDeviceNotFound) {
+		lim.recordFailure(ip, time.Now())
+	}
+}
+
 func writeSessionError(w http.ResponseWriter, err error) {
 	status := http.StatusInternalServerError
 	code := subsonic.ErrGeneric
@@ -338,13 +375,21 @@ func (s *Server) onzokuSessionsGuestJoinHandler(w http.ResponseWriter, r *http.R
 		writeOnzokuError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
+	ip, ok := s.checkGuestRateLimit(w, r)
+	if !ok {
+		return
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
 	var req GuestJoinRequest
 	if err := decodeJSONBody(r, &req); err != nil {
 		writeSessionBodyError(w, err)
 		return
 	}
+	if strings.TrimSpace(req.GuestToken) == "" {
+		req.GuestToken = strings.TrimSpace(r.Header.Get("X-Onzoku-Session-Token"))
+	}
 	sess, guestToken, serverNowMs, err := s.sharedSessions.JoinGuest(req)
+	s.recordGuestAuthResult(ip, err)
 	if err != nil {
 		writeSessionError(w, err)
 		return
@@ -361,13 +406,21 @@ func (s *Server) onzokuSessionsGuestEventsHandler(w http.ResponseWriter, r *http
 		writeOnzokuError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
+	ip, ok := s.checkGuestRateLimit(w, r)
+	if !ok {
+		return
+	}
 	q := r.URL.Query()
 	sessionID := strings.TrimSpace(q.Get("sessionId"))
 	deviceID := strings.TrimSpace(q.Get("deviceId"))
 	code := strings.TrimSpace(q.Get("code"))
-	guestToken := strings.TrimSpace(q.Get("guestToken"))
+	guestToken := strings.TrimSpace(r.Header.Get("X-Onzoku-Session-Token"))
+	if guestToken == "" {
+		guestToken = strings.TrimSpace(q.Get("guestToken"))
+	}
 
 	snap, ch, unsub, serverNowMs, err := s.sharedSessions.SubscribeGuest(sessionID, deviceID, code, guestToken)
+	s.recordGuestAuthResult(ip, err)
 	if err != nil {
 		writeSessionError(w, err)
 		return
@@ -382,6 +435,10 @@ func (s *Server) onzokuSessionsGuestEventsHandler(w http.ResponseWriter, r *http
 func (s *Server) onzokuSessionsGuestStateHandler(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeOnzokuError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	ip, ok := s.checkGuestRateLimit(w, r)
+	if !ok {
 		return
 	}
 	q := r.URL.Query()
@@ -400,6 +457,7 @@ func (s *Server) onzokuSessionsGuestStateHandler(w http.ResponseWriter, r *http.
 	}
 
 	snap, serverNowMs, err := s.sharedSessions.GetGuestState(sessionID, deviceID, code, guestToken)
+	s.recordGuestAuthResult(ip, err)
 	if err != nil {
 		writeSessionError(w, err)
 		return
@@ -415,13 +473,21 @@ func (s *Server) onzokuSessionsGuestCommandHandler(w http.ResponseWriter, r *htt
 		writeOnzokuError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
+	ip, ok := s.checkGuestRateLimit(w, r)
+	if !ok {
+		return
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
 	var req GuestCommandRequest
 	if err := decodeJSONBody(r, &req); err != nil {
 		writeSessionBodyError(w, err)
 		return
 	}
+	if strings.TrimSpace(req.GuestToken) == "" {
+		req.GuestToken = strings.TrimSpace(r.Header.Get("X-Onzoku-Session-Token"))
+	}
 	sess, serverNowMs, err := s.sharedSessions.ExecuteGuestCommand(req)
+	s.recordGuestAuthResult(ip, err)
 	if err != nil {
 		writeSessionError(w, err)
 		return
@@ -437,13 +503,21 @@ func (s *Server) onzokuSessionsGuestLeaveHandler(w http.ResponseWriter, r *http.
 		writeOnzokuError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
+	ip, ok := s.checkGuestRateLimit(w, r)
+	if !ok {
+		return
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
 	var req GuestLeaveRequest
 	if err := decodeJSONBody(r, &req); err != nil {
 		writeSessionBodyError(w, err)
 		return
 	}
+	if strings.TrimSpace(req.GuestToken) == "" {
+		req.GuestToken = strings.TrimSpace(r.Header.Get("X-Onzoku-Session-Token"))
+	}
 	sess, deleted, serverNowMs, err := s.sharedSessions.LeaveGuest(req)
+	s.recordGuestAuthResult(ip, err)
 	if err != nil {
 		writeSessionError(w, err)
 		return
@@ -464,6 +538,10 @@ func (s *Server) onzokuSessionsGuestStreamHandler(w http.ResponseWriter, r *http
 		writeOnzokuError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
+	ip, ok := s.checkGuestRateLimit(w, r)
+	if !ok {
+		return
+	}
 	ctx := r.Context()
 	q := r.URL.Query()
 	sessionID := strings.TrimSpace(q.Get("sessionId"))
@@ -471,6 +549,7 @@ func (s *Server) onzokuSessionsGuestStreamHandler(w http.ResponseWriter, r *http
 	trackID := strings.TrimSpace(q.Get("id"))
 
 	ownerUsername, _, err := s.sharedSessions.ValidateGuestTrackAccess(sessionID, code, trackID)
+	s.recordGuestAuthResult(ip, err)
 	if err != nil {
 		writeSessionError(w, err)
 		return
@@ -496,6 +575,10 @@ func (s *Server) onzokuSessionsGuestTrackHandler(w http.ResponseWriter, r *http.
 		writeOnzokuError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
+	ip, ok := s.checkGuestRateLimit(w, r)
+	if !ok {
+		return
+	}
 	ctx := r.Context()
 	q := r.URL.Query()
 	sessionID := strings.TrimSpace(q.Get("sessionId"))
@@ -503,6 +586,7 @@ func (s *Server) onzokuSessionsGuestTrackHandler(w http.ResponseWriter, r *http.
 	trackID := strings.TrimSpace(q.Get("id"))
 
 	ownerUsername, serverNowMs, err := s.sharedSessions.ValidateGuestTrackAccess(sessionID, code, trackID)
+	s.recordGuestAuthResult(ip, err)
 	if err != nil {
 		writeSessionError(w, err)
 		return
@@ -573,6 +657,10 @@ func (s *Server) onzokuSessionsGuestCoverArtHandler(w http.ResponseWriter, r *ht
 		writeOnzokuError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
+	ip, ok := s.checkGuestRateLimit(w, r)
+	if !ok {
+		return
+	}
 	ctx := r.Context()
 	q := r.URL.Query()
 	sessionID := strings.TrimSpace(q.Get("sessionId"))
@@ -581,6 +669,7 @@ func (s *Server) onzokuSessionsGuestCoverArtHandler(w http.ResponseWriter, r *ht
 	reqSize, sizeKey := parseGuestCoverSize(q.Get("size"))
 
 	ownerUsername, _, err := s.sharedSessions.ValidateGuestTrackAccess(sessionID, code, trackID)
+	s.recordGuestAuthResult(ip, err)
 	if err != nil {
 		writeSessionError(w, err)
 		return
@@ -651,6 +740,10 @@ func (s *Server) onzokuSessionsGuestLyricsHandler(w http.ResponseWriter, r *http
 		writeOnzokuError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
+	ip, ok := s.checkGuestRateLimit(w, r)
+	if !ok {
+		return
+	}
 	ctx := r.Context()
 	q := r.URL.Query()
 	sessionID := strings.TrimSpace(q.Get("sessionId"))
@@ -658,6 +751,7 @@ func (s *Server) onzokuSessionsGuestLyricsHandler(w http.ResponseWriter, r *http
 	trackID := strings.TrimSpace(q.Get("id"))
 
 	ownerUsername, serverNowMs, err := s.sharedSessions.ValidateGuestTrackAccess(sessionID, code, trackID)
+	s.recordGuestAuthResult(ip, err)
 	if err != nil {
 		writeSessionError(w, err)
 		return

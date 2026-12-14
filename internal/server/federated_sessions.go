@@ -55,6 +55,10 @@ func parseFederatedTrackID(id string) (localSessionID, remoteTrackID string, ok 
 	if !found || sid == "" || tid == "" {
 		return "", "", false
 	}
+	if strings.ContainsAny(sid, "/\\\x00") || strings.Contains(sid, "..") ||
+		strings.ContainsAny(tid, "/\\\x00") || strings.Contains(tid, "..") {
+		return "", "", false
+	}
 	return sid, tid, true
 }
 
@@ -472,13 +476,13 @@ func (m *FederatedSessionManager) JoinRemote(ctx context.Context, remoteServerUR
 		lastRemoteRev:   remoteResp.Session.Revision,
 	}
 
+	localSnap, nowMs := m.hub.RegisterFederatedSession(localSessionID, remoteBase, remoteResp.Session, localUser, deviceReq)
+
 	m.sessions[localSessionID] = fs
 	m.byRemote[remoteKey] = localSessionID
 	m.byCode[codeKey] = localSessionID
 	m.wg.Add(2)
 	m.mu.Unlock()
-
-	localSnap, nowMs := m.hub.RegisterFederatedSession(localSessionID, remoteBase, remoteResp.Session, localUser, deviceReq)
 
 	// Open ONE upstream SSE stream and run periodic anti-entropy reconciliation for this federated session.
 	go m.runUpstreamSSE(fs)
@@ -743,9 +747,11 @@ func (m *FederatedSessionManager) consumeUpstreamSSE(fs *federatedSession) (clos
 		return false, mapHTTPStatusToSessionError(resp.StatusCode, "upstream SSE")
 	}
 
-	reader := bufio.NewReader(resp.Body)
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 0, 64*1024), federatedMaxResponseSize)
 	var eventName string
 	var dataLines []string
+	var dataBytes int
 
 	dispatch := func() bool {
 		if eventName == "" && len(dataLines) == 0 {
@@ -755,6 +761,7 @@ func (m *FederatedSessionManager) consumeUpstreamSSE(fs *federatedSession) (clos
 		data := strings.Join(dataLines, "\n")
 		eventName = ""
 		dataLines = dataLines[:0]
+		dataBytes = 0
 
 		switch ev {
 		case "snapshot", "state":
@@ -786,18 +793,8 @@ func (m *FederatedSessionManager) consumeUpstreamSSE(fs *federatedSession) (clos
 		return false
 	}
 
-	for {
-		line, rerr := reader.ReadString('\n')
-		if rerr != nil {
-			if rerr == io.EOF {
-				if dispatch() {
-					return true, nil
-				}
-				return false, io.EOF
-			}
-			return false, rerr
-		}
-		line = strings.TrimRight(line, "\r\n")
+	for scanner.Scan() {
+		line := strings.TrimRight(scanner.Text(), "\r")
 		if line == "" {
 			if dispatch() {
 				return true, nil
@@ -810,9 +807,21 @@ func (m *FederatedSessionManager) consumeUpstreamSSE(fs *federatedSession) (clos
 		if strings.HasPrefix(line, "event:") {
 			eventName = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
 		} else if strings.HasPrefix(line, "data:") {
-			dataLines = append(dataLines, strings.TrimSpace(strings.TrimPrefix(line, "data:")))
+			part := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+			dataBytes += len(part)
+			if dataBytes > federatedMaxResponseSize {
+				return false, fmt.Errorf("upstream SSE event exceeds maximum size (%d bytes)", federatedMaxResponseSize)
+			}
+			dataLines = append(dataLines, part)
 		}
 	}
+	if serr := scanner.Err(); serr != nil {
+		return false, serr
+	}
+	if dispatch() {
+		return true, nil
+	}
+	return false, io.EOF
 }
 
 func (m *FederatedSessionManager) runAntiEntropy(fs *federatedSession) {
@@ -831,6 +840,11 @@ func (m *FederatedSessionManager) runAntiEntropy(fs *federatedSession) {
 			return
 		case <-ticker.C:
 			if err := m.reconcileRemoteState(fs); err != nil && fs.ctx.Err() == nil {
+				if errors.Is(err, errSessionNotFound) || errors.Is(err, errSessionForbidden) {
+					m.log.Info("federation: anti-entropy rejected by remote, closing session", "sessionId", fs.localSessionID, "err", err)
+					m.CleanupSession(fs.localSessionID)
+					return
+				}
 				m.log.Debug("federation: anti-entropy sync failed", "sessionId", fs.localSessionID, "err", err)
 			}
 		}

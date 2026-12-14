@@ -35,11 +35,13 @@ func rewriteFTS(q string) string {
 		return q
 	}
 	n := countPlaceholders(q[:i]) + 1
-	tsq := "websearch_to_tsquery('english', " + dollar(n) + ")"
-	// Strip FTS5 quotes/prefix stars and surrounding spaces, then escape ILIKE metacharacters.
+	// Strip FTS5 quotes/prefix stars and surrounding spaces.
 	term := `btrim(translate(` + dollar(n) + `, '"*', ''), ' ')`
-	escaped := `replace(replace(replace(` + term + `, '\', '\\'), '%', '\%'), '_', '\_')`
-	like := `text_content ILIKE '%' || ` + escaped + ` || '%' ESCAPE '\'`
+	// Per-token prefix tsquery (tok1:* & tok2:*) for GIN index + ranking parity with SQLite FTS5.
+	tsq := `COALESCE(to_tsquery('english', (SELECT string_agg(tok || ':*', ' & ') FROM regexp_split_to_table(` + term + `, '[^[:alnum:]]+') AS tok WHERE tok <> '')), ''::tsquery)`
+	// Per-token ILIKE AND predicate for non-adjacent multi-word prefix/substring/stopword parity.
+	escapedTok := `replace(replace(replace(tok, '\', '\\'), '%', '\%'), '_', '\_')`
+	like := `(` + term + ` <> '' AND NOT EXISTS (SELECT 1 FROM regexp_split_to_table(` + term + `, '\s+') AS tok WHERE tok <> '' AND text_content NOT ILIKE '%' || ` + escapedTok + ` || '%' ESCAPE '\'))`
 	q = strings.Replace(q, match, "WHERE (tv @@ "+tsq+" OR "+like+")", 1)
 	q = strings.Replace(q, "ORDER BY rank", "ORDER BY ts_rank(tv, "+tsq+") DESC", 1)
 	return q

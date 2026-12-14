@@ -130,6 +130,12 @@ func (e *Engine) IngestOneWithID(ctx context.Context, absPath string, libID int,
 		}
 		return nil
 	})
+	if err == nil {
+		e.recordIngested(absPath)
+		if pf.SidecarPath != "" {
+			e.recordIngested(pf.SidecarPath)
+		}
+	}
 	e.writeMu.Unlock()
 	if err == nil {
 		if ferr := e.finalizeAlbum(ctx, pf.Album.ID, libID, pf); ferr != nil {

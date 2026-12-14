@@ -788,15 +788,17 @@ func TestSharedSessionGuestAccessTiersAndEndpoints(t *testing.T) {
 		t.Fatalf("authenticated alice enqueue should succeed under listen tier, got %d body=%s", aliceEnq.Code, aliceEnq.Body.String())
 	}
 
+	guestTok := guestJoinRes.GuestToken
+
 	// 6. Under "listen" tier: guest can heartbeat, setOutput (self, exclusive=false), setDeviceVolume (self),
 	//    but is blocked from play, pause, toggle, move, enqueue, setQueue, clearQueue, exclusive setOutput, other-device volume.
 	for _, allowed := range []struct {
 		name string
 		body map[string]any
 	}{
-		{"heartbeat", map[string]any{"sessionId": sess.ID, "deviceId": "guest-1", "code": sess.JoinCode, "command": "heartbeat"}},
-		{"self setOutput non-exclusive", map[string]any{"sessionId": sess.ID, "deviceId": "guest-1", "code": sess.JoinCode, "command": "setOutput", "targetDeviceId": "guest-1", "exclusive": false, "active": true}},
-		{"self setDeviceVolume", map[string]any{"sessionId": sess.ID, "deviceId": "guest-1", "code": sess.JoinCode, "command": "setDeviceVolume", "targetDeviceId": "guest-1", "volume": 0.5}},
+		{"heartbeat", map[string]any{"sessionId": sess.ID, "deviceId": "guest-1", "code": sess.JoinCode, "guestToken": guestTok, "command": "heartbeat"}},
+		{"self setOutput non-exclusive", map[string]any{"sessionId": sess.ID, "deviceId": "guest-1", "code": sess.JoinCode, "guestToken": guestTok, "command": "setOutput", "targetDeviceId": "guest-1", "exclusive": false, "active": true}},
+		{"self setDeviceVolume", map[string]any{"sessionId": sess.ID, "deviceId": "guest-1", "code": sess.JoinCode, "guestToken": guestTok, "command": "setDeviceVolume", "targetDeviceId": "guest-1", "volume": 0.5}},
 	} {
 		rec := guestCall(http.MethodPost, "/rest/onzoku/sessions/guest/command", allowed.body, nil)
 		if rec.Code != http.StatusOK {
@@ -808,13 +810,13 @@ func TestSharedSessionGuestAccessTiersAndEndpoints(t *testing.T) {
 		name string
 		body map[string]any
 	}{
-		{"play", map[string]any{"sessionId": sess.ID, "deviceId": "guest-1", "code": sess.JoinCode, "command": "play"}},
-		{"pause", map[string]any{"sessionId": sess.ID, "deviceId": "guest-1", "code": sess.JoinCode, "command": "pause"}},
-		{"enqueue", map[string]any{"sessionId": sess.ID, "deviceId": "guest-1", "code": sess.JoinCode, "command": "enqueue", "trackIds": []string{"t-guest"}}},
-		{"exclusive setOutput", map[string]any{"sessionId": sess.ID, "deviceId": "guest-1", "code": sess.JoinCode, "command": "setOutput", "targetDeviceId": "guest-1", "exclusive": true}},
-		{"other device setOutput", map[string]any{"sessionId": sess.ID, "deviceId": "guest-1", "code": sess.JoinCode, "command": "setOutput", "targetDeviceId": "host-dev", "exclusive": false, "active": false}},
-		{"other device volume", map[string]any{"sessionId": sess.ID, "deviceId": "guest-1", "code": sess.JoinCode, "command": "setDeviceVolume", "targetDeviceId": "host-dev", "volume": 0.1}},
-		{"setShareable", map[string]any{"sessionId": sess.ID, "deviceId": "guest-1", "code": sess.JoinCode, "command": "setShareable", "allowOthers": false}},
+		{"play", map[string]any{"sessionId": sess.ID, "deviceId": "guest-1", "code": sess.JoinCode, "guestToken": guestTok, "command": "play"}},
+		{"pause", map[string]any{"sessionId": sess.ID, "deviceId": "guest-1", "code": sess.JoinCode, "guestToken": guestTok, "command": "pause"}},
+		{"enqueue", map[string]any{"sessionId": sess.ID, "deviceId": "guest-1", "code": sess.JoinCode, "guestToken": guestTok, "command": "enqueue", "trackIds": []string{"t-guest"}}},
+		{"exclusive setOutput", map[string]any{"sessionId": sess.ID, "deviceId": "guest-1", "code": sess.JoinCode, "guestToken": guestTok, "command": "setOutput", "targetDeviceId": "guest-1", "exclusive": true}},
+		{"other device setOutput", map[string]any{"sessionId": sess.ID, "deviceId": "guest-1", "code": sess.JoinCode, "guestToken": guestTok, "command": "setOutput", "targetDeviceId": "host-dev", "exclusive": false, "active": false}},
+		{"other device volume", map[string]any{"sessionId": sess.ID, "deviceId": "guest-1", "code": sess.JoinCode, "guestToken": guestTok, "command": "setDeviceVolume", "targetDeviceId": "host-dev", "volume": 0.1}},
+		{"setShareable", map[string]any{"sessionId": sess.ID, "deviceId": "guest-1", "code": sess.JoinCode, "guestToken": guestTok, "command": "setShareable", "allowOthers": false}},
 	} {
 		rec := guestCall(http.MethodPost, "/rest/onzoku/sessions/guest/command", blocked.body, nil)
 		assertForbidden(t, "listen tier "+blocked.name, rec)
@@ -835,10 +837,10 @@ func TestSharedSessionGuestAccessTiersAndEndpoints(t *testing.T) {
 		name string
 		body map[string]any
 	}{
-		{"play", map[string]any{"sessionId": sess.ID, "deviceId": "guest-1", "code": sess.JoinCode, "command": "play"}},
-		{"pause", map[string]any{"sessionId": sess.ID, "deviceId": "guest-1", "code": sess.JoinCode, "command": "pause"}},
-		{"move", map[string]any{"sessionId": sess.ID, "deviceId": "guest-1", "code": sess.JoinCode, "command": "move", "fromIndex": 0, "toIndex": 1}},
-		{"removeAt", map[string]any{"sessionId": sess.ID, "deviceId": "guest-1", "code": sess.JoinCode, "command": "removeAt", "index": 2}},
+		{"play", map[string]any{"sessionId": sess.ID, "deviceId": "guest-1", "code": sess.JoinCode, "guestToken": guestTok, "command": "play"}},
+		{"pause", map[string]any{"sessionId": sess.ID, "deviceId": "guest-1", "code": sess.JoinCode, "guestToken": guestTok, "command": "pause"}},
+		{"move", map[string]any{"sessionId": sess.ID, "deviceId": "guest-1", "code": sess.JoinCode, "guestToken": guestTok, "command": "move", "fromIndex": 0, "toIndex": 1}},
+		{"removeAt", map[string]any{"sessionId": sess.ID, "deviceId": "guest-1", "code": sess.JoinCode, "guestToken": guestTok, "command": "removeAt", "index": 2}},
 	} {
 		rec := guestCall(http.MethodPost, "/rest/onzoku/sessions/guest/command", allowed.body, nil)
 		if rec.Code != http.StatusOK {
@@ -849,9 +851,9 @@ func TestSharedSessionGuestAccessTiersAndEndpoints(t *testing.T) {
 		name string
 		body map[string]any
 	}{
-		{"enqueue", map[string]any{"sessionId": sess.ID, "deviceId": "guest-1", "code": sess.JoinCode, "command": "enqueue", "trackIds": []string{"t-guest"}}},
-		{"setQueue", map[string]any{"sessionId": sess.ID, "deviceId": "guest-1", "code": sess.JoinCode, "command": "setQueue", "trackIds": []string{inQueueID}}},
-		{"clearQueue", map[string]any{"sessionId": sess.ID, "deviceId": "guest-1", "code": sess.JoinCode, "command": "clearQueue"}},
+		{"enqueue", map[string]any{"sessionId": sess.ID, "deviceId": "guest-1", "code": sess.JoinCode, "guestToken": guestTok, "command": "enqueue", "trackIds": []string{"t-guest"}}},
+		{"setQueue", map[string]any{"sessionId": sess.ID, "deviceId": "guest-1", "code": sess.JoinCode, "guestToken": guestTok, "command": "setQueue", "trackIds": []string{inQueueID}}},
+		{"clearQueue", map[string]any{"sessionId": sess.ID, "deviceId": "guest-1", "code": sess.JoinCode, "guestToken": guestTok, "command": "clearQueue"}},
 	} {
 		rec := guestCall(http.MethodPost, "/rest/onzoku/sessions/guest/command", blocked.body, nil)
 		assertForbidden(t, "control tier "+blocked.name, rec)
@@ -868,12 +870,13 @@ func TestSharedSessionGuestAccessTiersAndEndpoints(t *testing.T) {
 		t.Fatalf("setShareable queue status=%d body=%s", queueTierRec.Code, queueTierRec.Body.String())
 	}
 	guestEnq := guestCall(http.MethodPost, "/rest/onzoku/sessions/guest/command", map[string]any{
-		"sessionId": sess.ID,
-		"deviceId":  "guest-1",
-		"code":      sess.JoinCode,
-		"command":   "enqueue",
-		"trackIds":  []string{"t-guest-queued"},
-		"mode":      "end",
+		"sessionId":  sess.ID,
+		"deviceId":   "guest-1",
+		"code":       sess.JoinCode,
+		"guestToken": guestTok,
+		"command":    "enqueue",
+		"trackIds":   []string{"t-guest-queued"},
+		"mode":       "end",
 	}, nil)
 	if guestEnq.Code != http.StatusOK {
 		t.Fatalf("queue tier enqueue status=%d body=%s", guestEnq.Code, guestEnq.Body.String())
@@ -914,7 +917,7 @@ func TestSharedSessionGuestAccessTiersAndEndpoints(t *testing.T) {
 	sseCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	sseReq, err := http.NewRequestWithContext(sseCtx, http.MethodGet,
-		ts.URL+"/rest/onzoku/sessions/guest/events?sessionId="+sess.ID+"&deviceId=guest-1&code="+sess.JoinCode, nil)
+		ts.URL+"/rest/onzoku/sessions/guest/events?sessionId="+sess.ID+"&deviceId=guest-1&code="+sess.JoinCode+"&guestToken="+guestTok, nil)
 	if err != nil {
 		t.Fatalf("new guest sse req: %v", err)
 	}

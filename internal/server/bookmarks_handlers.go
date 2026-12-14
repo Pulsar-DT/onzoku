@@ -197,6 +197,34 @@ func (s *Server) savePlayQueueByIndexHandler(w http.ResponseWriter, r *http.Requ
 
 	entries, _ := s.hydrateTracksByIDs(ctx, user.ID, ids)
 
+	currentID := ids[idx]
+	remappedIdx := 0
+	found := false
+	ePos := 0
+	for i, id := range ids {
+		if ePos < len(entries) && entries[ePos].ID == id {
+			if i == idx {
+				remappedIdx = ePos
+				found = true
+				break
+			}
+			ePos++
+		}
+	}
+	if !found {
+		if len(entries) == 0 {
+			currentID = ""
+			remappedIdx = 0
+		} else {
+			if ePos >= len(entries) {
+				remappedIdx = len(entries) - 1
+			} else {
+				remappedIdx = ePos
+			}
+			currentID = entries[remappedIdx].ID
+		}
+	}
+
 	pos := int64(0)
 	if positionStr != "" {
 		p, _ := strconv.ParseInt(positionStr, 10, 64)
@@ -204,8 +232,8 @@ func (s *Server) savePlayQueueByIndexHandler(w http.ResponseWriter, r *http.Requ
 	}
 
 	newQueue := &types.PlayQueue{
-		CurrentIndex: idx,
-		Current:      ids[idx],
+		CurrentIndex: remappedIdx,
+		Current:      currentID,
 		Position:     pos,
 		Username:     user.Username,
 		Changed:      time.Now().Format(time.RFC3339),

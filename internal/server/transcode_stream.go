@@ -7,7 +7,6 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -29,6 +28,9 @@ func (s *Server) resolveDecision(ctx context.Context, user *types.User, r *http.
 		if err == nil && n > 0 {
 			client.MaxBitRate = n
 		}
+	}
+	if user != nil && user.MaxBitRate > 0 && (client.MaxBitRate == 0 || client.MaxBitRate > user.MaxBitRate) {
+		client.MaxBitRate = user.MaxBitRate
 	}
 
 	var pref transcode.Pref
@@ -71,7 +73,24 @@ const (
 	transcodeWriteTimeout  = 30 * time.Second
 	transcodeFlushBytes    = 16 * 1024
 	transcodeFlushInterval = 100 * time.Millisecond
+	transcodeProbeTimeout  = 5 * time.Minute
 )
+
+type streamCommittedError struct {
+	err error
+}
+
+func (e *streamCommittedError) Error() string { return e.err.Error() }
+func (e *streamCommittedError) Unwrap() error { return e.err }
+
+func isStreamCommitted(err error) bool {
+	var ce *streamCommittedError
+	return errors.As(err, &ce)
+}
+
+func isRangeProbe(rangeHeader string) bool {
+	return strings.EqualFold(strings.TrimSpace(rangeHeader), "bytes=0-1")
+}
 
 func (s *Server) serveTranscoded(w http.ResponseWriter, r *http.Request, track *db.TrackModel, profile *transcode.Profile) error {
 	ctx := r.Context()
@@ -88,9 +107,14 @@ func (s *Server) serveTranscoded(w http.ResponseWriter, r *http.Request, track *
 	mtime, _ := s.store.Scanner.GetFileMtime(ctx, track.Path)
 	cachePath := ""
 	if seekSec == 0 {
-		cachePath = filepath.Join(s.transcoder.dir, entryName(track.ID, mtime, profile.ID, suffix))
+		if p, err := s.transcoder.cachePathFor(track.ID, mtime, profile.ID, suffix); err == nil {
+			cachePath = p
+		} else {
+			s.log.Warn("stream: invalid transcode cache path", "id", track.ID, "err", err)
+		}
 	}
 
+	claimedKey := false
 	if cachePath != "" {
 		if st, err := os.Stat(cachePath); err == nil && st.Size() > 0 {
 			s.transcoder.touchIfStale(cachePath, st.ModTime())
@@ -100,9 +124,17 @@ func (s *Server) serveTranscoded(w http.ResponseWriter, r *http.Request, track *
 			return nil
 		}
 
+		// Short-circuit HEAD on cache miss without spawning ffmpeg.
+		if r.Method == http.MethodHead {
+			w.Header().Set("Content-Type", contentType)
+			w.Header().Set("Accept-Ranges", "none")
+			w.WriteHeader(http.StatusOK)
+			return nil
+		}
+
 		done, started := s.transcoder.beginKey(cachePath)
 		if started {
-			defer s.transcoder.finishKey(cachePath)
+			claimedKey = true
 		} else {
 			waitDur := s.transcoder.inFlightWait
 			if waitDur <= 0 {
@@ -123,7 +155,7 @@ func (s *Server) serveTranscoded(w http.ResponseWriter, r *http.Request, track *
 					return nil
 				}
 				if _, claimed := s.transcoder.beginKey(cachePath); claimed {
-					defer s.transcoder.finishKey(cachePath)
+					claimedKey = true
 				} else {
 					cachePath = ""
 				}
@@ -131,6 +163,64 @@ func (s *Server) serveTranscoded(w http.ResponseWriter, r *http.Request, track *
 				s.log.Debug("stream: in-flight wait timed out, streaming uncached", "id", track.ID, "profile", profile.ID)
 				cachePath = ""
 			}
+		}
+	} else if r.Method == http.MethodHead {
+		w.Header().Set("Content-Type", contentType)
+		w.Header().Set("Accept-Ranges", "none")
+		w.WriteHeader(http.StatusOK)
+		return nil
+	}
+
+	handedOff := false
+	if claimedKey {
+		defer func() {
+			if !handedOff {
+				s.transcoder.finishKey(cachePath)
+			}
+		}()
+	}
+
+	// Safari/iOS sends an initial Range: bytes=0-1 probe before playback.
+	// Complete the cacheable transcode into the cache file (detached from the
+	// 2-byte probe's cancellation) and serve via http.ServeFile for a real 206.
+	if cachePath != "" && claimedKey && isRangeProbe(r.Header.Get("Range")) {
+		if !s.transcoder.ffmpegReady() {
+			return errors.New("ffmpeg not found: " + s.transcoder.ffmpeg)
+		}
+		select {
+		case s.transcoder.sem <- struct{}{}:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+
+		parentCtx := s.bgCtx
+		if parentCtx == nil {
+			parentCtx = context.Background()
+		}
+		encDone := make(chan error, 1)
+		handedOff = true
+		go func(key string) {
+			encCtx, encCancel := context.WithTimeout(parentCtx, transcodeProbeTimeout)
+			defer encCancel()
+			defer s.transcoder.finishKey(key)
+			defer func() { <-s.transcoder.sem }()
+			err := s.transcoder.encode(encCtx, track.Path, profile, 0, key, io.Discard)
+			if err == nil {
+				s.transcoder.evictAsync()
+			}
+			encDone <- err
+		}(cachePath)
+
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case err := <-encDone:
+			if err != nil {
+				return err
+			}
+			w.Header().Set("Content-Type", contentType)
+			http.ServeFile(w, r, cachePath)
+			return nil
 		}
 	}
 
@@ -191,8 +281,10 @@ func (s *Server) encodeToClient(ctx context.Context, track *db.TrackModel, profi
 		return firstErr
 	}
 
+	headersCommitted := false
 	if writeHeaders != nil {
 		writeHeaders()
+		headersCommitted = true
 	}
 
 	rc := http.NewResponseController(w)
@@ -200,6 +292,7 @@ func (s *Server) encodeToClient(ctx context.Context, track *db.TrackModel, profi
 
 	var copyErr error
 	if n > 0 {
+		headersCommitted = true
 		_ = rc.SetWriteDeadline(time.Now().Add(transcodeWriteTimeout))
 		if _, err := w.Write(first[:n]); err != nil {
 			copyErr = err
@@ -217,14 +310,19 @@ func (s *Server) encodeToClient(ctx context.Context, track *db.TrackModel, profi
 	_ = pr.Close()
 	<-done
 
+	var retErr error
 	switch {
 	case ctx.Err() != nil:
-		return ctx.Err()
+		retErr = ctx.Err()
 	case encErr != nil && !errors.Is(encErr, context.Canceled):
-		return encErr
+		retErr = encErr
 	default:
-		return copyErr
+		retErr = copyErr
 	}
+	if retErr != nil && headersCommitted {
+		return &streamCommittedError{err: retErr}
+	}
+	return retErr
 }
 
 var transcodeCopyBufPool = sync.Pool{
@@ -321,10 +419,13 @@ func (s *Server) getTranscodeStreamHandler(w http.ResponseWriter, r *http.Reques
 	}
 
 	if err := s.serveTranscoded(w, r, track, profile); err != nil {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || errors.Is(err, context.Canceled) {
 			return
 		}
 		s.log.Warn("getTranscodeStream: encode", "track", track.ID, "profile", profile.ID, "err", err)
+		if !isStreamCommitted(err) {
+			s.transcodeStreamError(w, http.StatusInternalServerError, "transcode failed")
+		}
 	}
 }
 

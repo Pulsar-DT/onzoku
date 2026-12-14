@@ -91,6 +91,25 @@ func TestAPIKeyEvictAndClearAuthCache(t *testing.T) {
 	}
 }
 
+func TestIsRedactedQueryParam(t *testing.T) {
+	redacted := []string{
+		"p", "t", "s", "apiKey", "apiToken", "password", "pass", "token",
+		"secret", "auth", "key", "guestToken", "guesttoken", "code", "CODE",
+		"transcodeParams", "transcodeparams",
+	}
+	for _, k := range redacted {
+		if !isRedactedQueryParam(k) {
+			t.Errorf("isRedactedQueryParam(%q) = false, want true", k)
+		}
+	}
+	allowed := []string{"u", "v", "c", "f", "id", "mediaId", "mediaType", "format", "maxBitRate"}
+	for _, k := range allowed {
+		if isRedactedQueryParam(k) {
+			t.Errorf("isRedactedQueryParam(%q) = true, want false", k)
+		}
+	}
+}
+
 func TestAPIKeyOrphanedUserNoPanic(t *testing.T) {
 	srv := newTestServer(t)
 

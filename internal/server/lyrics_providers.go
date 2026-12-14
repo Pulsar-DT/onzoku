@@ -691,6 +691,7 @@ func decodeCache(b []byte) (env cacheEnvelope, ok bool) {
 }
 
 func hasLRC(text string) bool {
+	text = strings.TrimPrefix(text, "\uFEFF")
 	for _, line := range strings.Split(text, "\n") {
 		line = strings.TrimRight(line, " \t\r")
 		if line == "" {
@@ -702,6 +703,7 @@ func hasLRC(text string) bool {
 }
 
 func hasLyricLines(text string) bool {
+	text = strings.TrimPrefix(text, "\uFEFF")
 	for _, line := range strings.Split(text, "\n") {
 		v := strings.TrimRight(line, " \t\r")
 		if v == "" {

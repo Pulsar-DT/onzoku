@@ -181,6 +181,13 @@ func (w *Watcher) watchTree(fsw *fsnotify.Watcher, root string) error {
 			if os.IsNotExist(err) {
 				return nil
 			}
+			if os.IsPermission(err) || errors.Is(err, fs.ErrPermission) {
+				w.log.Warn("watcher: skipping unreadable path", "path", path, "err", err)
+				if d != nil && d.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
 			return err
 		}
 		if !d.IsDir() {

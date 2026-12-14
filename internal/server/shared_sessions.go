@@ -443,6 +443,7 @@ type GuestJoinRequest struct {
 	ActiveOutputID string            `json:"activeOutputId"`
 	Volume         *float64          `json:"volume"`
 	RttMs          int64             `json:"rttMs,omitempty"`
+	GuestToken     string            `json:"guestToken,omitempty"`
 }
 
 // GuestCommandRequest is the payload for a guest issuing a session command.
@@ -1532,11 +1533,10 @@ func (h *SharedSessionHub) verifyGuestDeviceLocked(entry *sessionEntry, deviceID
 	if !entry.session.Devices[idx].IsGuest {
 		return -1, errSessionForbidden
 	}
-	if token := strings.TrimSpace(guestToken); token != "" {
-		stored := entry.guestTokens[deviceID]
-		if stored == "" || !constantTimeEqual(stored, token) {
-			return -1, errSessionForbidden
-		}
+	token := strings.TrimSpace(guestToken)
+	stored := entry.guestTokens[deviceID]
+	if token == "" || stored == "" || !constantTimeEqual(stored, token) {
+		return -1, errSessionForbidden
 	}
 	return idx, nil
 }
@@ -1568,6 +1568,12 @@ func (h *SharedSessionHub) JoinGuest(req GuestJoinRequest) (SharedSession, strin
 	sess := entry.session
 	if !sess.AllowOthers {
 		return SharedSession{}, "", nowMs, errSessionForbidden
+	}
+	if existingTok := entry.guestTokens[deviceID]; existingTok != "" {
+		supplied := strings.TrimSpace(req.GuestToken)
+		if supplied == "" || !constantTimeEqual(existingTok, supplied) {
+			return SharedSession{}, "", nowMs, errSessionForbidden
+		}
 	}
 
 	deviceName := strings.TrimSpace(req.DeviceName)

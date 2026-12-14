@@ -1,6 +1,7 @@
 package server
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -395,6 +396,7 @@ func (s *Server) deleteUserHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	deletedOwnedLib := false
 	if own, err := s.store.Core.GetLibraryOwnedBy(ctx, user.ID); err == nil && own > 0 {
 		if err := s.store.ExecTx(ctx, func(ts *db.Store) error {
 			if e := ts.Core.DeleteLibraryContent(ctx, own); e != nil {
@@ -403,12 +405,24 @@ func (s *Server) deleteUserHandler(w http.ResponseWriter, r *http.Request) {
 			return ts.Core.DeleteLibrary(ctx, own)
 		}); err != nil {
 			s.log.Warn("deleteUser: drop owned library", "lib", own, "err", err)
+		} else {
+			deletedOwnedLib = true
 		}
 	}
 
 	if err := s.store.Users.DeleteUser(ctx, user.ID); err != nil {
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 		return
+	}
+
+	if s.discordPresence != nil {
+		s.discordPresence.RemoveUser(user.ID)
+	}
+	if s.queue != nil {
+		s.queue.Clear(user.ID)
+	}
+	if deletedOwnedLib && s.cache != nil {
+		s.cache.Metadata.Clear()
 	}
 
 	s.clearAuthCache()
@@ -456,4 +470,119 @@ func (s *Server) changePasswordHandler(w http.ResponseWriter, r *http.Request) {
 	s.clearAuthCache()
 
 	s.respondOK(w, r)
+}
+
+const maxUserAccountBodyBytes = 16 << 10 // 16 KiB
+
+type onzokuAccountPayload struct {
+	Username     string `json:"username"`
+	Email        string `json:"email"`
+	AdminRole    bool   `json:"adminRole"`
+	SettingsRole bool   `json:"settingsRole"`
+}
+
+type onzokuAccountUpdateRequest struct {
+	NewUsername *string `json:"newUsername"`
+	Email       *string `json:"email"`
+	Password    *string `json:"password"`
+}
+
+func writeOnzokuAccount(w http.ResponseWriter, user *db.UserModel) {
+	writeOnzokuJSON(w, http.StatusOK, map[string]any{
+		"status": "ok",
+		"account": onzokuAccountPayload{
+			Username:     user.UserName,
+			Email:        user.Email,
+			AdminRole:    user.RoleAdmin,
+			SettingsRole: user.RoleSettings,
+		},
+	})
+}
+
+func (s *Server) onzokuUserAccountHandler(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	me := subsonic.UserFromContext(ctx)
+	if me == nil {
+		writeOnzokuError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	user, err := s.store.Users.GetUser(ctx, me.ID)
+	if err != nil {
+		writeOnzokuError(w, http.StatusInternalServerError, "failed to load account")
+		return
+	}
+	if user == nil {
+		writeOnzokuError(w, http.StatusNotFound, "user not found")
+		return
+	}
+
+	switch r.Method {
+	case http.MethodGet:
+		writeOnzokuAccount(w, user)
+	case http.MethodPut, http.MethodPost:
+		if r.Body != nil {
+			r.Body = http.MaxBytesReader(w, r.Body, maxUserAccountBodyBytes)
+		}
+		var req onzokuAccountUpdateRequest
+		if err := decodeJSONBodyLimited(r, &req, maxUserAccountBodyBytes); err != nil {
+			if errors.Is(err, errRequestBodyTooLarge) {
+				writeOnzokuError(w, http.StatusRequestEntityTooLarge, "request body too large")
+				return
+			}
+			writeOnzokuError(w, http.StatusBadRequest, "invalid JSON body")
+			return
+		}
+
+		if req.NewUsername != nil {
+			newUsername := strings.TrimSpace(*req.NewUsername)
+			if newUsername != "" && newUsername != user.UserName {
+				if !isValidNewUsername(newUsername) {
+					writeOnzokuError(w, http.StatusBadRequest, "invalid username")
+					return
+				}
+				existing, err := s.store.Users.GetUserByUsername(ctx, newUsername)
+				if err != nil {
+					writeOnzokuError(w, http.StatusInternalServerError, "failed to check username")
+					return
+				}
+				if existing != nil && existing.ID != user.ID {
+					writeOnzokuError(w, http.StatusConflict, "username already exists")
+					return
+				}
+				oldUsername := user.UserName
+				user.UserName = newUsername
+				if user.Name == "" || user.Name == oldUsername {
+					user.Name = newUsername
+				}
+			}
+		}
+
+		if req.Email != nil {
+			email := strings.TrimSpace(*req.Email)
+			if email != "" && !strings.Contains(email, "@") {
+				writeOnzokuError(w, http.StatusBadRequest, "invalid email")
+				return
+			}
+			user.Email = email
+		}
+
+		if req.Password != nil && *req.Password != "" {
+			encPass, err := subsonic.EncryptPassword(*req.Password)
+			if err != nil {
+				writeOnzokuError(w, http.StatusInternalServerError, "failed to encrypt password")
+				return
+			}
+			user.Password = encPass
+		}
+
+		if err := s.store.Users.UpdateUser(ctx, user); err != nil {
+			writeOnzokuError(w, http.StatusInternalServerError, "failed to update account")
+			return
+		}
+		s.clearAuthCache()
+		writeOnzokuAccount(w, user)
+	default:
+		writeOnzokuError(w, http.StatusMethodNotAllowed, "method not allowed")
+	}
 }

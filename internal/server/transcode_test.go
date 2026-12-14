@@ -356,3 +356,86 @@ func TestFFmpegArgsLowLatencyFlags(t *testing.T) {
 		}
 	}
 }
+
+func TestParseFederatedTrackIDPathTraversalRejected(t *testing.T) {
+	bad := []string{
+		"fed:sess:../../etc/passwd",
+		"fed:../sess:track1",
+		"fed:sess:a/b",
+		"fed:sess:a\\b",
+		"fed:a/b:track1",
+		"fed:a\\b:track1",
+		"fed:sess:track\x00evil",
+		"fed:sess\x00:track1",
+		"fed:sess:..track",
+		"fed::track1",
+		"fed:sess:",
+		"notfed:sess:track1",
+	}
+	for _, id := range bad {
+		if sid, tid, ok := parseFederatedTrackID(id); ok {
+			t.Errorf("parseFederatedTrackID(%q) unexpectedly accepted: sid=%q tid=%q", id, sid, tid)
+		}
+	}
+	if sid, tid, ok := parseFederatedTrackID("fed:sess-123:track_456"); !ok || sid != "sess-123" || tid != "track_456" {
+		t.Errorf("valid federated id failed: sid=%q tid=%q ok=%v", sid, tid, ok)
+	}
+
+	// Verify entryName never interpolates raw trackID / traversal characters and stays inside cache dir.
+	dir := t.TempDir()
+	tc := newTranscoder("ffmpeg", dir, 64, 2, nil)
+	name := entryName("../../etc/passwd", 12345, "opus-128", ".ogg")
+	if strings.Contains(name, "..") || strings.ContainsAny(name, "/\\") {
+		t.Fatalf("entryName leaked traversal characters: %q", name)
+	}
+	p, err := tc.cachePathFor("../../etc/passwd", 12345, "opus-128", ".ogg")
+	if err != nil {
+		t.Fatalf("cachePathFor: %v", err)
+	}
+	if filepath.Dir(p) != filepath.Clean(dir) {
+		t.Fatalf("cachePathFor escaped dir: got %q, want under %q", p, dir)
+	}
+}
+
+func TestServeTranscodedHeadMissAndSafariRangeProbe(t *testing.T) {
+	srv := newTestServer(t)
+	payload := strings.Repeat("OggS-safari-probe-", 32)
+	fakeFFmpeg := makeFakeFFmpeg(t, payload)
+	cacheDir := t.TempDir()
+	srv.transcoder = newTranscoder(fakeFFmpeg, cacheDir, 64, 4, srv.log)
+
+	track := &db.TrackModel{
+		ID:       "track-safari-1",
+		Path:     filepath.Join(t.TempDir(), "song.flac"),
+		Duration: 180,
+		BitRate:  1000,
+		Suffix:   "flac",
+	}
+	profile := &transcode.Profile{ID: "opus-128", Format: "opus", BitRate: 128}
+
+	// 1. HEAD on cache miss returns 200 OK with Accept-Ranges: none and does not populate cache.
+	headReq := httptest.NewRequest(http.MethodHead, "http://localhost/rest/stream", nil)
+	headReq.Form = url.Values{}
+	headW := httptest.NewRecorder()
+	if err := srv.serveTranscoded(headW, headReq, track, profile); err != nil {
+		t.Fatalf("serveTranscoded HEAD: %v", err)
+	}
+	if headW.Code != http.StatusOK || headW.Header().Get("Accept-Ranges") != "none" || headW.Body.Len() != 0 {
+		t.Fatalf("HEAD miss: code=%d accept-ranges=%q bodyLen=%d", headW.Code, headW.Header().Get("Accept-Ranges"), headW.Body.Len())
+	}
+
+	// 2. Safari Range: bytes=0-1 probe completes cacheable transcode and returns 206 Partial Content.
+	probeReq := httptest.NewRequest(http.MethodGet, "http://localhost/rest/stream", nil)
+	probeReq.Form = url.Values{}
+	probeReq.Header.Set("Range", "bytes=0-1")
+	probeW := httptest.NewRecorder()
+	if err := srv.serveTranscoded(probeW, probeReq, track, profile); err != nil {
+		t.Fatalf("serveTranscoded Safari probe: %v", err)
+	}
+	if probeW.Code != http.StatusPartialContent {
+		t.Fatalf("Safari probe status = %d, want 206", probeW.Code)
+	}
+	if probeW.Body.String() != payload[:2] {
+		t.Fatalf("Safari probe body = %q, want %q", probeW.Body.String(), payload[:2])
+	}
+}

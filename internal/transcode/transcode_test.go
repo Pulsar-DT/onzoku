@@ -49,10 +49,16 @@ func TestFormatSet(t *testing.T) {
 
 	wantProfile(t, must(t, Params{Format: "mp3"}, Pref{}, srcFlac), "mp3-320")
 	wantProfile(t, must(t, Params{Format: "opus", MaxBitRate: 96}, Pref{}, srcFlac), "opus-96")
-	wantProfile(t, must(t, Params{Format: "opus", MaxBitRate: 150}, Pref{}, srcFlac), "opus-150")
-	wantProfile(t, must(t, Params{Format: "opus", MaxBitRate: 999}, Pref{}, srcFlac), "opus-999")
+	wantProfile(t, must(t, Params{Format: "opus", MaxBitRate: 150}, Pref{}, srcFlac), "opus-128")
+	wantProfile(t, must(t, Params{Format: "opus", MaxBitRate: 999}, Pref{}, srcFlac), "opus-512")
+	wantProfile(t, must(t, Params{Format: "mp3", MaxBitRate: 999}, Pref{}, srcFlac), "mp3-320")
+	wantProfile(t, must(t, Params{Format: "opus", MaxBitRate: 10}, Pref{}, srcFlac), "opus-32")
 	m4a := Source{Codec: "aac", Suffix: "m4a", BitRate: 160}
 	wantProfile(t, must(t, Params{Format: "flac"}, Pref{}, m4a), "flac-copy")
+	wantProfile(t, must(t, Params{Format: "flac", MaxBitRate: 320}, Pref{}, m4a), "flac-copy")
+	if d, err := Resolve(Params{Format: "flac", MaxBitRate: 320}, Pref{}, srcFlac, builtin); err != nil || !d.Raw {
+		t.Errorf("flac source with format=flac maxBitRate=320: want raw, got %+v err=%v", d, err)
+	}
 }
 
 func TestExactTarget(t *testing.T) {

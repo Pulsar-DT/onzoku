@@ -35,10 +35,11 @@ const (
 	queryDeleteUser          = `DELETE FROM user WHERE id = ?`
 	queryUpdateUserLastLogin = `UPDATE user SET last_login_at = ?, last_access_at = ? WHERE id = ?`
 
-	querySetUserProp     = `INSERT OR REPLACE INTO user_props (user_id, key, value) VALUES (?, ?, ?)`
-	queryGetUserProp     = `SELECT value FROM user_props WHERE user_id = ? AND key = ?`
-	queryDeleteUserProp  = `DELETE FROM user_props WHERE user_id = ? AND key = ?`
-	queryGetAllUserProps = `SELECT key, value FROM user_props WHERE user_id = ?`
+	querySetUserProp        = `INSERT OR REPLACE INTO user_props (user_id, key, value) VALUES (?, ?, ?)`
+	queryGetUserProp        = `SELECT value FROM user_props WHERE user_id = ? AND key = ?`
+	queryDeleteUserProp     = `DELETE FROM user_props WHERE user_id = ? AND key = ?`
+	queryGetAllUserProps    = `SELECT key, value FROM user_props WHERE user_id = ?`
+	queryFindUserPropsByKey = `SELECT user_id, value FROM user_props WHERE key = ?`
 
 	queryGrantLibraryAccess        = `INSERT OR IGNORE INTO user_library_access (user_id, library_id) VALUES (?, ?)`
 	queryRevokeLibraryAccess       = `DELETE FROM user_library_access WHERE user_id = ? AND library_id = ?`
@@ -67,10 +68,11 @@ type UserRepo struct {
 	stmtDeleteUser          *sql.Stmt
 	stmtUpdateUserLastLogin *sql.Stmt
 
-	stmtSetUserProp     *sql.Stmt
-	stmtGetUserProp     *sql.Stmt
-	stmtDeleteUserProp  *sql.Stmt
-	stmtGetAllUserProps *sql.Stmt
+	stmtSetUserProp        *sql.Stmt
+	stmtGetUserProp        *sql.Stmt
+	stmtDeleteUserProp     *sql.Stmt
+	stmtGetAllUserProps    *sql.Stmt
+	stmtFindUserPropsByKey *sql.Stmt
 
 	stmtGrantLibraryAccess   *sql.Stmt
 	stmtRevokeLibraryAccess  *sql.Stmt
@@ -101,6 +103,7 @@ func NewUserRepo(db DBExecutor) (*UserRepo, error) {
 		{&r.stmtGetUserProp, queryGetUserProp},
 		{&r.stmtDeleteUserProp, queryDeleteUserProp},
 		{&r.stmtGetAllUserProps, queryGetAllUserProps},
+		{&r.stmtFindUserPropsByKey, queryFindUserPropsByKey},
 		{&r.stmtGrantLibraryAccess, queryGrantLibraryAccess},
 		{&r.stmtRevokeLibraryAccess, queryRevokeLibraryAccess},
 		{&r.stmtGetUserLibraryAccess, queryGetUserLibraryAccess},
@@ -127,6 +130,7 @@ func (r *UserRepo) Copy(db DBExecutor) *UserRepo {
 		stmtCreateUser: r.stmtCreateUser, stmtUpdateUser: r.stmtUpdateUser, stmtDeleteUser: r.stmtDeleteUser,
 		stmtUpdateUserLastLogin: r.stmtUpdateUserLastLogin, stmtSetUserProp: r.stmtSetUserProp,
 		stmtGetUserProp: r.stmtGetUserProp, stmtDeleteUserProp: r.stmtDeleteUserProp, stmtGetAllUserProps: r.stmtGetAllUserProps,
+		stmtFindUserPropsByKey: r.stmtFindUserPropsByKey,
 		stmtGrantLibraryAccess: r.stmtGrantLibraryAccess, stmtRevokeLibraryAccess: r.stmtRevokeLibraryAccess,
 		stmtGetUserLibraryAccess: r.stmtGetUserLibraryAccess, stmtCreateAPIKey: r.stmtCreateAPIKey,
 		stmtGetAPIKeyByHash: r.stmtGetAPIKeyByHash, stmtGetAPIKeysByUID: r.stmtGetAPIKeysByUID, stmtDeleteAPIKey: r.stmtDeleteAPIKey,
@@ -209,6 +213,30 @@ func (r *UserRepo) DeleteUserProp(ctx context.Context, userID, key string) error
 	stmt := ResolveStmt(r.db, r.stmtDeleteUserProp)
 	_, err := stmt.ExecContext(ctx, userID, key)
 	return err
+}
+
+// UserPropRow is a single (user_id, value) entry returned by FindUserPropsByKey.
+type UserPropRow struct {
+	UserID string
+	Value  string
+}
+
+func (r *UserRepo) FindUserPropsByKey(ctx context.Context, key string) ([]UserPropRow, error) {
+	stmt := ResolveStmt(r.db, r.stmtFindUserPropsByKey)
+	rows, err := stmt.QueryContext(ctx, key)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []UserPropRow
+	for rows.Next() {
+		var row UserPropRow
+		if err := rows.Scan(&row.UserID, &row.Value); err != nil {
+			return nil, err
+		}
+		out = append(out, row)
+	}
+	return out, rows.Err()
 }
 
 func (r *UserRepo) GetUserLibraryAccess(ctx context.Context, userID string) ([]int, error) {

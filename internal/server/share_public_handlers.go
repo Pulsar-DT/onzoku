@@ -106,6 +106,7 @@ var sharePageTmpl = template.Must(template.New("share").Parse(sharePageTmplRaw))
 
 type sharePageData struct {
 	ShareID     string
+	KikiteURL   template.URL
 	Description string
 	Owner       string
 	Expires     string
@@ -196,6 +197,7 @@ func (s *Server) sharePageHandler(w http.ResponseWriter, r *http.Request) {
 
 	data := sharePageData{
 		ShareID:     sh.ID,
+		KikiteURL:   template.URL("kikite://share/" + url.PathEscape(sh.ID)),
 		Description: sh.Description,
 		Owner:       sh.UserName,
 		HasPassword: sh.Password != "",

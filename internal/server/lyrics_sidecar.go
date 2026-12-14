@@ -140,13 +140,13 @@ func readSidecarLyrics(audioPath string) sidecarLyrics {
 	if p := findSidecarLRCPath(audioPath); p != "" {
 		if b, err := os.ReadFile(p); err == nil {
 			sc.LRCPath = p
-			sc.LRC = string(b)
+			sc.LRC = strings.TrimPrefix(string(b), "\uFEFF")
 		}
 	}
 	if p := findSidecarLyricFilePath(audioPath); p != "" {
 		if b, err := os.ReadFile(p); err == nil {
 			sc.LyricFilePath = p
-			sc.LyricFile = string(b)
+			sc.LyricFile = strings.TrimPrefix(string(b), "\uFEFF")
 			sc.HasWordSync = lyricFileHasWords(sc.LyricFile)
 		}
 	}
@@ -574,6 +574,7 @@ func (s *Server) onzokuLyricsSaveHandler(w http.ResponseWriter, r *http.Request)
 		}
 		s.syncTrackSidecarLyricsInDB(ctx, track, "", "")
 	} else {
+		prevLRC := findSidecarLRCPath(track.Path)
 		if err := writeSidecarAtomic(lrcPath, []byte(req.LRC)); err != nil {
 			status := http.StatusInternalServerError
 			if isPermissionOrROFSError(err) {
@@ -581,6 +582,19 @@ func (s *Server) onzokuLyricsSaveHandler(w http.ResponseWriter, r *http.Request)
 			}
 			writeLyricsEditorError(w, status, "failed to write sidecar lyrics: "+err.Error())
 			return
+		}
+		if prevLRC != "" && prevLRC != lrcPath {
+			same := false
+			if stPrev, e1 := os.Stat(prevLRC); e1 == nil {
+				if stCur, e2 := os.Stat(lrcPath); e2 == nil {
+					same = os.SameFile(stPrev, stCur)
+				}
+			}
+			if !same {
+				if rerr := os.Remove(prevLRC); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+					s.log.Debug("lyrics: remove stale sidecar lrc failed", "path", prevLRC, "err", rerr)
+				}
+			}
 		}
 		if trimmedLF != "" {
 			if err := writeSidecarAtomic(yamlPath, []byte(req.LyricFile)); err != nil {

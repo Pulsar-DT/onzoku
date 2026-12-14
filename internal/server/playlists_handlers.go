@@ -250,31 +250,9 @@ func (s *Server) updatePlaylistHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if strings.HasPrefix(id, db.SmartPlaylistIDPrefix) {
-		rawID := strings.TrimPrefix(id, db.SmartPlaylistIDPrefix)
-		sp, err := s.store.SmartPlaylists.Get(ctx, rawID)
-		if err != nil || sp == nil {
-			s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
-			return
-		}
-		if !user.AdminRole && !sp.Public && sp.UserID != user.ID {
-			s.respondError(w, r, subsonic.NewError(subsonic.ErrUnauthorized))
-			return
-		}
-		plAPI, tracks, err := s.smartPlaylistToAPI(ctx, user.ID, sp)
-		if err != nil {
-			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
-			return
-		}
-		entries := make([]types.Child, len(tracks))
-		for i, t := range tracks {
-			entries[i] = t.ToAPI()
-		}
-		resp := subsonic.NewResponse(nil)
-		resp.Playlist = &types.PlaylistWithSongs{
-			Playlist: plAPI,
-			Entry:    entries,
-		}
-		s.respond(w, r, resp)
+		e := subsonic.NewError(subsonic.ErrGeneric)
+		e.Message = "smart playlists must be updated via /rest/onzoku/smartPlaylist"
+		s.respondError(w, r, e)
 		return
 	}
 
@@ -382,25 +360,15 @@ func (s *Server) deletePlaylistHandler(w http.ResponseWriter, r *http.Request) {
 			s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
 			return
 		}
-		if !user.AdminRole && !sp.Public && sp.UserID != user.ID {
+		if sp.UserID != user.ID && !user.AdminRole {
 			s.respondError(w, r, subsonic.NewError(subsonic.ErrUnauthorized))
 			return
 		}
-		plAPI, tracks, err := s.smartPlaylistToAPI(ctx, user.ID, sp)
-		if err != nil {
+		if err := s.store.SmartPlaylists.Delete(ctx, rawID); err != nil {
 			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 			return
 		}
-		entries := make([]types.Child, len(tracks))
-		for i, t := range tracks {
-			entries[i] = t.ToAPI()
-		}
-		resp := subsonic.NewResponse(nil)
-		resp.Playlist = &types.PlaylistWithSongs{
-			Playlist: plAPI,
-			Entry:    entries,
-		}
-		s.respond(w, r, resp)
+		s.respondOK(w, r)
 		return
 	}
 

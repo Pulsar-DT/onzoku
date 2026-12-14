@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -156,14 +157,7 @@ func stripLeadingArticle(s string) string {
 	return trimmed
 }
 
-var featingMarkers = []struct {
-	marker string
-	role   string
-}{
-	{" feat.", "feat"},
-	{" ft.", "ft"},
-	{" with ", "with"},
-}
+var featuringRe = regexp.MustCompile(`(?i) (?:feat\.|ft\.|with )`)
 
 var artistSeparators = []string{";", "/"}
 
@@ -282,42 +276,32 @@ type splitSeg struct {
 }
 
 func splitFeaturing(value string) []splitSeg {
-	type cut struct {
-		start int
-		end   int
-		role  string
-	}
-	var cuts []cut
-	lower := strings.ToLower(value)
-	for _, m := range featingMarkers {
-		for from := 0; ; {
-			pos := strings.Index(lower[from:], m.marker)
-			if pos < 0 {
-				break
-			}
-			abs := from + pos
-			cuts = append(cuts, cut{start: abs, end: abs + len(m.marker), role: m.role})
-			from = abs + len(m.marker)
-		}
-	}
-	if len(cuts) == 0 {
+	matches := featuringRe.FindAllStringIndex(value, -1)
+	if len(matches) == 0 {
 		return []splitSeg{{text: value}}
 	}
-	for i := 1; i < len(cuts); i++ {
-		for j := i; j > 0 && cuts[j].start < cuts[j-1].start; j-- {
-			cuts[j], cuts[j-1] = cuts[j-1], cuts[j]
-		}
-	}
-	out := []splitSeg{}
+	out := make([]splitSeg, 0, len(matches)+1)
 	prev := 0
-	for i, c := range cuts {
-		out = append(out, splitSeg{text: value[prev:c.start]})
-		end := len(value)
-		if i+1 < len(cuts) {
-			end = cuts[i+1].start
+	for i, m := range matches {
+		start, end := m[0], m[1]
+		if start > prev {
+			out = append(out, splitSeg{text: value[prev:start]})
 		}
-		out = append(out, splitSeg{text: value[c.end:end], role: c.role})
-		prev = end
+		segEnd := len(value)
+		if i+1 < len(matches) {
+			segEnd = matches[i+1][0]
+		}
+		role := ""
+		switch strings.ToLower(value[start:end]) {
+		case " feat.":
+			role = "feat"
+		case " ft.":
+			role = "ft"
+		case " with ":
+			role = "with"
+		}
+		out = append(out, splitSeg{text: value[end:segEnd], role: role})
+		prev = segEnd
 	}
 	return out
 }

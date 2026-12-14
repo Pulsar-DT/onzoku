@@ -312,7 +312,7 @@ func (s *Server) serveMedia(w http.ResponseWriter, r *http.Request, ctx context.
 	s.log.Info("stream: transcode", "id", track.ID, "profile", dec.Profile.ID, "reason", dec.Reason)
 	if err := s.serveTranscoded(w, r, track, dec.Profile); err != nil {
 		s.log.Warn("stream: transcode failed", "id", track.ID, "profile", dec.Profile.ID, "err", err)
-		if errors.Is(err, context.Canceled) {
+		if errors.Is(err, context.Canceled) || isStreamCommitted(err) {
 			return
 		}
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))

@@ -47,7 +47,7 @@ func readSidecarLRC(audioPath string) (lrcPath, text string, ok bool) {
 	cands := sidecarLRCPaths(audioPath)
 	for _, p := range cands {
 		if b, err := os.ReadFile(p); err == nil {
-			return p, string(b), true
+			return p, strings.TrimPrefix(string(b), "\uFEFF"), true
 		}
 	}
 	dir := filepath.Dir(audioPath)
@@ -73,7 +73,7 @@ func readSidecarLRC(audioPath string) (lrcPath, text string, ok bool) {
 		if name, found := byLower[strings.ToLower(filepath.Base(p))]; found {
 			actual := filepath.Join(dir, name)
 			if b, err := os.ReadFile(actual); err == nil {
-				return actual, string(b), true
+				return actual, strings.TrimPrefix(string(b), "\uFEFF"), true
 			}
 		}
 	}
@@ -94,11 +94,11 @@ func readSidecarLRCKnown(audioPath string, lrcFiles map[string]string) (lrcPath,
 		}
 		if actual != p {
 			if b, err := os.ReadFile(p); err == nil {
-				return p, string(b), true
+				return p, strings.TrimPrefix(string(b), "\uFEFF"), true
 			}
 		}
 		if b, err := os.ReadFile(actual); err == nil {
-			return actual, string(b), true
+			return actual, strings.TrimPrefix(string(b), "\uFEFF"), true
 		}
 	}
 	return "", "", false

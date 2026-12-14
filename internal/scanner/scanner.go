@@ -41,12 +41,14 @@ type Engine struct {
 	dataDir string
 	log     *slog.Logger
 
-	mu       sync.Mutex
-	active   map[int]bool
-	libOf    map[int]int
-	pauseReq map[int]bool
-	waitCh   chan struct{}
-	writeMu  sync.Mutex
+	mu            sync.Mutex
+	active        map[int]bool
+	libOf         map[int]int
+	pauseReq      map[int]bool
+	ingestedFiles map[int]map[string]bool
+	ingestedDirs  map[int]map[string]bool
+	waitCh        chan struct{}
+	writeMu       sync.Mutex
 
 	bgCtx context.Context
 	bgWG  sync.WaitGroup
@@ -206,8 +208,11 @@ func New(store *db.Store, paths []string, workers, batch int, dataDir string, lo
 	return &Engine{
 		store: store, paths: paths, workers: workers, batch: batch,
 		dataDir: dataDir, log: log, active: map[int]bool{},
-		libOf: map[int]int{}, pauseReq: map[int]bool{}, caaBase: caaBase,
-		rgSem: make(chan struct{}, rgSlots),
+		libOf: map[int]int{}, pauseReq: map[int]bool{},
+		ingestedFiles: map[int]map[string]bool{},
+		ingestedDirs:  map[int]map[string]bool{},
+		caaBase: caaBase,
+		rgSem:   make(chan struct{}, rgSlots),
 	}
 }
 
@@ -453,6 +458,14 @@ func (e *Engine) begin(id, libID int, root string) {
 func (e *Engine) beginLocked(id, libID int, root string, forced bool) {
 	e.active[id] = true
 	e.libOf[id] = libID
+	if e.ingestedFiles == nil {
+		e.ingestedFiles = map[int]map[string]bool{}
+	}
+	if e.ingestedDirs == nil {
+		e.ingestedDirs = map[int]map[string]bool{}
+	}
+	e.ingestedFiles[id] = map[string]bool{}
+	e.ingestedDirs[id] = map[string]bool{}
 	if e.waitCh == nil {
 		e.waitCh = make(chan struct{})
 	}
@@ -464,11 +477,57 @@ func (e *Engine) end(id int) {
 	delete(e.active, id)
 	delete(e.libOf, id)
 	delete(e.pauseReq, id)
+	delete(e.ingestedFiles, id)
+	delete(e.ingestedDirs, id)
 	if len(e.active) == 0 {
 		close(e.waitCh)
 		e.waitCh = nil
 	}
 	e.mu.Unlock()
+}
+
+func (e *Engine) recordIngested(absPath string) {
+	if absPath == "" {
+		return
+	}
+	cleanFile := filepath.Clean(absPath)
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if len(e.active) == 0 {
+		return
+	}
+	for id := range e.active {
+		if e.ingestedFiles[id] == nil {
+			e.ingestedFiles[id] = map[string]bool{}
+		}
+		e.ingestedFiles[id][cleanFile] = true
+		if e.ingestedDirs[id] == nil {
+			e.ingestedDirs[id] = map[string]bool{}
+		}
+		for dir := filepath.Dir(cleanFile); ; {
+			e.ingestedDirs[id][dir] = true
+			parent := filepath.Dir(dir)
+			if parent == dir {
+				break
+			}
+			dir = parent
+		}
+	}
+}
+
+func (e *Engine) mergeIngestedIntoKeep(scanID int, root string, keepFiles, keepDirs map[string]bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for p := range e.ingestedFiles[scanID] {
+		if underRoot(p, root) {
+			keepFiles[p] = true
+		}
+	}
+	for d := range e.ingestedDirs[scanID] {
+		if underRoot(d, root) {
+			keepDirs[d] = true
+		}
+	}
 }
 
 func (e *Engine) Status(ctx context.Context) (*types.ScanStatus, error) {
@@ -597,6 +656,7 @@ func (e *Engine) run(scanID int, root string, forced bool) {
 		keepDirs[d] = true
 	}
 	e.writeMu.Lock()
+	e.mergeIngestedIntoKeep(scanID, root, keepFiles, keepDirs)
 	if removed, err := e.store.Scanner.DeleteScanFilesNotIn(ctx, root, keepFiles); err == nil && removed > 0 {
 		e.log.Info("stale manifest rows deleted", "files", removed)
 	} else if err != nil {
@@ -803,6 +863,13 @@ func (e *Engine) walk(ctx context.Context, root string) (*walkResult, error) {
 			if os.IsNotExist(err) {
 				return nil
 			}
+			if os.IsPermission(err) || errors.Is(err, fs.ErrPermission) {
+				e.log.Warn("scan: skipping unreadable path", "path", path, "err", err)
+				if d != nil && d.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
 			return err
 		}
 		name := d.Name()
@@ -826,9 +893,23 @@ func (e *Engine) walk(ctx context.Context, root string) (*walkResult, error) {
 			}
 			return nil
 		}
-		fi, err := d.Info()
-		if err != nil {
-			return nil
+		var fi fs.FileInfo
+		if d.Type()&fs.ModeSymlink != 0 {
+			fi, err = os.Stat(path)
+			if err != nil {
+				if !os.IsNotExist(err) {
+					e.log.Warn("scan: skipping unreadable symlink", "path", path, "err", err)
+				}
+				return nil
+			}
+			if fi.IsDir() {
+				return nil
+			}
+		} else {
+			fi, err = d.Info()
+			if err != nil {
+				return nil
+			}
 		}
 		ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(path)), ".")
 		res.fileCount++

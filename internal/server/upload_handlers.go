@@ -699,14 +699,11 @@ func (s *Server) ingestUploadedAudio(ctx context.Context, tmpPath, uploadRoot, d
 	matched := s.findUploadMatch(ctx, libID, uploadRoot, cleanDst, parsed)
 	dst := cleanDst
 	preserveID := ""
+	oldPath := ""
 	if matched != nil {
 		preserveID = matched.ID
 		if matched.Path != cleanDst {
-			_ = os.Remove(matched.Path)
-			_ = s.store.Scanner.DeleteScanFileByPath(ctx, matched.Path)
-			if merr := s.store.Scanner.MoveTrack(ctx, matched.ID, cleanDst, destDir); merr != nil {
-				return nil, merr
-			}
+			oldPath = matched.Path
 		}
 	} else {
 		dst = uniqueUploadPath(destDir, name)
@@ -718,6 +715,14 @@ func (s *Server) ingestUploadedAudio(ctx context.Context, tmpPath, uploadRoot, d
 	if err != nil {
 		_ = os.Remove(dst)
 		return nil, err
+	}
+	if oldPath != "" {
+		if merr := s.store.Scanner.MoveTrack(ctx, matched.ID, cleanDst, destDir); merr != nil {
+			_ = os.Remove(dst)
+			return nil, merr
+		}
+		_ = os.Remove(oldPath)
+		_ = s.store.Scanner.DeleteScanFileByPath(ctx, oldPath)
 	}
 	return pf, nil
 }

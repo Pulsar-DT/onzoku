@@ -14,12 +14,15 @@
   .entry img { float: left; margin-right: .6rem; border-radius: 4px; }
   form { margin: 1rem 0; }
   .bad { color: #f87171; font-size: .9rem; }
+  .open-app { display: inline-block; margin: .75rem 0 1rem; padding: .5rem 1rem; border-radius: 6px; background: #3b82f6; color: #fff; text-decoration: none; font-weight: 500; font-size: .95rem; }
+  .open-app:hover { background: #2563eb; }
 </style>
 </head>
 <body>
 <h1>Onzoku share</h1>
 {{if .Description}}<p>{{.Description}}</p>{{end}}
 <p class="meta">by {{.Owner}}{{if .Expires}} &middot; expires {{.Expires}}{{end}}</p>
+<p><a class="open-app" href="{{.KikiteURL}}">Open in Kikite</a></p>
 {{if and .HasPassword (not .Unlocked)}}
 {{if .PasswordBad}}<p class="bad">Wrong password.</p>{{end}}
 <form method="post" action="/share/{{.ShareID}}">

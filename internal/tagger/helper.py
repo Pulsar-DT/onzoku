@@ -22,8 +22,37 @@ from typing import Any
 
 MAX_COVER_ART_BYTES = 10 * 1024 * 1024  # 10 MB
 COVER_ART_TIMEOUT_SECONDS = 10
+MAX_COVER_REDIRECTS = 5
 DEFAULT_PATH_TEMPLATE = "$albumartist/$album ($year)/$track - $title"
 DEFAULT_SINGLETON_TEMPLATE = "$artist/$title"
+
+_UUID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+
+
+def _is_trusted_cover_host(host: str) -> bool:
+    host = (host or "").strip().lower().rstrip(".")
+    if not host:
+        return False
+    if host in ("coverartarchive.org", "archive.org"):
+        return True
+    if host.endswith(".archive.org") and len(host) > len(".archive.org"):
+        return True
+    return False
+
+
+def _is_trusted_cover_url(raw_url: str) -> bool:
+    from urllib.parse import urlparse
+
+    parsed = urlparse(raw_url)
+    if parsed.scheme.lower() != "https":
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    if parsed.port is not None and parsed.port != 443:
+        return False
+    return _is_trusted_cover_host(parsed.hostname or "")
 
 
 def _int_or_zero(val: Any) -> int:
@@ -246,7 +275,7 @@ def _track_info_to_tags(
 
 def _cover_url_for_release(mbid: str) -> str:
     mbid = _str_or_empty(mbid)
-    if not mbid:
+    if not mbid or not _UUID_RE.match(mbid):
         return ""
     return f"https://coverartarchive.org/release/{mbid}/front-250"
 
@@ -411,30 +440,62 @@ def cmd_identify(payload: dict[str, Any]) -> dict[str, Any]:
 def _fetch_cover_art(url: str) -> bytes | None:
     if not url:
         return None
+    if not _is_trusted_cover_url(url):
+        print(f"warning: rejected untrusted cover art URL: {url}", file=sys.stderr)
+        return None
     try:
+        from urllib.parse import urljoin
+
         import requests
 
-        resp = requests.get(
-            url,
-            timeout=COVER_ART_TIMEOUT_SECONDS,
-            stream=True,
-            headers={"User-Agent": "Onzoku/1.0 (+https://github.com/rapidfuge/onzoku)"},
-        )
-        resp.raise_for_status()
-        chunks: list[bytes] = []
-        total = 0
-        for chunk in resp.iter_content(chunk_size=65536):
-            if not chunk:
+        headers = {"User-Agent": "Onzoku/1.0 (+https://github.com/rapidfuge/onzoku)"}
+        current_url = url
+        resp = None
+        for _ in range(MAX_COVER_REDIRECTS + 1):
+            resp = requests.get(
+                current_url,
+                timeout=COVER_ART_TIMEOUT_SECONDS,
+                stream=True,
+                allow_redirects=False,
+                headers=headers,
+            )
+            if resp.status_code in (301, 302, 303, 307, 308):
+                location = resp.headers.get("Location", "").strip()
+                resp.close()
+                if not location:
+                    return None
+                next_url = urljoin(current_url, location)
+                if not _is_trusted_cover_url(next_url):
+                    print(
+                        f"warning: rejected untrusted cover art redirect: {next_url}",
+                        file=sys.stderr,
+                    )
+                    return None
+                current_url = next_url
                 continue
-            total += len(chunk)
-            if total > MAX_COVER_ART_BYTES:
-                print(
-                    f"warning: cover art exceeds {MAX_COVER_ART_BYTES} bytes, skipping",
-                    file=sys.stderr,
-                )
-                return None
-            chunks.append(chunk)
-        return b"".join(chunks) if chunks else None
+            break
+        else:
+            print(f"warning: too many redirects fetching cover art from {url}", file=sys.stderr)
+            return None
+
+        try:
+            resp.raise_for_status()
+            chunks: list[bytes] = []
+            total = 0
+            for chunk in resp.iter_content(chunk_size=65536):
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > MAX_COVER_ART_BYTES:
+                    print(
+                        f"warning: cover art exceeds {MAX_COVER_ART_BYTES} bytes, skipping",
+                        file=sys.stderr,
+                    )
+                    return None
+                chunks.append(chunk)
+            return b"".join(chunks) if chunks else None
+        finally:
+            resp.close()
     except Exception as exc:
         print(f"warning: failed to fetch cover art from {url}: {exc}", file=sys.stderr)
         return None

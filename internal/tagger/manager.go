@@ -64,8 +64,11 @@ type Manager struct {
 	lastError      string
 	beetsVersion   string
 	versionChecked bool
+	closed         bool
 
-	wg sync.WaitGroup
+	ctx    context.Context
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
 }
 
 // NewManager creates a Manager backed by dataDir and loads persisted config and queue state.
@@ -73,6 +76,7 @@ func NewManager(dataDir string, logger *slog.Logger, onRescan func(ctx context.C
 	if logger == nil {
 		logger = slog.Default()
 	}
+	ctx, cancel := context.WithCancel(context.Background())
 	m := &Manager{
 		dataDir:  dataDir,
 		logger:   logger,
@@ -81,6 +85,8 @@ func NewManager(dataDir string, logger *slog.Logger, onRescan func(ctx context.C
 		lookPath: exec.LookPath,
 		config:   DefaultConfig(),
 		queue:    make([]*QueueItem, 0),
+		ctx:      ctx,
+		cancel:   cancel,
 	}
 	m.loadState()
 	return m
@@ -106,6 +112,18 @@ func (m *Manager) SetLookPath(fn func(string) (string, error)) {
 		return
 	}
 	m.lookPath = fn
+}
+
+// Close cancels any in-flight background install or identification tasks and waits for them to exit.
+func (m *Manager) Close() {
+	m.mu.Lock()
+	m.closed = true
+	cancel := m.cancel
+	m.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	m.wg.Wait()
 }
 
 // Wait blocks until all background tasks (installs and async upload identifications) complete.
@@ -269,6 +287,10 @@ func (m *Manager) StartInstall(ctx context.Context) error {
 	}
 
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return errors.New("tagger manager is closed")
+	}
 	if m.installing {
 		m.mu.Unlock()
 		return errors.New("beets installation is already in progress")
@@ -278,12 +300,12 @@ func (m *Manager) StartInstall(ctx context.Context) error {
 	m.lastError = ""
 	m.beetsVersion = ""
 	m.versionChecked = false
+	m.wg.Add(1)
 	m.mu.Unlock()
 
-	m.wg.Add(1)
 	go func() {
 		defer m.wg.Done()
-		bgCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Minute)
+		bgCtx, cancel := context.WithTimeout(m.ctx, 10*time.Minute)
 		defer cancel()
 
 		var logBuf strings.Builder
@@ -438,10 +460,17 @@ func (m *Manager) EnqueueUpload(ctx context.Context, libraryID int, sourceDir st
 	itemID := item.ID
 	filesCopy := append([]string(nil), files...)
 
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return &item, nil
+	}
 	m.wg.Add(1)
+	m.mu.Unlock()
+
 	go func() {
 		defer m.wg.Done()
-		bgCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Minute)
+		bgCtx, cancel := context.WithTimeout(m.ctx, 5*time.Minute)
 		defer cancel()
 
 		out, idErr := m.runIdentify(bgCtx, sourceDir, filesCopy)
@@ -878,6 +907,12 @@ func buildApplyTracks(item QueueItem, req ApplyRequest) ([]TrackTags, string, er
 	}
 
 	if len(req.Overrides) > 0 {
+		allowedFiles := make(map[string]struct{}, len(item.Files))
+		for _, f := range item.Files {
+			if f != "" {
+				allowedFiles[f] = struct{}{}
+			}
+		}
 		byPath := make(map[string]int, len(tracks))
 		for i, t := range tracks {
 			if t.Path != "" {
@@ -885,6 +920,11 @@ func buildApplyTracks(item QueueItem, req ApplyRequest) ([]TrackTags, string, er
 			}
 		}
 		for i, ov := range req.Overrides {
+			if ov.Path != "" {
+				if _, ok := allowedFiles[ov.Path]; !ok {
+					return nil, "", fmt.Errorf("override path %q is not in queue item files", ov.Path)
+				}
+			}
 			targetIdx := -1
 			if ov.Path != "" {
 				if idx, ok := byPath[ov.Path]; ok {

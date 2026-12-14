@@ -129,6 +129,14 @@ func Resolve(client Params, pref Pref, src Source, profiles []Profile) (*Decisio
 	}
 
 	if format != "" {
+		if format == "flac" {
+			if src.Codec == "flac" {
+				return &Decision{Raw: true, Reason: "native flac"}, nil
+			}
+			p := exactProfile(profiles, "flac", 0)
+			return &Decision{Profile: p,
+				Reason: fmt.Sprintf("%s source, format=%s", src.Codec, p.ID)}, nil
+		}
 		if format == src.Codec {
 			if maxBitRate > 0 && src.BitRate > 0 && src.BitRate > maxBitRate {
 				p := exactProfile(profiles, format, maxBitRate)
@@ -159,7 +167,38 @@ func Resolve(client Params, pref Pref, src Source, profiles []Profile) (*Decisio
 		Reason: fmt.Sprintf("maxBitRate=%d, %s source", maxBitRate, src.Codec)}, nil
 }
 
+var standardBitRates = []int{32, 48, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 512}
+
+func normalizeBitRate(format string, bitrate int) int {
+	if format == "flac" {
+		return 0
+	}
+	maxBR := 512
+	if format == "mp3" {
+		maxBR = 320
+	}
+	if bitrate <= standardBitRates[0] {
+		return standardBitRates[0]
+	}
+	if bitrate >= maxBR {
+		return maxBR
+	}
+	best := standardBitRates[0]
+	for _, step := range standardBitRates {
+		if step > maxBR {
+			break
+		}
+		if step <= bitrate {
+			best = step
+		} else {
+			break
+		}
+	}
+	return best
+}
+
 func exactProfile(profiles []Profile, format string, bitrate int) *Profile {
+	bitrate = normalizeBitRate(format, bitrate)
 	for i := range profiles {
 		p := &profiles[i]
 		if p.Format == format && p.BitRate == bitrate {

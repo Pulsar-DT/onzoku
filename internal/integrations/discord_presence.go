@@ -319,6 +319,25 @@ func (m *DiscordPresenceManager) buildPublicConfig(userID string, stored storedD
 	return cfg
 }
 
+// RemoveUser stops any active Discord Gateway client for userID and evicts their cached config.
+func (m *DiscordPresenceManager) RemoveUser(userID string) {
+	if m == nil || userID == "" {
+		return
+	}
+	var stopClient *discordUserClient
+	m.mu.Lock()
+	delete(m.cfgCache, userID)
+	if client, ok := m.clients[userID]; ok {
+		delete(m.clients, userID)
+		stopClient = client
+	}
+	m.mu.Unlock()
+
+	if stopClient != nil {
+		stopClient.stop()
+	}
+}
+
 // UpdatePlayback pushes a playback state update for userID.
 // Returns immediately with zero network activity if the user has not enabled Discord presence.
 func (m *DiscordPresenceManager) UpdatePlayback(userID string, state DiscordPlaybackState) {
@@ -343,6 +362,12 @@ func (m *DiscordPresenceManager) UpdatePlayback(userID string, state DiscordPlay
 		m.mu.Unlock()
 		return
 	}
+	cached, ok := m.cfgCache[userID]
+	if !ok || !cached.Enabled || cached.EncryptedToken == "" {
+		m.mu.Unlock()
+		return
+	}
+	stored = cached
 	client, ok := m.clients[userID]
 	if !ok {
 		if !state.Playing {

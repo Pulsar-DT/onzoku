@@ -72,6 +72,25 @@ func (c *rewritingConn) Ping(ctx context.Context) error {
 	return nil
 }
 
+func (c *rewritingConn) ResetSession(ctx context.Context) error {
+	if sr, ok := c.conn.(driver.SessionResetter); ok {
+		return sr.ResetSession(ctx)
+	}
+	return nil
+}
+
+func (c *rewritingConn) IsValid() bool {
+	if v, ok := c.conn.(driver.Validator); ok {
+		return v.IsValid()
+	}
+	return true
+}
+
+var (
+	_ driver.SessionResetter = (*rewritingConn)(nil)
+	_ driver.Validator       = (*rewritingConn)(nil)
+)
+
 func (c *rewritingConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
 	u, err := translateUpsert(query)
 	if err != nil {

@@ -92,6 +92,7 @@ type execWorkerStarter struct{}
 func (execWorkerStarter) StartWorker(ctx context.Context, pythonPath, analyzerPath string, env []string) (WorkerProcess, error) {
 	cmd := exec.CommandContext(ctx, pythonPath, analyzerPath, "--worker")
 	cmd.Env = append(os.Environ(), env...)
+	configureWorkerCmd(cmd)
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -191,11 +192,10 @@ func (w *execWorkerProcess) Close() error {
 
 		select {
 		case err := <-done:
+			killWorkerProcessGroup(w.cmd)
 			w.closeErr = err
 		case <-time.After(3 * time.Second):
-			if w.cmd.Process != nil {
-				_ = w.cmd.Process.Kill()
-			}
+			killWorkerProcessGroup(w.cmd)
 			w.closeErr = <-done
 		}
 	})

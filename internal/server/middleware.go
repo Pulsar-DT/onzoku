@@ -441,7 +441,7 @@ func (s *Server) accessLog(next http.Handler) http.Handler {
 		}
 		s.log.Debug("request",
 			"method", r.Method,
-			"path", r.URL.Path,
+			"path", accessLogPath(r.URL.Path),
 			"query", accessLogQuery(r),
 			"user", accessLogUser(r),
 			"status", status,
@@ -450,9 +450,16 @@ func (s *Server) accessLog(next http.Handler) http.Handler {
 	})
 }
 
+func accessLogPath(path string) string {
+	if strings.HasPrefix(path, "/invite/") && len(path) > len("/invite/") {
+		return "/invite/***"
+	}
+	return path
+}
+
 func isRedactedQueryParam(k string) bool {
 	switch strings.ToLower(k) {
-	case "p", "t", "s", "apikey", "apitoken", "password", "pass", "token", "secret", "auth", "key":
+	case "p", "t", "s", "apikey", "apitoken", "password", "pass", "token", "secret", "auth", "key", "guesttoken", "code", "transcodeparams":
 		return true
 	}
 	return false

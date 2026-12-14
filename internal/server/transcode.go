@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -108,9 +109,39 @@ func (t *transcoder) ffmpegReady() bool {
 	return t.ffmpegFound
 }
 
+func trackCacheTag(trackID string) string {
+	sum := sha256.Sum256([]byte(trackID))
+	return hex.EncodeToString(sum[:])[:16]
+}
+
 func entryName(trackID string, mtime int64, profileID, suffix string) string {
 	sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%d\x00%s", trackID, mtime, profileID)))
-	return fmt.Sprintf("t-%s-%s%s", trackID, hex.EncodeToString(sum[:])[:16], suffix)
+	return fmt.Sprintf("t-%s-%s%s", trackCacheTag(trackID), hex.EncodeToString(sum[:])[:16], suffix)
+}
+
+func (t *transcoder) cachePathFor(trackID string, mtime int64, profileID, suffix string) (string, error) {
+	if t.dir == "" {
+		return "", errors.New("transcode cache dir not configured")
+	}
+	baseDir := filepath.Clean(t.dir)
+	name := entryName(trackID, mtime, profileID, suffix)
+	p := filepath.Clean(filepath.Join(baseDir, name))
+	if err := assertPathInDir(baseDir, p); err != nil {
+		return "", err
+	}
+	return p, nil
+}
+
+func assertPathInDir(baseDir, targetPath string) error {
+	base := filepath.Clean(baseDir)
+	target := filepath.Clean(targetPath)
+	rel, err := filepath.Rel(base, target)
+	if err != nil || rel == "." || rel == ".." ||
+		strings.HasPrefix(rel, ".."+string(filepath.Separator)) ||
+		filepath.IsAbs(rel) || strings.ContainsAny(rel, "/\\") {
+		return fmt.Errorf("transcode cache path %q escapes dir %q", targetPath, baseDir)
+	}
+	return nil
 }
 
 // InvalidateTracks drops every cache entry for the given track ids (scanner re-parse hook).
@@ -122,8 +153,9 @@ func (t *transcoder) InvalidateTracks(trackIDs []string) {
 	if err != nil {
 		return
 	}
-	ids := make(map[string]struct{}, len(trackIDs))
+	ids := make(map[string]struct{}, len(trackIDs)*2)
 	for _, id := range trackIDs {
+		ids[trackCacheTag(id)] = struct{}{}
 		ids[id] = struct{}{}
 	}
 	for _, e := range entries {
@@ -282,6 +314,9 @@ func (t *transcoder) encode(ctx context.Context, src string, profile *transcode.
 	var tmp *os.File
 	var tmpBuf *bufio.Writer
 	if cachePath != "" {
+		if err := assertPathInDir(t.dir, cachePath); err != nil {
+			return err
+		}
 		var err error
 		tmp, err = os.CreateTemp(t.dir, "t-*.tmp")
 		if err != nil {

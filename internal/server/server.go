@@ -85,8 +85,11 @@ type Server struct {
 	uploadBatchMu sync.Mutex
 	uploadBatches map[string]*uploadBatch
 
-	shareVisitMu sync.Mutex
-	shareVisits  map[string]time.Time
+	shareVisitMu      sync.Mutex
+	shareVisits       map[string]time.Time
+	guestAuthLimiter  *sharePassRateLimiter
+	inviteAuthLimiter *sharePassRateLimiter
+	inviteRedeemMu    sync.Mutex
 
 	startedAt time.Time
 
@@ -114,7 +117,9 @@ func NewServer(conf *config.Config, logger *logging.Logger) (*Server, error) {
 		startedAt:     time.Now(),
 		bgCtx:         bgCtx,
 		bgCancel:      bgCancel,
-		uploadBatches: make(map[string]*uploadBatch),
+		uploadBatches:     make(map[string]*uploadBatch),
+		guestAuthLimiter:  newSharePassRateLimiter(guestAuthMaxFailures, guestAuthWindow),
+		inviteAuthLimiter: newSharePassRateLimiter(inviteAuthMaxFailures, inviteAuthWindow),
 		lyricProv:     newLyricsProvider(logger.With("lyrics"), conf.DataDir),
 		transcoder: newTranscoder(conf.FFmpegPath, conf.TranscodeDir, conf.Cache.TranscodeMB,
 			conf.TranscodeWork, logger.With("transcode")),
@@ -210,7 +215,7 @@ func (s *Server) Init() (err error) {
 				ID:                  subsonic.GenerateID(),
 				UserName:            "admin",
 				Name:                "admin",
-				Email:               "admin@admin.admin",
+				Email:               "",
 				Password:            pass,
 				LdapAuthenticated:   false,
 				LastLoginAt:         sql.NullTime{Time: time.Now(), Valid: true},
@@ -654,6 +659,7 @@ func (s *Server) Shutdown() {
 		}
 
 		if s.tagger != nil {
+			s.tagger.Close()
 			s.tagger.Wait()
 		}
 		if s.sonic != nil {

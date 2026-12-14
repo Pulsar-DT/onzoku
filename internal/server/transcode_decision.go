@@ -89,6 +89,12 @@ func (s *Server) decideTranscode(r *http.Request, track *db.TrackModel, info *ty
 	}
 	d := &types.TranscodeDecision{SourceStream: src}
 
+	mediaType := r.Form.Get("mediaType")
+	mediaID := r.Form.Get("mediaId")
+	if mediaID == "" {
+		mediaID = track.ID
+	}
+
 	if info == nil {
 		user := subsonic.UserFromContext(r.Context())
 		dec, err := s.resolveDecision(r.Context(), user, r, track)
@@ -104,7 +110,7 @@ func (s *Server) decideTranscode(r *http.Request, track *db.TrackModel, info *ty
 			d.ErrorReason = "ffmpeg unavailable"
 			return d
 		}
-		tok := s.mintTranscodeParams(r.Form.Get("mediaType"), track, dec.Profile)
+		tok := s.mintTranscodeParams(mediaID, mediaType, dec.Profile)
 		if tok == "" {
 			d.ErrorReason = "failed to mint transcode params"
 			return d
@@ -116,7 +122,16 @@ func (s *Server) decideTranscode(r *http.Request, track *db.TrackModel, info *ty
 		return d
 	}
 
+	user := subsonic.UserFromContext(r.Context())
+	userMaxBitRate := 0
+	if user != nil && user.MaxBitRate > 0 {
+		userMaxBitRate = user.MaxBitRate
+	}
+
 	d.CanDirectPlay = s.clientCanDirectPlay(info, container, codec, bitrateBps)
+	if d.CanDirectPlay && userMaxBitRate > 0 && track.BitRate > userMaxBitRate {
+		d.CanDirectPlay = false
+	}
 
 	if len(info.TranscodingProfiles) > 0 && s.transcoder.ffmpegReady() {
 		profiles, err := s.store.Transcode.ListProfiles(r.Context())
@@ -132,8 +147,11 @@ func (s *Server) decideTranscode(r *http.Request, track *db.TrackModel, info *ty
 			if budget <= 0 {
 				budget = 100000
 			}
+			if userMaxBitRate > 0 && budget > userMaxBitRate {
+				budget = userMaxBitRate
+			}
 			if p := transcode.PickBest(enabled, budget); p != nil {
-				tok := s.mintTranscodeParams(r.Form.Get("mediaType"), track, p)
+				tok := s.mintTranscodeParams(mediaID, mediaType, p)
 				if tok == "" {
 					d.CanTranscode = false
 					d.ErrorReason = "failed to mint transcode params"
@@ -233,10 +251,10 @@ func streamDetailsForProfile(p *transcode.Profile) *types.StreamDetails {
 	}
 }
 
-func (s *Server) mintTranscodeParams(mediaType string, track *db.TrackModel, profile *transcode.Profile) string {
-	tok, err := MintTranscodeParams(track.ID, mediaType, profile)
+func (s *Server) mintTranscodeParams(mediaID, mediaType string, profile *transcode.Profile) string {
+	tok, err := MintTranscodeParams(mediaID, mediaType, profile)
 	if err != nil {
-		s.log.Warn("transcodeParams: mint", "track", track.ID, "err", err)
+		s.log.Warn("transcodeParams: mint", "mediaId", mediaID, "err", err)
 		return ""
 	}
 	return tok

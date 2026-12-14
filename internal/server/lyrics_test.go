@@ -120,6 +120,18 @@ func TestParseLyricsNegativeOffset(t *testing.T) {
 	}
 }
 
+func TestHasLRCWithUTF8BOM(t *testing.T) {
+	if !hasLRC("\uFEFF[00:01.00] Hello world") {
+		t.Error("hasLRC with UTF-8 BOM + timestamp = false, want true")
+	}
+	if !hasLRC("\uFEFF[ti:Song]\n[00:01.00] Hello") {
+		t.Error("hasLRC with UTF-8 BOM + metadata tag = false, want true")
+	}
+	if hasLRC("\uFEFFPlain lyrics without timestamps") {
+		t.Error("hasLRC with UTF-8 BOM + plain lyrics = true, want false")
+	}
+}
+
 func TestParseLyricsSections(t *testing.T) {
 	in := "[Intro]\n[00:00.00] a\n[Verse 2]\n[00:01.00] b\n[CHORUS]\n[00:02.00] c\n"
 	p, _ := parseLyrics(in)
