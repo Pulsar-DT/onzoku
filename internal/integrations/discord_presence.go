@@ -725,13 +725,14 @@ func (c *discordUserClient) run() {
 		}
 	}
 
-	disconnect := func(sendClear bool) {
+	disconnect := func(sendClear bool) error {
 		stopTimer(&idleTimer, &idleCh)
 		if hbTicker != nil {
 			hbTicker.Stop()
 			hbTicker = nil
 			hbCh = nil
 		}
+		var readErr error
 		if conn != nil {
 			if sendClear {
 				_ = c.writePresence(conn, DiscordPlaybackState{Playing: false}, discordPresenceOptions{ShowWhenPaused: false})
@@ -743,19 +744,21 @@ func (c *discordUserClient) run() {
 			)
 			_ = conn.Close()
 			if readDone != nil {
-				if err := <-readDone; err != nil && c.mgr.log != nil {
-					c.mgr.log.Debug("discord gateway reader closed on disconnect", "err", err)
+				readErr = <-readDone
+				if readErr != nil && c.mgr.log != nil {
+					c.mgr.log.Debug("discord gateway reader closed on disconnect", "err", readErr)
 				}
 				readDone = nil
 			}
 			conn = nil
 			hbReqCh = nil
 		}
+		return readErr
 	}
 
 	defer func() {
 		stopTimer(&rateTimer, &rateCh)
-		disconnect(true)
+		_ = disconnect(true)
 	}()
 
 	connect := func() error {
@@ -870,6 +873,32 @@ func (c *discordUserClient) run() {
 		return nil
 	}
 
+	handleWriteFailure := func(op string, err error) {
+		var rerr error
+		if readDone != nil {
+			select {
+			case rerr = <-readDone:
+				readDone = nil
+			case <-time.After(50 * time.Millisecond):
+			}
+		}
+		if derr := disconnect(false); rerr == nil {
+			rerr = derr
+		}
+		if isDiscordAuthFailedErr(rerr) {
+			stopTimer(&rateTimer, &rateCh)
+			c.markAuthFailed()
+			c.mgr.log.Warn("discord presence: authentication failed (close 4004), stopping retries until config is updated", "userId", c.userID)
+			return
+		}
+		if op == "heartbeat" {
+			c.mgr.log.Debug("discord presence: heartbeat write failed", "userId", c.userID, "err", err)
+		} else {
+			c.mgr.log.Warn("discord presence: presence update failed", "userId", c.userID, "err", err)
+		}
+		c.setStatus(discordStatusError, err.Error())
+	}
+
 	sendHeartbeat := func() {
 		if conn == nil {
 			return
@@ -885,9 +914,7 @@ func (c *discordUserClient) run() {
 		})
 		_ = conn.SetWriteDeadline(time.Time{})
 		if err != nil {
-			c.mgr.log.Debug("discord presence: heartbeat write failed", "userId", c.userID, "err", err)
-			disconnect(false)
-			c.setStatus(discordStatusError, err.Error())
+			handleWriteFailure("heartbeat", err)
 		}
 	}
 
@@ -949,9 +976,7 @@ func (c *discordUserClient) run() {
 			return
 		}
 		if err := c.writePresence(conn, st, opts); err != nil {
-			c.mgr.log.Warn("discord presence: presence update failed", "userId", c.userID, "err", err)
-			disconnect(false)
-			c.setStatus(discordStatusError, err.Error())
+			handleWriteFailure("presence", err)
 			return
 		}
 		lastSentAt = time.Now()
@@ -976,7 +1001,7 @@ func (c *discordUserClient) run() {
 		case <-idleCh:
 			idleTimer = nil
 			idleCh = nil
-			disconnect(false)
+			_ = disconnect(false)
 			c.setStatus(discordStatusIdle, "")
 		case <-hbCh:
 			sendHeartbeat()
