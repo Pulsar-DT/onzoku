@@ -519,7 +519,7 @@ func (c *discordUserClient) run() {
 			)
 			_ = conn.Close()
 			if readDone != nil {
-				<-readDone
+				_ = <-readDone
 				readDone = nil
 			}
 			conn = nil
