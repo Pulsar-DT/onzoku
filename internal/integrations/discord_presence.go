@@ -519,7 +519,9 @@ func (c *discordUserClient) run() {
 			)
 			_ = conn.Close()
 			if readDone != nil {
-				_ = <-readDone
+				if err := <-readDone; err != nil && c.mgr.log != nil {
+					c.mgr.log.Debug("discord gateway reader closed on disconnect", "err", err)
+				}
 				readDone = nil
 			}
 			conn = nil
