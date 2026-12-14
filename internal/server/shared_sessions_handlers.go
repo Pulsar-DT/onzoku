@@ -75,6 +75,15 @@ func writeSessionError(w http.ResponseWriter, err error) {
 	})
 }
 
+func (s *Server) decorateSessionPublicURL(sess SharedSession) SharedSession {
+	if pub := s.effectivePublicURL(); isPubliclyReachableURL(pub) {
+		sess.PublicURL = pub
+	} else {
+		sess.PublicURL = ""
+	}
+	return sess
+}
+
 func (s *Server) onzokuSessionsListHandler(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeOnzokuError(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -86,6 +95,9 @@ func (s *Server) onzokuSessionsListHandler(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	sessions, serverNowMs := s.sharedSessions.ListForUser(user.Username)
+	for i := range sessions {
+		sessions[i] = s.decorateSessionPublicURL(sessions[i])
+	}
 	writeOnzokuJSON(w, http.StatusOK, map[string]any{
 		"sessions":    sessions,
 		"serverNowMs": serverNowMs,
@@ -113,7 +125,7 @@ func (s *Server) onzokuSessionsCreateHandler(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	writeOnzokuJSON(w, http.StatusOK, map[string]any{
-		"session":     sess,
+		"session":     s.decorateSessionPublicURL(sess),
 		"serverNowMs": serverNowMs,
 	})
 }
@@ -158,7 +170,7 @@ func (s *Server) onzokuSessionsJoinHandler(w http.ResponseWriter, r *http.Reques
 			return
 		}
 		writeOnzokuJSON(w, http.StatusOK, map[string]any{
-			"session":     sess,
+			"session":     s.decorateSessionPublicURL(sess),
 			"serverNowMs": serverNowMs,
 		})
 		return
@@ -173,7 +185,7 @@ func (s *Server) onzokuSessionsJoinHandler(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	writeOnzokuJSON(w, http.StatusOK, map[string]any{
-		"session":     sess,
+		"session":     s.decorateSessionPublicURL(sess),
 		"serverNowMs": serverNowMs,
 	})
 }
@@ -204,7 +216,8 @@ func (s *Server) onzokuSessionsLeaveHandler(w http.ResponseWriter, r *http.Reque
 		"serverNowMs": serverNowMs,
 	}
 	if sess != nil {
-		resp["session"] = sess
+		dec := s.decorateSessionPublicURL(*sess)
+		resp["session"] = &dec
 	}
 	writeOnzokuJSON(w, http.StatusOK, resp)
 }
@@ -244,7 +257,7 @@ func (s *Server) onzokuSessionsCommandHandler(w http.ResponseWriter, r *http.Req
 				return
 			}
 			writeOnzokuJSON(w, http.StatusOK, map[string]any{
-				"session":     sess,
+				"session":     s.decorateSessionPublicURL(sess),
 				"serverNowMs": serverNowMs,
 			})
 			return
@@ -256,7 +269,7 @@ func (s *Server) onzokuSessionsCommandHandler(w http.ResponseWriter, r *http.Req
 		return
 	}
 	writeOnzokuJSON(w, http.StatusOK, map[string]any{
-		"session":     sess,
+		"session":     s.decorateSessionPublicURL(sess),
 		"serverNowMs": serverNowMs,
 	})
 }
@@ -287,7 +300,7 @@ func (s *Server) streamSessionSSE(w http.ResponseWriter, r *http.Request, sessio
 	w.WriteHeader(http.StatusOK)
 
 	if err := writeSSEEvent(w, rc, "snapshot", map[string]any{
-		"session":     snap,
+		"session":     s.decorateSessionPublicURL(snap),
 		"serverNowMs": serverNowMs,
 	}); err != nil {
 		return
@@ -309,7 +322,7 @@ func (s *Server) streamSessionSSE(w http.ResponseWriter, r *http.Request, sessio
 				return
 			}
 			if err := writeSSEEvent(w, rc, "state", map[string]any{
-				"session":     state,
+				"session":     s.decorateSessionPublicURL(state),
 				"serverNowMs": s.sharedSessions.nowMs(),
 			}); err != nil {
 				return
@@ -395,7 +408,7 @@ func (s *Server) onzokuSessionsGuestJoinHandler(w http.ResponseWriter, r *http.R
 		return
 	}
 	writeOnzokuJSON(w, http.StatusOK, map[string]any{
-		"session":     sess,
+		"session":     s.decorateSessionPublicURL(sess),
 		"guestToken":  guestToken,
 		"serverNowMs": serverNowMs,
 	})
@@ -463,7 +476,7 @@ func (s *Server) onzokuSessionsGuestStateHandler(w http.ResponseWriter, r *http.
 		return
 	}
 	writeOnzokuJSON(w, http.StatusOK, map[string]any{
-		"session":     snap,
+		"session":     s.decorateSessionPublicURL(snap),
 		"serverNowMs": serverNowMs,
 	})
 }
@@ -493,7 +506,7 @@ func (s *Server) onzokuSessionsGuestCommandHandler(w http.ResponseWriter, r *htt
 		return
 	}
 	writeOnzokuJSON(w, http.StatusOK, map[string]any{
-		"session":     sess,
+		"session":     s.decorateSessionPublicURL(sess),
 		"serverNowMs": serverNowMs,
 	})
 }
@@ -528,7 +541,8 @@ func (s *Server) onzokuSessionsGuestLeaveHandler(w http.ResponseWriter, r *http.
 		"serverNowMs": serverNowMs,
 	}
 	if sess != nil {
-		resp["session"] = sess
+		dec := s.decorateSessionPublicURL(*sess)
+		resp["session"] = &dec
 	}
 	writeOnzokuJSON(w, http.StatusOK, resp)
 }

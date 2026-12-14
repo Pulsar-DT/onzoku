@@ -49,6 +49,9 @@ func TestRuntimeSettingsGetAndLiveUpdate(t *testing.T) {
 	if got.Settings.UploadFolder != "Uploads" {
 		t.Fatalf("UploadFolder = %q, want Uploads", got.Settings.UploadFolder)
 	}
+	if got.Settings.PublicURL != "" {
+		t.Fatalf("PublicURL = %q, want empty by default", got.Settings.PublicURL)
+	}
 
 	// Verify federatedSessions is NOT advertised initially.
 	extReq := httptest.NewRequest(http.MethodGet, "http://localhost/rest/getOpenSubsonicExtensions.view?u=admin&p=password&v=1.16.1&c=test&f=json", nil)
@@ -68,7 +71,8 @@ func TestRuntimeSettingsGetAndLiveUpdate(t *testing.T) {
 		"scanInterval": "6h",
 		"computeReplayGain": false,
 		"uploadFolder": "Incoming/Music",
-		"logLevel": "warn"
+		"logLevel": "warn",
+		"publicUrl": "  https://music.example.com/  "
 	}`
 	postReq := httptest.NewRequest(http.MethodPost, "http://localhost/rest/onzoku/settings?u=admin&p=password&v=1.16.1&c=test&f=json", strings.NewReader(payload))
 	postReq.Header.Set("Content-Type", "application/json")
@@ -102,6 +106,12 @@ func TestRuntimeSettingsGetAndLiveUpdate(t *testing.T) {
 	if updated.Settings.LogLevel != "warn" {
 		t.Fatalf("LogLevel = %q, want warn", updated.Settings.LogLevel)
 	}
+	if updated.Settings.PublicURL != "https://music.example.com" {
+		t.Fatalf("PublicURL = %q, want https://music.example.com", updated.Settings.PublicURL)
+	}
+	if srv.effectivePublicURL() != "https://music.example.com" {
+		t.Fatalf("effectivePublicURL() = %q, want https://music.example.com", srv.effectivePublicURL())
+	}
 	if srv.logger.Level() != "warn" {
 		t.Fatalf("live logger level = %q, want warn", srv.logger.Level())
 	}
@@ -129,7 +139,7 @@ func TestRuntimeSettingsGetAndLiveUpdate(t *testing.T) {
 		t.Fatal("expected FederationEnabled=false after partial POST")
 	}
 	// Unspecified fields must be preserved by partial POST.
-	if afterDisable.Settings.FederationCacheMB != 1024 || afterDisable.Settings.LogLevel != "warn" {
+	if afterDisable.Settings.FederationCacheMB != 1024 || afterDisable.Settings.LogLevel != "warn" || afterDisable.Settings.PublicURL != "https://music.example.com" {
 		t.Fatalf("partial POST clobbered unspecified fields: %+v", afterDisable.Settings)
 	}
 	if afterDisable.Settings.ScanInterval != "" {
@@ -179,7 +189,8 @@ func TestRuntimeSettingsPersistenceAcrossReload(t *testing.T) {
 		"scanInterval": "1h",
 		"computeReplayGain": false,
 		"uploadFolder": "DropBox",
-		"logLevel": "error"
+		"logLevel": "error",
+		"publicUrl": "https://persisted.example.com/"
 	}`))
 	postReq.Header.Set("Content-Type", "application/json")
 	postRec := httptest.NewRecorder()
@@ -218,8 +229,11 @@ func TestRuntimeSettingsPersistenceAcrossReload(t *testing.T) {
 	if !got.Settings.WatchEnabled || got.Settings.WatchDebounceSeconds != 15 {
 		t.Fatalf("boot 2 watch settings not persisted: %+v", got.Settings)
 	}
-	if got.Settings.ScanInterval != "1h" || got.Settings.ComputeReplayGain || got.Settings.UploadFolder != "DropBox" || got.Settings.LogLevel != "error" {
+	if got.Settings.ScanInterval != "1h" || got.Settings.ComputeReplayGain || got.Settings.UploadFolder != "DropBox" || got.Settings.LogLevel != "error" || got.Settings.PublicURL != "https://persisted.example.com" {
 		t.Fatalf("boot 2 settings mismatch: %+v", got.Settings)
+	}
+	if srv2.effectivePublicURL() != "https://persisted.example.com" {
+		t.Fatalf("boot 2 effectivePublicURL = %q, want https://persisted.example.com", srv2.effectivePublicURL())
 	}
 	if srv2.logger.Level() != "error" {
 		t.Fatalf("boot 2 logger level = %q, want error", srv2.logger.Level())
@@ -292,6 +306,10 @@ func TestRuntimeSettingsValidationErrors(t *testing.T) {
 		{"uploadFolder traversal", `{"uploadFolder":"../outside"}`},
 		{"uploadFolder nested traversal", `{"uploadFolder":"a/../../outside"}`},
 		{"uploadFolder absolute", `{"uploadFolder":"/etc/passwd"}`},
+		{"publicUrl bad scheme ftp", `{"publicUrl":"ftp://music.example.com"}`},
+		{"publicUrl missing scheme", `{"publicUrl":"music.example.com"}`},
+		{"publicUrl missing host", `{"publicUrl":"https://"}`},
+		{"publicUrl javascript scheme", `{"publicUrl":"javascript:alert(1)"}`},
 	}
 
 	for _, tc := range cases {
@@ -316,5 +334,150 @@ func TestRuntimeSettingsValidationErrors(t *testing.T) {
 	after := srv.GetRuntimeSettings()
 	if after != before {
 		t.Fatalf("settings mutated after invalid updates: before=%+v after=%+v", before, after)
+	}
+}
+
+func TestPublicCoverURLBaseLiveAndFallback(t *testing.T) {
+	srv := newTestServer(t)
+	defer srv.Shutdown()
+	router := srv.Router()
+
+	// Ensure PublicURL starts empty.
+	srv.config.PublicURL = ""
+
+	// 1. Falls back to X-Forwarded-Proto + X-Forwarded-Host when PublicURL is unset.
+	reqProxy := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:4533/rest/getAlbumInfo2.view", nil)
+	reqProxy.Header.Set("X-Forwarded-Proto", "https")
+	reqProxy.Header.Set("X-Forwarded-Host", "proxy.example.com")
+	if got := srv.publicCoverURLBase(reqProxy); got != "https://proxy.example.com" {
+		t.Fatalf("publicCoverURLBase(proxy) = %q, want https://proxy.example.com", got)
+	}
+
+	// 2. Falls back to r.Host when X-Forwarded-Host is absent.
+	reqLAN := httptest.NewRequest(http.MethodGet, "http://192.168.1.25:4533/rest/getAlbumInfo2.view", nil)
+	if got := srv.publicCoverURLBase(reqLAN); got != "http://192.168.1.25:4533" {
+		t.Fatalf("publicCoverURLBase(LAN) = %q, want http://192.168.1.25:4533", got)
+	}
+
+	// 3. Falls back to config.PublicURLBase() when r is nil or host is empty.
+	reqEmptyHost := httptest.NewRequest(http.MethodGet, "http://localhost/rest/getAlbumInfo2.view", nil)
+	reqEmptyHost.Host = ""
+	wantFallback := srv.config.PublicURLBase()
+	if got := srv.publicCoverURLBase(nil); got != wantFallback {
+		t.Fatalf("publicCoverURLBase(nil) = %q, want %q", got, wantFallback)
+	}
+	if got := srv.publicCoverURLBase(reqEmptyHost); got != wantFallback {
+		t.Fatalf("publicCoverURLBase(emptyHost) = %q, want %q", got, wantFallback)
+	}
+
+	// 4. Live update of publicUrl takes precedence over X-Forwarded-Host and r.Host.
+	postReq := httptest.NewRequest(http.MethodPost, "http://localhost/rest/onzoku/settings?u=admin&p=password&v=1.16.1&c=test&f=json", strings.NewReader(`{"publicUrl":"https://live.example.com/"}`))
+	postReq.Header.Set("Content-Type", "application/json")
+	postRec := httptest.NewRecorder()
+	router.ServeHTTP(postRec, postReq)
+	if postRec.Code != http.StatusOK {
+		t.Fatalf("POST publicUrl status = %d, want 200 (body=%s)", postRec.Code, postRec.Body.String())
+	}
+	if got := srv.publicCoverURLBase(reqProxy); got != "https://live.example.com" {
+		t.Fatalf("publicCoverURLBase(live override) = %q, want https://live.example.com", got)
+	}
+	if got := srv.publicCoverURLBase(reqLAN); got != "https://live.example.com" {
+		t.Fatalf("publicCoverURLBase(live override LAN) = %q, want https://live.example.com", got)
+	}
+
+	// 5. Clearing publicUrl live restores X-Forwarded-Host fallback.
+	clearReq := httptest.NewRequest(http.MethodPost, "http://localhost/rest/onzoku/settings?u=admin&p=password&v=1.16.1&c=test&f=json", strings.NewReader(`{"publicUrl":""}`))
+	clearReq.Header.Set("Content-Type", "application/json")
+	clearRec := httptest.NewRecorder()
+	router.ServeHTTP(clearRec, clearReq)
+	if clearRec.Code != http.StatusOK {
+		t.Fatalf("POST clear publicUrl status = %d, want 200 (body=%s)", clearRec.Code, clearRec.Body.String())
+	}
+	if got := srv.publicCoverURLBase(reqProxy); got != "https://proxy.example.com" {
+		t.Fatalf("publicCoverURLBase(after clear) = %q, want https://proxy.example.com", got)
+	}
+}
+
+func TestSharedSessionPublicURLPropagation(t *testing.T) {
+	srv := newTestServer(t)
+	defer srv.Shutdown()
+	router := srv.Router()
+
+	setPublicURL := func(raw string) {
+		t.Helper()
+		body, _ := json.Marshal(map[string]string{"publicUrl": raw})
+		req := httptest.NewRequest(http.MethodPost, "http://localhost/rest/onzoku/settings?u=admin&p=password&v=1.16.1&c=test&f=json", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("set publicUrl=%q status=%d body=%s", raw, rec.Code, rec.Body.String())
+		}
+	}
+
+	createAsAlice := func() (SharedSession, string) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "http://192.168.1.10/rest/onzoku/sessions/create?u=alice&p=wonderland&v=1.16.1&c=test&f=json", strings.NewReader(`{"name":"LAN Room","deviceId":"alice-dev-1","deviceName":"Alice PC"}`))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("create session status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		var resp struct {
+			Session SharedSession `json:"session"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode create session: %v", err)
+		}
+		return resp.Session, rec.Body.String()
+	}
+
+	listAsAlice := func() ([]SharedSession, string) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "http://192.168.1.10/rest/onzoku/sessions?u=alice&p=wonderland&v=1.16.1&c=test&f=json", nil)
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("list sessions status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		var resp struct {
+			Sessions []SharedSession `json:"sessions"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode list sessions: %v", err)
+		}
+		return resp.Sessions, rec.Body.String()
+	}
+
+	// 1. Empty publicUrl -> omitted from session JSON.
+	sess, raw := createAsAlice()
+	if sess.PublicURL != "" || strings.Contains(raw, `"publicUrl"`) {
+		t.Fatalf("expected publicUrl omitted when empty, got sess.PublicURL=%q raw=%s", sess.PublicURL, raw)
+	}
+
+	// 2. LAN-only publicUrl -> omitted from session JSON.
+	setPublicURL("http://192.168.1.50:4533")
+	sessions, raw := listAsAlice()
+	if len(sessions) != 1 || sessions[0].PublicURL != "" || strings.Contains(raw, `"publicUrl"`) {
+		t.Fatalf("expected publicUrl omitted for LAN URL, got sessions=%+v raw=%s", sessions, raw)
+	}
+
+	// 3. Publicly reachable publicUrl -> populated for non-admin user on both list and create/update.
+	setPublicURL("https://listen.example.com/")
+	sessions, raw = listAsAlice()
+	if len(sessions) != 1 || sessions[0].PublicURL != "https://listen.example.com" {
+		t.Fatalf("expected publicUrl=https://listen.example.com on list, got sessions=%+v raw=%s", sessions, raw)
+	}
+	sess, raw = createAsAlice()
+	if sess.PublicURL != "https://listen.example.com" {
+		t.Fatalf("expected publicUrl=https://listen.example.com on create, got %q raw=%s", sess.PublicURL, raw)
+	}
+
+	// 4. Clearing publicUrl -> omitted again immediately.
+	setPublicURL("")
+	sessions, raw = listAsAlice()
+	if len(sessions) != 1 || sessions[0].PublicURL != "" || strings.Contains(raw, `"publicUrl"`) {
+		t.Fatalf("expected publicUrl omitted after clear, got sessions=%+v raw=%s", sessions, raw)
 	}
 }

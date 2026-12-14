@@ -79,6 +79,7 @@ type SharedSession struct {
 	IsFederated       bool            `json:"isFederated,omitempty"`
 	RemoteServer      string          `json:"remoteServer,omitempty"`
 	RemoteDeviceCount int             `json:"remoteDeviceCount,omitempty"`
+	PublicURL         string          `json:"publicUrl,omitempty"`
 	CreatedAtMs       int64           `json:"createdAtMs"`
 	UpdatedAtMs       int64           `json:"updatedAtMs"`
 }

@@ -159,7 +159,7 @@ func verifySharePassword(storedHash, provided string) bool {
 }
 
 func (s *Server) sharePublicURL(shareID string) string {
-	return s.config.PublicURLBase() + "/share/" + shareID
+	return s.effectivePublicURLBase() + "/share/" + shareID
 }
 
 func isValidRequestHost(host string) bool {
@@ -180,8 +180,11 @@ func isValidRequestHost(host string) bool {
 }
 
 func (s *Server) requestPublicBase(r *http.Request) string {
-	if s.config.PublicURL != "" || r == nil {
-		return s.config.PublicURLBase()
+	if base := s.effectivePublicURL(); base != "" {
+		return base
+	}
+	if r == nil {
+		return s.effectivePublicURLBase()
 	}
 	host := ""
 	if xfh := strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Host"), ",")[0]); isValidRequestHost(xfh) {
@@ -193,7 +196,7 @@ func (s *Server) requestPublicBase(r *http.Request) string {
 		}
 	}
 	if host == "" {
-		return s.config.PublicURLBase()
+		return s.effectivePublicURLBase()
 	}
 	scheme := "http"
 	if proto := strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Proto"), ",")[0]); strings.EqualFold(proto, "https") {

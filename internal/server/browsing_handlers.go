@@ -942,15 +942,7 @@ func (s *Server) resolveArtistForInfo(ctx context.Context, user *types.User, id 
 }
 
 func (s *Server) publicCoverURLBase(r *http.Request) string {
-	base := strings.TrimRight(s.config.PublicURLBase(), "/")
-	if base == "" {
-		scheme := "http"
-		if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
-			scheme = "https"
-		}
-		base = scheme + "://" + r.Host
-	}
-	return base
+	return s.requestPublicBase(r)
 }
 
 func formatPublicCoverURL(base, coverID, tok string, size int) string {

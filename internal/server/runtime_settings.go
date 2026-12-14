@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -23,6 +24,7 @@ type RuntimeSettings struct {
 	ComputeReplayGain      bool   `json:"computeReplayGain"`
 	UploadFolder           string `json:"uploadFolder"`
 	LogLevel               string `json:"logLevel"`
+	PublicURL              string `json:"publicUrl"`
 }
 
 // RuntimeSettingsPatch supports partial or full updates to RuntimeSettings.
@@ -36,6 +38,7 @@ type RuntimeSettingsPatch struct {
 	ComputeReplayGain      *bool   `json:"computeReplayGain"`
 	UploadFolder           *string `json:"uploadFolder"`
 	LogLevel               *string `json:"logLevel"`
+	PublicURL              *string `json:"publicUrl,omitempty"`
 }
 
 func (s *Server) runtimeSettingsPath() string {
@@ -101,6 +104,24 @@ func validateUploadFolder(raw string) (string, error) {
 	return cleaned, nil
 }
 
+func validatePublicURL(raw string) (string, error) {
+	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if trimmed == "" {
+		return "", nil
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("invalid publicUrl %q: %w", raw, err)
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return "", fmt.Errorf("publicUrl %q must use http:// or https:// scheme", raw)
+	}
+	if u.Host == "" || u.Hostname() == "" {
+		return "", fmt.Errorf("publicUrl %q must include a valid host", raw)
+	}
+	return trimmed, nil
+}
+
 func validateRuntimeSettings(rs *RuntimeSettings) (int, error) {
 	scanSec, normInterval, err := parseScanInterval(rs.ScanInterval)
 	if err != nil {
@@ -129,6 +150,12 @@ func validateRuntimeSettings(rs *RuntimeSettings) (int, error) {
 	}
 	rs.UploadFolder = uploadFolder
 
+	pubURL, err := validatePublicURL(rs.PublicURL)
+	if err != nil {
+		return 0, err
+	}
+	rs.PublicURL = pubURL
+
 	return scanSec, nil
 }
 
@@ -156,6 +183,7 @@ func (s *Server) runtimeSettingsFromConfigLocked() RuntimeSettings {
 		ComputeReplayGain:      s.config.ComputeReplayGain,
 		UploadFolder:           uploadFolder,
 		LogLevel:               logLevel,
+		PublicURL:              strings.TrimRight(strings.TrimSpace(s.config.PublicURL), "/"),
 	}
 }
 
@@ -187,6 +215,9 @@ func applyRuntimeSettingsPatch(base RuntimeSettings, p RuntimeSettingsPatch) Run
 	}
 	if p.LogLevel != nil {
 		out.LogLevel = *p.LogLevel
+	}
+	if p.PublicURL != nil {
+		out.PublicURL = *p.PublicURL
 	}
 	return out
 }
@@ -277,6 +308,7 @@ func (s *Server) loadRuntimeSettings() {
 	s.config.ComputeReplayGain = merged.ComputeReplayGain
 	s.config.UploadFolder = merged.UploadFolder
 	s.config.LogLevel = merged.LogLevel
+	s.config.PublicURL = merged.PublicURL
 	s.settingsMu.Unlock()
 
 	if s.federatedSessions != nil {
@@ -295,6 +327,27 @@ func (s *Server) GetRuntimeSettings() RuntimeSettings {
 	s.settingsMu.RLock()
 	defer s.settingsMu.RUnlock()
 	return s.runtimeSettingsFromConfigLocked()
+}
+
+// effectivePublicURL returns the active runtime PublicURL (trimmed of whitespace and trailing slash),
+// falling back to s.config.PublicURL if runtime settings have not been customized.
+func (s *Server) effectivePublicURL() string {
+	if s == nil || s.config == nil {
+		return ""
+	}
+	s.settingsMu.RLock()
+	raw := s.config.PublicURL
+	s.settingsMu.RUnlock()
+	return strings.TrimRight(strings.TrimSpace(raw), "/")
+}
+
+func (s *Server) effectivePublicURLBase() string {
+	if s == nil || s.config == nil {
+		return ""
+	}
+	s.settingsMu.RLock()
+	defer s.settingsMu.RUnlock()
+	return s.config.PublicURLBase()
 }
 
 // UpdateRuntimeSettings validates, atomically persists, and applies runtime settings live without restart.
@@ -329,6 +382,7 @@ func (s *Server) UpdateRuntimeSettings(patch RuntimeSettingsPatch) (RuntimeSetti
 	s.config.ComputeReplayGain = next.ComputeReplayGain
 	s.config.UploadFolder = next.UploadFolder
 	s.config.LogLevel = next.LogLevel
+	s.config.PublicURL = next.PublicURL
 	s.settingsMu.Unlock()
 
 	fedChanged := cur.FederationEnabled != next.FederationEnabled ||

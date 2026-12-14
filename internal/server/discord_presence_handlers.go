@@ -236,7 +236,7 @@ func (s *Server) buildDiscordTrackState(ctx context.Context, userID string, tr *
 	}
 	state.AlbumMBID = albumMBID
 
-	if s.config != nil && isPubliclyReachableURL(s.config.PublicURL) && s.store != nil && s.store.Interactions != nil {
+	if pubURL := s.effectivePublicURL(); isPubliclyReachableURL(pubURL) && s.store != nil && s.store.Interactions != nil {
 		var coverID string
 		if tr.EmbedArtPath != "" {
 			coverID = "mf-" + tr.ID
@@ -245,8 +245,7 @@ func (s *Server) buildDiscordTrackState(ctx context.Context, userID string, tr *
 		}
 		if coverID != "" {
 			if tok, err := s.store.Interactions.GetOrCreateCoverShare(ctx, coverID, userID); err == nil && tok != "" {
-				base := strings.TrimRight(s.config.PublicURL, "/")
-				state.PublicCoverURL = formatPublicCoverURL(base, coverID, tok, 512)
+				state.PublicCoverURL = formatPublicCoverURL(pubURL, coverID, tok, 512)
 			}
 		}
 	}

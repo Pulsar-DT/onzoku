@@ -596,13 +596,15 @@ func (s *Server) invitePageHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	scheme := "http"
-	if r.TLS != nil || strings.EqualFold(strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Proto"), ",")[0]), "https") {
-		scheme = "https"
-	}
-	serverURL := ""
-	if r.Host != "" {
-		serverURL = scheme + "://" + r.Host
+	serverURL := s.effectivePublicURL()
+	if serverURL == "" {
+		scheme := "http"
+		if r.TLS != nil || strings.EqualFold(strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Proto"), ",")[0]), "https") {
+			scheme = "https"
+		}
+		if r.Host != "" {
+			serverURL = scheme + "://" + r.Host
+		}
 	}
 	q := url.Values{}
 	if serverURL != "" {
