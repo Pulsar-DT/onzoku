@@ -33,16 +33,11 @@ services:
     ports:
       - "4100:4100"
     environment:
-      ONZOKU_HOST: "0.0.0.0"
-      ONZOKU_PORT: "4100"
-      ONZOKU_DB: postgres
       ONZOKU_DB_DSN: "postgres://onzoku:change-me-in-production@postgres:5432/onzoku?sslmode=disable"
       ONZOKU_LIBRARIES: /music
-      ONZOKU_DATA: /data
-      # Optional: enable real-time library watcher
-      # ONZOKU_WATCH: "true"
-      # Optional: customize upload destination
-      # ONZOKU_UPLOAD_FOLDER: Uploads
+      # Host (0.0.0.0), port (4100), DB (postgres), /data, and master.key are auto-configured.
+      # Configure watcher, scan interval, uploads, ReplayGain, federation, and log level
+      # live in Kikite -> Settings -> Server admin -> Settings.
     volumes:
       # Mount your music library read-write so Uploads and the Beets Tagger can write/organize files
       # (add :ro only if you do not use Uploads or the Beets Tagger):
