@@ -74,6 +74,7 @@ type SharedSession struct {
 	Devices           []SessionDevice `json:"devices"`
 	IsFederated       bool            `json:"isFederated,omitempty"`
 	RemoteServer      string          `json:"remoteServer,omitempty"`
+	RemoteDeviceCount int             `json:"remoteDeviceCount,omitempty"`
 	CreatedAtMs       int64           `json:"createdAtMs"`
 	UpdatedAtMs       int64           `json:"updatedAtMs"`
 }
@@ -344,6 +345,7 @@ type SharedSessionHub struct {
 	staleTimeoutMs   int64
 	now              func() time.Time
 	onSessionDeleted func(sessionID string)
+	onSessionUpdated func(snap SharedSession)
 
 	reapStop chan struct{}
 	reapOnce sync.Once
@@ -370,6 +372,13 @@ func (h *SharedSessionHub) SetOnSessionDeleted(fn func(sessionID string)) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.onSessionDeleted = fn
+}
+
+// SetOnSessionUpdated registers a callback invoked (outside the hub lock) when a session's state changes.
+func (h *SharedSessionHub) SetOnSessionUpdated(fn func(snap SharedSession)) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.onSessionUpdated = fn
 }
 
 // StartReaper runs periodic stale-device reaping until ctx is cancelled or Close is called.
@@ -480,19 +489,19 @@ func (h *SharedSessionHub) broadcastLocked(entry *sessionEntry) {
 		if sub.closed {
 			continue
 		}
-		select {
-		case sub.ch <- snap:
-		default:
-			// Slow client: drop oldest queued snapshot and enqueue latest without blocking.
-			select {
-			case <-sub.ch:
-			default:
-			}
+		for {
 			select {
 			case sub.ch <- snap:
+				goto nextSub
 			default:
+				// Slow client: drop oldest queued snapshot and retry enqueueing latest without blocking.
+				select {
+				case <-sub.ch:
+				default:
+				}
 			}
 		}
+	nextSub:
 	}
 }
 
@@ -551,6 +560,15 @@ func (h *SharedSessionHub) Create(username string, req CreateSessionRequest) (Sh
 	if !ok {
 		return SharedSession{}, 0, fmt.Errorf("%w: invalid guestAccess", errSessionBadRequest)
 	}
+
+	var notifyFn func(SharedSession)
+	var notifySnap SharedSession
+	var shouldNotify bool
+	defer func() {
+		if shouldNotify && notifyFn != nil {
+			notifyFn(notifySnap)
+		}
+	}()
 
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -647,10 +665,16 @@ func (h *SharedSessionHub) Create(username string, req CreateSessionRequest) (Sh
 		}
 		d.LastSeenMs = nowMs
 
+		if req.PositionMs == nil && req.Playing == nil {
+			sess.snapshotPosition(nowMs)
+		}
 		sess.Revision++
 		sess.UpdatedAtMs = nowMs
 		h.broadcastLocked(entry)
-		return sess.clone(), nowMs, nil
+		notifySnap = sess.clone()
+		notifyFn = h.onSessionUpdated
+		shouldNotify = true
+		return notifySnap, nowMs, nil
 	}
 
 	joinCode, err := h.generateJoinCodeLocked()
@@ -738,7 +762,10 @@ func (h *SharedSessionHub) Create(username string, req CreateSessionRequest) (Sh
 	h.sessions[sess.ID] = entry
 	h.byJoinCode[sess.JoinCode] = sess.ID
 
-	return sess.clone(), nowMs, nil
+	notifySnap = sess.clone()
+	notifyFn = h.onSessionUpdated
+	shouldNotify = true
+	return notifySnap, nowMs, nil
 }
 
 // Join adds (or updates) a device on an existing session by sessionId or joinCode.
@@ -752,6 +779,15 @@ func (h *SharedSessionHub) Join(username string, req JoinSessionRequest) (Shared
 	if sessionID == "" && joinCode == "" {
 		return SharedSession{}, 0, fmt.Errorf("%w: sessionId or joinCode is required", errSessionBadRequest)
 	}
+
+	var notifyFn func(SharedSession)
+	var notifySnap SharedSession
+	var shouldNotify bool
+	defer func() {
+		if shouldNotify && notifyFn != nil {
+			notifyFn(notifySnap)
+		}
+	}()
 
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -819,10 +855,14 @@ func (h *SharedSessionHub) Join(username string, req JoinSessionRequest) (Shared
 		})
 	}
 
+	sess.snapshotPosition(nowMs)
 	sess.Revision++
 	sess.UpdatedAtMs = nowMs
 	h.broadcastLocked(entry)
-	return sess.clone(), nowMs, nil
+	notifySnap = sess.clone()
+	notifyFn = h.onSessionUpdated
+	shouldNotify = true
+	return notifySnap, nowMs, nil
 }
 
 // Leave removes a device from a session and deletes the session if no devices remain.
@@ -868,11 +908,16 @@ func (h *SharedSessionHub) Leave(username string, req LeaveSessionRequest) (*Sha
 		return nil, true, nowMs, nil
 	}
 
+	sess.snapshotPosition(nowMs)
 	sess.Revision++
 	sess.UpdatedAtMs = nowMs
 	h.broadcastLocked(entry)
 	snap := sess.clone()
+	notifyFn := h.onSessionUpdated
 	h.mu.Unlock()
+	if notifyFn != nil {
+		notifyFn(snap)
+	}
 	return &snap, false, nowMs, nil
 }
 
@@ -883,6 +928,15 @@ func (h *SharedSessionHub) ExecuteCommand(username string, req SessionCommandReq
 	if sessionID == "" || cmd == "" {
 		return SharedSession{}, 0, fmt.Errorf("%w: sessionId and command are required", errSessionBadRequest)
 	}
+
+	var notifyFn func(SharedSession)
+	var notifySnap SharedSession
+	var shouldNotify bool
+	defer func() {
+		if shouldNotify && notifyFn != nil {
+			notifyFn(notifySnap)
+		}
+	}()
 
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -898,7 +952,13 @@ func (h *SharedSessionHub) ExecuteCommand(username string, req SessionCommandReq
 		return SharedSession{}, nowMs, errSessionForbidden
 	}
 
-	return h.applyCommandLocked(entry, username, req, nowMs)
+	snap, ts, err := h.applyCommandLocked(entry, username, req, nowMs)
+	if err == nil {
+		notifySnap = snap
+		notifyFn = h.onSessionUpdated
+		shouldNotify = true
+	}
+	return snap, ts, err
 }
 
 func (h *SharedSessionHub) applyCommandLocked(entry *sessionEntry, username string, req SessionCommandRequest, nowMs int64) (SharedSession, int64, error) {
@@ -1025,19 +1085,26 @@ func (h *SharedSessionHub) applyCommandLocked(entry *sessionEntry, username stri
 				sess.Queue = make([]string, len(req.TrackIDs))
 				copy(sess.Queue, req.TrackIDs)
 				sess.CurrentIndex = 0
-			} else if mode == "next" {
-				insertAt := sess.CurrentIndex + 1
-				if insertAt > len(sess.Queue) {
-					insertAt = len(sess.Queue)
-				}
-				nextQueue := make([]string, 0, len(sess.Queue)+len(req.TrackIDs))
-				nextQueue = append(nextQueue, sess.Queue[:insertAt]...)
-				nextQueue = append(nextQueue, req.TrackIDs...)
-				nextQueue = append(nextQueue, sess.Queue[insertAt:]...)
-				sess.Queue = nextQueue
+				sess.PositionMs = 0
+				sess.PositionUpdatedAt = nowMs
 			} else {
-				sess.Queue = append(sess.Queue, req.TrackIDs...)
+				sess.snapshotPosition(nowMs)
+				if mode == "next" {
+					insertAt := sess.CurrentIndex + 1
+					if insertAt > len(sess.Queue) {
+						insertAt = len(sess.Queue)
+					}
+					nextQueue := make([]string, 0, len(sess.Queue)+len(req.TrackIDs))
+					nextQueue = append(nextQueue, sess.Queue[:insertAt]...)
+					nextQueue = append(nextQueue, req.TrackIDs...)
+					nextQueue = append(nextQueue, sess.Queue[insertAt:]...)
+					sess.Queue = nextQueue
+				} else {
+					sess.Queue = append(sess.Queue, req.TrackIDs...)
+				}
 			}
+		} else {
+			sess.snapshotPosition(nowMs)
 		}
 
 	case "removeAt":
@@ -1052,6 +1119,7 @@ func (h *SharedSessionHub) applyCommandLocked(entry *sessionEntry, username stri
 			sess.PositionMs = 0
 			sess.PositionUpdatedAt = nowMs
 		} else if idx < sess.CurrentIndex {
+			sess.snapshotPosition(nowMs)
 			sess.CurrentIndex--
 		} else if idx == sess.CurrentIndex {
 			sess.PositionMs = 0
@@ -1059,6 +1127,8 @@ func (h *SharedSessionHub) applyCommandLocked(entry *sessionEntry, username stri
 			if sess.CurrentIndex >= len(sess.Queue) {
 				sess.CurrentIndex = len(sess.Queue) - 1
 			}
+		} else {
+			sess.snapshotPosition(nowMs)
 		}
 
 	case "move":
@@ -1067,6 +1137,7 @@ func (h *SharedSessionHub) applyCommandLocked(entry *sessionEntry, username stri
 			*req.ToIndex < 0 || *req.ToIndex >= len(sess.Queue) {
 			return SharedSession{}, nowMs, fmt.Errorf("%w: fromIndex/toIndex out of range", errSessionBadRequest)
 		}
+		sess.snapshotPosition(nowMs)
 		from, to := *req.FromIndex, *req.ToIndex
 		if from != to {
 			item := sess.Queue[from]
@@ -1098,6 +1169,7 @@ func (h *SharedSessionHub) applyCommandLocked(entry *sessionEntry, username stri
 		if req.Shuffle == nil {
 			return SharedSession{}, nowMs, fmt.Errorf("%w: shuffle is required", errSessionBadRequest)
 		}
+		sess.snapshotPosition(nowMs)
 		sess.Shuffle = *req.Shuffle
 
 	case "setRepeat":
@@ -1105,6 +1177,7 @@ func (h *SharedSessionHub) applyCommandLocked(entry *sessionEntry, username stri
 		if !ok || strings.TrimSpace(req.RepeatMode) == "" {
 			return SharedSession{}, nowMs, fmt.Errorf("%w: repeatMode must be 'off', 'one', or 'all'", errSessionBadRequest)
 		}
+		sess.snapshotPosition(nowMs)
 		sess.RepeatMode = mode
 
 	case "setOutput":
@@ -1137,6 +1210,7 @@ func (h *SharedSessionHub) applyCommandLocked(entry *sessionEntry, username stri
 		if idx < 0 {
 			return SharedSession{}, nowMs, errDeviceNotFound
 		}
+		sess.snapshotPosition(nowMs)
 		sess.Devices[idx].Volume = clampVolume(*req.Volume)
 
 	case "setShareable":
@@ -1146,6 +1220,7 @@ func (h *SharedSessionHub) applyCommandLocked(entry *sessionEntry, username stri
 		if req.AllowOthers == nil && strings.TrimSpace(req.GuestAccess) == "" {
 			return SharedSession{}, nowMs, fmt.Errorf("%w: allowOthers or guestAccess is required", errSessionBadRequest)
 		}
+		sess.snapshotPosition(nowMs)
 		if strings.TrimSpace(req.GuestAccess) != "" {
 			access, ok := normalizeGuestAccess(req.GuestAccess)
 			if !ok {
@@ -1196,6 +1271,9 @@ func (h *SharedSessionHub) applyCommandLocked(entry *sessionEntry, username stri
 		if req.ActiveOutputID != "" && req.ActiveOutputID != d.ActiveOutputID {
 			d.ActiveOutputID = req.ActiveOutputID
 			changed = true
+		}
+		if changed {
+			sess.snapshotPosition(nowMs)
 		}
 		broadcast = changed
 
@@ -1414,6 +1492,15 @@ func (h *SharedSessionHub) ExecuteGuestCommand(req GuestCommandRequest) (SharedS
 		return SharedSession{}, 0, fmt.Errorf("%w: sessionId, deviceId, code, and command are required", errSessionBadRequest)
 	}
 
+	var notifyFn func(SharedSession)
+	var notifySnap SharedSession
+	var shouldNotify bool
+	defer func() {
+		if shouldNotify && notifyFn != nil {
+			notifyFn(notifySnap)
+		}
+	}()
+
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	nowMs := h.nowMs()
@@ -1463,7 +1550,13 @@ func (h *SharedSessionHub) ExecuteGuestCommand(req GuestCommandRequest) (SharedS
 	}
 
 	guestUsername := sess.Devices[idx].Username
-	return h.applyCommandLocked(entry, guestUsername, cmdReq, nowMs)
+	snap, ts, err := h.applyCommandLocked(entry, guestUsername, cmdReq, nowMs)
+	if err == nil {
+		notifySnap = snap
+		notifyFn = h.onSessionUpdated
+		shouldNotify = true
+	}
+	return snap, ts, err
 }
 
 // LeaveGuest removes a guest device from a session and deletes the session if no devices remain.
@@ -1653,6 +1746,7 @@ func (h *SharedSessionHub) RegisterFederatedSession(localSessionID, remoteServer
 		RepeatMode:        repeatMode,
 		IsFederated:       true,
 		RemoteServer:      remoteServer,
+		RemoteDeviceCount: len(remoteSnap.Devices),
 		Devices: []SessionDevice{
 			{
 				DeviceID:       deviceID,
@@ -1686,6 +1780,15 @@ func (h *SharedSessionHub) JoinExistingFederated(localSessionID, username string
 	if deviceID == "" {
 		return SharedSession{}, 0, fmt.Errorf("%w: deviceId is required", errSessionBadRequest)
 	}
+
+	var notifyFn func(SharedSession)
+	var notifySnap SharedSession
+	var shouldNotify bool
+	defer func() {
+		if shouldNotify && notifyFn != nil {
+			notifyFn(notifySnap)
+		}
+	}()
 
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -1742,14 +1845,27 @@ func (h *SharedSessionHub) JoinExistingFederated(localSessionID, username string
 		})
 	}
 
+	sess.snapshotPosition(nowMs)
 	sess.Revision++
 	sess.UpdatedAtMs = nowMs
 	h.broadcastLocked(entry)
-	return sess.clone(), nowMs, nil
+	notifySnap = sess.clone()
+	notifyFn = h.onSessionUpdated
+	shouldNotify = true
+	return notifySnap, nowMs, nil
 }
 
 // UpdateFederatedState mirrors playback/queue updates from the remote host while preserving local devices.
 func (h *SharedSessionHub) UpdateFederatedState(localSessionID string, remoteSnap SharedSession) (SharedSession, int64, bool) {
+	var notifyFn func(SharedSession)
+	var notifySnap SharedSession
+	var shouldNotify bool
+	defer func() {
+		if shouldNotify && notifyFn != nil {
+			notifyFn(notifySnap)
+		}
+	}()
+
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	nowMs := h.nowMs()
@@ -1779,13 +1895,17 @@ func (h *SharedSessionHub) UpdateFederatedState(localSessionID string, remoteSna
 		sess.PositionUpdatedAt = nowMs
 	}
 	sess.Shuffle = remoteSnap.Shuffle
+	sess.RemoteDeviceCount = len(remoteSnap.Devices)
 	if remoteSnap.RepeatMode != "" {
 		sess.RepeatMode = remoteSnap.RepeatMode
 	}
 	sess.Revision++
 	sess.UpdatedAtMs = nowMs
 	h.broadcastLocked(entry)
-	return sess.clone(), nowMs, true
+	notifySnap = sess.clone()
+	notifyFn = h.onSessionUpdated
+	shouldNotify = true
+	return notifySnap, nowMs, true
 }
 
 // CloseFederatedSession removes a mirrored federated session and closes all local SSE subscribers.
@@ -1805,6 +1925,18 @@ func (h *SharedSessionHub) IsFederatedSession(sessionID string) bool {
 	defer h.mu.Unlock()
 	entry := h.sessions[strings.TrimSpace(sessionID)]
 	return entry != nil && entry.session.IsFederated
+}
+
+// GetSession returns a snapshot of the session by ID, if present.
+func (h *SharedSessionHub) GetSession(sessionID string) (SharedSession, int64, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	nowMs := h.nowMs()
+	entry := h.sessions[strings.TrimSpace(sessionID)]
+	if entry == nil {
+		return SharedSession{}, nowMs, false
+	}
+	return entry.session.clone(), nowMs, true
 }
 
 // IsUserInSession reports whether username is an active member of sessionID.

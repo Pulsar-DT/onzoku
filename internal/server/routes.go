@@ -153,6 +153,8 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	view(mux, "/rest/onzoku/lyrics/save", s.authenticated(subsonic.PermAdmin, s.onzokuLyricsSaveHandler))
 	view(mux, "/rest/onzoku/lyrics/refetch", s.authenticated(subsonic.PermAdmin, s.onzokuLyricsRefetchHandler))
 	view(mux, "/rest/onzoku/uploadLibrary", s.authenticated(subsonic.PermNone, s.onzokuUploadLibraryHandler))
+	view(mux, "/rest/onzoku/user/preferences", s.authenticated(subsonic.PermNone, s.onzokuUserPreferencesHandler))
+	view(mux, "/rest/onzoku/user/discord-presence", s.authenticated(subsonic.PermNone, s.onzokuDiscordPresenceHandler))
 	view(mux, "/rest/onzoku/getQuickPicks", s.authenticated(subsonic.PermNone, s.onzokuGetQuickPicksHandler))
 	view(mux, "/rest/onzoku/stats", s.authenticated(subsonic.PermNone, s.onzokuStatsHandler))
 	view(mux, "/rest/onzoku/smartPlaylist", s.authenticated(subsonic.PermNone, s.onzokuSmartPlaylistHandler))
@@ -170,6 +172,8 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	view(mux, "/rest/onzoku/sessions/guest/leave", http.HandlerFunc(s.onzokuSessionsGuestLeaveHandler))
 	view(mux, "/rest/onzoku/sessions/guest/stream", http.HandlerFunc(s.onzokuSessionsGuestStreamHandler))
 	view(mux, "/rest/onzoku/sessions/guest/track", http.HandlerFunc(s.onzokuSessionsGuestTrackHandler))
+	view(mux, "/rest/onzoku/sessions/guest/coverArt", http.HandlerFunc(s.onzokuSessionsGuestCoverArtHandler))
+	view(mux, "/rest/onzoku/sessions/guest/lyrics", http.HandlerFunc(s.onzokuSessionsGuestLyricsHandler))
 
 	view(mux, "/rest/onzoku/tagger/status", s.authenticated(subsonic.PermAdmin, s.taggerStatusHandler))
 	view(mux, "/rest/onzoku/tagger/install", s.authenticated(subsonic.PermAdmin, s.taggerInstallHandler))

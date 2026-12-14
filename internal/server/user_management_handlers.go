@@ -197,6 +197,18 @@ func isValidUsername(u string) bool {
 	return true
 }
 
+func isValidNewUsername(u string) bool {
+	if !isValidUsername(u) || len(u) > 64 {
+		return false
+	}
+	for _, r := range u {
+		if unicode.IsSpace(r) {
+			return false
+		}
+	}
+	return true
+}
+
 func parseRoleBool(q url.Values, key string, def bool) (bool, error) {
 	if !q.Has(key) {
 		return def, nil
@@ -269,6 +281,35 @@ func (s *Server) updateUserHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if newUsername := strings.TrimSpace(q.Get("newUsername")); newUsername != "" && newUsername != user.UserName {
+		if !isValidNewUsername(newUsername) {
+			s.respondError(w, r, &types.Error{
+				Code:    subsonic.ErrMissingParameter,
+				Message: "invalid username",
+				HelpURL: subsonic.HelpURL,
+			})
+			return
+		}
+		existing, err := s.store.Users.GetUserByUsername(ctx, newUsername)
+		if err != nil {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+			return
+		}
+		if existing != nil && existing.ID != user.ID {
+			s.respondError(w, r, &types.Error{
+				Code:    subsonic.ErrMissingParameter,
+				Message: "username already exists",
+				HelpURL: subsonic.HelpURL,
+			})
+			return
+		}
+		oldUsername := user.UserName
+		user.UserName = newUsername
+		if user.Name == "" || user.Name == oldUsername {
+			user.Name = newUsername
+		}
+	}
+
 	if q.Has("email") {
 		email := q.Get("email")
 		if email != "" && !strings.Contains(email, "@") {
@@ -304,6 +345,7 @@ func (s *Server) updateUserHandler(w http.ResponseWriter, r *http.Request) {
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 		return
 	}
+	defer s.clearAuthCache()
 
 	if q.Has("id") || q.Has("musicFolderId") {
 		folderVals := q["id"]

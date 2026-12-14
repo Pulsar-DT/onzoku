@@ -382,13 +382,55 @@ func writeLyricsEditorError(w http.ResponseWriter, status int, msg string) {
 }
 
 func (s *Server) ctxWithUserLyricPrefs(ctx context.Context) context.Context {
-	if user := subsonic.UserFromContext(ctx); user != nil && s.store != nil && s.store.Users != nil {
-		if raw, err := s.store.Users.GetUserProp(ctx, user.ID, lyricPropKey); err == nil {
-			ctx = ctxWithLyricPref(ctx, normalizeLyricPrefs(raw))
+	if s.store == nil || s.store.Users == nil {
+		return ctx
+	}
+	user := subsonic.UserFromContext(ctx)
+	var rawPrefs string
+	var hasAllow bool
+	var allowVal bool
+
+	if user != nil {
+		if raw, err := s.store.Users.GetUserProp(ctx, user.ID, lyricPropKey); err == nil && strings.TrimSpace(raw) != "" {
+			rawPrefs = raw
 		}
-		if allow, err := s.getUserAllowByModel(ctx, user.ID); err == nil {
-			ctx = ctxWithLyricAllowByModel(ctx, allow)
+		if raw, err := s.store.Users.GetUserProp(ctx, user.ID, lyricAllowByModelPropKey); err == nil && strings.TrimSpace(raw) != "" {
+			hasAllow = true
+			allowVal = parseAllowByModel(raw)
 		}
+	}
+
+	// Fall back to the server admin's configured lyrics priority & allow-by-model
+	// so non-admin users inherit settings configured in Server Admin -> Lyrics.
+	if rawPrefs == "" || !hasAllow {
+		if users, err := s.store.Users.GetAllUsers(ctx); err == nil {
+			for _, u := range users {
+				if !u.RoleAdmin {
+					continue
+				}
+				if rawPrefs == "" {
+					if raw, err := s.store.Users.GetUserProp(ctx, u.ID, lyricPropKey); err == nil && strings.TrimSpace(raw) != "" {
+						rawPrefs = raw
+					}
+				}
+				if !hasAllow {
+					if raw, err := s.store.Users.GetUserProp(ctx, u.ID, lyricAllowByModelPropKey); err == nil && strings.TrimSpace(raw) != "" {
+						hasAllow = true
+						allowVal = parseAllowByModel(raw)
+					}
+				}
+				if rawPrefs != "" && hasAllow {
+					break
+				}
+			}
+		}
+	}
+
+	if rawPrefs != "" {
+		ctx = ctxWithLyricPref(ctx, normalizeLyricPrefs(rawPrefs))
+	}
+	if hasAllow {
+		ctx = ctxWithLyricAllowByModel(ctx, allowVal)
 	}
 	return ctx
 }

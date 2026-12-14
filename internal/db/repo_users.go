@@ -205,6 +205,12 @@ func (r *UserRepo) GetUserProp(ctx context.Context, userID, key string) (string,
 	return val, err
 }
 
+func (r *UserRepo) DeleteUserProp(ctx context.Context, userID, key string) error {
+	stmt := ResolveStmt(r.db, r.stmtDeleteUserProp)
+	_, err := stmt.ExecContext(ctx, userID, key)
+	return err
+}
+
 func (r *UserRepo) GetUserLibraryAccess(ctx context.Context, userID string) ([]int, error) {
 	stmt := ResolveStmt(r.db, r.stmtGetUserLibraryAccess)
 	rows, err := stmt.QueryContext(ctx, userID)

@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -28,13 +29,16 @@ import (
 )
 
 const (
-	federatedTrackPrefix     = "fed:"
-	federatedLookaheadCount  = 3 // currentIndex, currentIndex+1, currentIndex+2
-	federatedRequestTimeout  = 15 * time.Second
-	federatedLeaveTimeout    = 2 * time.Second
-	federatedDefaultCacheMB  = 500
-	federatedMaxResponseSize = 4 << 20   // 4 MiB for JSON responses
-	federatedMaxTrackBytes   = 512 << 20 // 512 MiB per-track download cap
+	federatedTrackPrefix         = "fed:"
+	federatedLookaheadCount      = 3  // currentIndex, currentIndex+1, currentIndex+2
+	federatedQueueLookaheadCount = 12 // wider window for lightweight metadata + cover art prefetch
+	federatedRequestTimeout      = 15 * time.Second
+	federatedLeaveTimeout        = 2 * time.Second
+	federatedDefaultCacheMB      = 500
+	federatedMaxResponseSize     = 4 << 20   // 4 MiB for JSON responses
+	federatedMaxCoverBytes       = 16 << 20  // 16 MiB per-cover download cap
+	federatedMaxTrackBytes       = 512 << 20 // 512 MiB per-track download cap
+	federatedMinCoverSize        = 32
 )
 
 func formatFederatedTrackID(localSessionID, remoteTrackID string) string {
@@ -204,6 +208,25 @@ type inflightFetch struct {
 	err  error
 }
 
+type cachedCover struct {
+	path        string
+	contentType string
+	size        int64
+}
+
+type inflightCoverFetch struct {
+	done        chan struct{}
+	data        []byte
+	contentType string
+	err         error
+}
+
+type inflightLyricsFetch struct {
+	done   chan struct{}
+	lyrics []types.StructuredLyrics
+	err    error
+}
+
 type federatedSession struct {
 	localSessionID  string
 	remoteServer    string
@@ -217,13 +240,20 @@ type federatedSession struct {
 	cancel     context.CancelFunc
 	prefetchWG sync.WaitGroup
 
-	mu         sync.Mutex
-	closed     bool
-	tracks     map[string]*types.Child
-	files      map[string]*prefetchedFile
-	inflight   map[string]*inflightFetch
-	queue      []string
-	currentIdx int
+	mu             sync.Mutex
+	closed         bool
+	lastRemoteRev  int64
+	tracks         map[string]*types.Child
+	remoteCoverIDs map[string]string
+	covers         map[string]*cachedCover
+	coverInflight  map[string]*inflightCoverFetch
+	lyrics         map[string][]types.StructuredLyrics
+	lyricsInflight map[string]*inflightLyricsFetch
+	metaPrefetched map[string]bool
+	files          map[string]*prefetchedFile
+	inflight       map[string]*inflightFetch
+	queue          []string
+	currentIdx     int
 }
 
 // FederatedSessionManager manages server-to-server federated listening sessions,
@@ -408,10 +438,17 @@ func (m *FederatedSessionManager) JoinRemote(ctx context.Context, remoteServerUR
 		ctx:             sessCtx,
 		cancel:          sessCancel,
 		tracks:          make(map[string]*types.Child),
+		remoteCoverIDs:  make(map[string]string),
+		covers:          make(map[string]*cachedCover),
+		coverInflight:   make(map[string]*inflightCoverFetch),
+		lyrics:          make(map[string][]types.StructuredLyrics),
+		lyricsInflight:  make(map[string]*inflightLyricsFetch),
+		metaPrefetched:  make(map[string]bool),
 		files:           make(map[string]*prefetchedFile),
 		inflight:        make(map[string]*inflightFetch),
 		queue:           queueCopy,
 		currentIdx:      remoteResp.Session.CurrentIndex,
+		lastRemoteRev:   remoteResp.Session.Revision,
 	}
 
 	m.sessions[localSessionID] = fs
@@ -470,11 +507,21 @@ func (m *FederatedSessionManager) ForwardCommand(ctx context.Context, localSessi
 	}
 
 	fs.mu.Lock()
+	if remoteResp.Session.Revision > 0 && remoteResp.Session.Revision < fs.lastRemoteRev {
+		fs.mu.Unlock()
+		localSnap, nowMs, ok := m.hub.GetSession(localSessionID)
+		if !ok {
+			return SharedSession{}, nowMs, errSessionNotFound
+		}
+		return localSnap, nowMs, nil
+	}
+	if remoteResp.Session.Revision > fs.lastRemoteRev {
+		fs.lastRemoteRev = remoteResp.Session.Revision
+	}
 	fs.queue = append(fs.queue[:0], remoteResp.Session.Queue...)
 	fs.currentIdx = remoteResp.Session.CurrentIndex
-	fs.mu.Unlock()
-
 	localSnap, nowMs, ok := m.hub.UpdateFederatedState(localSessionID, remoteResp.Session)
+	fs.mu.Unlock()
 	if !ok {
 		return SharedSession{}, nowMs, errSessionNotFound
 	}
@@ -503,6 +550,25 @@ func (m *FederatedSessionManager) EnsureTrackFile(ctx context.Context, localSess
 		return "", err
 	}
 	return pf.path, nil
+}
+
+// EnsureCoverArt fetches (or returns cached) cover art bytes for a federated track,
+// deduplicating across tracks sharing the same remote cover ID and coalescing concurrent requests.
+func (m *FederatedSessionManager) EnsureCoverArt(ctx context.Context, localSessionID, remoteTrackID string, size int) ([]byte, string, error) {
+	fs := m.getSession(localSessionID)
+	if fs == nil {
+		return nil, "", errSessionNotFound
+	}
+	return m.ensureCoverArtForSession(ctx, fs, remoteTrackID, size)
+}
+
+// ResolveLyrics fetches (or returns cached) structured lyrics for a federated track.
+func (m *FederatedSessionManager) ResolveLyrics(ctx context.Context, localSessionID, remoteTrackID string) ([]types.StructuredLyrics, error) {
+	fs := m.getSession(localSessionID)
+	if fs == nil {
+		return nil, errSessionNotFound
+	}
+	return m.fetchTrackLyrics(ctx, fs, remoteTrackID)
 }
 
 // CleanupSession cancels the upstream SSE stream, notifies the remote host best-effort,
@@ -679,11 +745,18 @@ func (m *FederatedSessionManager) consumeUpstreamSSE(fs *federatedSession) (clos
 				return false
 			}
 			fs.mu.Lock()
+			if payload.Session.Revision > 0 && payload.Session.Revision < fs.lastRemoteRev {
+				fs.mu.Unlock()
+				return false
+			}
+			if payload.Session.Revision > fs.lastRemoteRev {
+				fs.lastRemoteRev = payload.Session.Revision
+			}
 			fs.queue = append(fs.queue[:0], payload.Session.Queue...)
 			fs.currentIdx = payload.Session.CurrentIndex
+			m.hub.UpdateFederatedState(fs.localSessionID, payload.Session)
 			fs.mu.Unlock()
 
-			m.hub.UpdateFederatedState(fs.localSessionID, payload.Session)
 			m.prefetchLookahead(fs)
 		case "closed":
 			return true
@@ -729,16 +802,43 @@ func (m *FederatedSessionManager) prefetchLookahead(fs *federatedSession) {
 		fs.mu.Unlock()
 		return
 	}
-	var targets []string
+	var audioTargets []string
 	for offset := 0; offset < federatedLookaheadCount; offset++ {
 		idx := fs.currentIdx + offset
 		if idx >= 0 && idx < len(fs.queue) {
-			targets = append(targets, fs.queue[idx])
+			audioTargets = append(audioTargets, fs.queue[idx])
+		}
+	}
+
+	// Build a wider window (up to federatedQueueLookaheadCount tracks around currentIdx)
+	// for lightweight metadata + cover art prefetch so queue views have thumbnails ready.
+	var metaTargets []string
+	if len(fs.queue) > 0 {
+		start := fs.currentIdx - 2
+		if start < 0 {
+			start = 0
+		}
+		end := start + federatedQueueLookaheadCount
+		if end > len(fs.queue) {
+			end = len(fs.queue)
+		}
+		if fs.metaPrefetched == nil {
+			fs.metaPrefetched = make(map[string]bool)
+		}
+		seen := make(map[string]bool, end-start)
+		for i := start; i < end; i++ {
+			tid := fs.queue[i]
+			if seen[tid] || fs.metaPrefetched[tid] {
+				continue
+			}
+			seen[tid] = true
+			fs.metaPrefetched[tid] = true
+			metaTargets = append(metaTargets, tid)
 		}
 	}
 	fs.mu.Unlock()
 
-	for _, remoteTrackID := range targets {
+	for _, remoteTrackID := range audioTargets {
 		tid := remoteTrackID
 		fs.mu.Lock()
 		if fs.closed {
@@ -769,6 +869,30 @@ func (m *FederatedSessionManager) prefetchLookahead(fs *federatedSession) {
 			}
 		}()
 	}
+
+	if len(metaTargets) > 0 && m.tryStartSessionTask(fs) {
+		go func() {
+			defer m.wg.Done()
+			defer fs.prefetchWG.Done()
+			for _, tid := range metaTargets {
+				if fs.ctx.Err() != nil {
+					return
+				}
+				meta, err := m.fetchTrackMetadata(fs.ctx, fs, tid)
+				if err != nil {
+					if fs.ctx.Err() == nil {
+						m.log.Debug("federation: prefetch queue metadata failed", "sessionId", fs.localSessionID, "trackId", tid, "err", err)
+					}
+					continue
+				}
+				if meta != nil && meta.CoverArt != "" {
+					if _, _, cerr := m.ensureCoverArtForSession(fs.ctx, fs, tid, 0); cerr != nil && fs.ctx.Err() == nil && !errors.Is(cerr, errSessionNotFound) {
+						m.log.Debug("federation: prefetch cover art failed", "sessionId", fs.localSessionID, "trackId", tid, "err", cerr)
+					}
+				}
+			}
+		}()
+	}
 }
 
 func (m *FederatedSessionManager) fetchTrackMetadata(ctx context.Context, fs *federatedSession, remoteTrackID string) (*types.Child, error) {
@@ -795,15 +919,350 @@ func (m *FederatedSessionManager) fetchTrackMetadata(ctx context.Context, fs *fe
 		return nil, err
 	}
 
+	origCoverArt := strings.TrimSpace(resp.Track.CoverArt)
 	child := resp.Track
 	child.ID = formatFederatedTrackID(fs.localSessionID, remoteTrackID)
+	if origCoverArt != "" {
+		child.CoverArt = formatFederatedTrackID(fs.localSessionID, remoteTrackID)
+	}
 
 	fs.mu.Lock()
 	stored := child
+	if fs.tracks == nil {
+		fs.tracks = make(map[string]*types.Child)
+	}
 	fs.tracks[remoteTrackID] = &stored
+	if origCoverArt != "" {
+		if fs.remoteCoverIDs == nil {
+			fs.remoteCoverIDs = make(map[string]string)
+		}
+		fs.remoteCoverIDs[remoteTrackID] = origCoverArt
+	}
 	fs.mu.Unlock()
 
 	return &child, nil
+}
+
+func clampFederatedCoverSize(size int) int {
+	if size <= 0 {
+		return 0
+	}
+	if size < federatedMinCoverSize {
+		return federatedMinCoverSize
+	}
+	if size > maxCoverSize {
+		return maxCoverSize
+	}
+	return size
+}
+
+func (m *FederatedSessionManager) ensureCoverArtForSession(ctx context.Context, fs *federatedSession, remoteTrackID string, size int) ([]byte, string, error) {
+	size = clampFederatedCoverSize(size)
+
+	fs.mu.Lock()
+	if fs.closed {
+		fs.mu.Unlock()
+		return nil, "", errSessionNotFound
+	}
+	coverID := fs.remoteCoverIDs[remoteTrackID]
+	if coverID == "" {
+		coverID = remoteTrackID
+	}
+	cacheKey := fmt.Sprintf("%s:%d", coverID, size)
+	var cachedPath, cachedCT string
+	if cc, ok := fs.covers[cacheKey]; ok {
+		cachedPath = cc.path
+		cachedCT = cc.contentType
+	}
+	fs.mu.Unlock()
+
+	if cachedPath != "" {
+		if data, err := os.ReadFile(cachedPath); err == nil && len(data) > 0 {
+			return data, cachedCT, nil
+		}
+		fs.mu.Lock()
+		if cur, ok := fs.covers[cacheKey]; ok && cur.path == cachedPath {
+			delete(fs.covers, cacheKey)
+		}
+		fs.mu.Unlock()
+	}
+
+	fs.mu.Lock()
+	if fs.closed {
+		fs.mu.Unlock()
+		return nil, "", errSessionNotFound
+	}
+	if cc, ok := fs.covers[cacheKey]; ok {
+		p, ct := cc.path, cc.contentType
+		fs.mu.Unlock()
+		if data, err := os.ReadFile(p); err == nil && len(data) > 0 {
+			return data, ct, nil
+		}
+		fs.mu.Lock()
+		if fs.closed {
+			fs.mu.Unlock()
+			return nil, "", errSessionNotFound
+		}
+	}
+	if fs.coverInflight == nil {
+		fs.coverInflight = make(map[string]*inflightCoverFetch)
+	}
+	if inf, ok := fs.coverInflight[cacheKey]; ok {
+		fs.mu.Unlock()
+		select {
+		case <-inf.done:
+			if inf.err != nil {
+				return nil, "", inf.err
+			}
+			return inf.data, inf.contentType, nil
+		case <-ctx.Done():
+			return nil, "", ctx.Err()
+		}
+	}
+
+	var fullSizePath string
+	if size > 0 {
+		if fc, ok := fs.covers[fmt.Sprintf("%s:0", coverID)]; ok {
+			fullSizePath = fc.path
+		}
+	}
+
+	inf := &inflightCoverFetch{done: make(chan struct{})}
+	fs.coverInflight[cacheKey] = inf
+	fs.mu.Unlock()
+
+	if !m.tryStartSessionTask(fs) {
+		fs.mu.Lock()
+		inf.err = errSessionNotFound
+		delete(fs.coverInflight, cacheKey)
+		close(inf.done)
+		fs.mu.Unlock()
+		return nil, "", errSessionNotFound
+	}
+
+	go func() {
+		defer m.wg.Done()
+		defer fs.prefetchWG.Done()
+
+		var (
+			data []byte
+			ct   string
+			err  error
+		)
+		if fullSizePath != "" {
+			if fullData, rerr := os.ReadFile(fullSizePath); rerr == nil && len(fullData) > 0 {
+				data = resizeCoverImage(fullData, size)
+				ct = safeCoverContentType(data)
+			}
+		}
+		if len(data) == 0 {
+			data, ct, err = m.downloadCoverArt(fs.ctx, fs, remoteTrackID, size)
+		}
+
+		var savedPath string
+		if err == nil && len(data) > 0 {
+			if p, werr := writeFederatedCoverCache(fs.tempDir, cacheKey, data); werr == nil {
+				savedPath = p
+			} else {
+				m.log.Debug("federation: cache cover art write failed", "sessionId", fs.localSessionID, "err", werr)
+			}
+		}
+
+		fs.mu.Lock()
+		inf.data = data
+		inf.contentType = ct
+		inf.err = err
+		if err == nil && len(data) > 0 && savedPath != "" && !fs.closed {
+			if fs.covers == nil {
+				fs.covers = make(map[string]*cachedCover)
+			}
+			fs.covers[cacheKey] = &cachedCover{
+				path:        savedPath,
+				contentType: ct,
+				size:        int64(len(data)),
+			}
+		}
+		delete(fs.coverInflight, cacheKey)
+		close(inf.done)
+		fs.mu.Unlock()
+	}()
+
+	select {
+	case <-inf.done:
+		if inf.err != nil {
+			return nil, "", inf.err
+		}
+		return inf.data, inf.contentType, nil
+	case <-ctx.Done():
+		return nil, "", ctx.Err()
+	}
+}
+
+func writeFederatedCoverCache(tempDir, cacheKey string, data []byte) (string, error) {
+	coversDir := filepath.Join(tempDir, "covers")
+	if err := os.MkdirAll(coversDir, 0o755); err != nil {
+		return "", err
+	}
+	tmpFile, err := os.CreateTemp(coversDir, "cover-*.part")
+	if err != nil {
+		return "", err
+	}
+	tmpPath := tmpFile.Name()
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmpFile.Write(data); err != nil {
+		_ = tmpFile.Close()
+		return "", err
+	}
+	if err := tmpFile.Close(); err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256([]byte(cacheKey))
+	finalPath := filepath.Join(coversDir, hex.EncodeToString(sum[:])+".img")
+	if err := os.Rename(tmpPath, finalPath); err != nil {
+		return "", err
+	}
+	cleanupTmp = false
+	return finalPath, nil
+}
+
+func (m *FederatedSessionManager) downloadCoverArt(ctx context.Context, fs *federatedSession, remoteTrackID string, size int) ([]byte, string, error) {
+	q := url.Values{}
+	q.Set("sessionId", fs.remoteSessionID)
+	q.Set("code", fs.remoteJoinCode)
+	q.Set("id", remoteTrackID)
+	if size > 0 {
+		q.Set("size", strconv.Itoa(size))
+	}
+
+	reqCtx, cancel := context.WithTimeout(ctx, federatedRequestTimeout)
+	defer cancel()
+
+	reqURL := fs.remoteServer + "/rest/onzoku/sessions/guest/coverArt?" + q.Encode()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, reqURL, nil)
+	if err != nil {
+		return nil, "", err
+	}
+
+	resp, err := m.getHTTPClient().Do(req)
+	if err != nil {
+		return nil, "", err
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, "", mapHTTPStatusToSessionError(resp.StatusCode, "remote cover art")
+	}
+	if resp.ContentLength > federatedMaxCoverBytes {
+		return nil, "", fmt.Errorf("remote cover art exceeds maximum allowed size (%d > %d bytes)", resp.ContentLength, federatedMaxCoverBytes)
+	}
+
+	data, err := io.ReadAll(io.LimitReader(resp.Body, federatedMaxCoverBytes+1))
+	if err != nil {
+		return nil, "", err
+	}
+	if int64(len(data)) > federatedMaxCoverBytes {
+		return nil, "", fmt.Errorf("remote cover art exceeds maximum allowed size (%d bytes)", federatedMaxCoverBytes)
+	}
+	if len(data) == 0 {
+		return nil, "", errSessionNotFound
+	}
+	return data, safeCoverContentType(data), nil
+}
+
+func (m *FederatedSessionManager) fetchTrackLyrics(ctx context.Context, fs *federatedSession, remoteTrackID string) ([]types.StructuredLyrics, error) {
+	fs.mu.Lock()
+	if fs.closed {
+		fs.mu.Unlock()
+		return nil, errSessionNotFound
+	}
+	if cached, ok := fs.lyrics[remoteTrackID]; ok {
+		cp := make([]types.StructuredLyrics, len(cached))
+		copy(cp, cached)
+		fs.mu.Unlock()
+		return cp, nil
+	}
+	if fs.lyricsInflight == nil {
+		fs.lyricsInflight = make(map[string]*inflightLyricsFetch)
+	}
+	if inf, ok := fs.lyricsInflight[remoteTrackID]; ok {
+		fs.mu.Unlock()
+		select {
+		case <-inf.done:
+			if inf.err != nil {
+				return nil, inf.err
+			}
+			cp := make([]types.StructuredLyrics, len(inf.lyrics))
+			copy(cp, inf.lyrics)
+			return cp, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	inf := &inflightLyricsFetch{done: make(chan struct{})}
+	fs.lyricsInflight[remoteTrackID] = inf
+	fs.mu.Unlock()
+
+	if !m.tryStartSessionTask(fs) {
+		fs.mu.Lock()
+		inf.err = errSessionNotFound
+		delete(fs.lyricsInflight, remoteTrackID)
+		close(inf.done)
+		fs.mu.Unlock()
+		return nil, errSessionNotFound
+	}
+
+	go func() {
+		defer m.wg.Done()
+		defer fs.prefetchWG.Done()
+
+		q := url.Values{}
+		q.Set("sessionId", fs.remoteSessionID)
+		q.Set("code", fs.remoteJoinCode)
+		q.Set("id", remoteTrackID)
+
+		var resp struct {
+			StructuredLyrics []types.StructuredLyrics `json:"structuredLyrics"`
+			ServerNowMs      int64                    `json:"serverNowMs"`
+		}
+		reqCtx, cancel := context.WithTimeout(fs.ctx, federatedRequestTimeout)
+		err := m.doJSONRequest(reqCtx, http.MethodGet, fs.remoteServer+"/rest/onzoku/sessions/guest/lyrics?"+q.Encode(), nil, &resp)
+		cancel()
+
+		fs.mu.Lock()
+		inf.err = err
+		if err == nil {
+			if resp.StructuredLyrics == nil {
+				resp.StructuredLyrics = []types.StructuredLyrics{}
+			}
+			inf.lyrics = resp.StructuredLyrics
+			if !fs.closed {
+				if fs.lyrics == nil {
+					fs.lyrics = make(map[string][]types.StructuredLyrics)
+				}
+				fs.lyrics[remoteTrackID] = resp.StructuredLyrics
+			}
+		}
+		delete(fs.lyricsInflight, remoteTrackID)
+		close(inf.done)
+		fs.mu.Unlock()
+	}()
+
+	select {
+	case <-inf.done:
+		if inf.err != nil {
+			return nil, inf.err
+		}
+		cp := make([]types.StructuredLyrics, len(inf.lyrics))
+		copy(cp, inf.lyrics)
+		return cp, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 func (m *FederatedSessionManager) ensureTrackFileForSession(ctx context.Context, fs *federatedSession, remoteTrackID string) (*prefetchedFile, error) {

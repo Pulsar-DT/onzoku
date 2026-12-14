@@ -5,9 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/rapidfuge/onzoku/internal/db"
 	"github.com/rapidfuge/onzoku/internal/subsonic"
 	"github.com/rapidfuge/onzoku/internal/types"
 )
@@ -488,5 +491,166 @@ func (s *Server) onzokuSessionsGuestTrackHandler(w http.ResponseWriter, r *http.
 	writeOnzokuJSON(w, http.StatusOK, map[string]any{
 		"track":       track.ToAPI(),
 		"serverNowMs": serverNowMs,
+	})
+}
+
+const guestCoverCacheControl = "public, max-age=3600"
+
+func parseGuestCoverSize(raw string) (int, string) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0, ""
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n <= 0 {
+		return 0, ""
+	}
+	if n < federatedMinCoverSize {
+		n = federatedMinCoverSize
+	} else if n > maxCoverSize {
+		n = maxCoverSize
+	}
+	return n, strconv.Itoa(n)
+}
+
+func (s *Server) resolveTrackCoverPath(r *http.Request, userID string, track *db.TrackModel, sizeKey string) string {
+	ctx := r.Context()
+	if track == nil {
+		return ""
+	}
+	if track.EmbedArtPath != "" && s.fileExists(track.EmbedArtPath) {
+		return track.EmbedArtPath
+	}
+	if track.AlbumID.Valid && track.AlbumID.String != "" {
+		aid := track.AlbumID.String
+		if track.DiscNumber > 0 {
+			if p, _ := s.store.Tracks.GetDiscArtPath(ctx, aid, track.DiscNumber); p != "" && s.fileExists(p) {
+				return p
+			}
+		}
+		if album, _ := s.store.Albums.GetAlbum(ctx, userID, aid); album != nil {
+			if p := s.existingAlbumCoverPath(album, sizeKey); p != "" {
+				return p
+			}
+		}
+	}
+	return ""
+}
+
+func (s *Server) onzokuSessionsGuestCoverArtHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		writeOnzokuError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	ctx := r.Context()
+	q := r.URL.Query()
+	sessionID := strings.TrimSpace(q.Get("sessionId"))
+	code := strings.TrimSpace(q.Get("code"))
+	trackID := strings.TrimSpace(q.Get("id"))
+	reqSize, sizeKey := parseGuestCoverSize(q.Get("size"))
+
+	ownerUsername, _, err := s.sharedSessions.ValidateGuestTrackAccess(sessionID, code, trackID)
+	if err != nil {
+		writeSessionError(w, err)
+		return
+	}
+
+	ownerModel, err := s.store.Users.GetUserByUsername(ctx, ownerUsername)
+	if err != nil || ownerModel == nil {
+		writeSessionError(w, errSessionNotFound)
+		return
+	}
+	track, err := s.store.Tracks.GetTrack(ctx, ownerModel.ID, trackID)
+	if err != nil || track == nil {
+		writeSessionError(w, errSessionNotFound)
+		return
+	}
+
+	path := s.resolveTrackCoverPath(r, ownerModel.ID, track, sizeKey)
+	if path == "" {
+		writeSessionError(w, errSessionNotFound)
+		return
+	}
+
+	cacheKey := fmt.Sprintf("guest-art:%s:%s", path, sizeKey)
+	imgData, ok := s.cache.Images.Get(cacheKey)
+	if !ok {
+		flightKey := fmt.Sprintf("%p:%s", s, cacheKey)
+		v, ferr, _ := coverArtFlight.Do(flightKey, func() (any, error) {
+			if cached, hit := s.cache.Images.Get(cacheKey); hit {
+				return cached, nil
+			}
+			data, readErr := os.ReadFile(path)
+			if readErr != nil {
+				return nil, readErr
+			}
+			if reqSize > 0 {
+				data = resizeCoverImage(data, reqSize)
+			}
+			s.cache.Images.Set(cacheKey, data)
+			return data, nil
+		})
+		if ferr != nil {
+			if os.IsNotExist(ferr) {
+				writeSessionError(w, errSessionNotFound)
+				return
+			}
+			writeOnzokuError(w, http.StatusInternalServerError, "failed to read cover art")
+			return
+		}
+		imgData, _ = v.([]byte)
+	}
+	if len(imgData) == 0 {
+		writeSessionError(w, errSessionNotFound)
+		return
+	}
+
+	w.Header().Set("Content-Type", safeCoverContentType(imgData))
+	w.Header().Set("Content-Security-Policy", "sandbox")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", guestCoverCacheControl)
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(imgData)
+	}
+}
+
+func (s *Server) onzokuSessionsGuestLyricsHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeOnzokuError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	ctx := r.Context()
+	q := r.URL.Query()
+	sessionID := strings.TrimSpace(q.Get("sessionId"))
+	code := strings.TrimSpace(q.Get("code"))
+	trackID := strings.TrimSpace(q.Get("id"))
+
+	ownerUsername, serverNowMs, err := s.sharedSessions.ValidateGuestTrackAccess(sessionID, code, trackID)
+	if err != nil {
+		writeSessionError(w, err)
+		return
+	}
+
+	ownerModel, err := s.store.Users.GetUserByUsername(ctx, ownerUsername)
+	if err != nil || ownerModel == nil {
+		writeSessionError(w, errSessionNotFound)
+		return
+	}
+	track, err := s.store.Tracks.GetTrack(ctx, ownerModel.ID, trackID)
+	if err != nil || track == nil {
+		writeSessionError(w, errSessionNotFound)
+		return
+	}
+
+	enhanced := strings.EqualFold(strings.TrimSpace(q.Get("enhanced")), "true")
+	structured := make([]types.StructuredLyrics, 0)
+	if text, file, ttml, src := s.resolveLyrics(ctx, track.Artist, track.Title, track.Album, track, enhanced, false); text != "" {
+		structured = append(structured, *buildStructuredLyrics(track, text, file, ttml, enhanced, src))
+	}
+
+	writeOnzokuJSON(w, http.StatusOK, map[string]any{
+		"structuredLyrics": structured,
+		"serverNowMs":      serverNowMs,
 	})
 }

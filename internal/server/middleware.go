@@ -398,7 +398,7 @@ func cors(next http.Handler) http.Handler {
 			h.Set("Referrer-Policy", "no-referrer")
 		}
 		h.Set("Access-Control-Allow-Origin", "*")
-		h.Set("Access-Control-Allow-Methods", "GET, HEAD, POST, OPTIONS")
+		h.Set("Access-Control-Allow-Methods", "GET, HEAD, POST, PUT, OPTIONS")
 		h.Set("Access-Control-Allow-Headers", "Range, Content-Type")
 		h.Set("Access-Control-Expose-Headers", "Accept-Ranges, Content-Range, Content-Length")
 		if r.Method == http.MethodOptions {

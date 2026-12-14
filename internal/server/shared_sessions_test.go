@@ -6,12 +6,15 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1005,5 +1008,406 @@ func TestSharedSessionGuestAccessTiersAndEndpoints(t *testing.T) {
 		if d.DeviceID == "guest-1" {
 			t.Fatalf("guest-1 should have been removed after leave")
 		}
+	}
+}
+
+func intPtr(v int) *int { return &v }
+
+func TestSharedSessionPositionTransitions(t *testing.T) {
+	hub := NewSharedSessionHub()
+	defer hub.Close()
+
+	now := time.UnixMilli(1_700_000_000_000)
+	hub.now = func() time.Time { return now }
+
+	sess, _, err := hub.Create("alice", CreateSessionRequest{
+		DeviceID:     "dev-1",
+		Queue:        []string{"t1", "t2", "t3", "t4"},
+		CurrentIndex: intPtr(1),
+		Playing:      boolPtr(true),
+		PositionMs:   int64Ptr(10_000),
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	// Advance 5s and toggle shuffle: position should advance to 15_000 and PositionUpdatedAt == now.
+	now = now.Add(5 * time.Second)
+	snap, _, err := hub.ExecuteCommand("alice", SessionCommandRequest{
+		SessionID: sess.ID,
+		Command:   "setShuffle",
+		Shuffle:   boolPtr(true),
+	})
+	if err != nil {
+		t.Fatalf("setShuffle: %v", err)
+	}
+	if snap.PositionMs != 15_000 || snap.PositionUpdatedAt != now.UnixMilli() {
+		t.Fatalf("after setShuffle: pos=%d updatedAt=%d, want 15000/%d", snap.PositionMs, snap.PositionUpdatedAt, now.UnixMilli())
+	}
+
+	// Advance 3s and enqueue: position should advance to 18_000.
+	now = now.Add(3 * time.Second)
+	snap, _, err = hub.ExecuteCommand("alice", SessionCommandRequest{
+		SessionID: sess.ID,
+		Command:   "enqueue",
+		TrackIDs:  []string{"t5"},
+		Mode:      "end",
+	})
+	if err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	if snap.PositionMs != 18_000 || snap.PositionUpdatedAt != now.UnixMilli() {
+		t.Fatalf("after enqueue: pos=%d updatedAt=%d, want 18000/%d", snap.PositionMs, snap.PositionUpdatedAt, now.UnixMilli())
+	}
+
+	// Advance 2s and setRepeat: position should advance to 20_000.
+	now = now.Add(2 * time.Second)
+	snap, _, err = hub.ExecuteCommand("alice", SessionCommandRequest{
+		SessionID:  sess.ID,
+		Command:    "setRepeat",
+		RepeatMode: "all",
+	})
+	if err != nil {
+		t.Fatalf("setRepeat: %v", err)
+	}
+	if snap.PositionMs != 20_000 || snap.PositionUpdatedAt != now.UnixMilli() {
+		t.Fatalf("after setRepeat: pos=%d updatedAt=%d, want 20000/%d", snap.PositionMs, snap.PositionUpdatedAt, now.UnixMilli())
+	}
+
+	// Advance 4s and move track 3 -> 0 (current track stays playing, shifts index 1 -> 2): position -> 24_000.
+	now = now.Add(4 * time.Second)
+	snap, _, err = hub.ExecuteCommand("alice", SessionCommandRequest{
+		SessionID: sess.ID,
+		Command:   "move",
+		FromIndex: intPtr(3),
+		ToIndex:   intPtr(0),
+	})
+	if err != nil {
+		t.Fatalf("move: %v", err)
+	}
+	if snap.PositionMs != 24_000 || snap.PositionUpdatedAt != now.UnixMilli() || snap.CurrentIndex != 2 {
+		t.Fatalf("after move: pos=%d updatedAt=%d idx=%d, want 24000/%d/2", snap.PositionMs, snap.PositionUpdatedAt, snap.CurrentIndex, now.UnixMilli())
+	}
+
+	// Advance 1s and removeAt index 0 (before current): position -> 25_000, currentIndex -> 1.
+	now = now.Add(1 * time.Second)
+	snap, _, err = hub.ExecuteCommand("alice", SessionCommandRequest{
+		SessionID: sess.ID,
+		Command:   "removeAt",
+		Index:     intPtr(0),
+	})
+	if err != nil {
+		t.Fatalf("removeAt: %v", err)
+	}
+	if snap.PositionMs != 25_000 || snap.PositionUpdatedAt != now.UnixMilli() || snap.CurrentIndex != 1 {
+		t.Fatalf("after removeAt: pos=%d updatedAt=%d idx=%d, want 25000/%d/1", snap.PositionMs, snap.PositionUpdatedAt, snap.CurrentIndex, now.UnixMilli())
+	}
+
+	// Advance 5s and pause: freezes at 30_000.
+	now = now.Add(5 * time.Second)
+	snap, _, err = hub.ExecuteCommand("alice", SessionCommandRequest{
+		SessionID: sess.ID,
+		Command:   "pause",
+	})
+	if err != nil {
+		t.Fatalf("pause: %v", err)
+	}
+	if snap.Playing || snap.PositionMs != 30_000 || snap.PositionUpdatedAt != now.UnixMilli() {
+		t.Fatalf("after pause: playing=%v pos=%d updatedAt=%d", snap.Playing, snap.PositionMs, snap.PositionUpdatedAt)
+	}
+
+	// Advance 10s while paused and change volume: position stays frozen at 30_000, updatedAt == now.
+	now = now.Add(10 * time.Second)
+	vol := 0.5
+	snap, _, err = hub.ExecuteCommand("alice", SessionCommandRequest{
+		SessionID:      sess.ID,
+		Command:        "setDeviceVolume",
+		TargetDeviceID: "dev-1",
+		Volume:         &vol,
+	})
+	if err != nil {
+		t.Fatalf("setDeviceVolume: %v", err)
+	}
+	if snap.PositionMs != 30_000 || snap.PositionUpdatedAt != now.UnixMilli() {
+		t.Fatalf("after setDeviceVolume while paused: pos=%d updatedAt=%d", snap.PositionMs, snap.PositionUpdatedAt)
+	}
+
+	// Next track resets position to 0.
+	now = now.Add(2 * time.Second)
+	snap, _, err = hub.ExecuteCommand("alice", SessionCommandRequest{
+		SessionID: sess.ID,
+		Command:   "next",
+	})
+	if err != nil {
+		t.Fatalf("next: %v", err)
+	}
+	if snap.PositionMs != 0 || snap.PositionUpdatedAt != now.UnixMilli() {
+		t.Fatalf("after next: pos=%d updatedAt=%d, want 0/%d", snap.PositionMs, snap.PositionUpdatedAt, now.UnixMilli())
+	}
+}
+
+func TestSharedSessionTortureBurstSync(t *testing.T) {
+	hub := NewSharedSessionHub()
+	defer hub.Close()
+
+	initialQueue := make([]string, 12)
+	for i := range initialQueue {
+		initialQueue[i] = fmt.Sprintf("track-%02d", i)
+	}
+	sess, _, err := hub.Create("alice", CreateSessionRequest{
+		Name:         "Torture Room",
+		DeviceID:     "dev-0",
+		Queue:        initialQueue,
+		CurrentIndex: intPtr(0),
+		Playing:      boolPtr(true),
+		PositionMs:   int64Ptr(1000),
+		AllowOthers:  boolPtr(true),
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	// Attach 3 live SSE subscribers; make one intentionally slightly slower to exercise channel-full latest-wins draining.
+	const numSubs = 3
+	type subState struct {
+		mu     sync.Mutex
+		latest SharedSession
+	}
+	states := make([]*subState, numSubs)
+	unsubs := make([]func(), numSubs)
+	var subWG sync.WaitGroup
+
+	for i := 0; i < numSubs; i++ {
+		devID := fmt.Sprintf("sub-dev-%d", i)
+		if _, _, err := hub.Join("alice", JoinSessionRequest{
+			SessionID: sess.ID,
+			DeviceID:  devID,
+		}); err != nil {
+			t.Fatalf("Join %s: %v", devID, err)
+		}
+		initSnap, ch, unsub, _, err := hub.Subscribe(sess.ID, "alice", devID)
+		if err != nil {
+			t.Fatalf("Subscribe %s: %v", devID, err)
+		}
+		unsubs[i] = unsub
+		st := &subState{latest: initSnap}
+		states[i] = st
+		slow := (i == 2)
+
+		subWG.Add(1)
+		go func(ch <-chan SharedSession, st *subState, slow bool) {
+			defer subWG.Done()
+			for snap := range ch {
+				if slow {
+					time.Sleep(200 * time.Microsecond)
+				}
+				st.mu.Lock()
+				st.latest = snap
+				st.mu.Unlock()
+			}
+		}(ch, st, slow)
+	}
+	defer func() {
+		for _, u := range unsubs {
+			u()
+		}
+	}()
+
+	// 8 goroutines firing 30 mixed commands each = 240 concurrent commands.
+	const numWorkers = 8
+	const cmdsPerWorker = 30
+	var wg sync.WaitGroup
+	repeatModes := []string{"off", "one", "all"}
+
+	for w := 0; w < numWorkers; w++ {
+		wg.Add(1)
+		go func(workerID int) {
+			defer wg.Done()
+			for c := 0; c < cmdsPerWorker; c++ {
+				op := (workerID*7 + c) % 11
+				var req SessionCommandRequest
+				req.SessionID = sess.ID
+				switch op {
+				case 0:
+					req.Command = "play"
+				case 1:
+					req.Command = "pause"
+				case 2:
+					req.Command = "toggle"
+				case 3:
+					req.Command = "seek"
+					req.PositionMs = int64Ptr(int64((workerID*100 + c) * 50))
+				case 4:
+					req.Command = "next"
+				case 5:
+					req.Command = "previous"
+				case 6:
+					req.Command = "setShuffle"
+					req.Shuffle = boolPtr((c % 2) == 0)
+				case 7:
+					req.Command = "setRepeat"
+					req.RepeatMode = repeatModes[c%len(repeatModes)]
+				case 8:
+					req.Command = "enqueue"
+					req.TrackIDs = []string{fmt.Sprintf("w%d-t%d", workerID, c)}
+					if c%2 == 0 {
+						req.Mode = "next"
+					} else {
+						req.Mode = "end"
+					}
+				case 9:
+					req.Command = "move"
+					req.FromIndex = intPtr(0)
+					req.ToIndex = intPtr(2)
+				case 10:
+					req.Command = "removeAt"
+					req.Index = intPtr(3)
+				}
+				// Concurrent move/removeAt may occasionally hit out-of-range if queue shrinks; that's fine.
+				_, _, _ = hub.ExecuteCommand("alice", req)
+			}
+		}(w)
+	}
+	wg.Wait()
+
+	finalSnap, _, ok := hub.GetSession(sess.ID)
+	if !ok {
+		t.Fatalf("session disappeared after burst")
+	}
+	if finalSnap.Revision < 100 {
+		t.Fatalf("expected high revision after 240 cmds, got %d", finalSnap.Revision)
+	}
+
+	// Wait for all 3 subscribers to converge to the exact final revision.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		allConverged := true
+		for i := 0; i < numSubs; i++ {
+			states[i].mu.Lock()
+			rev := states[i].latest.Revision
+			states[i].mu.Unlock()
+			if rev != finalSnap.Revision {
+				allConverged = false
+				break
+			}
+		}
+		if allConverged {
+			break
+		}
+		if time.Now().After(deadline) {
+			for i := 0; i < numSubs; i++ {
+				states[i].mu.Lock()
+				t.Errorf("subscriber %d stuck at rev %d, want %d", i, states[i].latest.Revision, finalSnap.Revision)
+				states[i].mu.Unlock()
+			}
+			t.FailNow()
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// Verify exact field-for-field convergence across ALL 3 subscribers.
+	for i := 0; i < numSubs; i++ {
+		states[i].mu.Lock()
+		got := states[i].latest
+		states[i].mu.Unlock()
+
+		if got.Revision != finalSnap.Revision {
+			t.Errorf("sub %d Revision = %d, want %d", i, got.Revision, finalSnap.Revision)
+		}
+		if !reflect.DeepEqual(got.Queue, finalSnap.Queue) {
+			t.Errorf("sub %d Queue mismatch: len %d vs %d", i, len(got.Queue), len(finalSnap.Queue))
+		}
+		if got.CurrentIndex != finalSnap.CurrentIndex {
+			t.Errorf("sub %d CurrentIndex = %d, want %d", i, got.CurrentIndex, finalSnap.CurrentIndex)
+		}
+		if got.Playing != finalSnap.Playing {
+			t.Errorf("sub %d Playing = %v, want %v", i, got.Playing, finalSnap.Playing)
+		}
+		if got.Shuffle != finalSnap.Shuffle {
+			t.Errorf("sub %d Shuffle = %v, want %v", i, got.Shuffle, finalSnap.Shuffle)
+		}
+		if got.RepeatMode != finalSnap.RepeatMode {
+			t.Errorf("sub %d RepeatMode = %q, want %q", i, got.RepeatMode, finalSnap.RepeatMode)
+		}
+		if got.PositionMs != finalSnap.PositionMs {
+			t.Errorf("sub %d PositionMs = %d, want %d", i, got.PositionMs, finalSnap.PositionMs)
+		}
+	}
+
+	hub.Close()
+	subWG.Wait()
+}
+
+func TestFederatedSessionStaleRevisionIgnored(t *testing.T) {
+	hub := NewSharedSessionHub()
+	defer hub.Close()
+
+	mgr := NewFederatedSessionManager(hub, t.TempDir(), true, true, 16, nil)
+	defer mgr.Shutdown()
+
+	// Create a local mirrored federated session at remote revision 5.
+	localID := "fed-local-1"
+	remoteInit := SharedSession{
+		ID:           "remote-1",
+		Name:         "Host Room",
+		JoinCode:     "ABC123",
+		AllowOthers:  true,
+		GuestAccess:  GuestAccessControl,
+		Revision:     5,
+		Queue:        []string{"r1", "r2"},
+		CurrentIndex: 1,
+		Playing:      true,
+		PositionMs:   5000,
+	}
+	hub.RegisterFederatedSession(localID, "http://127.0.0.1:9999", remoteInit, "bob", JoinSessionRequest{
+		DeviceID: "bob-dev",
+	})
+
+	// Mock remote server that returns a STALE revision 3 on command response.
+	staleSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"session": SharedSession{
+				ID:           "remote-1",
+				Revision:     3, // stale!
+				Queue:        []string{"r1"},
+				CurrentIndex: 0,
+				Playing:      false,
+				PositionMs:   0,
+			},
+			"serverNowMs": time.Now().UnixMilli(),
+		})
+	}))
+	defer staleSrv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	fs := &federatedSession{
+		localSessionID:  localID,
+		remoteServer:    staleSrv.URL,
+		remoteSessionID: "remote-1",
+		remoteJoinCode:  "ABC123",
+		remoteDeviceID:  "fed-dev",
+		guestToken:      "tok",
+		tempDir:         t.TempDir(),
+		ctx:             ctx,
+		cancel:          cancel,
+		lastRemoteRev:   5,
+		queue:           []string{"r1", "r2"},
+		currentIdx:      1,
+	}
+	mgr.mu.Lock()
+	mgr.sessions[localID] = fs
+	mgr.mu.Unlock()
+
+	snap, _, err := mgr.ForwardCommand(context.Background(), localID, SessionCommandRequest{
+		SessionID: localID,
+		Command:   "pause",
+	})
+	if err != nil {
+		t.Fatalf("ForwardCommand: %v", err)
+	}
+	// Stale rev 3 must be ignored: state must remain at rev 5 values (Playing=true, CurrentIndex=1, PositionMs=5000).
+	if !snap.Playing || snap.CurrentIndex != 1 || snap.PositionMs != 5000 || len(snap.Queue) != 2 {
+		t.Fatalf("stale remote rev regressed local state: %+v", snap)
 	}
 }

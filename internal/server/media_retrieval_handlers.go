@@ -449,6 +449,31 @@ func (s *Server) getCoverArtHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if localSessionID, remoteTrackID, ok := parseFederatedTrackID(id); ok {
+		if s.federatedSessions == nil || !s.sharedSessions.IsUserInSession(localSessionID, user.Username) {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrForbidden))
+			return
+		}
+		imgData, contentType, err := s.federatedSessions.EnsureCoverArt(ctx, localSessionID, remoteTrackID, reqSize)
+		if err != nil {
+			if errors.Is(err, errSessionForbidden) {
+				s.respondError(w, r, subsonic.NewError(subsonic.ErrForbidden))
+			} else {
+				s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
+			}
+			return
+		}
+		if contentType == "" {
+			contentType = safeCoverContentType(imgData)
+		}
+		w.Header().Set("Content-Type", contentType)
+		w.Header().Set("Content-Security-Policy", "sandbox")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Cache-Control", guestCoverCacheControl)
+		_, _ = w.Write(imgData)
+		return
+	}
+
 	if strings.HasPrefix(id, "pl-") {
 		s.servePlaylistCover(w, r, ctx, user, strings.TrimPrefix(id, "pl-"), reqSize, sizeKey)
 		return

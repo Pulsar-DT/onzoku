@@ -73,9 +73,10 @@ type Server struct {
 	outbox       *integrations.OutboxWorker
 	outboxStop   chan struct{}
 	outboxWait   sync.WaitGroup
-	listenBzSync *integrations.ListenBrainzSyncEngine
-	artistInfo   *integrations.ArtistInfoEngine
-	albumInfo    *integrations.AlbumInfoEngine
+	listenBzSync    *integrations.ListenBrainzSyncEngine
+	artistInfo      *integrations.ArtistInfoEngine
+	albumInfo       *integrations.AlbumInfoEngine
+	discordPresence *integrations.DiscordPresenceManager
 
 	podcastWorker *podcast.Worker
 	tagger        *tagger.Manager
@@ -128,6 +129,7 @@ func NewServer(conf *config.Config, logger *logging.Logger) (*Server, error) {
 		logger.With("federation"),
 	)
 	s.sharedSessions.SetOnSessionDeleted(s.federatedSessions.CleanupSession)
+	s.sharedSessions.SetOnSessionUpdated(s.onSharedSessionUpdated)
 	return s, nil
 }
 
@@ -356,6 +358,9 @@ func (s *Server) startIntegrations() {
 	s.podcastWorker = podcast.NewWorker(
 		s.store, s.scanner, s.config.DataDir, s.config.PodcastMaxMB, s.log.With("scope", "podcast"))
 	s.podcastWorker.Start()
+
+	s.discordPresence = integrations.NewDiscordPresenceManager(
+		s.store.Users, s.log.With("scope", "discord-presence"))
 }
 
 func (s *Server) stopIntegrations() {
@@ -620,6 +625,9 @@ func (s *Server) Shutdown() {
 		}
 		if s.sharedSessions != nil {
 			s.sharedSessions.Close()
+		}
+		if s.discordPresence != nil {
+			s.discordPresence.Close()
 		}
 
 		if s.scanner != nil {

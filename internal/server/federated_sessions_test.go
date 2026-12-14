@@ -7,6 +7,9 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"image"
+	"image/color"
+	"image/png"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +17,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -173,6 +178,7 @@ func TestFederatedSessionsTwoServerEndToEnd(t *testing.T) {
 	t.Setenv("ONZOKU_FEDERATION", "false")
 	hostSrv := newTestServer(t)
 	defer hostSrv.Shutdown()
+	hostSrv.lyricProv = nil
 
 	audioDir := t.TempDir()
 	track1Bytes := []byte("ID3-TRACK-ONE-AUDIO-PAYLOAD-0123456789abcdefghijklmnopqrstuvwxyz")
@@ -707,5 +713,428 @@ func TestGuestSessionEndpointsRejectOversizedJSONBody(t *testing.T) {
 		if rec.Code != http.StatusRequestEntityTooLarge {
 			t.Errorf("POST %s with oversized body: status = %d, want %d (body=%s)", path, rec.Code, http.StatusRequestEntityTooLarge, rec.Body.String())
 		}
+	}
+}
+
+func makeTestPNG(t *testing.T, w, h int, c color.RGBA) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			img.SetRGBA(x, y, c)
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("encode png: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func TestFederatedCoverArtLyricsAndRemoteDeviceCount(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Start Host server with a track that has cover art, synced lyrics, and full metadata.
+	t.Setenv("ONZOKU_FEDERATION", "false")
+	hostSrv := newTestServer(t)
+	defer hostSrv.Shutdown()
+	hostSrv.lyricProv = nil
+
+	audioDir := t.TempDir()
+	track1Path := filepath.Join(audioDir, "track1.mp3")
+	track2Path := filepath.Join(audioDir, "track2.mp3")
+	if err := os.WriteFile(track1Path, []byte("ID3-AUDIO-1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(track2Path, []byte("ID3-AUDIO-2"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	coverBytes := makeTestPNG(t, 128, 128, color.RGBA{R: 40, G: 120, B: 220, A: 255})
+	coverPath := filepath.Join(audioDir, "cover1.png")
+	if err := os.WriteFile(coverPath, coverBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	libID, err := hostSrv.store.Scanner.UpsertLibrary(ctx, "Host Music", audioDir)
+	if err != nil {
+		t.Fatalf("UpsertLibrary: %v", err)
+	}
+	hostAdmin, err := hostSrv.store.Users.GetUserByUsername(ctx, "admin")
+	if err != nil || hostAdmin == nil {
+		t.Fatalf("host admin lookup: %v", err)
+	}
+	if err := hostSrv.store.Users.GrantLibraryAccess(ctx, hostAdmin.ID, libID); err != nil {
+		t.Fatalf("GrantLibraryAccess: %v", err)
+	}
+
+	lrcJSON, _ := json.Marshal([]storedLyricEntry{
+		{Text: "[00:01.00]Hello federated world\n[00:05.50]Second synced line", Source: "embedded"},
+	})
+	track1ID := subsonic.GenerateID()
+	track2ID := subsonic.GenerateID()
+	for _, tr := range []*db.TrackModel{
+		{
+			ID:           track1ID,
+			LibraryID:    sql.NullInt64{Int64: int64(libID), Valid: true},
+			FolderID:     audioDir,
+			Path:         track1Path,
+			EmbedArtPath: coverPath,
+			Title:        "Starlight Echo",
+			Artist:       "Host Band",
+			Album:        "Host LP",
+			TrackNumber:  3,
+			DiscNumber:   1,
+			Year:         2025,
+			BitRate:      320,
+			Suffix:       "mp3",
+			Size:         11,
+			Duration:     204,
+			Lyrics:       lrcJSON,
+		},
+		{
+			ID:        track2ID,
+			LibraryID: sql.NullInt64{Int64: int64(libID), Valid: true},
+			FolderID:  audioDir,
+			Path:      track2Path,
+			Title:     "Instrumental Track",
+			Artist:    "Host Band",
+			Album:     "Host LP",
+			Suffix:    "mp3",
+			Size:      11,
+			Duration:  120,
+			Lyrics:    []byte("[]"),
+		},
+	} {
+		if err := hostSrv.store.Tracks.CreateTrack(ctx, tr); err != nil {
+			t.Fatalf("CreateTrack %s: %v", tr.ID, err)
+		}
+	}
+
+	hostHTTP := httptest.NewServer(hostSrv.Router())
+	defer hostHTTP.Close()
+
+	// 2. Start Peer server with Federation + AllowPrivate enabled.
+	t.Setenv("ONZOKU_FEDERATION", "true")
+	t.Setenv("ONZOKU_FEDERATION_ALLOW_PRIVATE", "true")
+	t.Setenv("ONZOKU_FEDERATION_CACHE_MB", "50")
+	peerSrv := newTestServer(t)
+	defer peerSrv.Shutdown()
+
+	peerHTTP := httptest.NewServer(peerSrv.Router())
+	defer peerHTTP.Close()
+
+	httpDo := func(baseURL, method, path, auth string, body any) (*http.Response, []byte) {
+		t.Helper()
+		var buf bytes.Buffer
+		if body != nil {
+			if err := json.NewEncoder(&buf).Encode(body); err != nil {
+				t.Fatalf("encode body: %v", err)
+			}
+		}
+		sep := "?"
+		if strings.Contains(path, "?") {
+			sep = "&"
+		}
+		req, err := http.NewRequestWithContext(ctx, method, baseURL+path+sep+auth+"&v=1.16.1&c=kikite&f=json", &buf)
+		if err != nil {
+			t.Fatalf("new req: %v", err)
+		}
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("http %s %s: %v", method, path, err)
+		}
+		raw, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if err != nil {
+			t.Fatalf("read body: %v", err)
+		}
+		return resp, raw
+	}
+
+	adminAuth := "u=admin&p=password"
+	aliceAuth := "u=alice&p=wonderland"
+	wantForbiddenCode := `"code":` + strconv.Itoa(subsonic.ErrForbidden)
+
+	// 3. Host creates session.
+	createResp, createRaw := httpDo(hostHTTP.URL, http.MethodPost, "/rest/onzoku/sessions/create", adminAuth, map[string]any{
+		"name":         "Cover & Lyrics Session",
+		"deviceId":     "host-dev-1",
+		"deviceName":   "Host Desktop",
+		"platform":     "linux",
+		"queue":        []string{track1ID, track2ID},
+		"currentIndex": 0,
+		"playing":      true,
+		"allowOthers":  true,
+		"guestAccess":  GuestAccessControl,
+	})
+	if createResp.StatusCode != http.StatusOK {
+		t.Fatalf("host create status=%d body=%s", createResp.StatusCode, createRaw)
+	}
+	var hostCreated struct {
+		Session SharedSession `json:"session"`
+	}
+	if err := json.Unmarshal(createRaw, &hostCreated); err != nil {
+		t.Fatalf("decode host create: %v", err)
+	}
+
+	// 4. Alice on Peer joins via CODE@<hostHTTP.URL>.
+	joinResp, joinRaw := httpDo(peerHTTP.URL, http.MethodPost, "/rest/onzoku/sessions/join", aliceAuth, map[string]any{
+		"code":       hostCreated.Session.JoinCode + "@" + hostHTTP.URL,
+		"deviceId":   "alice-dev",
+		"deviceName": "Alice Phone",
+		"platform":   "ios",
+	})
+	if joinResp.StatusCode != http.StatusOK {
+		t.Fatalf("peer join status=%d body=%s", joinResp.StatusCode, joinRaw)
+	}
+	var peerJoined struct {
+		Session SharedSession `json:"session"`
+	}
+	if err := json.Unmarshal(joinRaw, &peerJoined); err != nil {
+		t.Fatalf("decode peer join: %v", err)
+	}
+	localSess := peerJoined.Session
+	// Host has host-dev-1 + peer's federated guest device -> remoteDeviceCount == 2.
+	if localSess.RemoteDeviceCount != 2 {
+		t.Fatalf("initial remoteDeviceCount = %d, want 2", localSess.RemoteDeviceCount)
+	}
+
+	// Join a second device on the host -> peer session snapshot should update remoteDeviceCount to 3.
+	hostJoinResp, hostJoinRaw := httpDo(hostHTTP.URL, http.MethodPost, "/rest/onzoku/sessions/join", adminAuth, map[string]any{
+		"sessionId":  hostCreated.Session.ID,
+		"deviceId":   "host-dev-2",
+		"deviceName": "Host Speaker",
+		"platform":   "linux",
+	})
+	if hostJoinResp.StatusCode != http.StatusOK {
+		t.Fatalf("host second device join status=%d body=%s", hostJoinResp.StatusCode, hostJoinRaw)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		peerSessions, _ := peerSrv.sharedSessions.ListForUser("alice")
+		if len(peerSessions) == 1 && peerSessions[0].RemoteDeviceCount == 3 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for peer remoteDeviceCount=3, got %+v", peerSessions)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	fedTrack1 := formatFederatedTrackID(localSess.ID, track1ID)
+	fedTrack2 := formatFederatedTrackID(localSess.ID, track2ID)
+
+	// 5. Verify getSong returns complete metadata and rewritten coverArt=fed:<sid>:<trackId>.
+	songResp, songRaw := httpDo(peerHTTP.URL, http.MethodGet, "/rest/getSong.view?id="+fedTrack1, aliceAuth, nil)
+	if songResp.StatusCode != http.StatusOK {
+		t.Fatalf("getSong status=%d body=%s", songResp.StatusCode, songRaw)
+	}
+	var songEnvelope struct {
+		SubsonicResponse struct {
+			Song types.Child `json:"song"`
+		} `json:"subsonic-response"`
+	}
+	if err := json.Unmarshal(songRaw, &songEnvelope); err != nil {
+		t.Fatalf("decode getSong: %v", err)
+	}
+	song := songEnvelope.SubsonicResponse.Song
+	if song.CoverArt != fedTrack1 {
+		t.Fatalf("song.CoverArt = %q, want %q", song.CoverArt, fedTrack1)
+	}
+	if song.Title != "Starlight Echo" || song.Artist != "Host Band" || song.Album != "Host LP" ||
+		song.Duration != 204 || song.BitRate != 320 || song.Track != 3 || song.Year != 2025 || song.DiscNumber != 1 || song.Suffix != "mp3" {
+		t.Fatalf("incomplete song metadata: %+v", song)
+	}
+
+	// 6. Verify federated cover art via getCoverArt.view?id=fed:...
+	coverResp, coverRaw := httpDo(peerHTTP.URL, http.MethodGet, "/rest/getCoverArt.view?id="+fedTrack1, aliceAuth, nil)
+	if coverResp.StatusCode != http.StatusOK {
+		t.Fatalf("peer getCoverArt status=%d body=%s", coverResp.StatusCode, coverRaw)
+	}
+	if ct := coverResp.Header.Get("Content-Type"); ct != "image/png" {
+		t.Fatalf("peer getCoverArt Content-Type = %q, want image/png", ct)
+	}
+	if !bytes.Equal(coverRaw, coverBytes) {
+		t.Fatalf("peer getCoverArt bytes mismatch (got %d bytes, want %d bytes)", len(coverRaw), len(coverBytes))
+	}
+
+	// Verify resized cover art (?size=64).
+	resizedResp, resizedRaw := httpDo(peerHTTP.URL, http.MethodGet, "/rest/getCoverArt.view?id="+fedTrack1+"&size=64", aliceAuth, nil)
+	if resizedResp.StatusCode != http.StatusOK {
+		t.Fatalf("peer getCoverArt size=64 status=%d body=%s", resizedResp.StatusCode, resizedRaw)
+	}
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(resizedRaw))
+	if err != nil {
+		t.Fatalf("decode resized cover: %v", err)
+	}
+	if cfg.Width != 64 || cfg.Height != 64 {
+		t.Fatalf("resized cover dims = %dx%d, want 64x64", cfg.Width, cfg.Height)
+	}
+
+	// Verify cover art cached on disk under sessTempDir/covers/.
+	sessTempDir := filepath.Join(peerSrv.config.DataDir, "tmp", "federated_sessions", localSess.ID)
+	coversDir := filepath.Join(sessTempDir, "covers")
+	coverEntries, err := os.ReadDir(coversDir)
+	if err != nil || len(coverEntries) == 0 {
+		t.Fatalf("expected cached cover art files in %s, err=%v count=%d", coversDir, err, len(coverEntries))
+	}
+
+	// Non-member rejected for getCoverArt.
+	nonMemberCoverResp, nonMemberCoverRaw := httpDo(peerHTTP.URL, http.MethodGet, "/rest/getCoverArt.view?id="+fedTrack1, adminAuth, nil)
+	if !strings.Contains(string(nonMemberCoverRaw), wantForbiddenCode) {
+		t.Fatalf("expected ErrForbidden for non-member getCoverArt, status=%d body=%s", nonMemberCoverResp.StatusCode, nonMemberCoverRaw)
+	}
+
+	// 7. Verify federated synced lyrics via getLyricsBySongId.view?id=fed:...
+	lyricsResp, lyricsRaw := httpDo(peerHTTP.URL, http.MethodGet, "/rest/getLyricsBySongId.view?id="+fedTrack1, aliceAuth, nil)
+	if lyricsResp.StatusCode != http.StatusOK {
+		t.Fatalf("peer getLyricsBySongId status=%d body=%s", lyricsResp.StatusCode, lyricsRaw)
+	}
+	var lyricsEnvelope struct {
+		SubsonicResponse struct {
+			LyricsList *types.LyricsList `json:"lyricsList"`
+		} `json:"subsonic-response"`
+	}
+	if err := json.Unmarshal(lyricsRaw, &lyricsEnvelope); err != nil {
+		t.Fatalf("decode lyrics: %v", err)
+	}
+	if lyricsEnvelope.SubsonicResponse.LyricsList == nil || len(lyricsEnvelope.SubsonicResponse.LyricsList.StructuredLyrics) != 1 {
+		t.Fatalf("expected 1 structuredLyrics entry, got %s", lyricsRaw)
+	}
+	sl := lyricsEnvelope.SubsonicResponse.LyricsList.StructuredLyrics[0]
+	if !sl.Synced || len(sl.Line) != 2 || sl.Line[0].Value != "Hello federated world" || sl.Line[1].Value != "Second synced line" {
+		t.Fatalf("unexpected federated structured lyrics: %+v", sl)
+	}
+
+	// Track with no lyrics returns empty structuredLyrics cleanly.
+	noLyricsResp, noLyricsRaw := httpDo(peerHTTP.URL, http.MethodGet, "/rest/getLyricsBySongId.view?id="+fedTrack2, aliceAuth, nil)
+	if noLyricsResp.StatusCode != http.StatusOK {
+		t.Fatalf("peer getLyricsBySongId (empty) status=%d body=%s", noLyricsResp.StatusCode, noLyricsRaw)
+	}
+	var emptyLyricsEnvelope struct {
+		SubsonicResponse struct {
+			LyricsList *types.LyricsList `json:"lyricsList"`
+		} `json:"subsonic-response"`
+	}
+	if err := json.Unmarshal(noLyricsRaw, &emptyLyricsEnvelope); err != nil {
+		t.Fatalf("decode empty lyrics: %v", err)
+	}
+	if emptyLyricsEnvelope.SubsonicResponse.LyricsList == nil || len(emptyLyricsEnvelope.SubsonicResponse.LyricsList.StructuredLyrics) != 0 {
+		t.Fatalf("expected 0 structuredLyrics for instrumental track, got %s", noLyricsRaw)
+	}
+
+	// Non-member rejected for getLyricsBySongId.
+	nonMemberLyricsResp, nonMemberLyricsRaw := httpDo(peerHTTP.URL, http.MethodGet, "/rest/getLyricsBySongId.view?id="+fedTrack1, adminAuth, nil)
+	if !strings.Contains(string(nonMemberLyricsRaw), wantForbiddenCode) {
+		t.Fatalf("expected ErrForbidden for non-member getLyricsBySongId, status=%d body=%s", nonMemberLyricsResp.StatusCode, nonMemberLyricsRaw)
+	}
+
+	// 8. Leave session -> temp dir including covers/ must be removed.
+	leaveResp, leaveRaw := httpDo(peerHTTP.URL, http.MethodPost, "/rest/onzoku/sessions/leave", aliceAuth, map[string]any{
+		"sessionId": localSess.ID,
+		"deviceId":  "alice-dev",
+	})
+	if leaveResp.StatusCode != http.StatusOK {
+		t.Fatalf("peer leave status=%d body=%s", leaveResp.StatusCode, leaveRaw)
+	}
+	if _, err := os.Stat(sessTempDir); !os.IsNotExist(err) {
+		t.Fatalf("expected temp dir %s (including covers/) removed after leave, stat err=%v", sessTempDir, err)
+	}
+}
+
+func TestFederatedCoverArtDedupAndCoalescing(t *testing.T) {
+	coverBytes := makeTestPNG(t, 64, 64, color.RGBA{R: 10, G: 200, B: 90, A: 255})
+	var coverFetches atomic.Int32
+
+	remoteHTTP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/rest/onzoku/sessions/guest/track":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"track": map[string]any{
+					"id":       r.URL.Query().Get("id"),
+					"title":    "Album Track",
+					"coverArt": "al-shared-album",
+					"suffix":   "mp3",
+				},
+			})
+		case "/rest/onzoku/sessions/guest/coverArt":
+			coverFetches.Add(1)
+			time.Sleep(25 * time.Millisecond)
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(coverBytes)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer remoteHTTP.Close()
+
+	hub := NewSharedSessionHub()
+	mgr := NewFederatedSessionManager(hub, t.TempDir(), true, true, 10, nil)
+	defer mgr.Shutdown()
+
+	sessCtx, sessCancel := context.WithCancel(context.Background())
+	defer sessCancel()
+	tempDir := filepath.Join(mgr.baseTempDir(), "dedup-sess")
+	fs := &federatedSession{
+		localSessionID:  "dedup-sess",
+		remoteServer:    strings.TrimRight(remoteHTTP.URL, "/"),
+		remoteSessionID: "remote-dedup",
+		remoteJoinCode:  "DEDUP1",
+		tempDir:         tempDir,
+		ctx:             sessCtx,
+		cancel:          sessCancel,
+		tracks:          make(map[string]*types.Child),
+		remoteCoverIDs:  make(map[string]string),
+		covers:          make(map[string]*cachedCover),
+		coverInflight:   make(map[string]*inflightCoverFetch),
+		lyrics:          make(map[string][]types.StructuredLyrics),
+		lyricsInflight:  make(map[string]*inflightLyricsFetch),
+		files:           make(map[string]*prefetchedFile),
+		inflight:        make(map[string]*inflightFetch),
+	}
+	mgr.mu.Lock()
+	mgr.sessions["dedup-sess"] = fs
+	mgr.mu.Unlock()
+
+	// Resolve metadata for two different tracks that share the same remote coverArt ID.
+	if _, err := mgr.ResolveTrack(context.Background(), "dedup-sess", "t1"); err != nil {
+		t.Fatalf("ResolveTrack t1: %v", err)
+	}
+	if _, err := mgr.ResolveTrack(context.Background(), "dedup-sess", "t2"); err != nil {
+		t.Fatalf("ResolveTrack t2: %v", err)
+	}
+
+	// Issue 6 concurrent EnsureCoverArt calls across t1 and t2.
+	var wg sync.WaitGroup
+	errs := make(chan error, 6)
+	for i := 0; i < 6; i++ {
+		tid := "t1"
+		if i%2 == 1 {
+			tid = "t2"
+		}
+		wg.Add(1)
+		go func(trackID string) {
+			defer wg.Done()
+			data, ct, err := mgr.EnsureCoverArt(context.Background(), "dedup-sess", trackID, 0)
+			if err != nil {
+				errs <- err
+				return
+			}
+			if ct != "image/png" || !bytes.Equal(data, coverBytes) {
+				errs <- errors.New("unexpected cover art response")
+			}
+		}(tid)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent EnsureCoverArt error: %v", err)
+	}
+	if got := coverFetches.Load(); got != 1 {
+		t.Fatalf("upstream coverArt fetches = %d, want 1 (dedup + coalescing)", got)
 	}
 }

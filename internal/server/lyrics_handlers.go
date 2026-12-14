@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 
@@ -33,13 +34,8 @@ func localLyrics(b []byte) (string, string) {
 }
 
 func (s *Server) resolveLyrics(ctx context.Context, artist, title, album string, track *db.TrackModel, enhanced, skipStored bool) (string, string, string, lyricsSource) {
-	if user := subsonic.UserFromContext(ctx); user != nil {
-		if raw, err := s.store.Users.GetUserProp(ctx, user.ID, lyricPropKey); err == nil {
-			ctx = ctxWithLyricPref(ctx, normalizeLyricPrefs(raw))
-		}
-		if allow, err := s.getUserAllowByModel(ctx, user.ID); err == nil {
-			ctx = ctxWithLyricAllowByModel(ctx, allow)
-		}
+	if lyricPrefFrom(ctx) == nil {
+		ctx = s.ctxWithUserLyricPrefs(ctx)
 	}
 
 	var (
@@ -337,6 +333,28 @@ func (s *Server) getLyricsBySongIdHandler(w http.ResponseWriter, r *http.Request
 	id := r.Form.Get("id")
 	if id == "" {
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrMissingParameter))
+		return
+	}
+
+	if localSessionID, remoteTrackID, ok := parseFederatedTrackID(id); ok {
+		if s.federatedSessions == nil || !s.sharedSessions.IsUserInSession(localSessionID, user.Username) {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrForbidden))
+			return
+		}
+		lyrics, err := s.federatedSessions.ResolveLyrics(ctx, localSessionID, remoteTrackID)
+		if err != nil {
+			if errors.Is(err, errSessionForbidden) {
+				s.respondError(w, r, subsonic.NewError(subsonic.ErrForbidden))
+			} else {
+				s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
+			}
+			return
+		}
+		response := subsonic.NewResponse(nil)
+		response.LyricsList = &types.LyricsList{
+			StructuredLyrics: lyrics,
+		}
+		s.respond(w, r, response)
 		return
 	}
 

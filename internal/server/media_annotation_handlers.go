@@ -475,6 +475,7 @@ func (s *Server) scrobbleHandler(w http.ResponseWriter, r *http.Request) {
 				Kind:      db.OutboxKindNowPlaying,
 				EventTime: when,
 			}})
+			s.notifyDiscordTrackPlayback(ctx, user.ID, id, 0, true)
 		}
 		if notFound {
 			s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
@@ -610,6 +611,10 @@ func (s *Server) reportPlaybackHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	sess := s.playback.Report(user.ID, mediaID, mediaType, state, posMS, rate, noScrobble, hasIgnore, durationMS)
+
+	if mediaType == "song" {
+		s.notifyDiscordTrackPlayback(ctx, user.ID, mediaID, posMS, state == playbackStatePlaying || state == playbackStateStarting)
+	}
 
 	if state == playbackStateStopped && mediaType == "song" && sess.shouldScrobble() {
 		if _, err := s.scrobbleTrack(ctx, user, mediaID, time.Now()); err != nil {
