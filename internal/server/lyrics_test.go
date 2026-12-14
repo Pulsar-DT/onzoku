@@ -1,7 +1,9 @@
 package server
 
 import (
+	"bytes"
 	"context"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"github.com/rapidfuge/onzoku/internal/db"
@@ -11,6 +13,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1498,5 +1501,336 @@ func TestLRcRedByModelToggle(t *testing.T) {
 	text, _, _, src = srv.resolveLyrics(userCtx, track.Artist, track.Title, track.Album, track, false, false)
 	if !strings.Contains(text, "model line") || src.Source != "lrc.red" {
 		t.Fatalf("user allowByModel=true: text=%q src=%+v; want lrc.red model line", text, src)
+	}
+}
+
+func TestSidecarAutoSaveAndServeWithoutRefetch(t *testing.T) {
+	base, lrcHits, redHits := startProviderMock(t)
+	srv := newTestServer(t)
+	srv.lyricProv = newTestLyricsProvider(base, t.TempDir())
+
+	musicDir := t.TempDir()
+	audioPath := filepath.Join(musicDir, "01 - Track E.flac")
+	if err := os.WriteFile(audioPath, []byte("fake-audio"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	track := &db.TrackModel{
+		Artist:   "Test Artist",
+		Title:    "Track E",
+		Album:    "Album One",
+		Duration: 2,
+		Path:     audioPath,
+	}
+
+	ctx := ctxWithLyricPref(context.Background(), defaultLyricPrefs())
+	text, file, _, src := srv.resolveLyrics(ctx, track.Artist, track.Title, track.Album, track, true, false)
+	if src.Source != "lrc.red" || !src.WordSync || text == "" || file == "" {
+		t.Fatalf("initial fetch = text=%q fileLen=%d src=%+v; want lrc.red word-sync", text, len(file), src)
+	}
+
+	lrcPath := filepath.Join(musicDir, "01 - Track E.lrc")
+	yamlPath := filepath.Join(musicDir, "01 - Track E.lyricsfile.yaml")
+	lrcBytes, err := os.ReadFile(lrcPath)
+	if err != nil {
+		t.Fatalf("expected auto-saved .lrc sidecar at %s: %v", lrcPath, err)
+	}
+	if strings.TrimSpace(string(lrcBytes)) == "" {
+		t.Fatalf("auto-saved .lrc sidecar is empty")
+	}
+	yamlBytes, err := os.ReadFile(yamlPath)
+	if err != nil {
+		t.Fatalf("expected auto-saved .lyricsfile.yaml sidecar at %s: %v", yamlPath, err)
+	}
+	if !lyricFileHasWords(string(yamlBytes)) {
+		t.Fatalf("auto-saved .lyricsfile.yaml has no words: %q", string(yamlBytes))
+	}
+
+	// Subsequent request serves directly from sidecar with zero provider hits even with empty cache.
+	srv.lyricProv = newTestLyricsProvider(base, t.TempDir())
+	lrcBefore, redBefore := lrcHits.Load(), redHits.Load()
+	text2, file2, _, src2 := srv.resolveLyrics(ctx, track.Artist, track.Title, track.Album, track, true, false)
+	if src2.Source != "stored:sidecar" || !src2.WordSync || text2 == "" || !lyricFileHasWords(file2) {
+		t.Fatalf("sidecar serve = text=%q fileLen=%d src=%+v; want stored:sidecar word-sync", text2, len(file2), src2)
+	}
+	if lrcHits.Load() != lrcBefore || redHits.Load() != redBefore {
+		t.Fatalf("expected zero provider hits when sidecar exists: lrclib %d->%d lrc.red %d->%d",
+			lrcBefore, lrcHits.Load(), redBefore, redHits.Load())
+	}
+
+	// Case-insensitive .LRC and .LYRICSFILE.YAML sidecar matching.
+	caseAudio := filepath.Join(musicDir, "02 - Case.flac")
+	if err := os.WriteFile(caseAudio, []byte("fake"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(musicDir, "02 - Case.LRC"), []byte("[00:01.00] Upper LRC\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(musicDir, "02 - Case.LYRICSFILE.YAML"), yamlBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	caseTrack := &db.TrackModel{Artist: "Nobody", Title: "No Match", Path: caseAudio}
+	cText, cFile, _, cSrc := srv.resolveLyrics(ctx, caseTrack.Artist, caseTrack.Title, "", caseTrack, true, false)
+	if cSrc.Source != "stored:sidecar" || !cSrc.WordSync || !strings.Contains(cText, "Upper LRC") || !lyricFileHasWords(cFile) {
+		t.Fatalf("case-insensitive sidecar = text=%q fileLen=%d src=%+v", cText, len(cFile), cSrc)
+	}
+}
+
+func TestSidecarAutoSaveReadOnlyGracefulFallback(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("running as root bypasses directory mode 0555")
+	}
+	base, lrcHits, redHits := startProviderMock(t)
+	srv := newTestServer(t)
+	srv.lyricProv = newTestLyricsProvider(base, t.TempDir())
+
+	roDir := t.TempDir()
+	audioPath := filepath.Join(roDir, "01 - Track E.flac")
+	if err := os.WriteFile(audioPath, []byte("fake-audio"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(roDir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(roDir, 0o755) })
+
+	if isTrackDirWritable(audioPath) {
+		t.Fatalf("expected isTrackDirWritable=false for 0555 directory")
+	}
+
+	track := &db.TrackModel{
+		Artist:   "Test Artist",
+		Title:    "Track E",
+		Album:    "Album One",
+		Duration: 2,
+		Path:     audioPath,
+	}
+	ctx := ctxWithLyricPref(context.Background(), defaultLyricPrefs())
+	text, _, _, src := srv.resolveLyrics(ctx, track.Artist, track.Title, track.Album, track, true, false)
+	if src.Source != "lrc.red" || text == "" {
+		t.Fatalf("read-only fetch = text=%q src=%+v; want lrc.red hit despite unwritable dir", text, src)
+	}
+	if _, err := os.Stat(filepath.Join(roDir, "01 - Track E.lrc")); !os.IsNotExist(err) {
+		t.Fatalf("expected no .lrc written in read-only dir, stat err=%v", err)
+	}
+
+	// Disk cache fallback still prevents re-hitting providers.
+	lrcBefore, redBefore := lrcHits.Load(), redHits.Load()
+	text2, _, _, src2 := srv.resolveLyrics(ctx, track.Artist, track.Title, track.Album, track, true, false)
+	if !src2.Cached || text2 == "" || lrcHits.Load() != lrcBefore || redHits.Load() != redBefore {
+		t.Fatalf("expected disk cache fallback; cached=%v lrc %d->%d red %d->%d",
+			src2.Cached, lrcBefore, lrcHits.Load(), redBefore, redHits.Load())
+	}
+}
+
+func TestLyricsEditorEndpointsRawSaveRefetch(t *testing.T) {
+	base, lrcHits, redHits := startProviderMock(t)
+	srv := newTestServer(t)
+	srv.lyricProv = newTestLyricsProvider(base, t.TempDir())
+
+	_, adminKey, libID := seedLibraryUser(t, srv, "lyricadmin", true)
+	_, normKey, _ := seedLibraryUser(t, srv, "lyricuser", false)
+
+	musicDir := t.TempDir()
+	audioPath := filepath.Join(musicDir, "01 - Track E.flac")
+	if err := os.WriteFile(audioPath, []byte("fake-audio"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	now := time.Now()
+	artistID := subsonic.GenerateID()
+	if err := srv.store.Scanner.UpsertArtist(ctx, artistID, "Test Artist", "Test Artist"); err != nil {
+		t.Fatal(err)
+	}
+	albumID := subsonic.GenerateID()
+	if err := srv.store.Scanner.CreateAlbum(ctx, albumID, libID, "Album One", "Album One"); err != nil {
+		t.Fatal(err)
+	}
+	trackID := "t-" + subsonic.GenerateID()
+	tm := &db.TrackModel{
+		ID: trackID, LibraryID: sql.NullInt64{Int64: int64(libID), Valid: true},
+		FolderID: musicDir, Path: audioPath,
+		Title: "Track E", Artist: "Test Artist",
+		ArtistID: sql.NullString{String: artistID, Valid: true},
+		Album:    "Album One", AlbumID: sql.NullString{String: albumID, Valid: true},
+		AlbumArtist: "Test Artist", Genre: "Pop", Year: 2024, TrackNumber: 1, DiscNumber: 1,
+		SortTitle: "Track E", SortName: "Track E",
+		DisplayArtist: "Test Artist", DisplayAlbumArtist: "Test Artist",
+		Suffix: "flac", Size: 1000, Duration: 2.0, BitRate: 900,
+		SampleRate: 44100, Channels: 1, BitDepth: 16,
+		BirthTime: sql.NullTime{Time: now, Valid: true}, Lyrics: []byte("[]"),
+	}
+	if err := srv.store.Tracks.CreateTrack(ctx, tm); err != nil {
+		t.Fatal(err)
+	}
+
+	authQ := func(key string) string {
+		return "apiKey=" + key + "&v=1.16.1&c=test&f=json"
+	}
+	doReq := func(method, path string, body io.Reader, contentType string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, "http://localhost"+path, body)
+		if contentType != "" {
+			req.Header.Set("Content-Type", contentType)
+		}
+		w := httptest.NewRecorder()
+		srv.Router().ServeHTTP(w, req)
+		return w
+	}
+
+	// Non-admin is rejected on raw, save, refetch.
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/rest/onzoku/lyrics/raw?id=" + trackID + "&" + authQ(normKey)},
+		{http.MethodPost, "/rest/onzoku/lyrics/save?" + authQ(normKey)},
+		{http.MethodPost, "/rest/onzoku/lyrics/refetch?" + authQ(normKey)},
+	} {
+		w := doReq(tc.method, tc.path, nil, "")
+		var sub struct {
+			SubsonicResponse struct {
+				Status string `json:"status"`
+				Error  *struct {
+					Code int `json:"code"`
+				} `json:"error"`
+			} `json:"subsonic-response"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &sub); err != nil || sub.SubsonicResponse.Status != "failed" || sub.SubsonicResponse.Error == nil || sub.SubsonicResponse.Error.Code != subsonic.ErrForbidden {
+			t.Fatalf("non-admin %s %s = status %d body %s; want ErrForbidden", tc.method, tc.path, w.Code, w.Body.String())
+		}
+	}
+
+	// 1. GET /rest/onzoku/lyrics/raw with no lyrics yet returns empty without hitting providers.
+	lrcBefore, redBefore := lrcHits.Load(), redHits.Load()
+	w := doReq(http.MethodGet, "/rest/onzoku/lyrics/raw?id="+trackID+"&"+authQ(adminKey), nil, "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET raw = %d %s", w.Code, w.Body.String())
+	}
+	var rawResp onzokuRawLyricsResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &rawResp); err != nil {
+		t.Fatalf("decode raw: %v", err)
+	}
+	if rawResp.TrackID != trackID || rawResp.Title != "Track E" || rawResp.Artist != "Test Artist" ||
+		rawResp.Source != "none" || rawResp.LRC != "" || rawResp.LyricFile != "" ||
+		rawResp.HasWordSync || !rawResp.Writable || rawResp.Path != filepath.Join(musicDir, "01 - Track E.lrc") {
+		t.Fatalf("unexpected initial raw response: %+v", rawResp)
+	}
+	if lrcHits.Load() != lrcBefore || redHits.Load() != redBefore {
+		t.Fatalf("GET raw should not hit external providers")
+	}
+
+	// 2. POST /rest/onzoku/lyrics/save with JSON (LRC + word-synced lyricsfile).
+	sampleYAML := "metadata:\n  language: en\nlines:\n  - text: Custom line\n    start_ms: 1000\n    end_ms: 2500\n    words:\n      - text: Custom \n        start_ms: 1000\n      - text: line\n        start_ms: 1500\n"
+	saveBody, _ := json.Marshal(map[string]string{
+		"id":         trackID,
+		"lrc":        "[00:01.00] Custom line\n",
+		"lyricsfile": sampleYAML,
+	})
+	w = doReq(http.MethodPost, "/rest/onzoku/lyrics/save.view?"+authQ(adminKey), bytes.NewReader(saveBody), "application/json")
+	if w.Code != http.StatusOK {
+		t.Fatalf("POST save = %d %s", w.Code, w.Body.String())
+	}
+	var saveResp onzokuRawLyricsResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &saveResp); err != nil {
+		t.Fatalf("decode save: %v", err)
+	}
+	if saveResp.Source != "stored:sidecar" || !saveResp.HasWordSync || !strings.Contains(saveResp.LRC, "Custom line") || saveResp.LyricFile != sampleYAML {
+		t.Fatalf("unexpected save response: %+v", saveResp)
+	}
+
+	// Playback endpoint now serves stored:sidecar with word timing without hitting providers.
+	lrcBefore, redBefore = lrcHits.Load(), redHits.Load()
+	w = doReq(http.MethodGet, "/rest/getLyricsBySongId.view?id="+trackID+"&enhanced=true&"+authQ(adminKey), nil, "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("getLyricsBySongId = %d %s", w.Code, w.Body.String())
+	}
+	var subLyrics struct {
+		SubsonicResponse struct {
+			LyricsList struct {
+				StructuredLyrics []types.StructuredLyrics `json:"structuredLyrics"`
+			} `json:"lyricsList"`
+		} `json:"subsonic-response"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &subLyrics); err != nil || len(subLyrics.SubsonicResponse.LyricsList.StructuredLyrics) != 1 {
+		t.Fatalf("decode getLyricsBySongId: %v body=%s", err, w.Body.String())
+	}
+	sl := subLyrics.SubsonicResponse.LyricsList.StructuredLyrics[0]
+	if sl.Source != "stored:sidecar" || sl.Timing != "word" || len(sl.CueLine) != 1 {
+		t.Fatalf("structured lyrics = %+v; want stored:sidecar word", sl)
+	}
+	if lrcHits.Load() != lrcBefore || redHits.Load() != redBefore {
+		t.Fatalf("getLyricsBySongId hit external providers despite sidecar")
+	}
+
+	// 3. POST /rest/onzoku/lyrics/save editing LRC with empty lyricsfile removes stale .lyricsfile.yaml.
+	editBody, _ := json.Marshal(map[string]string{
+		"id":  trackID,
+		"lrc": "[00:02.00] Edited line only\n",
+	})
+	w = doReq(http.MethodPost, "/rest/onzoku/lyrics/save?"+authQ(adminKey), bytes.NewReader(editBody), "application/json")
+	if w.Code != http.StatusOK {
+		t.Fatalf("POST save edit = %d %s", w.Code, w.Body.String())
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &saveResp); err != nil {
+		t.Fatalf("decode save edit: %v", err)
+	}
+	if saveResp.HasWordSync || saveResp.LyricFile != "" || !strings.Contains(saveResp.LRC, "Edited line only") {
+		t.Fatalf("unexpected save edit response: %+v", saveResp)
+	}
+	if _, err := os.Stat(filepath.Join(musicDir, "01 - Track E.lyricsfile.yaml")); !os.IsNotExist(err) {
+		t.Fatalf("expected stale .lyricsfile.yaml to be removed, stat err=%v", err)
+	}
+
+	// 4. POST /rest/onzoku/lyrics/save via form params works too.
+	form := url.Values{}
+	form.Set("id", trackID)
+	form.Set("lrc", "[00:03.00] Form line\n")
+	w = doReq(http.MethodPost, "/rest/onzoku/lyrics/save?"+authQ(adminKey), strings.NewReader(form.Encode()), "application/x-www-form-urlencoded")
+	if w.Code != http.StatusOK {
+		t.Fatalf("POST save form = %d %s", w.Code, w.Body.String())
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &saveResp); err != nil || !strings.Contains(saveResp.LRC, "Form line") {
+		t.Fatalf("unexpected form save response: %v %+v", err, saveResp)
+	}
+
+	// 5. POST /rest/onzoku/lyrics/save with empty/whitespace LRC removes sidecar files.
+	clearBody, _ := json.Marshal(map[string]string{"id": trackID, "lrc": "   "})
+	w = doReq(http.MethodPost, "/rest/onzoku/lyrics/save?"+authQ(adminKey), bytes.NewReader(clearBody), "application/json")
+	if w.Code != http.StatusOK {
+		t.Fatalf("POST save clear = %d %s", w.Code, w.Body.String())
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &saveResp); err != nil || saveResp.LRC != "" || saveResp.Source != "none" {
+		t.Fatalf("unexpected clear response: %v %+v", err, saveResp)
+	}
+	if _, err := os.Stat(filepath.Join(musicDir, "01 - Track E.lrc")); !os.IsNotExist(err) {
+		t.Fatalf("expected .lrc removed on clear, stat err=%v", err)
+	}
+
+	// 6. POST /rest/onzoku/lyrics/refetch removes stale sidecar, fetches fresh lyrics, and saves sidecar.
+	if err := os.WriteFile(filepath.Join(musicDir, "01 - Track E.lrc"), []byte("[00:00.00] stale manual\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	refetchBody, _ := json.Marshal(map[string]string{"id": trackID})
+	w = doReq(http.MethodPost, "/rest/onzoku/lyrics/refetch.view?"+authQ(adminKey), bytes.NewReader(refetchBody), "application/json")
+	if w.Code != http.StatusOK {
+		t.Fatalf("POST refetch = %d %s", w.Code, w.Body.String())
+	}
+	var refetchResp onzokuRawLyricsResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &refetchResp); err != nil {
+		t.Fatalf("decode refetch: %v", err)
+	}
+	if refetchResp.Source != "lrc.red" || !refetchResp.HasWordSync || refetchResp.LRC == "" || strings.Contains(refetchResp.LRC, "stale manual") {
+		t.Fatalf("unexpected refetch response: %+v", refetchResp)
+	}
+	// Verify fresh sidecars are on disk and GET raw now sees stored:sidecar with word sync.
+	w = doReq(http.MethodGet, "/rest/onzoku/lyrics/raw.view?id="+trackID+"&"+authQ(adminKey), nil, "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET raw after refetch = %d %s", w.Code, w.Body.String())
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &rawResp); err != nil {
+		t.Fatalf("decode raw after refetch: %v", err)
+	}
+	if rawResp.Source != "stored:sidecar" || !rawResp.HasWordSync || rawResp.LRC == "" || rawResp.LyricFile == "" {
+		t.Fatalf("raw after refetch = %+v; want stored:sidecar with word sync", rawResp)
 	}
 }

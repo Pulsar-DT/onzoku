@@ -257,15 +257,7 @@ func (p *lyricsProvider) fetchWithStored(ctx context.Context, artist, title, alb
 
 	allowByModel := lyricAllowByModelFrom(ctx)
 	var cached cacheEnvelope
-	sig := ""
-	if tiered {
-		sig = "\x00" + lyricPrefSignature(prefs)
-	}
-	if allowByModel {
-		sig += "\x00bymodel=1"
-	}
-	key := sha256.Sum256([]byte(artist + "\x00" + title + "\x00" + album + sig))
-	path := filepath.Join(p.cacheDir, hex.EncodeToString(key[:])+".txt")
+	path := p.cachePath(artist, title, album, prefs, allowByModel)
 	if traceOpts.SkipCache {
 		add(providerStep{Provider: "cache", Consulted: false, Detail: "bypassed (live trace)"})
 	} else if b, err := os.ReadFile(path); err == nil {
@@ -528,6 +520,90 @@ func (p *lyricsProvider) fetchWithStored(ctx context.Context, artist, title, alb
 		}
 	}
 	return "", "", "", lyricsSource{Steps: steps}
+}
+
+func (p *lyricsProvider) cachePath(artist, title, album string, prefs []types.OnzokuLyricProvider, allowByModel bool) string {
+	sig := ""
+	if isTieredLyricPrefs(prefs) {
+		sig = "\x00" + lyricPrefSignature(prefs)
+	}
+	if allowByModel {
+		sig += "\x00bymodel=1"
+	}
+	key := sha256.Sum256([]byte(artist + "\x00" + title + "\x00" + album + sig))
+	return filepath.Join(p.cacheDir, hex.EncodeToString(key[:])+".txt")
+}
+
+func (p *lyricsProvider) readCached(ctx context.Context, artist, title, album string) (cacheEnvelope, bool) {
+	if artist == "" || title == "" {
+		return cacheEnvelope{}, false
+	}
+	prefs := lyricPrefFrom(ctx)
+	if prefs == nil {
+		prefs = defaultLyricPrefs()
+	}
+	allowByModel := lyricAllowByModelFrom(ctx)
+	path := p.cachePath(artist, title, album, prefs, allowByModel)
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return cacheEnvelope{}, false
+	}
+	st, err := os.Stat(path)
+	if err != nil {
+		return cacheEnvelope{}, false
+	}
+	ttl := lyricsCacheHitTTL
+	if len(bytes.TrimSpace(b)) == 0 {
+		ttl = lyricsCacheMissTTL
+	}
+	if time.Since(st.ModTime()) >= ttl {
+		return cacheEnvelope{}, false
+	}
+	return decodeCache(b)
+}
+
+func (p *lyricsProvider) writeCache(ctx context.Context, artist, title, album string, env cacheEnvelope) error {
+	if artist == "" || title == "" {
+		return nil
+	}
+	prefs := lyricPrefFrom(ctx)
+	if prefs == nil {
+		prefs = defaultLyricPrefs()
+	}
+	allowByModel := lyricAllowByModelFrom(ctx)
+	path := p.cachePath(artist, title, album, prefs, allowByModel)
+	out, err := json.Marshal(env)
+	if err != nil {
+		return err
+	}
+	return writeLyricsCacheAtomic(path, out)
+}
+
+func (p *lyricsProvider) invalidateCache(ctx context.Context, artist, title, album string) {
+	if artist == "" || title == "" {
+		return
+	}
+	prefs := lyricPrefFrom(ctx)
+	if prefs == nil {
+		prefs = defaultLyricPrefs()
+	}
+	allowByModel := lyricAllowByModelFrom(ctx)
+	paths := []string{
+		p.cachePath(artist, title, album, prefs, allowByModel),
+		p.cachePath(artist, title, album, prefs, !allowByModel),
+		p.cachePath(artist, title, album, defaultLyricPrefs(), false),
+		p.cachePath(artist, title, album, defaultLyricPrefs(), true),
+		p.cachePath(artist, title, album, nil, false),
+		p.cachePath(artist, title, album, nil, true),
+	}
+	seen := make(map[string]bool, len(paths))
+	for _, path := range paths {
+		if seen[path] {
+			continue
+		}
+		seen[path] = true
+		_ = os.Remove(path)
+	}
 }
 
 func writeLyricsCacheAtomic(path string, data []byte) error {
