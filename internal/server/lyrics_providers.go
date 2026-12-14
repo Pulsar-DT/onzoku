@@ -644,11 +644,14 @@ func hasLyricLines(text string) bool {
 }
 
 type lrclibResult struct {
-	ID           int    `json:"id"`
-	SyncedLyrics string `json:"syncedLyrics"`
-	PlainLyrics  string `json:"plainLyrics"`
-	Instrumental bool   `json:"instrumental"`
-	LyricFile    string `json:"lyricsfile"`
+	ID           int     `json:"id"`
+	TrackName    string  `json:"trackName"`
+	ArtistName   string  `json:"artistName"`
+	Duration     float64 `json:"duration"`
+	SyncedLyrics string  `json:"syncedLyrics"`
+	PlainLyrics  string  `json:"plainLyrics"`
+	Instrumental bool    `json:"instrumental"`
+	LyricFile    string  `json:"lyricsfile"`
 }
 
 type lrclibHit struct {
@@ -678,7 +681,9 @@ func lrclibBestWithPlain(results []lrclibResult) (string, string, string, bool, 
 			continue
 		}
 		rank := 1
-		if r.SyncedLyrics != "" {
+		if r.LyricFile != "" && lyricFileHasWords(r.LyricFile) {
+			rank = 5
+		} else if r.SyncedLyrics != "" {
 			rank = 3
 		}
 		if !r.Instrumental {
@@ -696,6 +701,25 @@ func lrclibBestWithPlain(results []lrclibResult) (string, string, string, bool, 
 	return best, bestPlain, bestFile, bestSynced, bestInstrumental, bestLink
 }
 
+func filterLRCLibSearch(results []lrclibResult, artist, title string, durationSec float64) []lrclibResult {
+	wantTitle := strings.ToLower(strings.TrimSpace(title))
+	wantArtist := strings.ToLower(strings.TrimSpace(artist))
+	out := make([]lrclibResult, 0, len(results))
+	for _, r := range results {
+		if r.TrackName != "" && strings.ToLower(strings.TrimSpace(r.TrackName)) != wantTitle {
+			continue
+		}
+		if r.ArtistName != "" && wantArtist != "" && !strings.Contains(strings.ToLower(r.ArtistName), wantArtist) && !strings.Contains(wantArtist, strings.ToLower(r.ArtistName)) {
+			continue
+		}
+		if durationSec >= 1 && r.Duration >= 1 && math.Abs(r.Duration-durationSec) > 4 {
+			continue
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
 func (p *lyricsProvider) fetchLRCLibWithPlain(ctx context.Context, artist, title, album string, durationSec float64) (string, string, string, bool, bool, string, string) {
 	q := url.Values{}
 	q.Set("artist_name", artist)
@@ -706,8 +730,8 @@ func (p *lyricsProvider) fetchLRCLibWithPlain(ctx context.Context, artist, title
 	if durationSec >= 1 && durationSec <= 3600 {
 		q.Set("duration", strconv.Itoa(int(durationSec)))
 	}
-	hit, err := getJSON(p.client, ctx, p.lrclib+"?"+q.Encode(), 1<<20,
-		func(b []byte) (lrclibHit, bool) {
+	decodeOneOrMany := func(filterSearch bool) func([]byte) (lrclibHit, bool) {
+		return func(b []byte) (lrclibHit, bool) {
 			var results []lrclibResult
 			if t := bytes.TrimLeft(b, " \t\r\n"); len(t) > 0 && t[0] != '[' {
 				var one lrclibResult
@@ -718,9 +742,27 @@ func (p *lyricsProvider) fetchLRCLibWithPlain(ctx context.Context, artist, title
 			} else if err := json.Unmarshal(b, &results); err != nil {
 				return lrclibHit{}, false
 			}
+			if filterSearch {
+				results = filterLRCLibSearch(results, artist, title, durationSec)
+			}
 			text, plain, file, synced, instr, link := lrclibBestWithPlain(results)
 			return lrclibHit{Text: text, PlainText: plain, LyricFile: file, Synced: synced, Instrumental: instr, Link: link}, text != "" || plain != ""
-		})
+		}
+	}
+	hit, err := getJSON(p.client, ctx, p.lrclib+"?"+q.Encode(), 1<<20, decodeOneOrMany(false))
+	if err != nil {
+		// Fall back to /api/search when /api/get returns 404 (e.g., deluxe/compilation album tag mismatch).
+		if se, ok := err.(*statusError); ok && se.code == http.StatusNotFound && strings.HasSuffix(p.lrclib, "/api/get") {
+			sq := url.Values{}
+			sq.Set("artist_name", artist)
+			sq.Set("track_name", title)
+			searchURL := strings.TrimSuffix(p.lrclib, "/api/get") + "/api/search?" + sq.Encode()
+			if shit, serr := getJSON(p.client, ctx, searchURL, 2<<20, decodeOneOrMany(true)); serr == nil && (shit.Text != "" || shit.PlainText != "") {
+				hit = shit
+				err = nil
+			}
+		}
+	}
 	if err != nil {
 		p.log.Debug("lrclib fetch failed", "err", err, "artist", artist, "title", title)
 		return "", "", "", false, false, "", "request failed (" + err.Error() + ")"
