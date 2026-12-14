@@ -12,9 +12,6 @@ dist/
 bin/
 *.log
 
-# Generated frontend bundle (built via `make frontend`, only needed for embed builds)
-internal/webclient/dist/
-
 # Test and benchmark output
 *.test
 *.out

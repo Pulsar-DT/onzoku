@@ -278,15 +278,26 @@ func (s *Server) onzokuAdminUserInviteHandler(w http.ResponseWriter, r *http.Req
 		MaxBitRate:          maxBitRate,
 	}
 
-	libs, libsErr := s.store.Core.GetAllLibraries(ctx)
-	existingUsers, usersErr := s.store.Users.GetAllUsers(ctx)
+	var libs []*db.LibraryModel
+	var existingUsers []*db.UserModel
+	var libsErr, usersErr error
+	if len(req.MusicFolderIDs) == 0 {
+		libs, libsErr = s.store.Core.GetAllLibraries(ctx)
+		existingUsers, usersErr = s.store.Users.GetAllUsers(ctx)
+	}
 
 	if err := s.store.Users.CreateUser(ctx, user); err != nil {
 		writeOnzokuError(w, http.StatusInternalServerError, "failed to create user")
 		return
 	}
 
-	if libsErr == nil && usersErr == nil {
+	if len(req.MusicFolderIDs) > 0 {
+		for _, fid := range req.MusicFolderIDs {
+			if err := s.store.Users.GrantLibraryAccess(ctx, user.ID, fid); err != nil {
+				s.log.Warn("inviteUser: grant explicit folder", "lib", fid, "err", err)
+			}
+		}
+	} else if libsErr == nil && usersErr == nil {
 		for _, l := range libs {
 			if l.UserID != "" {
 				n, err := s.store.Users.CountLibraryAccess(ctx, l.ID)
@@ -297,12 +308,6 @@ func (s *Server) onzokuAdminUserInviteHandler(w http.ResponseWriter, r *http.Req
 			if err := s.store.Users.GrantLibraryAccess(ctx, user.ID, l.ID); err != nil {
 				s.log.Warn("inviteUser: grant library", "lib", l.ID, "err", err)
 			}
-		}
-	}
-
-	for _, fid := range req.MusicFolderIDs {
-		if err := s.store.Users.GrantLibraryAccess(ctx, user.ID, fid); err != nil {
-			s.log.Warn("inviteUser: grant explicit folder", "lib", fid, "err", err)
 		}
 	}
 

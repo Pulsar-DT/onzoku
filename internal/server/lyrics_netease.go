@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -394,6 +395,11 @@ func neteaseToLRC(raw, songTitle, artist string) (string, string) {
 	}
 	if len(filtered) == 0 {
 		return "", ""
+	}
+	if anyTimed {
+		sort.SliceStable(filtered, func(i, j int) bool {
+			return filtered[i].Start < filtered[j].Start
+		})
 	}
 
 	var lrc strings.Builder

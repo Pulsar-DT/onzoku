@@ -258,7 +258,7 @@ func (r *AlbumRepo) GetAlbumsByArtist(ctx context.Context, userID, artistID stri
 
 // GetAlbumList implements the logic for getAlbumList/getAlbumList2 with filters and pagination.
 func (r *AlbumRepo) GetAlbumList(ctx context.Context, userID string, listType string, size, offset int, fromYear, toYear int, genre string, libraryID int) ([]*AlbumModel, error) {
-	lt := strings.ToLower(listType)
+	lt := strings.ToLower(strings.TrimSpace(listType))
 	orderBy, ok := albumListSortMap[lt]
 	if !ok {
 		return nil, ErrInvalidListType
@@ -277,7 +277,7 @@ func (r *AlbumRepo) GetAlbumList(ctx context.Context, userID string, listType st
 
 	whereClauses = append(whereClauses, "al.library_id"+userLibAccess)
 	args = append(args, userID)
-	if listType == "starred" {
+	if lt == "starred" {
 		whereClauses = append(whereClauses, "s.starred = 1")
 	}
 
@@ -286,7 +286,7 @@ func (r *AlbumRepo) GetAlbumList(ctx context.Context, userID string, listType st
 		args = append(args, genre)
 	}
 
-	reversed := listType == "byYear" && fromYear > toYear && toYear > 0
+	reversed := lt == "byyear" && fromYear > toYear && toYear > 0
 	lo, hi := fromYear, toYear
 	if reversed {
 		lo, hi = hi, lo

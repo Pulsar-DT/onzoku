@@ -80,8 +80,8 @@ func ParseParams(r *http.Request) (*Params, *types.Error) {
 	if version == "" {
 		return nil, NewError(ErrMissingParameter)
 	}
-	if !isVersionCompatible(version, ApiVersion) {
-		return nil, NewError(ErrClientOutdated)
+	if err := checkVersionCompatibility(version, ApiVersion); err != nil {
+		return nil, err
 	}
 
 	client := q.Get("c")
@@ -113,17 +113,47 @@ func ParseParams(r *http.Request) (*Params, *types.Error) {
 	return params, nil
 }
 
-func isVersionCompatible(clientVer, serverVer string) bool {
-	cV := strings.Split(clientVer, ".")
-	sV := strings.Split(serverVer, ".")
+func parseVersionParts(ver string) (major, minor int, ok bool) {
+	parts := strings.Split(ver, ".")
+	if len(parts) < 2 || len(parts) > 3 {
+		return 0, 0, false
+	}
+	maj, err := strconv.Atoi(parts[0])
+	if err != nil || maj < 0 {
+		return 0, 0, false
+	}
+	min, err := strconv.Atoi(parts[1])
+	if err != nil || min < 0 {
+		return 0, 0, false
+	}
+	if len(parts) == 3 {
+		patch, err := strconv.Atoi(parts[2])
+		if err != nil || patch < 0 {
+			return 0, 0, false
+		}
+	}
+	return maj, min, true
+}
 
-	if cV[0] != sV[0] {
-		return false
+func checkVersionCompatibility(clientVer, serverVer string) *types.Error {
+	cMaj, cMin, ok := parseVersionParts(clientVer)
+	if !ok {
+		e := NewError(ErrGeneric)
+		e.Message = fmt.Sprintf("Invalid version: %s", clientVer)
+		return e
 	}
-	if len(cV) > 1 && len(sV) > 1 {
-		cMin, _ := strconv.Atoi(cV[1])
-		sMin, _ := strconv.Atoi(sV[1])
-		return cMin <= sMin
+	sMaj, sMin, ok := parseVersionParts(serverVer)
+	if !ok {
+		return nil
 	}
-	return true
+	if cMaj > sMaj {
+		return NewError(ErrServerOutdated)
+	}
+	if cMaj < sMaj {
+		return NewError(ErrClientOutdated)
+	}
+	if cMin > sMin {
+		return NewError(ErrServerOutdated)
+	}
+	return nil
 }

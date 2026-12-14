@@ -28,6 +28,11 @@ func TestSmartPlaylistCRUDAndEvaluation(t *testing.T) {
 	if err != nil || aliceUser == nil {
 		t.Fatalf("get alice: %v", err)
 	}
+	aliceUser.RolePlaylist = true
+	if err := srv.store.Users.UpdateUser(ctx, aliceUser); err != nil {
+		t.Fatalf("update alice role: %v", err)
+	}
+	srv.clearAuthCache()
 
 	libID, err := srv.store.Scanner.UpsertLibrary(ctx, "SmartLib", "/music/smart")
 	if err != nil {
@@ -86,7 +91,7 @@ func TestSmartPlaylistCRUDAndEvaluation(t *testing.T) {
 				t.Fatalf("encode body: %v", err)
 			}
 		}
-		h := srv.authenticated(subsonic.PermNone, srv.onzokuSmartPlaylistHandler)
+		h := srv.authenticated(subsonic.PermPlaylist, srv.onzokuSmartPlaylistHandler)
 		url := "http://localhost/rest/onzoku/smartPlaylist?" + auth + "&v=1.16.1&c=test"
 		if query != "" {
 			url += "&" + query
@@ -244,5 +249,46 @@ func TestSmartPlaylistCRUDAndEvaluation(t *testing.T) {
 	getAfterDel := callSmart(http.MethodGet, adminAuth, "id="+spID, nil)
 	if getAfterDel.Code != http.StatusNotFound {
 		t.Fatalf("expected 404 after delete, got %d", getAfterDel.Code)
+	}
+}
+
+func TestSmartPlaylistRequiresPlaylistPermission(t *testing.T) {
+	srv := newTestServer(t)
+	defer srv.Shutdown()
+
+	ctx := context.Background()
+	encPass, err := subsonic.EncryptPassword("secret")
+	if err != nil {
+		t.Fatalf("encrypt password: %v", err)
+	}
+	noPlaylistUser := &db.UserModel{
+		ID:           subsonic.GenerateID(),
+		UserName:     "noplaylist",
+		Name:         "noplaylist",
+		Password:     encPass,
+		RoleStream:   true,
+		RolePlaylist: false,
+	}
+	if err := srv.store.Users.CreateUser(ctx, noPlaylistUser); err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "http://localhost/rest/onzoku/smartPlaylist?u=noplaylist&p=secret&v=1.16.1&c=test&f=json", nil)
+	w := httptest.NewRecorder()
+	srv.authenticated(subsonic.PermPlaylist, srv.onzokuSmartPlaylistHandler).ServeHTTP(w, req)
+
+	var resp struct {
+		SubsonicResponse struct {
+			Status string `json:"status"`
+			Error  struct {
+				Code int `json:"code"`
+			} `json:"error"`
+		} `json:"subsonic-response"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v (body=%s)", err, w.Body.String())
+	}
+	if resp.SubsonicResponse.Status != "failed" || resp.SubsonicResponse.Error.Code != subsonic.ErrUnauthorized {
+		t.Fatalf("expected unauthorized error (code 50), got status=%q code=%d", resp.SubsonicResponse.Status, resp.SubsonicResponse.Error.Code)
 	}
 }

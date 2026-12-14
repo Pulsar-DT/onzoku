@@ -64,6 +64,7 @@ type SharedSession struct {
 	JoinCode          string          `json:"joinCode"`
 	AllowOthers       bool            `json:"allowOthers"`
 	GuestAccess       string          `json:"guestAccess"`
+	ShowInDiscordRPC  bool            `json:"showInDiscordRpc"`
 	Revision          int64           `json:"revision"`
 	Queue             []string        `json:"queue"`
 	CurrentIndex      int             `json:"currentIndex"`
@@ -346,7 +347,7 @@ func guestCommandAllowed(tier, cmd string) (allowed bool, known bool) {
 		return tier == GuestAccessControl || tier == GuestAccessQueue, true
 	case "enqueue", "setQueue", "clearQueue":
 		return tier == GuestAccessQueue, true
-	case "setShareable":
+	case "setShareable", "setDiscordRpc":
 		return false, true
 	default:
 		return false, false
@@ -376,9 +377,10 @@ type sessionSubscriber struct {
 }
 
 type sessionEntry struct {
-	session     *SharedSession
-	subscribers map[*sessionSubscriber]struct{}
-	guestTokens map[string]string
+	session       *SharedSession
+	subscribers   map[*sessionSubscriber]struct{}
+	guestTokens   map[string]string
+	lastRemoteRev int64
 }
 
 // CreateSessionRequest is the payload for creating or updating a shared session.
@@ -396,8 +398,9 @@ type CreateSessionRequest struct {
 	Shuffle        *bool             `json:"shuffle"`
 	RepeatMode     string            `json:"repeatMode"`
 	Volume         *float64          `json:"volume"`
-	AllowOthers    *bool             `json:"allowOthers"`
-	GuestAccess    string            `json:"guestAccess"`
+	AllowOthers      *bool             `json:"allowOthers"`
+	GuestAccess      string            `json:"guestAccess"`
+	ShowInDiscordRPC *bool             `json:"showInDiscordRpc"`
 }
 
 // JoinSessionRequest is the payload for joining an existing shared session.
@@ -440,9 +443,10 @@ type SessionCommandRequest struct {
 	Active         bool              `json:"active"`
 	AudioOutputID  string            `json:"audioOutputId"`
 	Volume         *float64          `json:"volume"`
-	AllowOthers    *bool             `json:"allowOthers"`
-	GuestAccess    string            `json:"guestAccess"`
-	DeviceID       string            `json:"deviceId"`
+	AllowOthers      *bool             `json:"allowOthers"`
+	GuestAccess      string            `json:"guestAccess"`
+	ShowInDiscordRPC *bool             `json:"showInDiscordRpc"`
+	DeviceID         string            `json:"deviceId"`
 	DeviceName     string            `json:"deviceName"`
 	AudioOutputs   []AudioOutputInfo `json:"audioOutputs"`
 	ActiveOutputID string            `json:"activeOutputId"`
@@ -603,6 +607,7 @@ func (h *SharedSessionHub) reapLocked(nowMs int64) {
 			}
 			continue
 		}
+		entry.session.LastCommandDeviceID = ""
 		entry.session.Revision++
 		entry.session.UpdatedAtMs = nowMs
 		h.broadcastLocked(entry)
@@ -729,7 +734,7 @@ func (h *SharedSessionHub) Create(username string, req CreateSessionRequest) (Sh
 
 	// If this device already owns a session, update it in place.
 	for _, entry := range h.sessions {
-		if entry.session.OwnerUsername != username {
+		if entry.session.IsFederated || entry.session.OwnerUsername != username {
 			continue
 		}
 		idx := entry.session.deviceIndex(deviceID)
@@ -742,6 +747,9 @@ func (h *SharedSessionHub) Create(username string, req CreateSessionRequest) (Sh
 		}
 		if req.AllowOthers != nil {
 			sess.AllowOthers = *req.AllowOthers
+		}
+		if req.ShowInDiscordRPC != nil {
+			sess.ShowInDiscordRPC = *req.ShowInDiscordRPC
 		}
 		if strings.TrimSpace(req.GuestAccess) != "" {
 			sess.GuestAccess = guestAccess
@@ -864,6 +872,11 @@ func (h *SharedSessionHub) Create(username string, req CreateSessionRequest) (Sh
 		allowOthers = *req.AllowOthers
 	}
 
+	showInDiscordRPC := false
+	if req.ShowInDiscordRPC != nil {
+		showInDiscordRPC = *req.ShowInDiscordRPC
+	}
+
 	sessName := strings.TrimSpace(req.Name)
 	if sessName == "" {
 		sessName = deviceName
@@ -876,6 +889,7 @@ func (h *SharedSessionHub) Create(username string, req CreateSessionRequest) (Sh
 		JoinCode:          joinCode,
 		AllowOthers:       allowOthers,
 		GuestAccess:       guestAccess,
+		ShowInDiscordRPC:  showInDiscordRPC,
 		Revision:          1,
 		Queue:             queue,
 		CurrentIndex:      curIdx,
@@ -955,7 +969,7 @@ func (h *SharedSessionHub) Join(username string, req JoinSessionRequest) (Shared
 	}
 
 	sess := entry.session
-	if sess.OwnerUsername != username && !sess.AllowOthers {
+	if (sess.IsFederated || sess.OwnerUsername != username) && !sess.AllowOthers {
 		return SharedSession{}, nowMs, errSessionForbidden
 	}
 
@@ -966,7 +980,7 @@ func (h *SharedSessionHub) Join(username string, req JoinSessionRequest) (Shared
 
 	if idx := sess.deviceIndex(deviceID); idx >= 0 {
 		d := &sess.Devices[idx]
-		if d.Username != username && sess.OwnerUsername != username {
+		if d.Username != username && (sess.IsFederated || sess.OwnerUsername != username) {
 			return SharedSession{}, nowMs, errSessionForbidden
 		}
 		if strings.TrimSpace(req.DeviceName) != "" {
@@ -1008,6 +1022,7 @@ func (h *SharedSessionHub) Join(username string, req JoinSessionRequest) (Shared
 	}
 
 	sess.snapshotPosition(nowMs)
+	sess.LastCommandDeviceID = ""
 	sess.Revision++
 	sess.UpdatedAtMs = nowMs
 	h.broadcastLocked(entry)
@@ -1061,6 +1076,7 @@ func (h *SharedSessionHub) Leave(username string, req LeaveSessionRequest) (*Sha
 	}
 
 	sess.snapshotPosition(nowMs)
+	sess.LastCommandDeviceID = ""
 	sess.Revision++
 	sess.UpdatedAtMs = nowMs
 	h.broadcastLocked(entry)
@@ -1423,7 +1439,7 @@ func (h *SharedSessionHub) applyCommandLocked(entry *sessionEntry, username stri
 		sess.Devices[idx].Volume = clampVolume(*req.Volume)
 
 	case "setShareable":
-		if sess.OwnerUsername != username {
+		if sess.IsFederated || sess.OwnerUsername != username {
 			return SharedSession{}, nowMs, errSessionForbidden
 		}
 		if req.AllowOthers == nil && strings.TrimSpace(req.GuestAccess) == "" {
@@ -1454,6 +1470,16 @@ func (h *SharedSessionHub) applyCommandLocked(entry *sessionEntry, username stri
 			}
 		}
 
+	case "setDiscordRpc":
+		if sess.IsFederated || sess.OwnerUsername != username {
+			return SharedSession{}, nowMs, errSessionForbidden
+		}
+		if req.ShowInDiscordRPC == nil {
+			return SharedSession{}, nowMs, fmt.Errorf("%w: showInDiscordRpc is required", errSessionBadRequest)
+		}
+		sess.snapshotPosition(nowMs)
+		sess.ShowInDiscordRPC = *req.ShowInDiscordRPC
+
 	case "heartbeat":
 		deviceID := strings.TrimSpace(req.DeviceID)
 		if deviceID == "" {
@@ -1464,7 +1490,7 @@ func (h *SharedSessionHub) applyCommandLocked(entry *sessionEntry, username stri
 			return SharedSession{}, nowMs, errDeviceNotFound
 		}
 		d := &sess.Devices[idx]
-		if d.Username != username && sess.OwnerUsername != username {
+		if d.Username != username && (sess.IsFederated || sess.OwnerUsername != username) {
 			return SharedSession{}, nowMs, errSessionForbidden
 		}
 		d.LastSeenMs = nowMs
@@ -1493,9 +1519,8 @@ func (h *SharedSessionHub) applyCommandLocked(entry *sessionEntry, username stri
 		return SharedSession{}, nowMs, fmt.Errorf("%w: unknown command %q", errSessionBadRequest, cmd)
 	}
 
-	sess.LastCommandDeviceID = strings.TrimSpace(req.DeviceID)
-
 	if broadcast {
+		sess.LastCommandDeviceID = strings.TrimSpace(req.DeviceID)
 		sess.Revision++
 		sess.UpdatedAtMs = nowMs
 		h.broadcastLocked(entry)
@@ -1699,6 +1724,7 @@ func (h *SharedSessionHub) JoinGuest(req GuestJoinRequest) (SharedSession, strin
 	}
 	entry.guestTokens[deviceID] = token
 
+	sess.LastCommandDeviceID = ""
 	sess.Revision++
 	sess.UpdatedAtMs = nowMs
 	h.broadcastLocked(entry)
@@ -1813,6 +1839,7 @@ func (h *SharedSessionHub) LeaveGuest(req GuestLeaveRequest) (*SharedSession, bo
 		return nil, true, nowMs, nil
 	}
 
+	sess.LastCommandDeviceID = ""
 	sess.Revision++
 	sess.UpdatedAtMs = nowMs
 	h.broadcastLocked(entry)
@@ -1978,7 +2005,16 @@ func namespaceFederatedQueue(localSessionID string, remoteQueue []string) []stri
 }
 
 // RegisterFederatedSession creates a mirrored local SharedSession backed by a remote host session.
-func (h *SharedSessionHub) RegisterFederatedSession(localSessionID, remoteServer string, remoteSnap SharedSession, localUsername string, req JoinSessionRequest) (SharedSession, int64) {
+func (h *SharedSessionHub) RegisterFederatedSession(localSessionID, remoteServer string, remoteSnap SharedSession, remoteServerNowMs int64, localUsername string, req JoinSessionRequest) (SharedSession, int64) {
+	var notifyFn func(SharedSession)
+	var notifySnap SharedSession
+	var shouldNotify bool
+	defer func() {
+		if shouldNotify && notifyFn != nil {
+			notifyFn(notifySnap)
+		}
+	}()
+
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	nowMs := h.nowMs()
@@ -2001,9 +2037,19 @@ func (h *SharedSessionHub) RegisterFederatedSession(localSessionID, remoteServer
 	if guestAccess == "" {
 		guestAccess = GuestAccessListen
 	}
+	var deltaMs int64
+	if remoteServerNowMs > 0 {
+		deltaMs = nowMs - remoteServerNowMs
+	}
 	posUpdated := remoteSnap.PositionUpdatedAt
 	if posUpdated == 0 {
 		posUpdated = nowMs
+	} else if remoteServerNowMs > 0 {
+		posUpdated += deltaMs
+	}
+	startAtMs := remoteSnap.StartAtMs
+	if startAtMs != 0 && remoteServerNowMs > 0 {
+		startAtMs += deltaMs
 	}
 	createdAt := remoteSnap.CreatedAtMs
 	if createdAt == 0 {
@@ -2017,13 +2063,14 @@ func (h *SharedSessionHub) RegisterFederatedSession(localSessionID, remoteServer
 		JoinCode:          remoteSnap.JoinCode,
 		AllowOthers:       remoteSnap.AllowOthers,
 		GuestAccess:       guestAccess,
+		ShowInDiscordRPC:  remoteSnap.ShowInDiscordRPC,
 		Revision:          1,
 		Queue:             namespaceFederatedQueue(localSessionID, remoteSnap.Queue),
 		CurrentIndex:      remoteSnap.CurrentIndex,
 		Playing:           remoteSnap.Playing,
 		PositionMs:        remoteSnap.PositionMs,
 		PositionUpdatedAt: posUpdated,
-		StartAtMs:         remoteSnap.StartAtMs,
+		StartAtMs:         startAtMs,
 		Shuffle:           remoteSnap.Shuffle,
 		RepeatMode:        repeatMode,
 		IsFederated:       true,
@@ -2049,12 +2096,16 @@ func (h *SharedSessionHub) RegisterFederatedSession(localSessionID, remoteServer
 	}
 
 	entry := &sessionEntry{
-		session:     sess,
-		subscribers: make(map[*sessionSubscriber]struct{}),
-		guestTokens: make(map[string]string),
+		session:       sess,
+		subscribers:   make(map[*sessionSubscriber]struct{}),
+		guestTokens:   make(map[string]string),
+		lastRemoteRev: remoteSnap.Revision,
 	}
 	h.sessions[localSessionID] = entry
-	return sess.clone(), nowMs
+	notifySnap = sess.clone()
+	notifyFn = h.onSessionUpdated
+	shouldNotify = true
+	return notifySnap, nowMs
 }
 
 // JoinExistingFederated adds or updates a local device on an already-mirrored federated session.
@@ -2083,6 +2134,9 @@ func (h *SharedSessionHub) JoinExistingFederated(localSessionID, username string
 		return SharedSession{}, nowMs, errSessionNotFound
 	}
 	sess := entry.session
+	if !sess.AllowOthers {
+		return SharedSession{}, nowMs, errSessionForbidden
+	}
 
 	deviceName := strings.TrimSpace(req.DeviceName)
 	if deviceName == "" {
@@ -2133,6 +2187,7 @@ func (h *SharedSessionHub) JoinExistingFederated(localSessionID, username string
 	}
 
 	sess.snapshotPosition(nowMs)
+	sess.LastCommandDeviceID = ""
 	sess.Revision++
 	sess.UpdatedAtMs = nowMs
 	h.broadcastLocked(entry)
@@ -2143,7 +2198,7 @@ func (h *SharedSessionHub) JoinExistingFederated(localSessionID, username string
 }
 
 // UpdateFederatedState mirrors playback/queue updates from the remote host while preserving local devices.
-func (h *SharedSessionHub) UpdateFederatedState(localSessionID string, remoteSnap SharedSession) (SharedSession, int64, bool) {
+func (h *SharedSessionHub) UpdateFederatedState(localSessionID string, remoteSnap SharedSession, remoteServerNowMs int64) (SharedSession, int64, bool) {
 	var notifyFn func(SharedSession)
 	var notifySnap SharedSession
 	var shouldNotify bool
@@ -2162,6 +2217,12 @@ func (h *SharedSessionHub) UpdateFederatedState(localSessionID string, remoteSna
 		return SharedSession{}, nowMs, false
 	}
 	sess := entry.session
+	if remoteSnap.Revision > 0 && remoteSnap.Revision < entry.lastRemoteRev {
+		return sess.clone(), nowMs, true
+	}
+	if remoteSnap.Revision > entry.lastRemoteRev {
+		entry.lastRemoteRev = remoteSnap.Revision
+	}
 	if remoteSnap.Name != "" {
 		sess.Name = remoteSnap.Name
 	}
@@ -2169,6 +2230,7 @@ func (h *SharedSessionHub) UpdateFederatedState(localSessionID string, remoteSna
 		sess.OwnerUsername = remoteSnap.OwnerUsername
 	}
 	sess.AllowOthers = remoteSnap.AllowOthers
+	sess.ShowInDiscordRPC = remoteSnap.ShowInDiscordRPC
 	if remoteSnap.GuestAccess != "" {
 		sess.GuestAccess = remoteSnap.GuestAccess
 	}
@@ -2176,17 +2238,30 @@ func (h *SharedSessionHub) UpdateFederatedState(localSessionID string, remoteSna
 	sess.CurrentIndex = remoteSnap.CurrentIndex
 	sess.Playing = remoteSnap.Playing
 	sess.PositionMs = remoteSnap.PositionMs
+	var deltaMs int64
+	if remoteServerNowMs > 0 {
+		deltaMs = nowMs - remoteServerNowMs
+	}
 	if remoteSnap.PositionUpdatedAt != 0 {
-		sess.PositionUpdatedAt = remoteSnap.PositionUpdatedAt
+		if remoteServerNowMs > 0 {
+			sess.PositionUpdatedAt = remoteSnap.PositionUpdatedAt + deltaMs
+		} else {
+			sess.PositionUpdatedAt = remoteSnap.PositionUpdatedAt
+		}
 	} else {
 		sess.PositionUpdatedAt = nowMs
 	}
-	sess.StartAtMs = remoteSnap.StartAtMs
+	if remoteSnap.StartAtMs != 0 && remoteServerNowMs > 0 {
+		sess.StartAtMs = remoteSnap.StartAtMs + deltaMs
+	} else {
+		sess.StartAtMs = remoteSnap.StartAtMs
+	}
 	sess.Shuffle = remoteSnap.Shuffle
 	sess.RemoteDeviceCount = len(remoteSnap.Devices)
 	if remoteSnap.RepeatMode != "" {
 		sess.RepeatMode = remoteSnap.RepeatMode
 	}
+	sess.LastCommandDeviceID = ""
 	sess.Revision++
 	sess.UpdatedAtMs = nowMs
 	h.broadcastLocked(entry)

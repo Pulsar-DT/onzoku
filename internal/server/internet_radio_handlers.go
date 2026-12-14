@@ -153,7 +153,7 @@ func (s *Server) fetchRadioCover(ctx context.Context, id, rawURL string) (string
 		return "", err
 	}
 	path := filepath.Join(dir, id+"."+ext)
-	if err := os.WriteFile(path, data, 0o644); err != nil {
+	if err := writeFileAtomic(path, data, 0o644); err != nil {
 		return "", err
 	}
 	return path, nil

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"net/http"
 	"sort"
 	"strconv"
@@ -10,6 +11,23 @@ import (
 	"github.com/rapidfuge/onzoku/internal/subsonic"
 	"github.com/rapidfuge/onzoku/internal/types"
 )
+
+func (s *Server) filterAccessibleTrackIDs(ctx context.Context, userID string, trackIDs []string) ([]string, error) {
+	if len(trackIDs) == 0 {
+		return trackIDs, nil
+	}
+	visible, err := s.store.Tracks.GetTracksByIDs(ctx, userID, trackIDs)
+	if err != nil {
+		return nil, err
+	}
+	filtered := make([]string, 0, len(trackIDs))
+	for _, id := range trackIDs {
+		if _, ok := visible[id]; ok {
+			filtered = append(filtered, id)
+		}
+	}
+	return filtered, nil
+}
 
 func (s *Server) playlistToAPI(m *db.PlaylistModel) types.Playlist {
 	p := m.ToAPI()
@@ -186,17 +204,48 @@ func (s *Server) createPlaylistHandler(w http.ResponseWriter, r *http.Request) {
 			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 			return
 		}
+		ids, err = s.filterAccessibleTrackIDs(ctx, user.ID, ids)
+		if err != nil {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+			return
+		}
 		if err := s.store.Playlists.UpdatePlaylistTracks(ctx, plID, ids); err != nil {
 			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 			return
 		}
 		s.invalidatePlaylistCoverCache(plID)
-		s.respondOK(w, r)
+
+		updated, err := s.store.Playlists.GetPlaylist(ctx, plID)
+		if err != nil || updated == nil {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+			return
+		}
+		tracks, _ := s.store.Playlists.GetPlaylistTracks(ctx, user.ID, updated.ID)
+		entries := make([]types.Child, len(tracks))
+		for i, t := range tracks {
+			entries[i] = t.ToAPI()
+		}
+		plAPI := s.playlistToAPI(updated)
+		if len(tracks) > 0 && plAPI.CoverArt == "" {
+			plAPI.CoverArt = "pl-" + updated.ID
+		}
+		resp := subsonic.NewResponse(nil)
+		resp.Playlist = &types.PlaylistWithSongs{
+			Playlist: plAPI,
+			Entry:    entries,
+		}
+		s.respond(w, r, resp)
 		return
 	}
 
 	if name == "" {
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrMissingParameter))
+		return
+	}
+
+	ids, err := s.filterAccessibleTrackIDs(ctx, user.ID, ids)
+	if err != nil {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 		return
 	}
 
@@ -206,7 +255,7 @@ func (s *Server) createPlaylistHandler(w http.ResponseWriter, r *http.Request) {
 		Name:    name,
 	}
 
-	err := s.store.Playlists.CreatePlaylist(ctx, model, ids)
+	err = s.store.Playlists.CreatePlaylist(ctx, model, ids)
 	if err != nil {
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 		return
@@ -271,9 +320,9 @@ func (s *Server) updatePlaylistHandler(w http.ResponseWriter, r *http.Request) {
 	if name == "" {
 		name = model.Name
 	}
-	comment := q.Get("comment")
-	if comment == "" {
-		comment = model.Comment
+	comment := model.Comment
+	if q.Has("comment") {
+		comment = q.Get("comment")
 	}
 	public := model.Public
 	if q.Has("public") {
@@ -290,7 +339,11 @@ func (s *Server) updatePlaylistHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	toAdd := q["songIdToAdd"]
+	toAdd, err := s.filterAccessibleTrackIDs(ctx, user.ID, q["songIdToAdd"])
+	if err != nil {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+		return
+	}
 	toRemove := q["songIndexToRemove"]
 
 	if len(toRemove) == 0 && len(toAdd) > 0 {

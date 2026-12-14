@@ -251,6 +251,47 @@ func (e *Engine) removeAlbumArtFiles(info *db.AlbumCoverInfo) {
 	}
 }
 
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	f, err := os.CreateTemp(dir, ".cover-*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Chmod(perm); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
+func coverHasAlpha(img image.Image) bool {
+	type opaquer interface {
+		Opaque() bool
+	}
+	if o, ok := img.(opaquer); ok {
+		return !o.Opaque()
+	}
+	return false
+}
+
 func (e *Engine) materializeCover(albumID, srcPath string) (canonical, small, medium, large string, err error) {
 	ext := canonicalCoverExt(srcPath)
 	fi, err := os.Stat(srcPath)
@@ -268,16 +309,41 @@ func (e *Engine) materializeCover(albumID, srcPath string) (canonical, small, me
 		return "", "", "", "", fmt.Errorf("validate %q: %w", srcPath, err)
 	}
 
+	img, format, derr := image.Decode(bytes.NewReader(data))
+	if derr != nil || img == nil {
+		if derr == nil {
+			derr = errInvalidCover
+		}
+		return "", "", "", "", fmt.Errorf("decode %q: %w", srcPath, derr)
+	}
+
 	dir := filepath.Join(e.dataDir, artDirName, "album")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", "", "", "", err
 	}
 	canonical = filepath.Join(dir, albumID+"."+ext)
-	if err := os.WriteFile(canonical, data, 0o644); err != nil {
+	if err := writeFileAtomic(canonical, data, 0o644); err != nil {
 		return "", "", "", "", err
 	}
 
-	img, format, derr := image.Decode(bytes.NewReader(data))
+	tierExt := ext
+	usePNGForOther := false
+	switch format {
+	case "jpeg":
+		tierExt = "jpg"
+	case "png":
+		tierExt = "png"
+	case "gif":
+		tierExt = "gif"
+	default:
+		if coverHasAlpha(img) {
+			usePNGForOther = true
+			tierExt = "png"
+		} else {
+			tierExt = "jpg"
+		}
+	}
+
 	// Cascade downscaling largest-to-smallest (orig -> 384 -> 220 -> 120) so we
 	// only resample from the full-resolution source once.
 	tiers := [3]struct {
@@ -291,50 +357,58 @@ func (e *Engine) materializeCover(albumID, srcPath string) (canonical, small, me
 	out := make([]string, 3)
 	src := img
 	for _, tier := range tiers {
-		tp := filepath.Join(dir, fmt.Sprintf("%s.%d.%s", albumID, tier.size, ext))
+		tp := filepath.Join(dir, fmt.Sprintf("%s.%d.%s", albumID, tier.size, tierExt))
 		out[tier.idx] = tp
-		if derr != nil || src == nil {
-			if werr := os.WriteFile(tp, data, 0o644); werr != nil {
-				return "", "", "", "", werr
-			}
-			continue
-		}
 		resized := resizeSquare(src, tier.size)
 		src = resized
-		var werr error
+		var encoded []byte
+		var eerr error
 		switch format {
 		case "jpeg":
-			werr = os.WriteFile(tp, jpegBytes(resized, 90), 0o644)
+			encoded, eerr = jpegBytes(resized, 90)
 		case "png":
-			werr = os.WriteFile(tp, pngBytes(resized), 0o644)
+			encoded, eerr = pngBytes(resized)
 		case "gif":
-			werr = os.WriteFile(tp, gifBytes(resized), 0o644)
+			encoded, eerr = gifBytes(resized)
 		default:
-			werr = os.WriteFile(tp, data, 0o644)
+			if usePNGForOther {
+				encoded, eerr = pngBytes(resized)
+			} else {
+				encoded, eerr = jpegBytes(resized, 90)
+			}
 		}
-		if werr != nil {
+		if eerr != nil {
+			return "", "", "", "", fmt.Errorf("encode tier %d: %w", tier.size, eerr)
+		}
+		if werr := writeFileAtomic(tp, encoded, 0o644); werr != nil {
 			return "", "", "", "", werr
 		}
 	}
 	return canonical, out[0], out[1], out[2], nil
 }
 
-func jpegBytes(img image.Image, quality int) []byte {
+func jpegBytes(img image.Image, quality int) ([]byte, error) {
 	var buf bytes.Buffer
-	_ = jpeg.Encode(&buf, img, &jpeg.Options{Quality: quality})
-	return buf.Bytes()
+	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: quality}); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
 }
 
-func pngBytes(img image.Image) []byte {
+func pngBytes(img image.Image) ([]byte, error) {
 	var buf bytes.Buffer
-	_ = png.Encode(&buf, img)
-	return buf.Bytes()
+	if err := png.Encode(&buf, img); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
 }
 
-func gifBytes(img image.Image) []byte {
+func gifBytes(img image.Image) ([]byte, error) {
 	var buf bytes.Buffer
-	_ = gif.Encode(&buf, img, nil)
-	return buf.Bytes()
+	if err := gif.Encode(&buf, img, nil); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
 }
 
 func resizeSquare(img image.Image, size int) *image.RGBA {

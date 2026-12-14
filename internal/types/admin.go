@@ -237,3 +237,13 @@ type SonicStatus struct {
 	InstallLog      string             `json:"installLog,omitempty" xml:"installLog,omitempty"`
 	Stats           *SonicLibraryStats `json:"stats,omitempty" xml:"stats,omitempty"`
 }
+
+// OnzokuDiscordQR represents the state of a Discord Remote Auth v2 QR login session.
+type OnzokuDiscordQR struct {
+	SessionID string `json:"sessionId" xml:"sessionId,attr"`
+	QRURL     string `json:"qrUrl,omitempty" xml:"qrUrl,attr,omitempty"`
+	Status    string `json:"status" xml:"status,attr"`
+	Username  string `json:"username,omitempty" xml:"username,attr,omitempty"`
+	Error     string `json:"error,omitempty" xml:"error,attr,omitempty"`
+	ExpiresAt int64  `json:"expiresAt,omitempty" xml:"expiresAt,attr,omitempty"`
+}

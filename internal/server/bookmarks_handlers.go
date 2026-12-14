@@ -155,16 +155,38 @@ func (s *Server) getPlayQueueByIndexHandler(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	if queue.CurrentIndex == 0 && queue.Current != "" {
-		for i, e := range queue.Entry {
-			if e.ID == queue.Current {
-				queue.CurrentIndex = i
-				break
+	hasCurrent := false
+	idx := queue.CurrentIndex
+	if queue.Current != "" {
+		if idx >= 0 && idx < len(queue.Entry) && queue.Entry[idx].ID == queue.Current {
+			hasCurrent = true
+		} else {
+			for i, e := range queue.Entry {
+				if e.ID == queue.Current {
+					idx = i
+					hasCurrent = true
+					break
+				}
 			}
 		}
+	} else if idx > 0 && idx < len(queue.Entry) {
+		hasCurrent = true
 	}
+
+	pq := &types.PlayQueueByIndex{
+		Position:  queue.Position,
+		Username:  queue.Username,
+		Changed:   queue.Changed,
+		ChangedBy: queue.ChangedBy,
+		Entry:     queue.Entry,
+	}
+	if hasCurrent {
+		currentIdx := idx
+		pq.CurrentIndex = &currentIdx
+	}
+
 	resp := subsonic.NewResponse(nil)
-	resp.PlayQueueByIndex = queue
+	resp.PlayQueueByIndex = pq
 	s.respond(w, r, resp)
 }
 

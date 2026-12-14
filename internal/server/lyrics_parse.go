@@ -2,6 +2,7 @@ package server
 
 import (
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -92,6 +93,20 @@ func parseLyrics(text string) (*parsedLyrics, error) {
 		p.Synced = true
 		for _, ms := range stamps {
 			p.Lines = append(p.Lines, parsedLine{Start: ms, HasStart: true, Value: rest, Type: section})
+		}
+	}
+	if p.Synced {
+		allTimed := true
+		for _, ln := range p.Lines {
+			if !ln.HasStart {
+				allTimed = false
+				break
+			}
+		}
+		if allTimed {
+			sort.SliceStable(p.Lines, func(i, j int) bool {
+				return p.Lines[i].Start < p.Lines[j].Start
+			})
 		}
 	}
 	return p, nil
@@ -221,11 +236,11 @@ func parseLyricFile(y string) (*lyricFile, error) {
 		} `yaml:"metadata"`
 		Lines []struct {
 			Text    string `yaml:"text"`
-			StartMs int    `yaml:"start_ms"`
+			StartMs *int   `yaml:"start_ms"`
 			EndMs   int    `yaml:"end_ms"`
 			Words   []struct {
 				Text    string `yaml:"text"`
-				StartMs int    `yaml:"start_ms"`
+				StartMs *int   `yaml:"start_ms"`
 			} `yaml:"words"`
 		} `yaml:"lines"`
 	}
@@ -237,12 +252,26 @@ func parseLyricFile(y string) (*lyricFile, error) {
 		lf.Lang = langUnknown
 	}
 	for _, l := range doc.Lines {
-		if l.Text == "" || l.StartMs < 0 {
+		if l.Text == "" || l.StartMs == nil || *l.StartMs < 0 {
 			continue
 		}
-		wl := wordLine{Start: l.StartMs, End: l.EndMs, Value: l.Text}
-		for _, w := range l.Words {
-			wl.Words = append(wl.Words, wordCue{Start: w.StartMs, Value: w.Text})
+		wl := wordLine{Start: *l.StartMs, End: l.EndMs, Value: l.Text}
+		if len(l.Words) > 0 {
+			words := make([]wordCue, 0, len(l.Words))
+			prevStart := *l.StartMs
+			hasValidWordStart := false
+			for _, w := range l.Words {
+				wStart := prevStart
+				if w.StartMs != nil && *w.StartMs >= 0 {
+					wStart = *w.StartMs
+					hasValidWordStart = true
+				}
+				prevStart = wStart
+				words = append(words, wordCue{Start: wStart, Value: w.Text})
+			}
+			if hasValidWordStart {
+				wl.Words = words
+			}
 		}
 		lf.Lines = append(lf.Lines, wl)
 	}

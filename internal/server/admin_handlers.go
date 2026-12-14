@@ -386,6 +386,15 @@ func (s *Server) onzokuLogsDownloadHandler(w http.ResponseWriter, r *http.Reques
 	_, _ = w.Write([]byte(admin.FormatDownload(entries)))
 }
 
+const maxTranscodeBitRate = 1024
+
+func validProfileBitRate(format string, bitrate int) bool {
+	if format == "flac" {
+		return bitrate == 0
+	}
+	return bitrate > 0 && bitrate <= maxTranscodeBitRate
+}
+
 func (s *Server) onzokuTranscodeProfileHandler(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	q := r.Form
@@ -454,7 +463,7 @@ func (s *Server) onzokuTranscodeProfileHandler(w http.ResponseWriter, r *http.Re
 			return
 		}
 		bitrate, err := admin.BitRate(q.Get("bitrate"))
-		if err != nil {
+		if err != nil || !validProfileBitRate(format, bitrate) {
 			s.respondError(w, r, subsonic.NewError(subsonic.ErrMissingParameter))
 			return
 		}
@@ -529,7 +538,11 @@ func (s *Server) onzokuTranscodeProfileHandler(w http.ResponseWriter, r *http.Re
 			return
 		}
 		bitrate, err := admin.BitRate(q.Get("bitrate"))
-		if err != nil {
+		if err != nil || bitrate > maxTranscodeBitRate || (format == "flac" && bitrate != 0) {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrMissingParameter))
+			return
+		}
+		if format != "flac" && q.Has("bitrate") && q.Get("bitrate") != "" && bitrate <= 0 {
 			s.respondError(w, r, subsonic.NewError(subsonic.ErrMissingParameter))
 			return
 		}

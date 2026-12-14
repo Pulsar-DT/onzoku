@@ -57,10 +57,6 @@
     "syncMirror": false,
     "syncAfterScan": false
   },
-  "audiomuse": {
-    "url": "",
-    "apiToken": ""
-  },
   "lyrics": {
     "lrclibBase": "",
     "lraredBase": "",

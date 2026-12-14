@@ -214,21 +214,36 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-go@v6
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+      - name: Get Commit SHA and build date
+        id: buildinfo
+        run: |
+          echo "sha=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+          echo "date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+      - name: Build static Linux binary with embedded Web UI
+        uses: docker/build-push-action@v7
         with:
-          go-version: "1.26"
-      - name: Build Release Binary
+          context: .
+          file: ./Dockerfile
+          target: build
+          platforms: linux/amd64
+          load: true
+          tags: onzoku:release-bin
+          build-args: |
+            ONZOKU_VERSION=${{ github.ref_name }}
+            ONZOKU_COMMIT=${{ steps.buildinfo.outputs.sha }}
+            ONZOKU_BUILDDATE=${{ steps.buildinfo.outputs.date }}
+          cache-from: type=gha,scope=linux-amd64
+      - name: Extract Release Binary
         run: |
           mkdir -p release-assets
           VERSION="${{ github.ref_name }}"
-          COMMIT="$(git rev-parse --short HEAD)"
-          BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          CGO_ENABLED=1 GOOS=linux GOARCH=amd64 go build -tags sqlite_fts5 -trimpath \
-            -ldflags "-s -w \
-              -X github.com/rapidfuge/onzoku/internal/subsonic.Version=${VERSION} \
-              -X github.com/rapidfuge/onzoku/internal/subsonic.GitCommit=${COMMIT} \
-              -X github.com/rapidfuge/onzoku/internal/subsonic.BuildDate=${BUILD_DATE}" \
-            -o "./release-assets/onzoku-${VERSION}-linux-amd64" ./cmd/main
+          cid=$(docker create onzoku:release-bin)
+          trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
+          docker cp "${cid}:/out/onzoku" "./release-assets/onzoku-${VERSION}-linux-amd64"
+          chmod +x "./release-assets/onzoku-${VERSION}-linux-amd64"
+          file "./release-assets/onzoku-${VERSION}-linux-amd64"
       - name: Create Release and Upload Assets
         uses: softprops/action-gh-release@v2
         with:

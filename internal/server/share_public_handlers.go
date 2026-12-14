@@ -15,7 +15,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -41,6 +40,12 @@ func (s *Server) shareCookieSecret() []byte {
 	if s != nil && s.config != nil && s.config.MasterKey != "" {
 		sum := sha256.Sum256([]byte("onzoku-share-cookie:" + s.config.MasterKey))
 		return sum[:]
+	}
+	if mk := subsonic.MasterKey(); len(mk) > 0 {
+		h := sha256.New()
+		_, _ = h.Write([]byte("onzoku-share-cookie:"))
+		_, _ = h.Write(mk)
+		return h.Sum(nil)
 	}
 	fallbackShareSecretOnce.Do(func() {
 		b := make([]byte, 32)
@@ -126,7 +131,6 @@ type sharePageEntry struct {
 }
 
 func (s *Server) sharePageHandler(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Security-Policy", uiContentSecurityPolicy)
 	w.Header().Set("Referrer-Policy", "no-referrer")
 
 	shareID := strings.TrimPrefix(r.URL.Path, "/share/")
@@ -142,6 +146,8 @@ func (s *Server) sharePageHandler(w http.ResponseWriter, r *http.Request) {
 		webclient.ServeShareSPA(w, r, s.config.WebDir) {
 		return
 	}
+
+	w.Header().Set("Content-Security-Policy", uiContentSecurityPolicy)
 
 	sh, err := s.store.Interactions.GetShare(r.Context(), shareID)
 	if err != nil || sh == nil || (sh.Expires.Valid && sh.Expires.Time.Before(time.Now())) {
@@ -466,25 +472,52 @@ func (s *Server) publicCoverViewHandler(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	cacheKey := fmt.Sprintf("pub:%s:%s", id, sizeKey)
-	if data, ok := s.cache.Images.Get(cacheKey); ok {
-		s.writePublicCover(w, data)
+	fp, statErr := coverFileFingerprint(path)
+	if statErr != nil {
+		s.publicCoverError(w, http.StatusNotFound, "cover not found\n")
 		return
 	}
-	if reqSize > 0 {
-		if resized, ok := s.resizePublicCover(id, reqSize, path); ok {
-			s.cache.Images.Set(cacheKey, resized)
-			s.writePublicCover(w, resized)
+
+	cacheKey := fmt.Sprintf("pub:%s:%s:%s", id, sizeKey, fp)
+	if data, ok := s.cache.Images.Get(cacheKey); ok {
+		s.writePublicCover(w, r, data)
+		return
+	}
+
+	flightKey := fmt.Sprintf("%p:%s:%s", s, cacheKey, path)
+	v, err, _ := coverArtFlight.Do(flightKey, func() (any, error) {
+		if data, ok := s.cache.Images.Get(cacheKey); ok {
+			return data, nil
+		}
+		orig, readErr := os.ReadFile(path)
+		if readErr != nil {
+			return nil, readErr
+		}
+		if len(orig) == 0 {
+			return nil, os.ErrNotExist
+		}
+		data := orig
+		if reqSize > 0 {
+			if resized, ok := resizePublicCoverData(orig, reqSize); ok {
+				data = resized
+			}
+		}
+		if len(data) == 0 {
+			return nil, os.ErrNotExist
+		}
+		s.cache.Images.Set(cacheKey, data)
+		return data, nil
+	})
+	if err != nil {
+		if os.IsNotExist(err) {
+			s.publicCoverError(w, http.StatusNotFound, "cover not found\n")
 			return
 		}
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
 		s.publicCoverError(w, http.StatusInternalServerError, "cover read failed\n")
 		return
 	}
-	s.cache.Images.Set(cacheKey, data)
-	s.writePublicCover(w, data)
+	data, _ := v.([]byte)
+	s.writePublicCover(w, r, data)
 }
 
 func (s *Server) publicCoverPath(ctx context.Context, sh *db.ShareModel, id, size string) string {
@@ -537,11 +570,16 @@ func (s *Server) publicCoverPath(ctx context.Context, sh *db.ShareModel, id, siz
 	return ""
 }
 
-func (s *Server) writePublicCover(w http.ResponseWriter, data []byte) {
+func (s *Server) writePublicCover(w http.ResponseWriter, r *http.Request, data []byte) {
 	w.Header().Set("Content-Type", safeCoverContentType(data))
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 	w.Header().Set("Content-Security-Policy", "sandbox")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "public, max-age=86400")
+	if r != nil && r.Method == http.MethodHead {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
 	_, _ = w.Write(data)
 }
 
@@ -551,22 +589,14 @@ func (s *Server) publicCoverError(w http.ResponseWriter, status int, msg string)
 	_, _ = w.Write([]byte(msg))
 }
 
-func (s *Server) resizePublicCover(id string, size int, src string) ([]byte, bool) {
+func resizePublicCoverData(orig []byte, size int) ([]byte, bool) {
+	if len(orig) == 0 {
+		return nil, false
+	}
 	if size < minCoverSize {
 		size = minCoverSize
 	} else if size > maxCoverSize {
 		size = maxCoverSize
-	}
-	dir := filepath.Join(s.config.DataDir, "cache", "public_covers")
-	sum := sha256.Sum256([]byte(id + ":" + strconv.Itoa(size)))
-	dst := filepath.Join(dir, hex.EncodeToString(sum[:])+".img")
-	if data, err := os.ReadFile(dst); err == nil && len(data) > 0 {
-		return data, true
-	}
-
-	orig, err := os.ReadFile(src)
-	if err != nil || len(orig) == 0 {
-		return nil, false
 	}
 	cfg, _, err := image.DecodeConfig(bytes.NewReader(orig))
 	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 ||
@@ -578,21 +608,6 @@ func (s *Server) resizePublicCover(id string, size int, src string) ([]byte, boo
 	resized := resizeCoverImage(orig, size)
 	if len(resized) == 0 {
 		return nil, false
-	}
-
-	if err := os.MkdirAll(dir, 0o755); err == nil {
-		if f, err := os.CreateTemp(dir, ".pubcover-*"); err == nil {
-			tmpName := f.Name()
-			_, werr := f.Write(resized)
-			cerr := f.Close()
-			if werr == nil && cerr == nil {
-				if rerr := os.Rename(tmpName, dst); rerr != nil {
-					_ = os.Remove(tmpName)
-				}
-			} else {
-				_ = os.Remove(tmpName)
-			}
-		}
 	}
 	return resized, true
 }

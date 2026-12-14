@@ -240,6 +240,11 @@ func (r *TrackRepo) GetTrack(ctx context.Context, userID, id string) (*TrackMode
 
 // GetTracksByIDs fetches tracks visible to userID in chunked IN (...) batches of 500.
 func (r *TrackRepo) GetTracksByIDs(ctx context.Context, userID string, ids []string) (map[string]*TrackModel, error) {
+	return r.GetTracksByIDsInLibrary(ctx, userID, ids, 0)
+}
+
+// GetTracksByIDsInLibrary fetches tracks visible to userID (optionally restricted to libraryID) in chunked batches.
+func (r *TrackRepo) GetTracksByIDsInLibrary(ctx context.Context, userID string, ids []string, libraryID int) (map[string]*TrackModel, error) {
 	unique := dedupeStrings(ids)
 	out := make(map[string]*TrackModel, len(unique))
 	if len(unique) == 0 {
@@ -252,7 +257,7 @@ func (r *TrackRepo) GetTracksByIDs(ctx context.Context, userID string, ids []str
 		}
 		chunk := unique[start:end]
 		ph := strings.Repeat("?,", len(chunk)-1) + "?"
-		args := make([]any, 0, len(chunk)+2)
+		args := make([]any, 0, len(chunk)+3)
 		args = append(args, userID)
 		for _, id := range chunk {
 			args = append(args, id)
@@ -260,6 +265,10 @@ func (r *TrackRepo) GetTracksByIDs(ctx context.Context, userID string, ids []str
 		args = append(args, userID)
 
 		query := queryGetTrackBase + ` WHERE t.id IN (` + ph + `) AND t.library_id` + userLibAccess
+		if libraryID > 0 {
+			query += ` AND t.library_id = ?`
+			args = append(args, libraryID)
+		}
 		tracks, err := r.scanTracks(ctx, query, args...)
 		if err != nil {
 			return nil, fmt.Errorf("get tracks by ids: %w", err)
@@ -408,9 +417,23 @@ func (r *TrackRepo) GetRandomSongs(ctx context.Context, userID string, size int,
 }
 
 func (r *TrackRepo) GetSongsByGenre(ctx context.Context, userID string, genre string, count, offset int) ([]*TrackModel, error) {
-	query := queryGetTrackBase + ` WHERE t.genre = ? AND t.library_id` + userLibAccess + ` ORDER BY t.sort_title ASC, t.id ASC LIMIT ? OFFSET ?`
+	return r.GetSongsByGenreInLibrary(ctx, userID, genre, count, offset, 0)
+}
 
-	rows, err := r.db.QueryContext(ctx, query, userID, genre, userID, count, offset)
+func (r *TrackRepo) GetSongsByGenreInLibrary(ctx context.Context, userID string, genre string, count, offset, libraryID int) ([]*TrackModel, error) {
+	if offset < 0 {
+		offset = 0
+	}
+	query := queryGetTrackBase + ` WHERE t.genre = ? AND t.library_id` + userLibAccess
+	args := []any{userID, genre, userID}
+	if libraryID > 0 {
+		query += ` AND t.library_id = ?`
+		args = append(args, libraryID)
+	}
+	query += ` ORDER BY t.sort_title ASC, t.id ASC LIMIT ? OFFSET ?`
+	args = append(args, count, offset)
+
+	rows, err := r.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -479,14 +502,27 @@ func (r *TrackRepo) GetVisibleTracks(ctx context.Context, userID string) ([]*Tra
 // GetVisibleTracksPage returns a SQL-paginated slice of tracks visible to the user,
 // ordered deterministically by sort_title, id.
 func (r *TrackRepo) GetVisibleTracksPage(ctx context.Context, userID string, limit, offset int) ([]*TrackModel, error) {
+	return r.GetVisibleTracksPageInLibrary(ctx, userID, 0, limit, offset)
+}
+
+// GetVisibleTracksPageInLibrary returns a SQL-paginated slice of tracks visible to the user,
+// optionally restricted to libraryID, ordered deterministically by sort_title, id.
+func (r *TrackRepo) GetVisibleTracksPageInLibrary(ctx context.Context, userID string, libraryID, limit, offset int) ([]*TrackModel, error) {
 	if limit <= 0 {
 		return nil, nil
 	}
 	if offset < 0 {
 		offset = 0
 	}
-	query := queryGetTrackBase + ` WHERE t.library_id` + userLibAccess + ` ORDER BY t.sort_title ASC, t.id ASC LIMIT ? OFFSET ?`
-	return r.scanTracks(ctx, query, userID, userID, limit, offset)
+	query := queryGetTrackBase + ` WHERE t.library_id` + userLibAccess
+	args := []any{userID, userID}
+	if libraryID > 0 {
+		query += ` AND t.library_id = ?`
+		args = append(args, libraryID)
+	}
+	query += ` ORDER BY t.sort_title ASC, t.id ASC LIMIT ? OFFSET ?`
+	args = append(args, limit, offset)
+	return r.scanTracks(ctx, query, args...)
 }
 
 func (r *TrackRepo) GetTracksByGenresExcludingArtist(ctx context.Context, userID string, genres []string, artistID string, limit int) ([]*TrackModel, error) {

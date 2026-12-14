@@ -87,7 +87,7 @@ func (s *Server) createUserHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	plainPass, err := subsonic.DecodePasswordInput(password)
-	if err != nil {
+	if err != nil || plainPass == "" {
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrMissingParameter))
 		return
 	}
@@ -123,15 +123,39 @@ func (s *Server) createUserHandler(w http.ResponseWriter, r *http.Request) {
 		LdapAuthenticated:   ldap,
 	}
 
-	libs, libsErr := s.store.Core.GetAllLibraries(r.Context())
-	existing, usersErr := s.store.Users.GetAllUsers(r.Context())
+	var explicitFolders []int
+	if q.Has("musicFolderId") {
+		explicitFolders = make([]int, 0, len(q["musicFolderId"]))
+		for _, v := range q["musicFolderId"] {
+			fid, err := strconv.Atoi(v)
+			if err != nil || fid <= 0 {
+				s.respondError(w, r, subsonic.NewError(subsonic.ErrMissingParameter))
+				return
+			}
+			explicitFolders = append(explicitFolders, fid)
+		}
+	}
+
+	var libs []*db.LibraryModel
+	var existing []*db.UserModel
+	var libsErr, usersErr error
+	if len(explicitFolders) == 0 {
+		libs, libsErr = s.store.Core.GetAllLibraries(r.Context())
+		existing, usersErr = s.store.Users.GetAllUsers(r.Context())
+	}
 
 	if err := s.store.Users.CreateUser(r.Context(), user); err != nil {
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 		return
 	}
 
-	if libsErr == nil && usersErr == nil {
+	if len(explicitFolders) > 0 {
+		for _, fid := range explicitFolders {
+			if err := s.store.Users.GrantLibraryAccess(r.Context(), user.ID, fid); err != nil {
+				s.log.Warn("createUser: grant explicit folder", "lib", fid, "err", err)
+			}
+		}
+	} else if libsErr == nil && usersErr == nil {
 		for _, l := range libs {
 			if l.UserID != "" {
 				n, err := s.store.Users.CountLibraryAccess(r.Context(), l.ID)
@@ -146,19 +170,6 @@ func (s *Server) createUserHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.cache.Auth.Delete("api_user:" + user.UserName)
-
-	if q.Has("musicFolderId") {
-		for _, v := range q["musicFolderId"] {
-			fid, err := strconv.Atoi(v)
-			if err != nil || fid <= 0 {
-				s.respondError(w, r, subsonic.NewError(subsonic.ErrMissingParameter))
-				return
-			}
-			if err := s.store.Users.GrantLibraryAccess(r.Context(), user.ID, fid); err != nil {
-				s.log.Warn("createUser: grant explicit folder", "lib", fid, "err", err)
-			}
-		}
-	}
 
 	s.respondOK(w, r)
 }
@@ -321,7 +332,7 @@ func (s *Server) updateUserHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	if q.Has("password") {
 		plain, err := subsonic.DecodePasswordInput(q.Get("password"))
-		if err != nil {
+		if err != nil || plain == "" {
 			s.respondError(w, r, subsonic.NewError(subsonic.ErrMissingParameter))
 			return
 		}
@@ -451,7 +462,7 @@ func (s *Server) changePasswordHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	plain, err := subsonic.DecodePasswordInput(newPass)
-	if err != nil {
+	if err != nil || plain == "" {
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrMissingParameter))
 		return
 	}

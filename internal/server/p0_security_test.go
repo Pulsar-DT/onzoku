@@ -84,11 +84,11 @@ func TestP0PublicCoverSecurityAndResize(t *testing.T) {
 		t.Errorf("resized dims = %dx%d, want 128x64", b.Dx(), b.Dy())
 	}
 
-	// Verify disk cache filename uses sha256(id + ":" + size), not raw id.
+	// Verify unbounded disk cache under cache/public_covers is NOT created (served via bounded LRU cache).
 	sum := sha256.Sum256([]byte(coverID + ":128"))
-	wantCacheFile := filepath.Join(srv.config.DataDir, "cache", "public_covers", hex.EncodeToString(sum[:])+".img")
-	if _, err := os.Stat(wantCacheFile); err != nil {
-		t.Errorf("expected hashed cache file %s to exist: %v", wantCacheFile, err)
+	oldCacheFile := filepath.Join(srv.config.DataDir, "cache", "public_covers", hex.EncodeToString(sum[:])+".img")
+	if _, err := os.Stat(oldCacheFile); !os.IsNotExist(err) {
+		t.Errorf("expected no unbounded disk cache file at %s, got err=%v", oldCacheFile, err)
 	}
 
 	// 3. Oversized size=50000 is clamped to maxCoverSize (2048).

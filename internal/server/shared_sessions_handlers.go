@@ -229,7 +229,7 @@ func (s *Server) onzokuSessionsCommandHandler(w http.ResponseWriter, r *http.Req
 			writeSessionError(w, errSessionForbidden)
 			return
 		}
-		if strings.TrimSpace(req.Command) == "setShareable" {
+		if strings.TrimSpace(req.Command) == "setShareable" || strings.TrimSpace(req.Command) == "setDiscordRpc" {
 			writeSessionError(w, errSessionForbidden)
 			return
 		}
@@ -566,6 +566,10 @@ func (s *Server) onzokuSessionsGuestStreamHandler(w http.ResponseWriter, r *http
 		return
 	}
 
+	if err := r.ParseForm(); err != nil {
+		writeOnzokuError(w, http.StatusBadRequest, "invalid query parameters")
+		return
+	}
 	owner := &types.User{ID: ownerModel.ID, StreamRole: true}
 	s.serveMedia(w, r, ctx, owner, track, false)
 }

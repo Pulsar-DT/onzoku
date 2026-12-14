@@ -22,7 +22,7 @@ type ScanStatus struct {
 // OpenSubsonicExtension represents a supported OpenSubsonic API extension.
 type OpenSubsonicExtension struct {
 	Name          string   `json:"name" xml:"name,attr"`
-	Versions      []int    `json:"versions" xml:"versions>version"`
+	Versions      []int    `json:"versions" xml:"versions"`
 	ServerVersion string   `json:"serverVersion,omitempty" xml:"serverVersion,attr,omitempty"`
 	Capabilities  []string `json:"capabilities,omitempty" xml:"capabilities>capability,omitempty"`
 }

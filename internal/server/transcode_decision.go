@@ -129,7 +129,7 @@ func (s *Server) decideTranscode(r *http.Request, track *db.TrackModel, info *ty
 	}
 
 	d.CanDirectPlay = s.clientCanDirectPlay(info, container, codec, bitrateBps)
-	if d.CanDirectPlay && userMaxBitRate > 0 && track.BitRate > userMaxBitRate {
+	if d.CanDirectPlay && userMaxBitRate > 0 && (track.BitRate > userMaxBitRate || (track.BitRate == 0 && transcode.IsLosslessCodec(codec))) {
 		d.CanDirectPlay = false
 	}
 
@@ -227,7 +227,7 @@ func (s *Server) clientCanDirectPlay(info *types.ClientInfo, container, codec st
 				if bitrateBps >= v {
 					return false
 				}
-			case "lessthanequal", "lessThanOrEqual":
+			case "lessthanequal", "lessthanorequal":
 				if bitrateBps > v {
 					return false
 				}

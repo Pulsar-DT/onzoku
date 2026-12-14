@@ -20,6 +20,7 @@ import (
 const (
 	DiscordPresencePropKey   = "discord.presence.v1"
 	DefaultDiscordGatewayURL = "wss://gateway.discord.gg/?v=10&encoding=json"
+	DefaultDiscordClientID   = "797506661857099858"
 
 	defaultDiscordMinUpdateInterval = 3 * time.Second
 	defaultDiscordIdleTimeout       = 3 * time.Minute
@@ -51,6 +52,12 @@ type DiscordPresenceConfig struct {
 	Enabled          bool   `json:"enabled"`
 	HasToken         bool   `json:"hasToken"`
 	ShowSessionParty bool   `json:"showSessionParty"`
+	ShowWhenPaused   bool   `json:"showWhenPaused"`
+	DisplayType      int    `json:"displayType"`
+	ActivityType     int    `json:"activityType"`
+	ShowTimestamps   bool   `json:"showTimestamps"`
+	ImagePriority    string `json:"imagePriority"`
+	ClientID         string `json:"clientId"`
 	Status           string `json:"status"`
 	LastError        string `json:"lastError,omitempty"`
 	ConnectedSince   int64  `json:"connectedSince,omitempty"`
@@ -61,25 +68,106 @@ type DiscordPresenceUpdateRequest struct {
 	Enabled          *bool   `json:"enabled,omitempty"`
 	Token            *string `json:"token,omitempty"`
 	ShowSessionParty *bool   `json:"showSessionParty,omitempty"`
+	ShowWhenPaused   *bool   `json:"showWhenPaused,omitempty"`
+	DisplayType      *int    `json:"displayType,omitempty"`
+	ActivityType     *int    `json:"activityType,omitempty"`
+	ShowTimestamps   *bool   `json:"showTimestamps,omitempty"`
+	ImagePriority    *string `json:"imagePriority,omitempty"`
+	ClientID         *string `json:"clientId,omitempty"`
 }
 
 // DiscordPlaybackState describes the current playback state reported to Discord Gateway.
 type DiscordPlaybackState struct {
-	TrackTitle string
-	Artist     string
-	Album      string
-	DurationMs int64
-	PositionMs int64
-	Playing    bool
-	PartyID    string
-	PartySize  int
+	TrackTitle     string
+	Artist         string
+	Album          string
+	AlbumMBID      string
+	PublicCoverURL string
+	DurationMs     int64
+	PositionMs     int64
+	Playing        bool
+	PartyID        string
+	PartySize      int
 }
 
 type storedDiscordPresence struct {
 	Enabled          bool   `json:"enabled"`
 	EncryptedToken   string `json:"encryptedToken,omitempty"`
 	ShowSessionParty bool   `json:"showSessionParty"`
+	ShowWhenPaused   *bool  `json:"showWhenPaused,omitempty"`
+	DisplayType      *int   `json:"displayType,omitempty"`
+	ActivityType     *int   `json:"activityType,omitempty"`
+	ShowTimestamps   *bool  `json:"showTimestamps,omitempty"`
+	ImagePriority    string `json:"imagePriority,omitempty"`
+	ClientID         string `json:"clientId,omitempty"`
 	UpdatedAt        int64  `json:"updatedAt"`
+}
+
+type discordPresenceOptions struct {
+	ShowSessionParty bool
+	ShowWhenPaused   bool
+	DisplayType      int
+	ActivityType     int
+	ShowTimestamps   bool
+	ImagePriority    string
+	ClientID         string
+}
+
+func normalizeDiscordImagePriority(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "musicbrainz":
+		return "musicbrainz"
+	case "none":
+		return "none"
+	default:
+		return "server"
+	}
+}
+
+func normalizeDiscordDisplayType(v int) int {
+	if v < 0 || v > 2 {
+		return 0
+	}
+	return v
+}
+
+func normalizeDiscordActivityType(v int) int {
+	if v < 0 || v > 5 {
+		return 2
+	}
+	return v
+}
+
+func (s storedDiscordPresence) resolvedOptions() discordPresenceOptions {
+	showWhenPaused := true
+	if s.ShowWhenPaused != nil {
+		showWhenPaused = *s.ShowWhenPaused
+	}
+	displayType := 0
+	if s.DisplayType != nil {
+		displayType = normalizeDiscordDisplayType(*s.DisplayType)
+	}
+	activityType := 2
+	if s.ActivityType != nil {
+		activityType = normalizeDiscordActivityType(*s.ActivityType)
+	}
+	showTimestamps := true
+	if s.ShowTimestamps != nil {
+		showTimestamps = *s.ShowTimestamps
+	}
+	clientID := strings.TrimSpace(s.ClientID)
+	if clientID == "" {
+		clientID = DefaultDiscordClientID
+	}
+	return discordPresenceOptions{
+		ShowSessionParty: s.ShowSessionParty,
+		ShowWhenPaused:   showWhenPaused,
+		DisplayType:      displayType,
+		ActivityType:     activityType,
+		ShowTimestamps:   showTimestamps,
+		ImagePriority:    normalizeDiscordImagePriority(s.ImagePriority),
+		ClientID:         clientID,
+	}
 }
 
 type discordGatewayPayload struct {
@@ -91,18 +179,32 @@ type discordGatewayPayload struct {
 
 // DiscordPresenceManager manages per-user on-demand Discord Gateway WebSocket connections.
 type DiscordPresenceManager struct {
-	users             *db.UserRepo
-	log               *slog.Logger
-	gatewayURL        string
-	minUpdateInterval time.Duration
-	idleTimeout       time.Duration
-	dialer            *websocket.Dialer
+	users                *db.UserRepo
+	log                  *slog.Logger
+	gatewayURL           string
+	discordAPIBase       string
+	musicBrainzBase      string
+	caaBase              string
+	remoteAuthGatewayURL string
+	remoteAuthLoginURL   string
+	minUpdateInterval    time.Duration
+	idleTimeout          time.Duration
+	dialer               *websocket.Dialer
+	httpClient           *http.Client
 
 	mu       sync.Mutex
 	closed   bool
 	cfgCache map[string]storedDiscordPresence
 	clients  map[string]*discordUserClient
 	wg       sync.WaitGroup
+
+	coverMu            sync.Mutex
+	coverURLCache      map[string]string
+	externalAssetCache map[string]string
+
+	qrMu       sync.Mutex
+	qrSessions map[string]*discordQRSession
+	qrByUser   map[string]string
 }
 
 // NewDiscordPresenceManager constructs a DiscordPresenceManager backed by user_props.
@@ -111,17 +213,29 @@ func NewDiscordPresenceManager(users *db.UserRepo, log *slog.Logger) *DiscordPre
 		log = slog.Default()
 	}
 	return &DiscordPresenceManager{
-		users:             users,
-		log:               log,
-		gatewayURL:        DefaultDiscordGatewayURL,
-		minUpdateInterval: defaultDiscordMinUpdateInterval,
-		idleTimeout:       defaultDiscordIdleTimeout,
+		users:                users,
+		log:                  log,
+		gatewayURL:           DefaultDiscordGatewayURL,
+		discordAPIBase:       defaultDiscordAPIBase,
+		musicBrainzBase:      defaultDiscordMBZBase,
+		caaBase:              defaultDiscordCAABase,
+		remoteAuthGatewayURL: DefaultDiscordRemoteAuthGatewayURL,
+		remoteAuthLoginURL:   DefaultDiscordRemoteAuthLoginURL,
+		minUpdateInterval:    defaultDiscordMinUpdateInterval,
+		idleTimeout:          defaultDiscordIdleTimeout,
 		dialer: &websocket.Dialer{
 			Proxy:            http.ProxyFromEnvironment,
 			HandshakeTimeout: discordDialTimeout,
 		},
-		cfgCache: make(map[string]storedDiscordPresence),
-		clients:  make(map[string]*discordUserClient),
+		httpClient: &http.Client{
+			Timeout: discordCoverHTTPTimeout,
+		},
+		cfgCache:           make(map[string]storedDiscordPresence),
+		clients:            make(map[string]*discordUserClient),
+		coverURLCache:      make(map[string]string),
+		externalAssetCache: make(map[string]string),
+		qrSessions:         make(map[string]*discordQRSession),
+		qrByUser:           make(map[string]string),
 	}
 }
 
@@ -201,6 +315,11 @@ func (m *DiscordPresenceManager) GetConfig(ctx context.Context, userID string) (
 	return m.buildPublicConfig(userID, stored), nil
 }
 
+// UpdateConfig is an alias for SaveConfig.
+func (m *DiscordPresenceManager) UpdateConfig(ctx context.Context, userID string, req DiscordPresenceUpdateRequest) (DiscordPresenceConfig, error) {
+	return m.SaveConfig(ctx, userID, req)
+}
+
 // SaveConfig updates the user's Discord presence settings, encrypting any provided token with Onzoku's master key.
 func (m *DiscordPresenceManager) SaveConfig(ctx context.Context, userID string, req DiscordPresenceUpdateRequest) (DiscordPresenceConfig, error) {
 	if m.users == nil {
@@ -232,6 +351,28 @@ func (m *DiscordPresenceManager) SaveConfig(ctx context.Context, userID string, 
 	if req.ShowSessionParty != nil {
 		stored.ShowSessionParty = *req.ShowSessionParty
 	}
+	if req.ShowWhenPaused != nil {
+		v := *req.ShowWhenPaused
+		stored.ShowWhenPaused = &v
+	}
+	if req.DisplayType != nil {
+		v := normalizeDiscordDisplayType(*req.DisplayType)
+		stored.DisplayType = &v
+	}
+	if req.ActivityType != nil {
+		v := normalizeDiscordActivityType(*req.ActivityType)
+		stored.ActivityType = &v
+	}
+	if req.ShowTimestamps != nil {
+		v := *req.ShowTimestamps
+		stored.ShowTimestamps = &v
+	}
+	if req.ImagePriority != nil {
+		stored.ImagePriority = normalizeDiscordImagePriority(*req.ImagePriority)
+	}
+	if req.ClientID != nil {
+		stored.ClientID = strings.TrimSpace(*req.ClientID)
+	}
 	stored.UpdatedAt = time.Now().UnixMilli()
 
 	encoded, err := json.Marshal(stored)
@@ -242,6 +383,7 @@ func (m *DiscordPresenceManager) SaveConfig(ctx context.Context, userID string, 
 		return DiscordPresenceConfig{}, err
 	}
 
+	opts := stored.resolvedOptions()
 	var stopClient *discordUserClient
 	m.mu.Lock()
 	m.cfgCache[userID] = stored
@@ -250,7 +392,7 @@ func (m *DiscordPresenceManager) SaveConfig(ctx context.Context, userID string, 
 			delete(m.clients, userID)
 			stopClient = client
 		} else {
-			client.setShowSessionParty(stored.ShowSessionParty)
+			client.setOptions(opts)
 		}
 	}
 	m.mu.Unlock()
@@ -284,20 +426,22 @@ func (m *DiscordPresenceManager) DeleteConfig(ctx context.Context, userID string
 		stopClient.stop()
 	}
 
-	return DiscordPresenceConfig{
-		Enabled:          false,
-		HasToken:         false,
-		ShowSessionParty: false,
-		Status:           discordStatusDisabled,
-	}, nil
+	return m.buildPublicConfig(userID, storedDiscordPresence{}), nil
 }
 
 func (m *DiscordPresenceManager) buildPublicConfig(userID string, stored storedDiscordPresence) DiscordPresenceConfig {
 	hasToken := stored.EncryptedToken != ""
+	opts := stored.resolvedOptions()
 	cfg := DiscordPresenceConfig{
 		Enabled:          stored.Enabled,
 		HasToken:         hasToken,
-		ShowSessionParty: stored.ShowSessionParty,
+		ShowSessionParty: opts.ShowSessionParty,
+		ShowWhenPaused:   opts.ShowWhenPaused,
+		DisplayType:      opts.DisplayType,
+		ActivityType:     opts.ActivityType,
+		ShowTimestamps:   opts.ShowTimestamps,
+		ImagePriority:    opts.ImagePriority,
+		ClientID:         opts.ClientID,
 		Status:           discordStatusDisabled,
 	}
 	if !stored.Enabled || !hasToken {
@@ -336,6 +480,7 @@ func (m *DiscordPresenceManager) RemoveUser(userID string) {
 	if stopClient != nil {
 		stopClient.stop()
 	}
+	m.cancelUserQRSessions(userID)
 }
 
 // UpdatePlayback pushes a playback state update for userID.
@@ -381,7 +526,7 @@ func (m *DiscordPresenceManager) UpdatePlayback(userID string, state DiscordPlay
 			m.log.Warn("discord presence: decrypt token failed", "userId", userID, "err", derr)
 			return
 		}
-		client = newDiscordUserClient(m, userID, token, stored.ShowSessionParty)
+		client = newDiscordUserClient(m, userID, token, stored.resolvedOptions())
 		m.clients[userID] = client
 		m.wg.Add(1)
 		go func() {
@@ -415,6 +560,7 @@ func (m *DiscordPresenceManager) Close() {
 	for _, c := range clients {
 		c.stop()
 	}
+	m.cancelAllQRSessions()
 	m.wg.Wait()
 }
 
@@ -425,26 +571,26 @@ type discordUserClient struct {
 	stopOnce sync.Once
 	notifyCh chan struct{}
 
-	mu               sync.Mutex
-	token            string
-	showSessionParty bool
-	status           string
-	lastError        string
-	connectedSince   int64
-	authFailed       bool
-	hasPending       bool
-	pendingState     DiscordPlaybackState
+	mu             sync.Mutex
+	token          string
+	opts           discordPresenceOptions
+	status         string
+	lastError      string
+	connectedSince int64
+	authFailed     bool
+	hasPending     bool
+	pendingState   DiscordPlaybackState
 }
 
-func newDiscordUserClient(mgr *DiscordPresenceManager, userID, token string, showSessionParty bool) *discordUserClient {
+func newDiscordUserClient(mgr *DiscordPresenceManager, userID, token string, opts discordPresenceOptions) *discordUserClient {
 	return &discordUserClient{
-		mgr:              mgr,
-		userID:           userID,
-		stopCh:           make(chan struct{}),
-		notifyCh:         make(chan struct{}, 1),
-		token:            token,
-		showSessionParty: showSessionParty,
-		status:           discordStatusIdle,
+		mgr:      mgr,
+		userID:   userID,
+		stopCh:   make(chan struct{}),
+		notifyCh: make(chan struct{}, 1),
+		token:    token,
+		opts:     opts,
+		status:   discordStatusIdle,
 	}
 }
 
@@ -454,9 +600,9 @@ func (c *discordUserClient) stop() {
 	})
 }
 
-func (c *discordUserClient) setShowSessionParty(v bool) {
+func (c *discordUserClient) setOptions(opts discordPresenceOptions) {
 	c.mu.Lock()
-	c.showSessionParty = v
+	c.opts = opts
 	c.mu.Unlock()
 }
 
@@ -519,25 +665,35 @@ func (c *discordUserClient) enqueue(state DiscordPlaybackState) {
 	}
 }
 
-func (c *discordUserClient) popPending() (DiscordPlaybackState, bool, bool) {
+func (c *discordUserClient) popPending() (DiscordPlaybackState, discordPresenceOptions, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if !c.hasPending {
-		return DiscordPlaybackState{}, false, false
+		return DiscordPlaybackState{}, discordPresenceOptions{}, false
 	}
 	st := c.pendingState
-	showParty := c.showSessionParty
+	opts := c.opts
 	c.hasPending = false
-	return st, showParty, true
+	return st, opts, true
 }
 
-func (c *discordUserClient) peekPending() (DiscordPlaybackState, bool, bool) {
+func (c *discordUserClient) peekPending() (DiscordPlaybackState, discordPresenceOptions, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if !c.hasPending {
-		return DiscordPlaybackState{}, false, false
+		return DiscordPlaybackState{}, discordPresenceOptions{}, false
 	}
-	return c.pendingState, c.showSessionParty, true
+	return c.pendingState, c.opts, true
+}
+
+func (c *discordUserClient) discardPendingIfNotPlaying() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.hasPending || c.pendingState.Playing {
+		return false
+	}
+	c.hasPending = false
+	return true
 }
 
 func (c *discordUserClient) run() {
@@ -578,7 +734,7 @@ func (c *discordUserClient) run() {
 		}
 		if conn != nil {
 			if sendClear {
-				_ = c.writePresence(conn, DiscordPlaybackState{Playing: false}, false)
+				_ = c.writePresence(conn, DiscordPlaybackState{Playing: false}, discordPresenceOptions{ShowWhenPaused: false})
 			}
 			_ = conn.WriteControl(
 				websocket.CloseMessage,
@@ -751,10 +907,11 @@ func (c *discordUserClient) run() {
 		c.mgr.mu.Unlock()
 
 		if !st.Playing && conn == nil {
-			// Nothing connected; discard pause/stop.
-			_, _, _ = c.popPending()
-			c.setStatus(discordStatusIdle, "")
-			return
+			// Nothing connected; discard pause/stop unless a Playing: true state arrived.
+			if c.discardPendingIfNotPlaying() {
+				c.setStatus(discordStatusIdle, "")
+				return
+			}
 		}
 
 		if minInterval > 0 && !lastSentAt.IsZero() {
@@ -767,7 +924,7 @@ func (c *discordUserClient) run() {
 			}
 		}
 
-		st, showParty, ok := c.popPending()
+		st, opts, ok := c.popPending()
 		if !ok {
 			return
 		}
@@ -791,7 +948,7 @@ func (c *discordUserClient) run() {
 		if conn == nil {
 			return
 		}
-		if err := c.writePresence(conn, st, showParty); err != nil {
+		if err := c.writePresence(conn, st, opts); err != nil {
 			c.mgr.log.Warn("discord presence: presence update failed", "userId", c.userID, "err", err)
 			disconnect(false)
 			c.setStatus(discordStatusError, err.Error())
@@ -851,12 +1008,37 @@ func (c *discordUserClient) run() {
 	}
 }
 
-func (c *discordUserClient) writePresence(conn *websocket.Conn, st DiscordPlaybackState, showSessionParty bool) error {
+func (c *discordUserClient) writePresence(conn *websocket.Conn, st DiscordPlaybackState, opts discordPresenceOptions) error {
 	activities := make([]map[string]any, 0, 1)
-	if st.Playing && (st.TrackTitle != "" || st.Artist != "") {
+	if (st.Playing || opts.ShowWhenPaused) && (st.TrackTitle != "" || st.Artist != "") {
+		effectiveClientID := strings.TrimSpace(opts.ClientID)
+		if effectiveClientID == "" {
+			effectiveClientID = DefaultDiscordClientID
+		}
+
+		c.mu.Lock()
+		tok := c.token
+		c.mu.Unlock()
+
+		var largeImage string
+		if c.mgr != nil && normalizeDiscordImagePriority(opts.ImagePriority) != "none" {
+			coverCtx, cancel := context.WithTimeout(context.Background(), discordCoverHTTPTimeout)
+			go func() {
+				select {
+				case <-c.stopCh:
+					cancel()
+				case <-coverCtx.Done():
+				}
+			}()
+			largeImage = c.mgr.resolveCoverAsset(coverCtx, effectiveClientID, tok, st, opts.ImagePriority)
+			cancel()
+		}
+
 		act := map[string]any{
-			"name": "Kikite",
-			"type": 2, // Listening
+			"application_id":      effectiveClientID,
+			"name":                "Kikite",
+			"type":                opts.ActivityType,
+			"status_display_type": opts.DisplayType,
 		}
 		if st.TrackTitle != "" {
 			act["details"] = st.TrackTitle
@@ -865,25 +1047,37 @@ func (c *discordUserClient) writePresence(conn *websocket.Conn, st DiscordPlayba
 			act["state"] = st.Artist
 		}
 
-		nowMs := time.Now().UnixMilli()
-		startMs := nowMs - st.PositionMs
-		if startMs < 0 {
-			startMs = nowMs
-		}
-		timestamps := map[string]int64{
-			"start": startMs,
-		}
-		if st.DurationMs > 0 {
-			timestamps["end"] = startMs + st.DurationMs
-		}
-		act["timestamps"] = timestamps
-
-		if st.Album != "" {
-			act["assets"] = map[string]string{
-				"large_text": st.Album,
+		if opts.ShowTimestamps && st.Playing {
+			nowMs := time.Now().UnixMilli()
+			startMs := nowMs - st.PositionMs
+			if startMs < 0 {
+				startMs = nowMs
 			}
+			timestamps := map[string]int64{
+				"start": startMs,
+			}
+			if st.DurationMs > 0 {
+				timestamps["end"] = startMs + st.DurationMs
+			}
+			act["timestamps"] = timestamps
 		}
-		if showSessionParty && st.PartySize > 1 && st.PartyID != "" {
+
+		assets := make(map[string]string, 4)
+		if largeImage != "" {
+			assets["large_image"] = largeImage
+		}
+		if st.Album != "" {
+			assets["large_text"] = st.Album
+		}
+		if !st.Playing {
+			assets["small_image"] = "paused"
+			assets["small_text"] = "Paused"
+		}
+		if len(assets) > 0 {
+			act["assets"] = assets
+		}
+
+		if st.PartySize > 1 && st.PartyID != "" {
 			act["party"] = map[string]any{
 				"id":   st.PartyID,
 				"size": []int{st.PartySize, st.PartySize},

@@ -65,32 +65,39 @@ func (s *Server) resolveLyrics(ctx context.Context, artist, title, album string,
 
 	// Sidecar .lrc / .lyricsfile.yaml files on disk are served directly without
 	// re-fetching from external providers unless explicitly bypassed.
+	// When enhanced word-sync lyrics are requested and the sidecar only has line/plain
+	// lyrics, fall through to consult word-sync providers so autoSaveSidecarLyrics can
+	// upgrade to .lyricsfile.yaml, while keeping the sidecar as a guaranteed fallback.
+	var sidecarFallbackText string
 	if !skipStored && !traceOpts.SkipCache && !traceOpts.AllProviders && sidecar.found() {
 		text := strings.TrimSpace(sidecar.text())
 		if text != "" {
-			file := ""
-			wordSync := false
-			if enhanced && sidecar.HasWordSync {
-				file = sidecar.LyricFile
-				wordSync = true
+			if !enhanced || sidecar.HasWordSync {
+				file := ""
+				wordSync := false
+				if enhanced && sidecar.HasWordSync {
+					file = sidecar.LyricFile
+					wordSync = true
+				}
+				lineSync := wordSync || hasLRC(text)
+				src := lyricsSource{
+					Source:   "stored:sidecar",
+					WordSync: wordSync,
+					LineSync: lineSync,
+					Ref:      sidecar.primaryPath(),
+					Steps: []providerStep{{
+						Provider:  "sidecar",
+						Consulted: true,
+						Outcome:   "hit",
+						Rank:      rankName(timingRank(file, lineSync, text)),
+						Detail:    sidecar.primaryPath(),
+					}},
+				}
+				s.log.Debug("lyrics", "artist", artist, "title", title,
+					"source", src.Source, "timing", src.timing(), "cached", src.Cached, "ref", src.Ref)
+				return text, file, "", src
 			}
-			lineSync := wordSync || hasLRC(text)
-			src := lyricsSource{
-				Source:   "stored:sidecar",
-				WordSync: wordSync,
-				LineSync: lineSync,
-				Ref:      sidecar.primaryPath(),
-				Steps: []providerStep{{
-					Provider:  "sidecar",
-					Consulted: true,
-					Outcome:   "hit",
-					Rank:      rankName(timingRank(file, lineSync, text)),
-					Detail:    sidecar.primaryPath(),
-				}},
-			}
-			s.log.Debug("lyrics", "artist", artist, "title", title,
-				"source", src.Source, "timing", src.timing(), "cached", src.Cached, "ref", src.Ref)
-			return text, file, "", src
+			sidecarFallbackText = text
 		}
 	}
 	if sidecar.found() {
@@ -180,13 +187,38 @@ func (s *Server) resolveLyrics(ctx context.Context, artist, title, album string,
 		}
 		src.Steps = append([]providerStep{storedStep}, provSteps...)
 	}
+	if sidecarFallbackText != "" {
+		sidecarLineSync := hasLRC(sidecarFallbackText)
+		sidecarRank := timingRank("", sidecarLineSync, sidecarFallbackText)
+		if text == "" || timingRank(file, src.LineSync, text) <= sidecarRank {
+			prevSteps := src.Steps
+			if src.Source != "stored:sidecar" {
+				prevSteps = append(prevSteps, providerStep{
+					Provider:  "sidecar",
+					Consulted: true,
+					Outcome:   "hit",
+					Rank:      rankName(sidecarRank),
+					Detail:    sidecar.primaryPath(),
+				})
+			}
+			text = sidecarFallbackText
+			file = ""
+			ttml = ""
+			src = lyricsSource{
+				Source:   "stored:sidecar",
+				LineSync: sidecarLineSync,
+				Ref:      sidecar.primaryPath(),
+				Steps:    prevSteps,
+			}
+		}
+	}
 	if src.Source == "" {
 		src.Source = "none"
 	}
 	if !strings.HasPrefix(src.Source, "stored:") && text != "" {
 		src.Instrumental = src.Instrumental || !hasLyricLines(text)
 	}
-	if track != nil && track.Path != "" && text != "" && !traceOpts.SkipCache && !skipStored && isExternalLyricsProvider(src.Source) {
+	if enhanced && track != nil && track.Path != "" && text != "" && !traceOpts.SkipCache && !skipStored && isExternalLyricsProvider(src.Source) {
 		s.autoSaveSidecarLyrics(ctx, track, text, file)
 	}
 	s.log.Debug("lyrics", "artist", artist, "title", title,
@@ -336,12 +368,13 @@ func (s *Server) getLyricsBySongIdHandler(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	enhanced := r.Form.Get("enhanced") == "true"
 	if localSessionID, remoteTrackID, ok := parseFederatedTrackID(id); ok {
 		if s.federatedSessions == nil || !s.sharedSessions.IsUserInSession(localSessionID, user.Username) {
 			s.respondError(w, r, subsonic.NewError(subsonic.ErrForbidden))
 			return
 		}
-		lyrics, err := s.federatedSessions.ResolveLyrics(ctx, localSessionID, remoteTrackID)
+		lyrics, err := s.federatedSessions.ResolveLyrics(ctx, localSessionID, remoteTrackID, enhanced)
 		if err != nil {
 			if errors.Is(err, errSessionForbidden) {
 				s.respondError(w, r, subsonic.NewError(subsonic.ErrForbidden))
@@ -366,7 +399,6 @@ func (s *Server) getLyricsBySongIdHandler(w http.ResponseWriter, r *http.Request
 
 	response := subsonic.NewResponse(nil)
 	response.LyricsList = &types.LyricsList{}
-	enhanced := r.Form.Get("enhanced") == "true"
 	skipStored := r.Form.Get("enhancedSource") == "provider"
 	if text, file, ttml, src := s.resolveLyrics(ctx, track.Artist, track.Title, track.Album, track, enhanced, skipStored); text != "" {
 		response.LyricsList.StructuredLyrics = []types.StructuredLyrics{

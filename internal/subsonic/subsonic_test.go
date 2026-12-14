@@ -100,8 +100,10 @@ func TestParseParams(t *testing.T) {
 		{"v=1.16.1&c=onzoku-test", ErrMissingParameter},
 		{"v=1.16.1&c=x&apiKey=abc&" + valid, ErrConflictingAuth},
 		{"c=x&" + valid, ErrMissingParameter},
-		{"v=1.17.0&c=x&" + valid, ErrClientOutdated},
-		{"v=2.0.0&c=x&" + valid, ErrClientOutdated},
+		{"v=1.17.0&c=x&" + valid, ErrServerOutdated},
+		{"v=2.0.0&c=x&" + valid, ErrServerOutdated},
+		{"v=0.9.0&c=x&" + valid, ErrClientOutdated},
+		{"v=1.abc&c=x&" + valid, ErrGeneric},
 		{"v=1.16.1&" + valid, ErrMissingParameter},
 		{"v=1.16.1&c=x&f=yaml&" + valid, ErrGeneric},
 	} {

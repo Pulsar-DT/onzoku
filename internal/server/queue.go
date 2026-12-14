@@ -89,13 +89,43 @@ func (m *QueueManager) Get(userID string) (*types.PlayQueue, bool) {
 	}
 	tracksByID, _ := store.Tracks.GetTracksByIDs(ctx, userID, ids)
 	entries := make([]types.Child, 0, len(ids))
-	for _, id := range ids {
+	remappedIndex := -1
+	for i, id := range ids {
 		if track := tracksByID[id]; track != nil {
+			if i == row.CurrentIndex {
+				remappedIndex = len(entries)
+			}
 			entries = append(entries, track.ToAPI())
 		}
 	}
 	if len(entries) == 0 && row.CurrentID == "" {
 		return nil, false
+	}
+
+	currentID := row.CurrentID
+	currentIndex := remappedIndex
+	if currentIndex < 0 {
+		if currentID != "" {
+			for i, entry := range entries {
+				if entry.ID == currentID {
+					currentIndex = i
+					break
+				}
+			}
+		}
+		if currentIndex < 0 {
+			if len(entries) == 0 {
+				currentIndex = 0
+			} else {
+				currentIndex = row.CurrentIndex
+				if currentIndex < 0 {
+					currentIndex = 0
+				} else if currentIndex >= len(entries) {
+					currentIndex = len(entries) - 1
+				}
+				currentID = entries[currentIndex].ID
+			}
+		}
 	}
 
 	username := ""
@@ -104,8 +134,8 @@ func (m *QueueManager) Get(userID string) (*types.PlayQueue, bool) {
 	}
 
 	hydrated := &types.PlayQueue{
-		Current:      row.CurrentID,
-		CurrentIndex: row.CurrentIndex,
+		Current:      currentID,
+		CurrentIndex: currentIndex,
 		Position:     row.PositionMs,
 		Username:     username,
 		Changed:      row.ChangedAt.UTC().Format(time.RFC3339),

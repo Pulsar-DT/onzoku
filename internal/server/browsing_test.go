@@ -143,8 +143,8 @@ func TestAlbumAndArtistInfoEmitFetchablePublicCoverURL(t *testing.T) {
 	if !strings.Contains(env.AlbumInfo.SmallImageURL, "/rest/publicCover.view?") || !strings.Contains(env.AlbumInfo.SmallImageURL, "token=") {
 		t.Fatalf("smallImageUrl = %q, want unauthenticated publicCover URL", env.AlbumInfo.SmallImageURL)
 	}
-	if env.AlbumInfo.MediumImageURL != "" {
-		t.Errorf("mediumImageUrl = %q, want omitted when unstored", env.AlbumInfo.MediumImageURL)
+	if !strings.Contains(env.AlbumInfo.MediumImageURL, "/rest/publicCover.view?") || !strings.Contains(env.AlbumInfo.MediumImageURL, "size=220") {
+		t.Errorf("mediumImageUrl = %q, want unauthenticated publicCover URL with size=220", env.AlbumInfo.MediumImageURL)
 	}
 	if env.AlbumInfo.LastFmURL != "" {
 		t.Errorf("lastFmUrl = %q, want omitted", env.AlbumInfo.LastFmURL)
@@ -164,6 +164,46 @@ func TestAlbumAndArtistInfoEmitFetchablePublicCoverURL(t *testing.T) {
 	arEnv := callREST(t, srv, http.MethodGet, "getArtistInfo2?"+testQS+"&apiKey="+apiKey+"&id=ar-"+artistID)
 	if arEnv.Status != "ok" || arEnv.ArtistInfo2 == nil || !strings.Contains(arEnv.ArtistInfo2.LargeImageURL, "/rest/publicCover.view?") {
 		t.Fatalf("getArtistInfo2 = %+v", arEnv)
+	}
+}
+
+func TestGetAlbumInfo2LocalCoverArt(t *testing.T) {
+	srv := newTestServer(t)
+	_, apiKey, libID := seedLibraryUser(t, srv, "localcover", true)
+	_, albumID, _ := seedSingleTrack(t, srv, libID)
+
+	artFile := filepath.Join(t.TempDir(), "local.png")
+	pngBytes := []byte("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde")
+	if err := os.WriteFile(artFile, pngBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Only set canonical embed_art_path, leaving small/medium/large_image_url empty.
+	if err := srv.store.Scanner.SetAlbumCover(context.Background(), albumID, "", "", "", artFile, "local"); err != nil {
+		t.Fatal(err)
+	}
+
+	env := callREST(t, srv, http.MethodGet, "getAlbumInfo2?"+testQS+"&apiKey="+apiKey+"&id="+albumID)
+	if env.Status != "ok" || env.AlbumInfo == nil {
+		t.Fatalf("getAlbumInfo2 = %+v", env)
+	}
+	for name, rawURL := range map[string]string{
+		"smallImageUrl":  env.AlbumInfo.SmallImageURL,
+		"mediumImageUrl": env.AlbumInfo.MediumImageURL,
+		"largeImageUrl":  env.AlbumInfo.LargeImageURL,
+	} {
+		if !strings.Contains(rawURL, "/rest/publicCover.view?") || !strings.Contains(rawURL, "token=") {
+			t.Fatalf("%s = %q, want publicCover URL with token", name, rawURL)
+		}
+		u, err := url.Parse(rawURL)
+		if err != nil {
+			t.Fatalf("parse %s: %v", name, err)
+		}
+		req, _ := http.NewRequest(http.MethodGet, u.RequestURI(), nil)
+		w := httptest.NewRecorder()
+		srv.Router().ServeHTTP(w, req)
+		if w.Code != http.StatusOK || !strings.HasPrefix(w.Header().Get("Content-Type"), "image/") {
+			t.Fatalf("fetch %s = HTTP %d (%q)", name, w.Code, w.Header().Get("Content-Type"))
+		}
 	}
 }
 

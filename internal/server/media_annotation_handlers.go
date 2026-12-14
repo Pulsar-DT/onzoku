@@ -21,12 +21,12 @@ func (s *Server) starHandler(w http.ResponseWriter, r *http.Request) {
 
 	ids := q["id"]
 	for _, id := range ids {
-		isTrack, err := s.store.Tracks.IsTrackID(ctx, id)
+		track, err := s.store.Tracks.GetTrack(ctx, user.ID, id)
 		if err != nil {
 			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 			return
 		}
-		if isTrack {
+		if track != nil {
 			var stats *db.TrackStatsModel
 			stats, err = s.store.Interactions.GetTrackStats(ctx, user.ID, id)
 			if err != nil {
@@ -53,13 +53,12 @@ func (s *Server) starHandler(w http.ResponseWriter, r *http.Request) {
 			s.cache.Metadata.Delete(fmt.Sprintf("track:%s:%s", user.ID, id))
 			s.enqueueTrackLove(ctx, user.ID, id, db.OutboxKindLove)
 		} else {
-			var isAlbum bool
-			isAlbum, err = s.store.Albums.IsAlbumID(ctx, id)
+			album, err := s.store.Albums.GetAlbum(ctx, user.ID, id)
 			if err != nil {
 				s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 				return
 			}
-			if isAlbum {
+			if album != nil {
 				var stats *db.AlbumStatsModel
 				stats, err = s.store.Interactions.GetAlbumStats(ctx, user.ID, id)
 				if err != nil {
@@ -83,13 +82,12 @@ func (s *Server) starHandler(w http.ResponseWriter, r *http.Request) {
 				}
 				s.cache.Metadata.Delete(fmt.Sprintf("album:%s:%s", user.ID, id))
 			} else {
-				var isArtist bool
-				isArtist, err = s.store.Artists.IsArtistID(ctx, id)
+				artist, err := s.store.Artists.GetArtist(ctx, user.ID, id)
 				if err != nil {
 					s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 					return
 				}
-				if isArtist {
+				if artist != nil {
 					var stats *db.ArtistStatsModel
 					stats, err = s.store.Interactions.GetArtistStats(ctx, user.ID, id)
 					if err != nil {
@@ -122,6 +120,15 @@ func (s *Server) starHandler(w http.ResponseWriter, r *http.Request) {
 
 	albumIds := q["albumId"]
 	for _, albumId := range albumIds {
+		album, err := s.store.Albums.GetAlbum(ctx, user.ID, albumId)
+		if err != nil {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+			return
+		}
+		if album == nil {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
+			return
+		}
 		stats, err := s.store.Interactions.GetAlbumStats(ctx, user.ID, albumId)
 		if err != nil {
 			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
@@ -148,6 +155,15 @@ func (s *Server) starHandler(w http.ResponseWriter, r *http.Request) {
 
 	artistIds := q["artistId"]
 	for _, artistId := range artistIds {
+		artist, err := s.store.Artists.GetArtist(ctx, user.ID, artistId)
+		if err != nil {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+			return
+		}
+		if artist == nil {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
+			return
+		}
 		stats, err := s.store.Interactions.GetArtistStats(ctx, user.ID, artistId)
 		if err != nil {
 			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
@@ -183,12 +199,12 @@ func (s *Server) unstarHandler(w http.ResponseWriter, r *http.Request) {
 
 	ids := q["id"]
 	for _, id := range ids {
-		isTrack, err := s.store.Tracks.IsTrackID(ctx, id)
+		track, err := s.store.Tracks.GetTrack(ctx, user.ID, id)
 		if err != nil {
 			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 			return
 		}
-		if isTrack {
+		if track != nil {
 			var stats *db.TrackStatsModel
 			stats, err = s.store.Interactions.GetTrackStats(ctx, user.ID, id)
 			if err != nil {
@@ -208,13 +224,12 @@ func (s *Server) unstarHandler(w http.ResponseWriter, r *http.Request) {
 				s.enqueueTrackLove(ctx, user.ID, id, db.OutboxKindUnlove)
 			}
 		} else {
-			var isAlbum bool
-			isAlbum, err = s.store.Albums.IsAlbumID(ctx, id)
+			album, err := s.store.Albums.GetAlbum(ctx, user.ID, id)
 			if err != nil {
 				s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 				return
 			}
-			if isAlbum {
+			if album != nil {
 				var stats *db.AlbumStatsModel
 				stats, err = s.store.Interactions.GetAlbumStats(ctx, user.ID, id)
 				if err != nil {
@@ -233,13 +248,12 @@ func (s *Server) unstarHandler(w http.ResponseWriter, r *http.Request) {
 					s.cache.Metadata.Delete(fmt.Sprintf("album:%s:%s", user.ID, id))
 				}
 			} else {
-				var isArtist bool
-				isArtist, err = s.store.Artists.IsArtistID(ctx, id)
+				artist, err := s.store.Artists.GetArtist(ctx, user.ID, id)
 				if err != nil {
 					s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 					return
 				}
-				if isArtist {
+				if artist != nil {
 					var stats *db.ArtistStatsModel
 					stats, err = s.store.Interactions.GetArtistStats(ctx, user.ID, id)
 					if err != nil {
@@ -266,6 +280,15 @@ func (s *Server) unstarHandler(w http.ResponseWriter, r *http.Request) {
 
 	albumIds := q["albumId"]
 	for _, albumId := range albumIds {
+		album, err := s.store.Albums.GetAlbum(ctx, user.ID, albumId)
+		if err != nil {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+			return
+		}
+		if album == nil {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
+			return
+		}
 		stats, err := s.store.Interactions.GetAlbumStats(ctx, user.ID, albumId)
 		if err != nil {
 			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
@@ -286,6 +309,15 @@ func (s *Server) unstarHandler(w http.ResponseWriter, r *http.Request) {
 
 	artistIds := q["artistId"]
 	for _, artistId := range artistIds {
+		artist, err := s.store.Artists.GetArtist(ctx, user.ID, artistId)
+		if err != nil {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+			return
+		}
+		if artist == nil {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
+			return
+		}
 		stats, err := s.store.Interactions.GetArtistStats(ctx, user.ID, artistId)
 		if err != nil {
 			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
@@ -328,12 +360,12 @@ func (s *Server) setRatingHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	isTrack, err := s.store.Tracks.IsTrackID(ctx, id)
+	track, err := s.store.Tracks.GetTrack(ctx, user.ID, id)
 	if err != nil {
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 		return
 	}
-	if isTrack {
+	if track != nil {
 		var stats *db.TrackStatsModel
 		stats, err = s.store.Interactions.GetTrackStats(ctx, user.ID, id)
 		if err != nil {
@@ -357,14 +389,13 @@ func (s *Server) setRatingHandler(w http.ResponseWriter, r *http.Request) {
 		}
 		s.cache.Metadata.Delete(fmt.Sprintf("track:%s:%s", user.ID, id))
 	} else {
-		var isAlbum bool
-		isAlbum, err = s.store.Albums.IsAlbumID(ctx, id)
+		album, err := s.store.Albums.GetAlbum(ctx, user.ID, id)
 		if err != nil {
 			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 			return
 		}
 
-		if isAlbum {
+		if album != nil {
 			var stats *db.AlbumStatsModel
 			stats, err = s.store.Interactions.GetAlbumStats(ctx, user.ID, id)
 			if err != nil {
@@ -387,14 +418,13 @@ func (s *Server) setRatingHandler(w http.ResponseWriter, r *http.Request) {
 			}
 			s.cache.Metadata.Delete(fmt.Sprintf("album:%s:%s", user.ID, id))
 		} else {
-			var isArtist bool
-			isArtist, err = s.store.Artists.IsArtistID(ctx, id)
+			artist, err := s.store.Artists.GetArtist(ctx, user.ID, id)
 			if err != nil {
 				s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 				return
 			}
 
-			if isArtist {
+			if artist != nil {
 				var stats *db.ArtistStatsModel
 				stats, err = s.store.Interactions.GetArtistStats(ctx, user.ID, id)
 				if err != nil {
@@ -460,12 +490,12 @@ func (s *Server) scrobbleHandler(w http.ResponseWriter, r *http.Request) {
 			if when.IsZero() {
 				when = time.Now()
 			}
-			isTrack, err := s.store.Tracks.IsTrackID(ctx, id)
+			track, err := s.store.Tracks.GetTrack(ctx, user.ID, id)
 			if err != nil {
 				s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 				return
 			}
-			if !isTrack {
+			if track == nil {
 				notFound = true
 				continue
 			}
@@ -519,11 +549,11 @@ func (s *Server) scrobbleHandler(w http.ResponseWriter, r *http.Request) {
 func (s *Server) scrobbleTrack(ctx context.Context, user *types.User, id string, when time.Time) (bool, error) {
 	now := time.Now()
 
-	isTrack, err := s.store.Tracks.IsTrackID(ctx, id)
+	track, err := s.store.Tracks.GetTrack(ctx, user.ID, id)
 	if err != nil {
 		return false, err
 	}
-	if !isTrack {
+	if track == nil {
 		s.log.Debug("scrobble: unknown track id", "id", id, "user", user.ID)
 		return false, nil
 	}

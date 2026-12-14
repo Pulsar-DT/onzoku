@@ -4,9 +4,15 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"math"
 	"strings"
 	"unicode"
 	"unicode/utf8"
+)
+
+const (
+	maxFallbackOffset = 10000
+	maxPreallocCap    = 1024
 )
 
 const (
@@ -177,6 +183,12 @@ func buildSubstringSearchQuery(tokens []string, itemType string, limit, offset i
 
 // Search executes a full-text search across all indexed music entities.
 func (r *SearchRepo) Search(ctx context.Context, query string, limit, offset int) ([]SearchResultModel, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	if offset < 0 {
+		offset = 0
+	}
 	formattedQuery := formatFTSQuery(query)
 	if formattedQuery == "" {
 		return nil, nil
@@ -188,72 +200,125 @@ func (r *SearchRepo) Search(ctx context.Context, query string, limit, offset int
 	if err != nil {
 		return nil, fmt.Errorf("fts5 search: %w", err)
 	}
-	defer func(rows *sql.Rows) {
-		_ = rows.Close()
-	}(rows)
 
 	var results []SearchResultModel
-	seen := make(map[string]struct{}, limit)
+	seen := make(map[string]struct{}, min(limit, maxPreallocCap))
 	for rows.Next() {
 		var res SearchResultModel
 		if err := rows.Scan(&res.ItemID, &res.ItemType); err != nil {
+			_ = rows.Close()
 			return nil, err
 		}
 		results = append(results, res)
 		seen[res.ItemType+":"+res.ItemID] = struct{}{}
 	}
 	if err := rows.Err(); err != nil {
+		_ = rows.Close()
 		return nil, fmt.Errorf("fts5 search rows: %w", err)
+	}
+	_ = rows.Close()
+
+	if len(results) >= limit {
+		return results, nil
 	}
 
 	// Fall back to substring LIKE matching and then Unicode fuzzy matching when
 	// FTS5 yields fewer than `limit` hits (essential for CJK, cross-script, and typos).
-	if len(results) < limit {
-		tokens := cleanSearchTokens(query)
-		if len(tokens) > 0 {
-			fetchLimit := limit + offset + len(results)
-			subSQL, subArgs := buildSubstringSearchQuery(tokens, "", fetchLimit, 0)
-			subRows, subErr := r.db.QueryContext(ctx, subSQL, subArgs...)
-			skipped := 0
-			if subErr == nil {
-				defer func(sr *sql.Rows) { _ = sr.Close() }(subRows)
-				for subRows.Next() && len(results) < limit {
-					var res SearchResultModel
-					if err := subRows.Scan(&res.ItemID, &res.ItemType); err != nil {
-						return nil, err
-					}
-					key := res.ItemType + ":" + res.ItemID
-					if _, exists := seen[key]; exists {
-						continue
-					}
-					if len(results) == 0 && skipped < offset {
-						skipped++
-						continue
-					}
-					seen[key] = struct{}{}
-					results = append(results, res)
-				}
+	// When offset > 0, build the full deduplicated list up to offset+limit across
+	// all tiers before slicing so earlier FTS5 hits are never duplicated on later pages.
+	tokens := cleanSearchTokens(query)
+	if len(tokens) == 0 {
+		return results, nil
+	}
+
+	if offset > maxFallbackOffset || offset > math.MaxInt-limit {
+		return results, nil
+	}
+	target := offset + limit
+	initCap := min(target, maxPreallocCap)
+	var all []SearchResultModel
+	if offset > 0 {
+		all = make([]SearchResultModel, 0, initCap)
+		seen = make(map[string]struct{}, initCap)
+		ftsRows, ftsErr := stmt.QueryContext(ctx, formattedQuery, target, 0)
+		if ftsErr != nil {
+			return nil, fmt.Errorf("fts5 search prefix: %w", ftsErr)
+		}
+		for ftsRows.Next() {
+			var res SearchResultModel
+			if err := ftsRows.Scan(&res.ItemID, &res.ItemType); err != nil {
+				_ = ftsRows.Close()
+				return nil, err
 			}
-			if len(results) < limit {
-				remOffset := 0
-				if len(results) == 0 && offset > skipped {
-					remOffset = offset - skipped
+			key := res.ItemType + ":" + res.ItemID
+			if _, exists := seen[key]; exists {
+				continue
+			}
+			seen[key] = struct{}{}
+			all = append(all, res)
+		}
+		if err := ftsRows.Err(); err != nil {
+			_ = ftsRows.Close()
+			return nil, fmt.Errorf("fts5 search prefix rows: %w", err)
+		}
+		_ = ftsRows.Close()
+	} else {
+		all = results
+	}
+
+	if len(all) < target {
+		fetchLimit := target + len(all)
+		subSQL, subArgs := buildSubstringSearchQuery(tokens, "", fetchLimit, 0)
+		subRows, subErr := r.db.QueryContext(ctx, subSQL, subArgs...)
+		if subErr == nil {
+			for subRows.Next() && len(all) < target {
+				var res SearchResultModel
+				if err := subRows.Scan(&res.ItemID, &res.ItemType); err != nil {
+					_ = subRows.Close()
+					return nil, err
 				}
-				if fuzzyHits, fErr := r.fuzzySearch(ctx, tokens, "", seen, limit-len(results), remOffset); fErr == nil {
-					for _, h := range fuzzyHits {
-						seen[h.ItemType+":"+h.ItemID] = struct{}{}
-						results = append(results, h)
-					}
+				key := res.ItemType + ":" + res.ItemID
+				if _, exists := seen[key]; exists {
+					continue
 				}
+				seen[key] = struct{}{}
+				all = append(all, res)
+			}
+			_ = subRows.Close()
+		}
+	}
+
+	if len(all) < target {
+		if fuzzyHits, fErr := r.fuzzySearch(ctx, tokens, "", seen, target-len(all), 0); fErr == nil {
+			for _, h := range fuzzyHits {
+				key := h.ItemType + ":" + h.ItemID
+				if _, exists := seen[key]; exists {
+					continue
+				}
+				seen[key] = struct{}{}
+				all = append(all, h)
 			}
 		}
 	}
 
-	return results, nil
+	if offset >= len(all) {
+		return nil, nil
+	}
+	end := offset + limit
+	if end > len(all) {
+		end = len(all)
+	}
+	return all[offset:end], nil
 }
 
 // SearchByType allows the caller to restrict results to a specific category (artist/album/track).
 func (r *SearchRepo) SearchByType(ctx context.Context, query string, itemType string, limit, offset int) ([]string, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	if offset < 0 {
+		offset = 0
+	}
 	formattedQuery := formatFTSQuery(query)
 	if formattedQuery == "" {
 		return nil, nil
@@ -276,65 +341,109 @@ func (r *SearchRepo) SearchByType(ctx context.Context, query string, itemType st
 	if err != nil {
 		return nil, fmt.Errorf("fts5 search by type (%s): %w", itemType, err)
 	}
-	defer func(rows *sql.Rows) {
-		_ = rows.Close()
-	}(rows)
 
 	var ids []string
-	seen := make(map[string]struct{}, limit)
+	seen := make(map[string]struct{}, min(limit, maxPreallocCap))
 	for rows.Next() {
 		var id string
 		var ignoredType string
 		if err := rows.Scan(&id, &ignoredType); err != nil {
+			_ = rows.Close()
 			return nil, err
 		}
 		ids = append(ids, id)
 		seen[id] = struct{}{}
 	}
 	if err := rows.Err(); err != nil {
+		_ = rows.Close()
 		return nil, fmt.Errorf("fts5 search by type rows (%s): %w", itemType, err)
 	}
+	_ = rows.Close()
 
-	if len(ids) < limit {
-		tokens := cleanSearchTokens(query)
-		if len(tokens) > 0 {
-			fetchLimit := limit + offset + len(ids)
-			subSQL, subArgs := buildSubstringSearchQuery(tokens, itemType, fetchLimit, 0)
-			subRows, subErr := r.db.QueryContext(ctx, subSQL, subArgs...)
-			skipped := 0
-			if subErr == nil {
-				defer func(sr *sql.Rows) { _ = sr.Close() }(subRows)
-				for subRows.Next() && len(ids) < limit {
-					var id string
-					var ignoredType string
-					if err := subRows.Scan(&id, &ignoredType); err != nil {
-						return nil, err
-					}
-					if _, exists := seen[id]; exists {
-						continue
-					}
-					if len(ids) == 0 && skipped < offset {
-						skipped++
-						continue
-					}
-					seen[id] = struct{}{}
-					ids = append(ids, id)
-				}
+	if len(ids) >= limit {
+		return ids, nil
+	}
+
+	tokens := cleanSearchTokens(query)
+	if len(tokens) == 0 {
+		return ids, nil
+	}
+
+	if offset > maxFallbackOffset || offset > math.MaxInt-limit {
+		return ids, nil
+	}
+	target := offset + limit
+	initCap := min(target, maxPreallocCap)
+	var all []string
+	if offset > 0 {
+		all = make([]string, 0, initCap)
+		seen = make(map[string]struct{}, initCap)
+		ftsRows, ftsErr := stmt.QueryContext(ctx, formattedQuery, itemType, target, 0)
+		if ftsErr != nil {
+			return nil, fmt.Errorf("fts5 search by type prefix (%s): %w", itemType, ftsErr)
+		}
+		for ftsRows.Next() {
+			var id string
+			var ignoredType string
+			if err := ftsRows.Scan(&id, &ignoredType); err != nil {
+				_ = ftsRows.Close()
+				return nil, err
 			}
-			if len(ids) < limit {
-				remOffset := 0
-				if len(ids) == 0 && offset > skipped {
-					remOffset = offset - skipped
+			if _, exists := seen[id]; exists {
+				continue
+			}
+			seen[id] = struct{}{}
+			all = append(all, id)
+		}
+		if err := ftsRows.Err(); err != nil {
+			_ = ftsRows.Close()
+			return nil, fmt.Errorf("fts5 search by type prefix rows (%s): %w", itemType, err)
+		}
+		_ = ftsRows.Close()
+	} else {
+		all = ids
+	}
+
+	if len(all) < target {
+		fetchLimit := target + len(all)
+		subSQL, subArgs := buildSubstringSearchQuery(tokens, itemType, fetchLimit, 0)
+		subRows, subErr := r.db.QueryContext(ctx, subSQL, subArgs...)
+		if subErr == nil {
+			for subRows.Next() && len(all) < target {
+				var id string
+				var ignoredType string
+				if err := subRows.Scan(&id, &ignoredType); err != nil {
+					_ = subRows.Close()
+					return nil, err
 				}
-				if fuzzyHits, fErr := r.fuzzySearch(ctx, tokens, itemType, seen, limit-len(ids), remOffset); fErr == nil {
-					for _, h := range fuzzyHits {
-						seen[h.ItemID] = struct{}{}
-						ids = append(ids, h.ItemID)
-					}
+				if _, exists := seen[id]; exists {
+					continue
 				}
+				seen[id] = struct{}{}
+				all = append(all, id)
+			}
+			_ = subRows.Close()
+		}
+	}
+
+	if len(all) < target {
+		if fuzzyHits, fErr := r.fuzzySearch(ctx, tokens, itemType, seen, target-len(all), 0); fErr == nil {
+			for _, h := range fuzzyHits {
+				if _, exists := seen[h.ItemID]; exists {
+					continue
+				}
+				seen[h.ItemID] = struct{}{}
+				all = append(all, h.ItemID)
 			}
 		}
 	}
 
-	return ids, nil
+	if offset >= len(all) {
+		return nil, nil
+	}
+	end := offset + limit
+	if end > len(all) {
+		end = len(all)
+	}
+	return all[offset:end], nil
 }

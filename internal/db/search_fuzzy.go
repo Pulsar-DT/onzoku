@@ -282,26 +282,41 @@ func (r *SearchRepo) fuzzySearch(
 	}
 	defer func() { _ = rows.Close() }()
 
-	var hits []fuzzyHit
+	type fuzzyCandidate struct {
+		id      string
+		typ     string
+		content string
+	}
+
+	var candidates []fuzzyCandidate
 	for rows.Next() {
-		var id, typ, content string
-		if err := rows.Scan(&id, &typ, &content); err != nil {
+		var c fuzzyCandidate
+		if err := rows.Scan(&c.id, &c.typ, &c.content); err != nil {
+			_ = rows.Close()
 			return nil, err
 		}
-		key := typ + ":" + id
+		key := c.typ + ":" + c.id
 		if itemType != "" {
-			key = id
+			key = c.id
 		}
 		if _, exists := seen[key]; exists {
 			continue
 		}
-		score := fuzzyScoreCandidate(qTokens, qRunes, normalizeSearchText(content))
-		if score > 0 {
-			hits = append(hits, fuzzyHit{itemID: id, itemType: typ, score: score})
-		}
+		candidates = append(candidates, c)
 	}
 	if err := rows.Err(); err != nil {
+		_ = rows.Close()
 		return nil, err
+	}
+	// Release the SQLite connection before CPU-intensive normalization and fuzzy scoring.
+	_ = rows.Close()
+
+	var hits []fuzzyHit
+	for _, c := range candidates {
+		score := fuzzyScoreCandidate(qTokens, qRunes, normalizeSearchText(c.content))
+		if score > 0 {
+			hits = append(hits, fuzzyHit{itemID: c.id, itemType: c.typ, score: score})
+		}
 	}
 	if len(hits) == 0 {
 		return nil, nil

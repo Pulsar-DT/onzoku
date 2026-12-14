@@ -2,6 +2,11 @@ package integrations
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -9,6 +14,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -495,5 +501,679 @@ func TestDiscordPresenceAuthFailedClose4004(t *testing.T) {
 	}
 	if cfg.ConnectedSince <= 0 || cfg.LastError != "" {
 		t.Fatalf("unexpected connected config after fix: %+v", cfg)
+	}
+}
+
+func TestDiscordDiscardPendingIfNotPlayingPreservesPlayingState(t *testing.T) {
+	c := &discordUserClient{
+		notifyCh: make(chan struct{}, 1),
+	}
+
+	// Empty pending -> returns false.
+	if c.discardPendingIfNotPlaying() {
+		t.Fatalf("expected false when no pending state")
+	}
+
+	// Enqueue Playing: false -> discard succeeds and clears hasPending.
+	c.enqueue(DiscordPlaybackState{Playing: false})
+	if !c.discardPendingIfNotPlaying() {
+		t.Fatalf("expected true when pending state has Playing=false")
+	}
+	if _, _, ok := c.peekPending(); ok {
+		t.Fatalf("expected pending state to be cleared after discard")
+	}
+
+	// Simulate TOCTOU: peeked Playing: false, then Playing: true arrives before discard.
+	c.enqueue(DiscordPlaybackState{Playing: false})
+	st, _, ok := c.peekPending()
+	if !ok || st.Playing {
+		t.Fatalf("expected peeked Playing=false, got ok=%v st=%+v", ok, st)
+	}
+	c.enqueue(DiscordPlaybackState{Playing: true, TrackTitle: "New Track", Artist: "Artist"})
+
+	if c.discardPendingIfNotPlaying() {
+		t.Fatalf("expected false when Playing=true arrived concurrently")
+	}
+	got, _, ok := c.popPending()
+	if !ok || !got.Playing || got.TrackTitle != "New Track" {
+		t.Fatalf("expected Playing=true state to remain pending, got ok=%v st=%+v", ok, got)
+	}
+}
+
+func TestDiscordPresenceOptionsAndExternalAssetsCover(t *testing.T) {
+	if err := subsonic.InitMasterKey(""); err != nil {
+		t.Fatalf("InitMasterKey: %v", err)
+	}
+	store := openIntegrationsTestStore(t)
+	ctx := context.Background()
+
+	userID := "user-discord-opts"
+	if err := store.Users.CreateUser(ctx, &db.UserModel{
+		ID:        userID,
+		UserName:  "discord-opts",
+		Name:      "Discord Opts",
+		Password:  "enc",
+		CreatedAt: time.Now(),
+		UpdatedAt: time.Now(),
+	}); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+
+	// Verify backward-compatible defaults when loading legacy stored JSON without new fields.
+	encTok, err := subsonic.EncryptPassword("legacy-token-123")
+	if err != nil {
+		t.Fatalf("EncryptPassword: %v", err)
+	}
+	legacyJSON := `{"enabled":true,"encryptedToken":"` + encTok + `","showSessionParty":false}`
+	if err := store.Users.SetUserProp(ctx, userID, DiscordPresencePropKey, legacyJSON); err != nil {
+		t.Fatalf("SetUserProp legacy: %v", err)
+	}
+
+	gw := newMockDiscordGateway(t, 5000)
+
+	var externalAssetsCalls atomic.Int32
+	var lastAuthHeader atomic.Value
+	var lastExternalURL atomic.Value
+	mockDiscordAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/external-assets") {
+			externalAssetsCalls.Add(1)
+			lastAuthHeader.Store(r.Header.Get("Authorization"))
+			var req struct {
+				URLs []string `json:"urls"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			if len(req.URLs) > 0 {
+				lastExternalURL.Store(req.URLs[0])
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode([]map[string]string{
+				{
+					"url":                 req.URLs[0],
+					"external_asset_path": "external/abc123/https/cdn.example.com/cover.jpg",
+				},
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer mockDiscordAPI.Close()
+
+	mockCAA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/release-group/mbid-rg-1" {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"images": []map[string]any{
+					{
+						"front": true,
+						"image": "https://coverartarchive.org/release/r1/front.jpg",
+						"thumbnails": map[string]string{
+							"500": "https://coverartarchive.org/release/r1/front-500.jpg",
+						},
+					},
+				},
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer mockCAA.Close()
+
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	mgr := NewDiscordPresenceManager(store.Users, log)
+	mgr.SetGatewayURL(gw.wsURL())
+	mgr.SetDiscordAPIBase(mockDiscordAPI.URL)
+	mgr.SetCoverArtBases(mockCAA.URL, mockCAA.URL)
+	mgr.SetMinUpdateInterval(15 * time.Millisecond)
+	defer mgr.Close()
+
+	legacyCfg, err := mgr.GetConfig(ctx, userID)
+	if err != nil {
+		t.Fatalf("GetConfig legacy: %v", err)
+	}
+	if !legacyCfg.ShowWhenPaused || legacyCfg.DisplayType != 0 || legacyCfg.ActivityType != 2 ||
+		!legacyCfg.ShowTimestamps || legacyCfg.ImagePriority != "server" || legacyCfg.ClientID != DefaultDiscordClientID {
+		t.Fatalf("unexpected legacy defaults: %+v", legacyCfg)
+	}
+
+	// Update all options: custom clientId, displayType=2, activityType=0, showTimestamps=false, showWhenPaused=true, imagePriority="musicbrainz".
+	showPaused := true
+	dispType := 2
+	actType := 0
+	showTS := false
+	imgPrio := "musicbrainz"
+	customClientID := "123456789012345678"
+	updated, err := mgr.SaveConfig(ctx, userID, DiscordPresenceUpdateRequest{
+		ShowWhenPaused: &showPaused,
+		DisplayType:    &dispType,
+		ActivityType:   &actType,
+		ShowTimestamps: &showTS,
+		ImagePriority:  &imgPrio,
+		ClientID:       &customClientID,
+	})
+	if err != nil {
+		t.Fatalf("SaveConfig options: %v", err)
+	}
+	if !updated.ShowWhenPaused || updated.DisplayType != 2 || updated.ActivityType != 0 ||
+		updated.ShowTimestamps || updated.ImagePriority != "musicbrainz" || updated.ClientID != customClientID {
+		t.Fatalf("unexpected updated config: %+v", updated)
+	}
+
+	// Send playing state -> should resolve CAA cover (musicbrainz priority), proxy via external-assets, omit timestamps, use custom fields.
+	mgr.UpdatePlayback(userID, DiscordPlaybackState{
+		TrackTitle:     "Starlight",
+		Artist:         "Muse",
+		Album:          "Black Holes",
+		AlbumMBID:      "mbid-rg-1",
+		PublicCoverURL: "https://music.example.com/cover.jpg",
+		DurationMs:     240_000,
+		PositionMs:     10_000,
+		Playing:        true,
+	})
+
+	_ = gw.waitForOp(t, discordOpIdentify, 3*time.Second)
+	f1 := gw.waitForOp(t, discordOpPresenceUpdate, 3*time.Second)
+	var p1 struct {
+		Activities []struct {
+			ApplicationID     string            `json:"application_id"`
+			Name              string            `json:"name"`
+			Type              int               `json:"type"`
+			StatusDisplayType int               `json:"status_display_type"`
+			Details           string            `json:"details"`
+			State             string            `json:"state"`
+			Timestamps        map[string]int64  `json:"timestamps"`
+			Assets            map[string]string `json:"assets"`
+		} `json:"activities"`
+	}
+	if err := json.Unmarshal(f1.D, &p1); err != nil || len(p1.Activities) != 1 {
+		t.Fatalf("decode p1: err=%v raw=%s", err, f1.D)
+	}
+	act := p1.Activities[0]
+	if act.ApplicationID != customClientID || act.Type != 0 || act.StatusDisplayType != 2 {
+		t.Fatalf("unexpected act metadata: %+v", act)
+	}
+	if len(act.Timestamps) != 0 {
+		t.Fatalf("expected timestamps omitted when showTimestamps=false, got %+v", act.Timestamps)
+	}
+	wantAsset := "mp:external/abc123/https/cdn.example.com/cover.jpg"
+	if act.Assets["large_image"] != wantAsset {
+		t.Fatalf("large_image = %q, want %q", act.Assets["large_image"], wantAsset)
+	}
+	if gotAuth, _ := lastAuthHeader.Load().(string); gotAuth != "legacy-token-123" {
+		t.Fatalf("external-assets Authorization = %q, want legacy-token-123", gotAuth)
+	}
+	if gotURL, _ := lastExternalURL.Load().(string); gotURL != "https://coverartarchive.org/release/r1/front-500.jpg" {
+		t.Fatalf("external-assets URL = %q, want CAA 500px URL", gotURL)
+	}
+
+	// Send paused state with ShowWhenPaused=true -> should keep activity with small_image="paused" and hit external-assets cache (no new call).
+	mgr.UpdatePlayback(userID, DiscordPlaybackState{
+		TrackTitle:     "Starlight",
+		Artist:         "Muse",
+		Album:          "Black Holes",
+		AlbumMBID:      "mbid-rg-1",
+		PublicCoverURL: "https://music.example.com/cover.jpg",
+		DurationMs:     240_000,
+		PositionMs:     15_000,
+		Playing:        false,
+	})
+	f2 := gw.waitForOp(t, discordOpPresenceUpdate, 3*time.Second)
+	var p2 struct {
+		Activities []struct {
+			Timestamps map[string]int64  `json:"timestamps"`
+			Assets     map[string]string `json:"assets"`
+		} `json:"activities"`
+	}
+	if err := json.Unmarshal(f2.D, &p2); err != nil || len(p2.Activities) != 1 {
+		t.Fatalf("decode p2: err=%v raw=%s", err, f2.D)
+	}
+	if p2.Activities[0].Assets["small_image"] != "paused" || p2.Activities[0].Assets["small_text"] != "Paused" {
+		t.Fatalf("expected paused small asset, got %+v", p2.Activities[0].Assets)
+	}
+	if externalAssetsCalls.Load() != 1 {
+		t.Fatalf("expected external-assets to be cached (1 call), got %d", externalAssetsCalls.Load())
+	}
+
+	// Now set ShowWhenPaused=false and send paused state -> should emit empty activities: [].
+	showPaused = false
+	if _, err := mgr.SaveConfig(ctx, userID, DiscordPresenceUpdateRequest{ShowWhenPaused: &showPaused}); err != nil {
+		t.Fatalf("SaveConfig showWhenPaused=false: %v", err)
+	}
+	mgr.UpdatePlayback(userID, DiscordPlaybackState{
+		TrackTitle: "Starlight",
+		Artist:     "Muse",
+		Playing:    false,
+	})
+	f3 := gw.waitForOp(t, discordOpPresenceUpdate, 3*time.Second)
+	var p3 struct {
+		Activities []any `json:"activities"`
+	}
+	if err := json.Unmarshal(f3.D, &p3); err != nil {
+		t.Fatalf("decode p3: %v", err)
+	}
+	if len(p3.Activities) != 0 {
+		t.Fatalf("expected empty activities when showWhenPaused=false, got %+v", p3.Activities)
+	}
+}
+
+func TestDiscordRemoteAuthV2QRFlow(t *testing.T) {
+	if err := subsonic.InitMasterKey(""); err != nil {
+		t.Fatalf("InitMasterKey: %v", err)
+	}
+	store := openIntegrationsTestStore(t)
+	ctx := context.Background()
+
+	userID := "user-discord-qr"
+	if err := store.Users.CreateUser(ctx, &db.UserModel{
+		ID:        userID,
+		UserName:  "discord-qr",
+		Name:      "Discord QR",
+		Password:  "enc",
+		CreatedAt: time.Now(),
+		UpdatedAt: time.Now(),
+	}); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+
+	const expectedToken = "qr-obtained-discord-token-98765"
+	const expectedTicket = "remote-auth-ticket-xyz"
+	const expectedFingerprint = "fp-1234567890"
+
+	var pubKeyMu sync.Mutex
+	var clientPubKey *rsa.PublicKey
+	proceedTicket := make(chan struct{})
+	proceedLogin := make(chan struct{})
+
+	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+	mockAuthWS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Origin") != "https://discord.com" {
+			http.Error(w, "bad origin", http.StatusForbidden)
+			return
+		}
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+
+		// 1. Send hello.
+		_ = conn.WriteJSON(map[string]any{
+			"op":                 "hello",
+			"heartbeat_interval": 30000,
+		})
+
+		// 2. Read init.
+		_, raw, err := conn.ReadMessage()
+		if err != nil {
+			return
+		}
+		var initMsg struct {
+			Op               string `json:"op"`
+			EncodedPublicKey string `json:"encoded_public_key"`
+		}
+		if err := json.Unmarshal(raw, &initMsg); err != nil || initMsg.Op != "init" {
+			return
+		}
+		pubDER, err := base64.StdEncoding.DecodeString(initMsg.EncodedPublicKey)
+		if err != nil {
+			return
+		}
+		pubAny, err := x509.ParsePKIXPublicKey(pubDER)
+		if err != nil {
+			return
+		}
+		pub := pubAny.(*rsa.PublicKey)
+		pubKeyMu.Lock()
+		clientPubKey = pub
+		pubKeyMu.Unlock()
+
+		// 3. Send nonce_proof challenge.
+		nonce := []byte("super-random-nonce-bytes-32-long")
+		encNonce, err := rsa.EncryptOAEP(sha256.New(), rand.Reader, pub, nonce, nil)
+		if err != nil {
+			return
+		}
+		_ = conn.WriteJSON(map[string]any{
+			"op":              "nonce_proof",
+			"encrypted_nonce": base64.StdEncoding.EncodeToString(encNonce),
+		})
+
+		// 4. Verify client's nonce_proof response.
+		_, raw, err = conn.ReadMessage()
+		if err != nil {
+			return
+		}
+		var proofMsg struct {
+			Op    string `json:"op"`
+			Proof string `json:"proof"`
+		}
+		if err := json.Unmarshal(raw, &proofMsg); err != nil || proofMsg.Op != "nonce_proof" {
+			return
+		}
+		sum := sha256.Sum256(nonce)
+		wantProof := base64.RawURLEncoding.EncodeToString(sum[:])
+		if proofMsg.Proof != wantProof {
+			return
+		}
+
+		// 5. Send pending_remote_init.
+		_ = conn.WriteJSON(map[string]any{
+			"op":          "pending_remote_init",
+			"fingerprint": expectedFingerprint,
+		})
+
+		// 6. Wait for test to trigger scan -> send pending_ticket.
+		<-proceedTicket
+		encUser, _ := rsa.EncryptOAEP(sha256.New(), rand.Reader, pub, []byte("123456:0:avatarhash:alice_music"), nil)
+		_ = conn.WriteJSON(map[string]any{
+			"op":                     "pending_ticket",
+			"encrypted_user_payload": base64.StdEncoding.EncodeToString(encUser),
+		})
+
+		// 7. Wait for test to trigger confirm -> send pending_login.
+		<-proceedLogin
+		_ = conn.WriteJSON(map[string]any{
+			"op":     "pending_login",
+			"ticket": expectedTicket,
+		})
+
+		// Keep reading until client closes.
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}))
+	defer mockAuthWS.Close()
+
+	mockLoginHTTP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Ticket string `json:"ticket"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Ticket != expectedTicket {
+			http.Error(w, "bad ticket", http.StatusBadRequest)
+			return
+		}
+		pubKeyMu.Lock()
+		pub := clientPubKey
+		pubKeyMu.Unlock()
+		encTok, err := rsa.EncryptOAEP(sha256.New(), rand.Reader, pub, []byte(expectedToken), nil)
+		if err != nil {
+			http.Error(w, "encrypt failed", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"encrypted_token": base64.StdEncoding.EncodeToString(encTok),
+		})
+	}))
+	defer mockLoginHTTP.Close()
+
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	mgr := NewDiscordPresenceManager(store.Users, log)
+	mgr.SetRemoteAuthGatewayURL("ws" + strings.TrimPrefix(mockAuthWS.URL, "http"))
+	mgr.SetRemoteAuthLoginURL(mockLoginHTTP.URL)
+	defer mgr.Close()
+
+	snap, err := mgr.StartQRSession(ctx, userID)
+	if err != nil {
+		t.Fatalf("StartQRSession: %v", err)
+	}
+	if snap.Status != DiscordQRStatusPending || snap.QRURL != "https://discord.com/ra/"+expectedFingerprint {
+		t.Fatalf("unexpected initial QR snapshot: %+v", snap)
+	}
+
+	// Ownership check: another user must not see this session.
+	if _, ok := mgr.GetQRSessionStatus("other-user", snap.SessionID); ok {
+		t.Fatalf("expected GetQRSessionStatus to reject another user")
+	}
+
+	// Trigger scan -> wait for status="scanned" and username="alice_music".
+	close(proceedTicket)
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		cur, ok := mgr.GetQRSessionStatus(userID, snap.SessionID)
+		if ok && cur.Status == DiscordQRStatusScanned {
+			if cur.Username != "alice_music" {
+				t.Fatalf("scanned username = %q, want alice_music", cur.Username)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for scanned status, last=%+v", cur)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	// Trigger login -> wait for status="completed" and verify token saved encrypted & enabled=true.
+	close(proceedLogin)
+	deadline = time.Now().Add(3 * time.Second)
+	for {
+		cur, ok := mgr.GetQRSessionStatus(userID, snap.SessionID)
+		if ok && cur.Status == DiscordQRStatusCompleted {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for completed status, last=%+v", cur)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	cfg, err := mgr.GetConfig(ctx, userID)
+	if err != nil {
+		t.Fatalf("GetConfig after QR: %v", err)
+	}
+	if !cfg.Enabled || !cfg.HasToken {
+		t.Fatalf("expected enabled=true, hasToken=true after QR login, got %+v", cfg)
+	}
+	rawProp, _ := store.Users.GetUserProp(ctx, userID, DiscordPresencePropKey)
+	if strings.Contains(rawProp, expectedToken) {
+		t.Fatalf("QR token was stored in plaintext!")
+	}
+}
+
+// R3-O3: Cancelling a QR session while completeQRLogin is in-flight must abort the HTTP exchange,
+// never persist the token, and never clobber DiscordQRStatusCancelled.
+func TestDiscordQRCancelDuringLoginDoesNotSaveTokenOrClobberStatus(t *testing.T) {
+	if err := subsonic.InitMasterKey(""); err != nil {
+		t.Fatalf("InitMasterKey: %v", err)
+	}
+	store := openIntegrationsTestStore(t)
+	ctx := context.Background()
+
+	userID := "user-discord-qr-cancel"
+	if err := store.Users.CreateUser(ctx, &db.UserModel{
+		ID:        userID,
+		UserName:  "discord-qr-cancel",
+		Name:      "Discord QR Cancel",
+		Password:  "enc",
+		CreatedAt: time.Now(),
+		UpdatedAt: time.Now(),
+	}); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+
+	var pubKeyMu sync.Mutex
+	var clientPubKey *rsa.PublicKey
+	proceedLogin := make(chan struct{})
+	loginStarted := make(chan struct{})
+	loginCtxCancelled := make(chan struct{}, 1)
+	releaseLogin := make(chan struct{})
+
+	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+	mockAuthWS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+
+		_ = conn.WriteJSON(map[string]any{"op": "hello", "heartbeat_interval": 30000})
+		_, raw, err := conn.ReadMessage()
+		if err != nil {
+			return
+		}
+		var initMsg struct {
+			EncodedPublicKey string `json:"encoded_public_key"`
+		}
+		if err := json.Unmarshal(raw, &initMsg); err != nil {
+			return
+		}
+		pubDER, _ := base64.StdEncoding.DecodeString(initMsg.EncodedPublicKey)
+		pubAny, _ := x509.ParsePKIXPublicKey(pubDER)
+		pub := pubAny.(*rsa.PublicKey)
+		pubKeyMu.Lock()
+		clientPubKey = pub
+		pubKeyMu.Unlock()
+
+		nonce := []byte("cancel-test-nonce-bytes-32-long!")
+		encNonce, _ := rsa.EncryptOAEP(sha256.New(), rand.Reader, pub, nonce, nil)
+		_ = conn.WriteJSON(map[string]any{
+			"op":              "nonce_proof",
+			"encrypted_nonce": base64.StdEncoding.EncodeToString(encNonce),
+		})
+		if _, _, err := conn.ReadMessage(); err != nil {
+			return
+		}
+		_ = conn.WriteJSON(map[string]any{
+			"op":          "pending_remote_init",
+			"fingerprint": "fp-cancel-test",
+		})
+		<-proceedLogin
+		_ = conn.WriteJSON(map[string]any{
+			"op":     "pending_login",
+			"ticket": "ticket-cancel-race",
+		})
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}))
+	defer mockAuthWS.Close()
+
+	mockLoginHTTP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		close(loginStarted)
+		select {
+		case <-r.Context().Done():
+			select {
+			case loginCtxCancelled <- struct{}{}:
+			default:
+			}
+		case <-releaseLogin:
+		}
+		pubKeyMu.Lock()
+		pub := clientPubKey
+		pubKeyMu.Unlock()
+		encTok, _ := rsa.EncryptOAEP(sha256.New(), rand.Reader, pub, []byte("should-never-be-saved"), nil)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"encrypted_token": base64.StdEncoding.EncodeToString(encTok),
+		})
+	}))
+	defer mockLoginHTTP.Close()
+
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	mgr := NewDiscordPresenceManager(store.Users, log)
+	mgr.SetRemoteAuthGatewayURL("ws" + strings.TrimPrefix(mockAuthWS.URL, "http"))
+	mgr.SetRemoteAuthLoginURL(mockLoginHTTP.URL)
+	defer mgr.Close()
+
+	snap, err := mgr.StartQRSession(ctx, userID)
+	if err != nil {
+		t.Fatalf("StartQRSession: %v", err)
+	}
+
+	close(proceedLogin)
+	select {
+	case <-loginStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for login HTTP request to start")
+	}
+
+	// Cancel while completeQRLogin is in-flight.
+	cancelledSnap, ok := mgr.CancelQRSession(userID, snap.SessionID)
+	if !ok || cancelledSnap.Status != DiscordQRStatusCancelled {
+		t.Fatalf("CancelQRSession = (%+v, %v), want status=cancelled", cancelledSnap, ok)
+	}
+
+	// Verify the in-flight HTTP request context was cancelled promptly.
+	select {
+	case <-loginCtxCancelled:
+	case <-time.After(3 * time.Second):
+		close(releaseLogin)
+		t.Fatalf("expected completeQRLogin HTTP request context to be cancelled on CancelQRSession")
+	}
+
+	// Wait briefly for runQRSession to finish handling the error from completeQRLogin.
+	time.Sleep(100 * time.Millisecond)
+
+	cur, ok := mgr.GetQRSessionStatus(userID, snap.SessionID)
+	if !ok {
+		t.Fatalf("GetQRSessionStatus returned ok=false")
+	}
+	if cur.Status != DiscordQRStatusCancelled {
+		t.Fatalf("QR session status clobbered after cancel: got %q (err=%q), want %q", cur.Status, cur.Error, DiscordQRStatusCancelled)
+	}
+
+	cfg, err := mgr.GetConfig(ctx, userID)
+	if err != nil {
+		t.Fatalf("GetConfig: %v", err)
+	}
+	if cfg.HasToken || cfg.Enabled {
+		t.Fatalf("expected cancelled QR login not to save token, got %+v", cfg)
+	}
+}
+
+// R3-O1: StartQRSession racing with Close must not panic on WaitGroup Add/Wait or leak goroutines.
+func TestDiscordQRStartRacingWithClose(t *testing.T) {
+	store := openIntegrationsTestStore(t)
+	dialEntered := make(chan struct{})
+	releaseDial := make(chan struct{})
+
+	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+	mockWS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(dialEntered)
+		<-releaseDial
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}))
+	defer mockWS.Close()
+
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	mgr := NewDiscordPresenceManager(store.Users, log)
+	mgr.SetRemoteAuthGatewayURL("ws" + strings.TrimPrefix(mockWS.URL, "http"))
+
+	startErrCh := make(chan error, 1)
+	go func() {
+		_, err := mgr.StartQRSession(context.Background(), "user-close-race")
+		startErrCh <- err
+	}()
+
+	select {
+	case <-dialEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for dial to reach mock WS")
+	}
+
+	// Close the manager while DialContext is in-flight, then allow DialContext to succeed.
+	mgr.Close()
+	close(releaseDial)
+
+	select {
+	case err := <-startErrCh:
+		if err == nil {
+			t.Fatalf("expected StartQRSession to fail after Close(), got nil")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("StartQRSession hung after Close()")
 	}
 }

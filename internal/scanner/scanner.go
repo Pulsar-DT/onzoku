@@ -981,7 +981,7 @@ func extractArt(dataDir, trackID, ext string, data []byte) (string, error) {
 		return "", err
 	}
 	p := filepath.Join(dir, trackID+"."+ext)
-	if err := os.WriteFile(p, data, 0o644); err != nil {
+	if err := writeFileAtomic(p, data, 0o644); err != nil {
 		return "", err
 	}
 	return p, nil

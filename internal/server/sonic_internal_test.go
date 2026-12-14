@@ -429,7 +429,54 @@ func TestLocalSonicSimilarityPathAndQuickPicks(t *testing.T) {
 		}
 	}
 
-	// 3. getSimilarSongs2 (uses local sonic similarity first before ListenBrainz / genre)
+	// 3. getSimilarSongs2 does NOT short-circuit to local sonic similarity;
+	// seed an Ambient track with an orthogonal embedding so genre similarity ranks it #1.
+	if err := srv.store.Scanner.UpsertArtist(ctx, "loc-ar-5", "Local Artist 5", "Local Artist 5"); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.store.Scanner.CreateAlbum(ctx, "loc-al-5", libID, "Local Album 5", "Local Album 5"); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.store.Tracks.CreateTrack(ctx, &db.TrackModel{
+		ID:                 "loc-t5",
+		LibraryID:          sql.NullInt64{Int64: int64(libID), Valid: true},
+		FolderID:           "/local",
+		Path:               "/local/loc-t5.flac",
+		Title:              "Same Genre Orthogonal",
+		Artist:             "Local Artist 5",
+		ArtistID:           sql.NullString{String: "loc-ar-5", Valid: true},
+		Album:              "Local Album 5",
+		AlbumID:            sql.NullString{String: "loc-al-5", Valid: true},
+		AlbumArtist:        "Local Artist 5",
+		Genre:              "Ambient",
+		Year:               2020,
+		TrackNumber:        6,
+		DiscNumber:         1,
+		SortTitle:          "Same Genre Orthogonal",
+		SortName:           "Same Genre Orthogonal",
+		DisplayArtist:      "Local Artist 5",
+		DisplayAlbumArtist: "Local Artist 5",
+		Suffix:             "flac",
+		Size:               1024,
+		Duration:           200,
+		CreatedAt:          sql.NullTime{Time: now, Valid: true},
+		BirthTime:          sql.NullTime{Time: now, Valid: true},
+		Lyrics:             []byte("[]"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.store.Sonic.Upsert(ctx, &db.SonicEmbedding{
+		MediaFileID: "loc-t5",
+		Embedding:   []float32{0.0, 0.0, 1.0, 0.0},
+		Mood:        "chill",
+		Energy:      0.5,
+		Brightness:  0.5,
+		BPM:         100,
+		AnalyzedAt:  now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
 	w = callRestEndpoint(t, srv, "/rest/getSimilarSongs2.view", "id=loc-t0&count=3", apiKey)
 	if w.Code != http.StatusOK {
 		t.Fatalf("getSimilarSongs2 code = %d, body = %s", w.Code, w.Body.String())
@@ -438,14 +485,11 @@ func TestLocalSonicSimilarityPathAndQuickPicks(t *testing.T) {
 	if env.Status != "ok" || env.SimilarSongs2 == nil {
 		t.Fatalf("getSimilarSongs2 failed: %+v", env)
 	}
-	wantSim2 := []string{"loc-t1", "loc-t2", "loc-t3"}
-	if len(env.SimilarSongs2.Song) != len(wantSim2) {
-		t.Fatalf("getSimilarSongs2 len = %d, want %d", len(env.SimilarSongs2.Song), len(wantSim2))
+	if len(env.SimilarSongs2.Song) != 3 {
+		t.Fatalf("getSimilarSongs2 len = %d, want 3", len(env.SimilarSongs2.Song))
 	}
-	for i, wantID := range wantSim2 {
-		if env.SimilarSongs2.Song[i].ID != wantID {
-			t.Fatalf("getSimilarSongs2[%d] = %s, want %s", i, env.SimilarSongs2.Song[i].ID, wantID)
-		}
+	if env.SimilarSongs2.Song[0].ID != "loc-t5" {
+		t.Fatalf("getSimilarSongs2[0] = %s, want loc-t5 (same genre, orthogonal sonic vector)", env.SimilarSongs2.Song[0].ID)
 	}
 
 	// 4. getQuickPicks (generates sonic mix from Sonic Analyzer embeddings)

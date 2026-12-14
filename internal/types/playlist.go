@@ -37,6 +37,16 @@ type PlayQueue struct {
 	Entry        []Child `json:"entry,omitempty" xml:"entry,omitempty"`
 }
 
+// PlayQueueByIndex represents the OpenSubsonic index-based play queue.
+type PlayQueueByIndex struct {
+	CurrentIndex *int    `json:"currentIndex,omitempty" xml:"currentIndex,attr,omitempty"`
+	Position     int64   `json:"position,omitempty" xml:"position,attr,omitempty"`
+	Username     string  `json:"username" xml:"username,attr"`
+	Changed      string  `json:"changed" xml:"changed,attr"`
+	ChangedBy    string  `json:"changedBy" xml:"changedBy,attr"`
+	Entry        []Child `json:"entry,omitempty" xml:"entry,omitempty"`
+}
+
 // JukeboxPlaylist represents the jukebox playlist.
 type JukeboxPlaylist struct {
 	JukeboxStatus

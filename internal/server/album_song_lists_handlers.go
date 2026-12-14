@@ -62,6 +62,9 @@ func (s *Server) getAlbumListHandler(w http.ResponseWriter, r *http.Request) {
 		size = maxListSize
 	}
 	offset, _ := strconv.Atoi(q.Get("offset"))
+	if offset < 0 {
+		offset = 0
+	}
 	fromYear, _ := strconv.Atoi(q.Get("fromYear"))
 	toYear, _ := strconv.Atoi(q.Get("toYear"))
 	genre := q.Get("genre")
@@ -69,6 +72,13 @@ func (s *Server) getAlbumListHandler(w http.ResponseWriter, r *http.Request) {
 
 	if err := validateAlbumListType(listType, q.Get("fromYear"), q.Get("toYear"), genre); err != nil {
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrMissingParameter))
+		return
+	}
+
+	if libID > 0 && !hasLibraryAccess(user, libID) {
+		resp := subsonic.NewResponse(nil)
+		resp.AlbumList = &types.AlbumList{}
+		s.respond(w, r, resp)
 		return
 	}
 
@@ -108,6 +118,9 @@ func (s *Server) getAlbumList2Handler(w http.ResponseWriter, r *http.Request) {
 		size = maxListSize
 	}
 	offset, _ := strconv.Atoi(q.Get("offset"))
+	if offset < 0 {
+		offset = 0
+	}
 	fromYear, _ := strconv.Atoi(q.Get("fromYear"))
 	toYear, _ := strconv.Atoi(q.Get("toYear"))
 	genre := q.Get("genre")
@@ -115,6 +128,13 @@ func (s *Server) getAlbumList2Handler(w http.ResponseWriter, r *http.Request) {
 
 	if err := validateAlbumListType(listType, q.Get("fromYear"), q.Get("toYear"), genre); err != nil {
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrMissingParameter))
+		return
+	}
+
+	if libID > 0 && !hasLibraryAccess(user, libID) {
+		resp := subsonic.NewResponse(nil)
+		resp.AlbumList2 = &types.AlbumList2{Album: make([]types.AlbumID3, 0)}
+		s.respond(w, r, resp)
 		return
 	}
 
@@ -186,16 +206,24 @@ func (s *Server) getSongsByGenreHandler(w http.ResponseWriter, r *http.Request) 
 		count = maxListSize
 	}
 	offset, _ := strconv.Atoi(q.Get("offset"))
+	if offset < 0 {
+		offset = 0
+	}
+	libID, _ := strconv.Atoi(q.Get("musicFolderId"))
 
 	if genre == "" {
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrMissingParameter))
 		return
 	}
 
-	models, err := s.store.Tracks.GetSongsByGenre(ctx, user.ID, genre, count, offset)
-	if err != nil {
-		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
-		return
+	var models []*db.TrackModel
+	if libID == 0 || hasLibraryAccess(user, libID) {
+		var err error
+		models, err = s.store.Tracks.GetSongsByGenreInLibrary(ctx, user.ID, genre, count, offset, libID)
+		if err != nil {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+			return
+		}
 	}
 	songs := make([]types.Child, len(models))
 	for i, m := range models {
@@ -273,8 +301,19 @@ func (s *Server) getStarredHandler(w http.ResponseWriter, r *http.Request) {
 	user := subsonic.UserFromContext(ctx)
 	libID, _ := strconv.Atoi(r.Form.Get("musicFolderId"))
 
+	if libID > 0 && !hasLibraryAccess(user, libID) {
+		resp := subsonic.NewResponse(nil)
+		resp.Starred = &types.Starred{
+			Artist: make([]types.Artist, 0),
+			Album:  make([]types.Child, 0),
+			Song:   make([]types.Child, 0),
+		}
+		s.respond(w, r, resp)
+		return
+	}
+
 	tIDs, _ := s.store.Interactions.GetStarredTrackIDs(ctx, user.ID)
-	songs, _ := s.hydrateTracksByIDs(ctx, user.ID, tIDs)
+	songs, _ := s.hydrateTracksByIDsInLibrary(ctx, user.ID, tIDs, libID)
 	if songs == nil {
 		songs = make([]types.Child, 0)
 	}
@@ -298,7 +337,7 @@ func (s *Server) getStarredHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	aIDs, _ := s.store.Interactions.GetStarredArtistIDs(ctx, user.ID)
-	artistModels, _ := s.store.Artists.GetArtistsByIDs(ctx, user.ID, aIDs)
+	artistModels, _ := s.store.Artists.GetArtistsByIDsInLibrary(ctx, user.ID, aIDs, libID)
 	artists := make([]types.Artist, 0, len(aIDs))
 	for _, id := range aIDs {
 		if m := artistModels[id]; m != nil {
@@ -324,8 +363,19 @@ func (s *Server) getStarred2Handler(w http.ResponseWriter, r *http.Request) {
 	user := subsonic.UserFromContext(ctx)
 	libID, _ := strconv.Atoi(r.Form.Get("musicFolderId"))
 
+	if libID > 0 && !hasLibraryAccess(user, libID) {
+		resp := subsonic.NewResponse(nil)
+		resp.Starred2 = &types.Starred2{
+			Artist: make([]types.ArtistID3, 0),
+			Album:  make([]types.AlbumID3, 0),
+			Song:   make([]types.Child, 0),
+		}
+		s.respond(w, r, resp)
+		return
+	}
+
 	tIDs, _ := s.store.Interactions.GetStarredTrackIDs(ctx, user.ID)
-	songs, _ := s.hydrateTracksByIDs(ctx, user.ID, tIDs)
+	songs, _ := s.hydrateTracksByIDsInLibrary(ctx, user.ID, tIDs, libID)
 	if songs == nil {
 		songs = make([]types.Child, 0)
 	}
@@ -361,7 +411,7 @@ func (s *Server) getStarred2Handler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	aIDs, _ := s.store.Interactions.GetStarredArtistIDs(ctx, user.ID)
-	artistModels, _ := s.store.Artists.GetArtistsByIDs(ctx, user.ID, aIDs)
+	artistModels, _ := s.store.Artists.GetArtistsByIDsInLibrary(ctx, user.ID, aIDs, libID)
 	artists := make([]types.ArtistID3, 0, len(aIDs))
 	for _, id := range aIDs {
 		if m := artistModels[id]; m != nil {

@@ -232,6 +232,11 @@ type inflightLyricsFetch struct {
 	err    error
 }
 
+type federatedLyricsKey struct {
+	trackID  string
+	enhanced bool
+}
+
 type federatedSession struct {
 	localSessionID  string
 	remoteServer    string
@@ -252,8 +257,8 @@ type federatedSession struct {
 	remoteCoverIDs map[string]string
 	covers         map[string]*cachedCover
 	coverInflight  map[string]*inflightCoverFetch
-	lyrics         map[string][]types.StructuredLyrics
-	lyricsInflight map[string]*inflightLyricsFetch
+	lyrics         map[federatedLyricsKey][]types.StructuredLyrics
+	lyricsInflight map[federatedLyricsKey]*inflightLyricsFetch
 	metaPrefetched map[string]bool
 	files          map[string]*prefetchedFile
 	inflight       map[string]*inflightFetch
@@ -396,8 +401,12 @@ func (m *FederatedSessionManager) JoinRemote(ctx context.Context, remoteServerUR
 	existingLocalID := m.byCode[codeKey]
 	m.mu.Unlock()
 	if existingLocalID != "" {
-		if snap, nowMs, jerr := m.hub.JoinExistingFederated(existingLocalID, localUser, deviceReq); jerr == nil {
+		snap, nowMs, jerr := m.hub.JoinExistingFederated(existingLocalID, localUser, deviceReq)
+		if jerr == nil {
 			return snap, nowMs, nil
+		}
+		if errors.Is(jerr, errSessionForbidden) {
+			return SharedSession{}, nowMs, jerr
 		}
 	}
 
@@ -466,8 +475,8 @@ func (m *FederatedSessionManager) JoinRemote(ctx context.Context, remoteServerUR
 		remoteCoverIDs:  make(map[string]string),
 		covers:          make(map[string]*cachedCover),
 		coverInflight:   make(map[string]*inflightCoverFetch),
-		lyrics:          make(map[string][]types.StructuredLyrics),
-		lyricsInflight:  make(map[string]*inflightLyricsFetch),
+		lyrics:          make(map[federatedLyricsKey][]types.StructuredLyrics),
+		lyricsInflight:  make(map[federatedLyricsKey]*inflightLyricsFetch),
 		metaPrefetched:  make(map[string]bool),
 		files:           make(map[string]*prefetchedFile),
 		inflight:        make(map[string]*inflightFetch),
@@ -476,13 +485,22 @@ func (m *FederatedSessionManager) JoinRemote(ctx context.Context, remoteServerUR
 		lastRemoteRev:   remoteResp.Session.Revision,
 	}
 
-	localSnap, nowMs := m.hub.RegisterFederatedSession(localSessionID, remoteBase, remoteResp.Session, localUser, deviceReq)
-
 	m.sessions[localSessionID] = fs
 	m.byRemote[remoteKey] = localSessionID
 	m.byCode[codeKey] = localSessionID
 	m.wg.Add(2)
 	m.mu.Unlock()
+
+	localSnap, nowMs := m.hub.RegisterFederatedSession(localSessionID, remoteBase, remoteResp.Session, remoteResp.ServerNowMs, localUser, deviceReq)
+	fs.mu.Lock()
+	closed := fs.closed
+	fs.mu.Unlock()
+	if closed {
+		m.hub.CloseFederatedSession(localSessionID)
+		go m.runUpstreamSSE(fs)
+		go m.runAntiEntropy(fs)
+		return SharedSession{}, nowMs, fmt.Errorf("%w: federated session manager is shutting down", errSessionNotFound)
+	}
 
 	// Open ONE upstream SSE stream and run periodic anti-entropy reconciliation for this federated session.
 	go m.runUpstreamSSE(fs)
@@ -546,8 +564,9 @@ func (m *FederatedSessionManager) ForwardCommand(ctx context.Context, localSessi
 	}
 	fs.queue = append(fs.queue[:0], remoteResp.Session.Queue...)
 	fs.currentIdx = remoteResp.Session.CurrentIndex
-	localSnap, nowMs, ok := m.hub.UpdateFederatedState(localSessionID, remoteResp.Session)
 	fs.mu.Unlock()
+
+	localSnap, nowMs, ok := m.hub.UpdateFederatedState(localSessionID, remoteResp.Session, remoteResp.ServerNowMs)
 	if !ok {
 		return SharedSession{}, nowMs, errSessionNotFound
 	}
@@ -589,12 +608,12 @@ func (m *FederatedSessionManager) EnsureCoverArt(ctx context.Context, localSessi
 }
 
 // ResolveLyrics fetches (or returns cached) structured lyrics for a federated track.
-func (m *FederatedSessionManager) ResolveLyrics(ctx context.Context, localSessionID, remoteTrackID string) ([]types.StructuredLyrics, error) {
+func (m *FederatedSessionManager) ResolveLyrics(ctx context.Context, localSessionID, remoteTrackID string, enhanced bool) ([]types.StructuredLyrics, error) {
 	fs := m.getSession(localSessionID)
 	if fs == nil {
 		return nil, errSessionNotFound
 	}
-	return m.fetchTrackLyrics(ctx, fs, remoteTrackID)
+	return m.fetchTrackLyrics(ctx, fs, remoteTrackID, enhanced)
 }
 
 // CleanupSession cancels the upstream SSE stream, notifies the remote host best-effort,
@@ -728,7 +747,6 @@ func (m *FederatedSessionManager) consumeUpstreamSSE(fs *federatedSession) (clos
 	q.Set("sessionId", fs.remoteSessionID)
 	q.Set("deviceId", fs.remoteDeviceID)
 	q.Set("code", fs.remoteJoinCode)
-	q.Set("guestToken", fs.guestToken)
 
 	reqURL := fs.remoteServer + "/rest/onzoku/sessions/guest/events?" + q.Encode()
 	req, err := http.NewRequestWithContext(fs.ctx, http.MethodGet, reqURL, nil)
@@ -736,6 +754,9 @@ func (m *FederatedSessionManager) consumeUpstreamSSE(fs *federatedSession) (clos
 		return false, err
 	}
 	req.Header.Set("Accept", "text/event-stream")
+	if fs.guestToken != "" {
+		req.Header.Set("X-Onzoku-Session-Token", fs.guestToken)
+	}
 
 	resp, err := m.getHTTPClient().Do(req)
 	if err != nil {
@@ -783,9 +804,9 @@ func (m *FederatedSessionManager) consumeUpstreamSSE(fs *federatedSession) (clos
 			}
 			fs.queue = append(fs.queue[:0], payload.Session.Queue...)
 			fs.currentIdx = payload.Session.CurrentIndex
-			m.hub.UpdateFederatedState(fs.localSessionID, payload.Session)
 			fs.mu.Unlock()
 
+			m.hub.UpdateFederatedState(fs.localSessionID, payload.Session, payload.ServerNowMs)
 			m.prefetchLookahead(fs)
 		case "closed":
 			return true
@@ -909,9 +930,9 @@ func (m *FederatedSessionManager) reconcileRemoteState(fs *federatedSession) err
 	}
 	fs.queue = append(fs.queue[:0], payload.Session.Queue...)
 	fs.currentIdx = payload.Session.CurrentIndex
-	m.hub.UpdateFederatedState(fs.localSessionID, payload.Session)
 	fs.mu.Unlock()
 
+	m.hub.UpdateFederatedState(fs.localSessionID, payload.Session, payload.ServerNowMs)
 	m.prefetchLookahead(fs)
 	return nil
 }
@@ -1297,22 +1318,23 @@ func (m *FederatedSessionManager) downloadCoverArt(ctx context.Context, fs *fede
 	return data, safeCoverContentType(data), nil
 }
 
-func (m *FederatedSessionManager) fetchTrackLyrics(ctx context.Context, fs *federatedSession, remoteTrackID string) ([]types.StructuredLyrics, error) {
+func (m *FederatedSessionManager) fetchTrackLyrics(ctx context.Context, fs *federatedSession, remoteTrackID string, enhanced bool) ([]types.StructuredLyrics, error) {
+	cacheKey := federatedLyricsKey{trackID: remoteTrackID, enhanced: enhanced}
 	fs.mu.Lock()
 	if fs.closed {
 		fs.mu.Unlock()
 		return nil, errSessionNotFound
 	}
-	if cached, ok := fs.lyrics[remoteTrackID]; ok {
+	if cached, ok := fs.lyrics[cacheKey]; ok {
 		cp := make([]types.StructuredLyrics, len(cached))
 		copy(cp, cached)
 		fs.mu.Unlock()
 		return cp, nil
 	}
 	if fs.lyricsInflight == nil {
-		fs.lyricsInflight = make(map[string]*inflightLyricsFetch)
+		fs.lyricsInflight = make(map[federatedLyricsKey]*inflightLyricsFetch)
 	}
-	if inf, ok := fs.lyricsInflight[remoteTrackID]; ok {
+	if inf, ok := fs.lyricsInflight[cacheKey]; ok {
 		fs.mu.Unlock()
 		select {
 		case <-inf.done:
@@ -1327,13 +1349,13 @@ func (m *FederatedSessionManager) fetchTrackLyrics(ctx context.Context, fs *fede
 		}
 	}
 	inf := &inflightLyricsFetch{done: make(chan struct{})}
-	fs.lyricsInflight[remoteTrackID] = inf
+	fs.lyricsInflight[cacheKey] = inf
 	fs.mu.Unlock()
 
 	if !m.tryStartSessionTask(fs) {
 		fs.mu.Lock()
 		inf.err = errSessionNotFound
-		delete(fs.lyricsInflight, remoteTrackID)
+		delete(fs.lyricsInflight, cacheKey)
 		close(inf.done)
 		fs.mu.Unlock()
 		return nil, errSessionNotFound
@@ -1347,6 +1369,9 @@ func (m *FederatedSessionManager) fetchTrackLyrics(ctx context.Context, fs *fede
 		q.Set("sessionId", fs.remoteSessionID)
 		q.Set("code", fs.remoteJoinCode)
 		q.Set("id", remoteTrackID)
+		if enhanced {
+			q.Set("enhanced", "true")
+		}
 
 		var resp struct {
 			StructuredLyrics []types.StructuredLyrics `json:"structuredLyrics"`
@@ -1365,12 +1390,12 @@ func (m *FederatedSessionManager) fetchTrackLyrics(ctx context.Context, fs *fede
 			inf.lyrics = resp.StructuredLyrics
 			if !fs.closed {
 				if fs.lyrics == nil {
-					fs.lyrics = make(map[string][]types.StructuredLyrics)
+					fs.lyrics = make(map[federatedLyricsKey][]types.StructuredLyrics)
 				}
-				fs.lyrics[remoteTrackID] = resp.StructuredLyrics
+				fs.lyrics[cacheKey] = resp.StructuredLyrics
 			}
 		}
-		delete(fs.lyricsInflight, remoteTrackID)
+		delete(fs.lyricsInflight, cacheKey)
 		close(inf.done)
 		fs.mu.Unlock()
 	}()

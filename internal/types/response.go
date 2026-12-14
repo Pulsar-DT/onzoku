@@ -9,7 +9,7 @@ type Response struct {
 
 // SubsonicResponse contains the actual response data.
 type SubsonicResponse struct {
-	XMLName       xml.Name `json:"-" xml:"subsonic-response"`
+	XMLName       xml.Name `json:"-" xml:"http://subsonic.org/restapi subsonic-response"`
 	Status        string   `json:"status" xml:"status,attr"`
 	Version       string   `json:"version" xml:"version,attr"`
 	Type          string   `json:"type,omitempty" xml:"type,attr,omitempty"`
@@ -21,7 +21,7 @@ type SubsonicResponse struct {
 	MusicFolders          *MusicFolders           `json:"musicFolders,omitempty" xml:"musicFolders,omitempty"`
 	InternetRadioStations *InternetRadioStations  `json:"internetRadioStations,omitempty" xml:"internetRadioStations,omitempty"`
 	License               *License                `json:"license,omitempty" xml:"license,omitempty"`
-	Extensions            []OpenSubsonicExtension `json:"openSubsonicExtensions,omitempty" xml:"openSubsonicExtension,omitempty"`
+	Extensions            []OpenSubsonicExtension `json:"openSubsonicExtensions,omitempty" xml:"openSubsonicExtensions,omitempty"`
 	ScanStatus            *ScanStatus             `json:"scanStatus,omitempty" xml:"scanStatus,omitempty"`
 	TokenInfo             *TokenInfo              `json:"tokenInfo,omitempty" xml:"tokenInfo,omitempty"`
 
@@ -51,6 +51,7 @@ type SubsonicResponse struct {
 	OnzokuLyricProviders    *OnzokuLyricProviders    `json:"onzokuLyricProviders,omitempty" xml:"onzokuLyricProviders,omitempty"`
 	OnzokuUploadLibrary     *OnzokuUploadLibrary     `json:"onzokuUploadLibrary,omitempty" xml:"onzokuUploadLibrary,omitempty"`
 	SonicStatus             *SonicStatus             `json:"sonicStatus,omitempty" xml:"sonicStatus,omitempty"`
+	DiscordQR               *OnzokuDiscordQR         `json:"discordQr,omitempty" xml:"discordQr,omitempty"`
 
 	AlbumList     *AlbumList     `json:"albumList,omitempty" xml:"albumList,omitempty"`
 	AlbumList2    *AlbumList2    `json:"albumList2,omitempty" xml:"albumList2,omitempty"`
@@ -74,7 +75,7 @@ type SubsonicResponse struct {
 	JukeboxPlaylist  *JukeboxPlaylist   `json:"jukeboxPlaylist,omitempty" xml:"jukeboxPlaylist,omitempty"`
 	JukeboxStatus    *JukeboxStatus     `json:"jukeboxStatus,omitempty" xml:"jukeboxStatus,omitempty"`
 	PlayQueue        *PlayQueue         `json:"playQueue,omitempty" xml:"playQueue,omitempty"`
-	PlayQueueByIndex *PlayQueue         `json:"playQueueByIndex,omitempty" xml:"playQueueByIndex,omitempty"`
+	PlayQueueByIndex *PlayQueueByIndex  `json:"playQueueByIndex,omitempty" xml:"playQueueByIndex,omitempty"`
 
 	ArtistInfo  *ArtistInfo  `json:"artistInfo,omitempty" xml:"artistInfo,omitempty"`
 	ArtistInfo2 *ArtistInfo2 `json:"artistInfo2,omitempty" xml:"artistInfo2,omitempty"`

@@ -19,6 +19,8 @@ const (
 	sonicDefaultCount     = 10
 	sonicPathDefaultCount = 25
 	sonicOverscanMin      = 30
+	maxSonicCount         = 500
+	maxSonicPathCount     = 100
 )
 
 type sonicCandidate struct {
@@ -126,6 +128,9 @@ func (s *Server) getSonicSimilarTracksHandler(w http.ResponseWriter, r *http.Req
 			count = n
 		}
 	}
+	if count > maxSonicCount {
+		count = maxSonicCount
+	}
 
 	anchor, anchorErr := s.store.Tracks.GetTrack(ctx, user.ID, id)
 	if anchorErr != nil || anchor == nil {
@@ -171,6 +176,9 @@ func (s *Server) findSonicPathHandler(w http.ResponseWriter, r *http.Request) {
 		if n, err := strconv.Atoi(c); err == nil && n > 0 {
 			count = n
 		}
+	}
+	if count > maxSonicPathCount {
+		count = maxSonicPathCount
 	}
 	if startID == endID {
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))

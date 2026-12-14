@@ -114,6 +114,11 @@ func (r *ArtistRepo) GetArtist(ctx context.Context, userID, id string) (*ArtistM
 
 // GetArtistsByIDs fetches artists visible to userID in chunked IN (...) batches of 500.
 func (r *ArtistRepo) GetArtistsByIDs(ctx context.Context, userID string, ids []string) (map[string]*ArtistModel, error) {
+	return r.GetArtistsByIDsInLibrary(ctx, userID, ids, 0)
+}
+
+// GetArtistsByIDsInLibrary fetches artists visible to userID (optionally restricted to libraryID) in chunked batches.
+func (r *ArtistRepo) GetArtistsByIDsInLibrary(ctx context.Context, userID string, ids []string, libraryID int) (map[string]*ArtistModel, error) {
 	unique := dedupeStrings(ids)
 	out := make(map[string]*ArtistModel, len(unique))
 	if len(unique) == 0 {
@@ -126,14 +131,20 @@ func (r *ArtistRepo) GetArtistsByIDs(ctx context.Context, userID string, ids []s
 		}
 		chunk := unique[start:end]
 		ph := strings.Repeat("?,", len(chunk)-1) + "?"
-		args := make([]any, 0, len(chunk)+4)
+		args := make([]any, 0, len(chunk)+6)
 		args = append(args, userID)
 		for _, id := range chunk {
 			args = append(args, id)
 		}
-		args = append(args, userID, userID, userID)
 
-		query := queryGetArtistsWithStats + ` WHERE a.id IN (` + ph + `) AND ` + artistVisible
+		var query string
+		if libraryID > 0 {
+			query = queryGetArtistsWithStats + ` WHERE a.id IN (` + ph + `) AND ` + artistVisibleInLibrary
+			args = append(args, userID, libraryID, libraryID, libraryID, libraryID)
+		} else {
+			query = queryGetArtistsWithStats + ` WHERE a.id IN (` + ph + `) AND ` + artistVisible
+			args = append(args, userID, userID, userID)
+		}
 		rows, err := r.db.QueryContext(ctx, query, args...)
 		if err != nil {
 			return nil, fmt.Errorf("get artists by ids: %w", err)

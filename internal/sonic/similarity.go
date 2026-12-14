@@ -72,6 +72,9 @@ func FindPath(start, end []float32, candidates []db.SonicEmbedding, count int) [
 	if count <= 0 || len(start) == 0 || len(start) != len(end) || len(candidates) == 0 {
 		return nil
 	}
+	if count > len(candidates) {
+		count = len(candidates)
+	}
 
 	dims := len(start)
 	used := make([]bool, len(candidates))

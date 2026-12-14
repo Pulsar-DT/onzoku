@@ -369,7 +369,7 @@ func (t *transcoder) encode(ctx context.Context, src string, profile *transcode.
 }
 
 func srcCodecFor(path string) string {
-	return transcode.CodecForSuffix(strings.TrimPrefix(filepath.Ext(path), "."))
+	return transcode.CodecForSuffix(strings.ToLower(strings.TrimPrefix(filepath.Ext(path), ".")))
 }
 
 type errBuf struct {

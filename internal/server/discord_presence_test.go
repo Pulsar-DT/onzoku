@@ -3,7 +3,12 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"crypto/x509"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +19,7 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/rapidfuge/onzoku/internal/db"
 	"github.com/rapidfuge/onzoku/internal/integrations"
+	"github.com/rapidfuge/onzoku/internal/types"
 )
 
 func TestDiscordPresenceHTTPAndPlaybackHooks(t *testing.T) {
@@ -166,5 +172,265 @@ func TestDiscordPresenceHTTPAndPlaybackHooks(t *testing.T) {
 	}
 	if cfg.Enabled || cfg.HasToken || cfg.Status != "disabled" {
 		t.Fatalf("unexpected DELETE cfg: %+v", cfg)
+	}
+}
+
+func TestSharedSessionShowInDiscordRPCToggleAndSync(t *testing.T) {
+	srv := newTestServer(t)
+	defer srv.Shutdown()
+
+	op3Ch := make(chan map[string]any, 16)
+	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		_ = conn.WriteJSON(map[string]any{"op": 10, "d": map[string]any{"heartbeat_interval": 10000}})
+		for {
+			_, raw, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			var msg map[string]any
+			if json.Unmarshal(raw, &msg) == nil {
+				if op, ok := msg["op"].(float64); ok && int(op) == 3 {
+					select {
+					case op3Ch <- msg:
+					default:
+					}
+				}
+			}
+		}
+	}))
+	defer gw.Close()
+
+	srv.discordPresence.SetGatewayURL("ws" + strings.TrimPrefix(gw.URL, "http"))
+	srv.discordPresence.SetMinUpdateInterval(15 * time.Millisecond)
+
+	ctx := context.Background()
+	admin, err := srv.store.Users.GetUserByUsername(ctx, "admin")
+	if err != nil || admin == nil {
+		t.Fatalf("GetUserByUsername admin: %v", err)
+	}
+	libID, err := srv.store.Core.CreateLibrary(ctx, "Music", t.TempDir())
+	if err != nil {
+		t.Fatalf("CreateLibrary: %v", err)
+	}
+	_ = srv.store.Users.GrantLibraryAccess(ctx, admin.ID, libID)
+	if err := srv.store.Tracks.CreateTrack(ctx, &db.TrackModel{
+		ID:        "sess-rpc-track-1",
+		Title:     "Time",
+		Artist:    "Pink Floyd",
+		Album:     "Dark Side of the Moon",
+		Duration:  413,
+		Path:      "/music/time.flac",
+		Suffix:    "flac",
+		LibraryID: sql.NullInt64{Int64: int64(libID), Valid: true},
+		Lyrics:    []byte("[]"),
+	}); err != nil {
+		t.Fatalf("CreateTrack: %v", err)
+	}
+
+	// Enable Discord presence for admin.
+	enabled := true
+	tok := "discord-sess-token"
+	if _, err := srv.discordPresence.SaveConfig(ctx, admin.ID, integrations.DiscordPresenceUpdateRequest{
+		Enabled: &enabled,
+		Token:   &tok,
+	}); err != nil {
+		t.Fatalf("SaveConfig: %v", err)
+	}
+
+	// Create session with default showInDiscordRpc (should be false) and allowOthers=true.
+	allowOthers := true
+	playing := true
+	sess, _, err := srv.sharedSessions.Create("admin", CreateSessionRequest{
+		Name:        "Party Room",
+		DeviceID:    "dev-host",
+		Queue:       []string{"sess-rpc-track-1"},
+		Playing:     &playing,
+		AllowOthers: &allowOthers,
+	})
+	if err != nil {
+		t.Fatalf("Create session: %v", err)
+	}
+	if sess.ShowInDiscordRPC {
+		t.Fatalf("expected showInDiscordRpc default false, got true")
+	}
+
+	// Second user joins the session.
+	sess, _, err = srv.sharedSessions.Join("bob", JoinSessionRequest{
+		SessionID: sess.ID,
+		DeviceID:  "dev-bob",
+	})
+	if err != nil {
+		t.Fatalf("Join bob: %v", err)
+	}
+
+	// Non-owner cannot toggle setDiscordRpc.
+	trVal := true
+	if _, _, err := srv.sharedSessions.ExecuteCommand("bob", SessionCommandRequest{
+		SessionID:        sess.ID,
+		Command:          "setDiscordRpc",
+		ShowInDiscordRPC: &trVal,
+	}); err != errSessionForbidden {
+		t.Fatalf("expected errSessionForbidden for non-owner setDiscordRpc, got %v", err)
+	}
+
+	// With showInDiscordRpc=false, syncDiscordPresenceForSession must NOT include party.
+	srv.syncDiscordPresenceForSession(ctx, sess)
+	select {
+	case msg := <-op3Ch:
+		b, _ := json.Marshal(msg)
+		if strings.Contains(string(b), `"party"`) {
+			t.Fatalf("expected no party when showInDiscordRpc=false, got: %s", b)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for OP 3 with showInDiscordRpc=false")
+	}
+
+	// Owner toggles setDiscordRpc=true -> revision bumps and sync emits party.
+	prevRev := sess.Revision
+	sess, _, err = srv.sharedSessions.ExecuteCommand("admin", SessionCommandRequest{
+		SessionID:        sess.ID,
+		Command:          "setDiscordRpc",
+		ShowInDiscordRPC: &trVal,
+	})
+	if err != nil {
+		t.Fatalf("owner setDiscordRpc: %v", err)
+	}
+	if !sess.ShowInDiscordRPC || sess.Revision != prevRev+1 {
+		t.Fatalf("unexpected session after setDiscordRpc: show=%v rev=%d (prev=%d)", sess.ShowInDiscordRPC, sess.Revision, prevRev)
+	}
+
+	srv.syncDiscordPresenceForSession(ctx, sess)
+	select {
+	case msg := <-op3Ch:
+		b, _ := json.Marshal(msg)
+		if !strings.Contains(string(b), `"party"`) || !strings.Contains(string(b), sess.ID) {
+			t.Fatalf("expected party with sessionId when showInDiscordRpc=true, got: %s", b)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for OP 3 with showInDiscordRpc=true")
+	}
+}
+
+func TestDiscordPresenceQREndpoints(t *testing.T) {
+	srv := newTestServer(t)
+	defer srv.Shutdown()
+
+	_, bobKey, _ := seedLibraryUser(t, srv, "qrbob", false)
+
+	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+	mockAuthWS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		_ = conn.WriteJSON(map[string]any{"op": "hello", "heartbeat_interval": 30000})
+		_, raw, err := conn.ReadMessage()
+		if err != nil {
+			return
+		}
+		var initMsg struct {
+			EncodedPublicKey string `json:"encoded_public_key"`
+		}
+		_ = json.Unmarshal(raw, &initMsg)
+		pubDER, _ := base64.StdEncoding.DecodeString(initMsg.EncodedPublicKey)
+		pubAny, _ := x509.ParsePKIXPublicKey(pubDER)
+		pub := pubAny.(*rsa.PublicKey)
+
+		nonce := []byte("http-qr-test-nonce")
+		encNonce, _ := rsa.EncryptOAEP(sha256.New(), rand.Reader, pub, nonce, nil)
+		_ = conn.WriteJSON(map[string]any{
+			"op":              "nonce_proof",
+			"encrypted_nonce": base64.StdEncoding.EncodeToString(encNonce),
+		})
+		_, _, err = conn.ReadMessage()
+		if err != nil {
+			return
+		}
+		_ = conn.WriteJSON(map[string]any{
+			"op":          "pending_remote_init",
+			"fingerprint": "http-fp-999",
+		})
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}))
+	defer mockAuthWS.Close()
+
+	srv.discordPresence.SetRemoteAuthGatewayURL("ws" + strings.TrimPrefix(mockAuthWS.URL, "http"))
+
+	router := srv.Router()
+	call := func(method, path, authQS string, body any) *httptest.ResponseRecorder {
+		t.Helper()
+		var buf bytes.Buffer
+		if body != nil {
+			_ = json.NewEncoder(&buf).Encode(body)
+		}
+		sep := "?"
+		if strings.Contains(path, "?") {
+			sep = "&"
+		}
+		req := httptest.NewRequest(method, "http://localhost"+path+sep+authQS+"&v=1.16.1&c=test&f=json", &buf)
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		return w
+	}
+
+	adminAuth := "u=admin&p=password"
+	bobAuth := "apiKey=" + bobKey
+
+	// 1. POST /rest/onzoku/discordPresence/qr/start
+	startRec := call(http.MethodPost, "/rest/onzoku/discordPresence/qr/start", adminAuth, nil)
+	if startRec.Code != http.StatusOK {
+		t.Fatalf("qr/start status=%d body=%s", startRec.Code, startRec.Body.String())
+	}
+	var startResp types.Response
+	if err := json.Unmarshal(startRec.Body.Bytes(), &startResp); err != nil {
+		t.Fatalf("decode qr/start: %v", err)
+	}
+	qr := startResp.SubsonicResponse.DiscordQR
+	if startResp.SubsonicResponse.Status != "ok" || qr == nil || qr.SessionID == "" || qr.QRURL != "https://discord.com/ra/http-fp-999" {
+		t.Fatalf("unexpected qr/start response: %+v", startResp.SubsonicResponse)
+	}
+
+	// 2. GET /rest/onzoku/discordPresence/qr/status as owner -> ok.
+	statusRec := call(http.MethodGet, "/rest/onzoku/discordPresence/qr/status?sessionId="+qr.SessionID, adminAuth, nil)
+	var statusResp types.Response
+	if err := json.Unmarshal(statusRec.Body.Bytes(), &statusResp); err != nil {
+		t.Fatalf("decode qr/status: %v", err)
+	}
+	if statusResp.SubsonicResponse.Status != "ok" || statusResp.SubsonicResponse.DiscordQR == nil || statusResp.SubsonicResponse.DiscordQR.Status != "pending" {
+		t.Fatalf("unexpected qr/status response: %+v", statusResp.SubsonicResponse)
+	}
+
+	// 3. GET /rest/onzoku/discordPresence/qr/status as different user -> not found.
+	bobRec := call(http.MethodGet, "/rest/onzoku/discordPresence/qr/status?sessionId="+qr.SessionID, bobAuth, nil)
+	var bobResp types.Response
+	_ = json.Unmarshal(bobRec.Body.Bytes(), &bobResp)
+	if bobResp.SubsonicResponse.Status != "failed" || bobResp.SubsonicResponse.Error == nil {
+		t.Fatalf("expected failed status for other user's QR session, got: %+v", bobResp.SubsonicResponse)
+	}
+
+	// 4. POST /rest/onzoku/discordPresence/qr/cancel as owner -> cancelled.
+	cancelRec := call(http.MethodPost, "/rest/onzoku/discordPresence/qr/cancel", adminAuth, map[string]string{
+		"sessionId": qr.SessionID,
+	})
+	var cancelResp types.Response
+	if err := json.Unmarshal(cancelRec.Body.Bytes(), &cancelResp); err != nil {
+		t.Fatalf("decode qr/cancel: %v", err)
+	}
+	if cancelResp.SubsonicResponse.Status != "ok" || cancelResp.SubsonicResponse.DiscordQR == nil || cancelResp.SubsonicResponse.DiscordQR.Status != "cancelled" {
+		t.Fatalf("unexpected qr/cancel response: %+v", cancelResp.SubsonicResponse)
 	}
 }

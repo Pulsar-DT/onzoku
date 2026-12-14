@@ -40,7 +40,7 @@ type quickPicksJSONEnvelope struct {
 }
 
 type quickPicksSubsonicResponse struct {
-	XMLName       xml.Name           `json:"-" xml:"subsonic-response"`
+	XMLName       xml.Name           `json:"-" xml:"http://subsonic.org/restapi subsonic-response"`
 	Status        string             `json:"status" xml:"status,attr"`
 	Version       string             `json:"version" xml:"version,attr"`
 	Type          string             `json:"type,omitempty" xml:"type,attr,omitempty"`

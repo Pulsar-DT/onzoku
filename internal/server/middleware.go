@@ -394,12 +394,11 @@ func cors(next http.Handler) http.Handler {
 		h.Set("X-Content-Type-Options", "nosniff")
 		if p := r.URL.Path; p == "/share" || strings.HasPrefix(p, "/share/") {
 			h.Set("X-Frame-Options", "SAMEORIGIN")
-			h.Set("Content-Security-Policy", uiContentSecurityPolicy)
 			h.Set("Referrer-Policy", "no-referrer")
 		}
 		h.Set("Access-Control-Allow-Origin", "*")
-		h.Set("Access-Control-Allow-Methods", "GET, HEAD, POST, PUT, OPTIONS")
-		h.Set("Access-Control-Allow-Headers", "Range, Content-Type")
+		h.Set("Access-Control-Allow-Methods", "GET, HEAD, POST, PUT, DELETE, OPTIONS")
+		h.Set("Access-Control-Allow-Headers", "Range, Content-Type, X-Onzoku-Session-Token")
 		h.Set("Access-Control-Expose-Headers", "Accept-Ranges, Content-Range, Content-Length")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)

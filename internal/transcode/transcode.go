@@ -4,6 +4,7 @@ package transcode
 import (
 	"errors"
 	"fmt"
+	"strings"
 )
 
 // Profile mirrors db.TranscodeProfile (the resolver stays DB-free).
@@ -61,7 +62,7 @@ var NativePlayable = map[string]bool{
 
 // CodecForSuffix maps the file suffix to the native codec.
 func CodecForSuffix(suffix string) string {
-	switch suffix {
+	switch strings.ToLower(strings.TrimPrefix(strings.TrimSpace(suffix), ".")) {
 	case "flac":
 		return "flac"
 	case "ogg":
@@ -84,6 +85,16 @@ func CodecForSuffix(suffix string) string {
 		return "alac"
 	default:
 		return ""
+	}
+}
+
+// IsLosslessCodec reports whether codec is a lossless audio codec.
+func IsLosslessCodec(codec string) bool {
+	switch codec {
+	case "flac", "pcm", "alac", "ape", "wv", "dsf":
+		return true
+	default:
+		return false
 	}
 }
 
@@ -155,7 +166,7 @@ func Resolve(client Params, pref Pref, src Source, profiles []Profile) (*Decisio
 			Reason: fmt.Sprintf("%s source, format=%s", src.Codec, p.ID)}, nil
 	}
 
-	if NativePlayable[src.Codec] && (src.BitRate == 0 || src.BitRate <= maxBitRate) {
+	if NativePlayable[src.Codec] && ((src.BitRate == 0 && !IsLosslessCodec(src.Codec)) || (src.BitRate > 0 && src.BitRate <= maxBitRate)) {
 		return &Decision{Raw: true,
 			Reason: fmt.Sprintf("native %s within %d kbps", src.Codec, maxBitRate)}, nil
 	}

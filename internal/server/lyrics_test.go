@@ -1875,3 +1875,168 @@ func TestLyricsEditorEndpointsRawSaveRefetch(t *testing.T) {
 		t.Fatalf("expected autoSaveSidecarLyrics to upgrade plain sidecar to word-sync, got: %+v", gotSidecar)
 	}
 }
+
+func TestSidecarEnhancedUpgradeFallbackAndNonEnhancedNoAutoSave(t *testing.T) {
+	ctx := context.Background()
+	srv := newTestServer(t)
+	defer srv.Shutdown()
+
+	musicDir := t.TempDir()
+	wordSyncFile := "metadata:\n  language: en\nlines:\n  - text: \"Hello world\"\n    start_ms: 1000\n    end_ms: 2500\n    words:\n      - text: \"Hello \"\n        start_ms: 1000\n      - text: \"world\"\n        start_ms: 1700\n"
+
+	// 1. Non-enhanced request with no sidecar must NOT auto-save a line-only .lrc sidecar.
+	var lrclibHits int
+	lrclibSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lrclibHits++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"syncedLyrics":"[00:01.00] Line from lrclib\n"}`))
+	}))
+	defer lrclibSrv.Close()
+
+	srv.lyricProv = newTestLyricsProvider(lrclibSrv.URL, t.TempDir())
+	noSidecarAudio := filepath.Join(musicDir, "01 - NoSidecar.flac")
+	if err := os.WriteFile(noSidecarAudio, []byte("fake"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	track1 := &db.TrackModel{ID: "tr-1", Artist: "ArtistA", Title: "SongA", Path: noSidecarAudio, Duration: 180}
+	text, _, _, src := srv.resolveLyrics(ctx, track1.Artist, track1.Title, "", track1, false, false)
+	if text == "" || src.Source != "lrclib" {
+		t.Fatalf("expected lrclib hit on non-enhanced fetch, got source=%q text=%q", src.Source, text)
+	}
+	if sc := readSidecarLyrics(noSidecarAudio); sc.found() {
+		t.Fatalf("non-enhanced request must not auto-save sidecar, got: %+v", sc)
+	}
+
+	// 2. Non-enhanced request with existing .lrc sidecar short-circuits without consulting providers.
+	lrcAudio := filepath.Join(musicDir, "02 - LineSidecar.flac")
+	if err := os.WriteFile(lrcAudio, []byte("fake"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(musicDir, "02 - LineSidecar.lrc"), []byte("[00:01.00] Existing line sidecar\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	hitsBefore := lrclibHits
+	track2 := &db.TrackModel{ID: "tr-2", Artist: "ArtistB", Title: "SongB", Path: lrcAudio, Duration: 180}
+	text, _, _, src = srv.resolveLyrics(ctx, track2.Artist, track2.Title, "", track2, false, false)
+	if src.Source != "stored:sidecar" || !strings.Contains(text, "Existing line sidecar") {
+		t.Fatalf("non-enhanced request should short-circuit to sidecar, got source=%q text=%q", src.Source, text)
+	}
+	if lrclibHits != hitsBefore {
+		t.Fatalf("non-enhanced sidecar hit should not consult providers, hits delta=%d", lrclibHits-hitsBefore)
+	}
+
+	// 3. Enhanced request with line-only .lrc sidecar and embedded DISABLED in prefs:
+	//    when providers miss or return equal/lower rank (line-only), still falls back to stored:sidecar.
+	prefsNoEmbedded := []types.OnzokuLyricProvider{
+		{Provider: "lrclib", Quality: "line", Enabled: true, Order: 0},
+		{Provider: "embedded", Quality: "line", Enabled: false, Order: 1},
+		{Provider: "embedded", Quality: "plain", Enabled: false, Order: 2},
+	}
+	ctxNoEmbedded := ctxWithLyricPref(ctx, prefsNoEmbedded)
+	text, file, _, src := srv.resolveLyrics(ctxNoEmbedded, track2.Artist, track2.Title, "", track2, true, false)
+	if src.Source != "stored:sidecar" || file != "" || !strings.Contains(text, "Existing line sidecar") {
+		t.Fatalf("enhanced request with line-only sidecar should fall back to stored:sidecar even with embedded disabled, got source=%q file=%q text=%q", src.Source, file, text)
+	}
+
+	// 4. Enhanced request with line-only .lrc sidecar upgrades to .lyricsfile.yaml when a word-sync provider hits.
+	srv.lyricProv = newTestLyricsProvider("http://127.0.0.1:1", t.TempDir())
+	// Seed word-sync provider cache for lrc.red so fetchWithStored returns word-sync without network.
+	prefsWord := []types.OnzokuLyricProvider{
+		{Provider: "lrc.red", Quality: "word", Enabled: true, Order: 0},
+		{Provider: "embedded", Quality: "line", Enabled: true, Order: 1},
+	}
+	cachePath := srv.lyricProv.cachePath(track2.Artist, track2.Title, "", prefsWord, false)
+	envBytes, _ := json.Marshal(cacheEnvelope{
+		Text:      "[00:01.00] Hello world\n",
+		LyricFile: wordSyncFile,
+		Source:    "lrc.red",
+		Synced:    true,
+		Words:     true,
+	})
+	if err := os.WriteFile(cachePath, envBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ctxWord := ctxWithLyricPref(ctx, prefsWord)
+	text, file, _, src = srv.resolveLyrics(ctxWord, track2.Artist, track2.Title, "", track2, true, false)
+	if !src.WordSync || file == "" || src.Source != "lrc.red" {
+		t.Fatalf("enhanced request should upgrade line-only sidecar via word-sync provider, got source=%q wordSync=%v", src.Source, src.WordSync)
+	}
+	upgraded := readSidecarLyrics(lrcAudio)
+	if !upgraded.HasWordSync {
+		t.Fatalf("expected sidecar to be upgraded to .lyricsfile.yaml on disk, got: %+v", upgraded)
+	}
+}
+
+func TestParseLyricFileOmittedStartMs(t *testing.T) {
+	y := `metadata:
+  language: en
+lines:
+  - text: "Missing start_ms line"
+  - text: "Zero start_ms line"
+    start_ms: 0
+    end_ms: 1000
+    words:
+      - text: "Zero "
+        start_ms: 0
+      - text: "start"
+  - text: "All words missing start_ms"
+    start_ms: 2000
+    end_ms: 3500
+    words:
+      - text: "All "
+      - text: "words"
+`
+	lf, err := parseLyricFile(y)
+	if err != nil {
+		t.Fatalf("parseLyricFile: %v", err)
+	}
+	if len(lf.Lines) != 2 {
+		t.Fatalf("expected 2 valid lines (omitted start_ms skipped), got %d: %+v", len(lf.Lines), lf.Lines)
+	}
+	if lf.Lines[0].Value != "Zero start_ms line" || lf.Lines[0].Start != 0 {
+		t.Fatalf("line 0 mismatch: %+v", lf.Lines[0])
+	}
+	if len(lf.Lines[0].Words) != 2 || lf.Lines[0].Words[1].Value != "start" || lf.Lines[0].Words[1].Start != 0 {
+		t.Fatalf("line 0 missing word start_ms should inherit previous start without dropping text, got: %+v", lf.Lines[0].Words)
+	}
+	if lf.Lines[1].Value != "All words missing start_ms" || len(lf.Lines[1].Words) != 0 {
+		t.Fatalf("line 1 with all omitted word start_ms should keep text and have no word cues, got: %+v", lf.Lines[1])
+	}
+
+	onlyUntimedWords := "lines:\n  - text: \"Untimed\"\n    start_ms: 1000\n    words:\n      - text: \"Untimed\"\n"
+	if lyricFileHasWords(onlyUntimedWords) {
+		t.Fatalf("lyricFileHasWords should return false when no words have start_ms")
+	}
+}
+
+func TestParseLyricsAndNeteaseMultiTimestampChronological(t *testing.T) {
+	raw := "[00:10.00][00:30.00] Chorus\n[00:20.00] Verse\n"
+	p, err := parseLyrics(raw)
+	if err != nil {
+		t.Fatalf("parseLyrics: %v", err)
+	}
+	if len(p.Lines) != 3 {
+		t.Fatalf("expected 3 lines, got %d", len(p.Lines))
+	}
+	wantStarts := []int{10000, 20000, 30000}
+	wantVals := []string{"Chorus", "Verse", "Chorus"}
+	for i := range wantStarts {
+		if p.Lines[i].Start != wantStarts[i] || p.Lines[i].Value != wantVals[i] {
+			t.Fatalf("parseLyrics line %d = (%d, %q), want (%d, %q)", i, p.Lines[i].Start, p.Lines[i].Value, wantStarts[i], wantVals[i])
+		}
+	}
+
+	lrc, _ := neteaseToLRC(raw, "Song", "Artist")
+	np, err := parseLyrics(lrc)
+	if err != nil {
+		t.Fatalf("parseLyrics(neteaseToLRC): %v", err)
+	}
+	if len(np.Lines) != 3 {
+		t.Fatalf("expected 3 netease lines, got %d (%q)", len(np.Lines), lrc)
+	}
+	for i := range wantStarts {
+		if np.Lines[i].Start != wantStarts[i] || np.Lines[i].Value != wantVals[i] {
+			t.Fatalf("neteaseToLRC line %d = (%d, %q), want (%d, %q)", i, np.Lines[i].Start, np.Lines[i].Value, wantStarts[i], wantVals[i])
+		}
+	}
+}

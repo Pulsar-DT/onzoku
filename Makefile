@@ -19,10 +19,11 @@ build:
 
 frontend:
 	@test -f "$(KIKITE_DIR)/pubspec.yaml" || { echo "kikite repo not found at KIKITE_DIR=$(KIKITE_DIR)"; exit 1; }
-	cd "$(KIKITE_DIR)" && flutter build web --release --pwa-strategy=none
+	cd "$(KIKITE_DIR)" && flutter build web --release
 	rm -rf "$(WEB_DIST)"
 	mkdir -p "$(WEB_DIST)"
 	cp -r "$(KIKITE_DIR)/build/web/." "$(WEB_DIST)/"
+	rm -f "$(WEB_DIST)/Dockerfile" "$(WEB_DIST)/nginx.conf" "$(WEB_DIST)/.last_build_id"
 
 build-full: frontend
 	go build -tags "$(GO_TAGS) embed_web" -trimpath -ldflags "$(LDFLAGS)" -o $(BIN) ./cmd/main

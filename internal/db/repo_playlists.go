@@ -72,7 +72,7 @@ const (
 		FROM media_file t
 		JOIN playlist_tracks pt ON pt.media_file_id = t.id
 		LEFT JOIN track_stats s ON s.media_file_id = t.id AND s.user_id = ?
-		WHERE pt.playlist_id = ?
+		WHERE pt.playlist_id = ? AND t.library_id` + userLibAccess + `
 		ORDER BY pt.id`
 )
 
@@ -306,7 +306,7 @@ func (r *PlaylistRepo) DeletePlaylist(ctx context.Context, id string) error {
 
 func (r *PlaylistRepo) GetPlaylistTracks(ctx context.Context, userID, playlistID string) ([]*TrackModel, error) {
 	stmt := ResolveStmt(r.db, r.stmtGetPlaylistTracks)
-	rows, err := stmt.QueryContext(ctx, userID, playlistID)
+	rows, err := stmt.QueryContext(ctx, userID, playlistID, userID)
 	if err != nil {
 		return nil, err
 	}

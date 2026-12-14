@@ -1091,8 +1091,8 @@ func TestFederatedCoverArtDedupAndCoalescing(t *testing.T) {
 		remoteCoverIDs:  make(map[string]string),
 		covers:          make(map[string]*cachedCover),
 		coverInflight:   make(map[string]*inflightCoverFetch),
-		lyrics:          make(map[string][]types.StructuredLyrics),
-		lyricsInflight:  make(map[string]*inflightLyricsFetch),
+		lyrics:          make(map[federatedLyricsKey][]types.StructuredLyrics),
+		lyricsInflight:  make(map[federatedLyricsKey]*inflightLyricsFetch),
 		files:           make(map[string]*prefetchedFile),
 		inflight:        make(map[string]*inflightFetch),
 	}
@@ -1272,5 +1272,219 @@ func TestFederatedAntiEntropyReconciliation(t *testing.T) {
 	}
 	if statePolls.Load() == 0 {
 		t.Fatalf("expected at least 1 anti-entropy state poll")
+	}
+}
+
+func TestFederatedLyricsEnhancedCachingAndQuery(t *testing.T) {
+	var regularHits, enhancedHits atomic.Int32
+	remoteHTTP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/rest/onzoku/sessions/guest/lyrics" {
+			http.NotFound(w, r)
+			return
+		}
+		isEnhanced := r.URL.Query().Get("enhanced") == "true"
+		w.Header().Set("Content-Type", "application/json")
+		if isEnhanced {
+			enhancedHits.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"structuredLyrics": []types.StructuredLyrics{{
+					Lang:   "en",
+					Synced: true,
+					Timing: "word",
+					Line:   []types.Line{{Value: "Enhanced line"}},
+				}},
+			})
+			return
+		}
+		regularHits.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"structuredLyrics": []types.StructuredLyrics{{
+				Lang:   "en",
+				Synced: true,
+				Line:   []types.Line{{Value: "Regular line"}},
+			}},
+		})
+	}))
+	defer remoteHTTP.Close()
+
+	hub := NewSharedSessionHub()
+	mgr := NewFederatedSessionManager(hub, t.TempDir(), true, true, 10, nil)
+	defer mgr.Shutdown()
+
+	sessCtx, sessCancel := context.WithCancel(context.Background())
+	defer sessCancel()
+	fs := &federatedSession{
+		localSessionID:  "lyr-sess",
+		remoteServer:    strings.TrimRight(remoteHTTP.URL, "/"),
+		remoteSessionID: "remote-lyr",
+		remoteJoinCode:  "LYR123",
+		tempDir:         t.TempDir(),
+		ctx:             sessCtx,
+		cancel:          sessCancel,
+		tracks:          make(map[string]*types.Child),
+		remoteCoverIDs:  make(map[string]string),
+		covers:          make(map[string]*cachedCover),
+		coverInflight:   make(map[string]*inflightCoverFetch),
+		lyrics:          make(map[federatedLyricsKey][]types.StructuredLyrics),
+		lyricsInflight:  make(map[federatedLyricsKey]*inflightLyricsFetch),
+		files:           make(map[string]*prefetchedFile),
+		inflight:        make(map[string]*inflightFetch),
+	}
+	mgr.mu.Lock()
+	mgr.sessions["lyr-sess"] = fs
+	mgr.mu.Unlock()
+
+	ctx := context.Background()
+	reg, err := mgr.ResolveLyrics(ctx, "lyr-sess", "t1", false)
+	if err != nil || len(reg) != 1 || reg[0].Timing != "" {
+		t.Fatalf("ResolveLyrics(false) = %+v, err=%v", reg, err)
+	}
+	enh, err := mgr.ResolveLyrics(ctx, "lyr-sess", "t1", true)
+	if err != nil || len(enh) != 1 || enh[0].Timing != "word" {
+		t.Fatalf("ResolveLyrics(true) = %+v, err=%v", enh, err)
+	}
+	// Repeat both calls to confirm independent caching.
+	_, _ = mgr.ResolveLyrics(ctx, "lyr-sess", "t1", false)
+	_, _ = mgr.ResolveLyrics(ctx, "lyr-sess", "t1", true)
+	if regularHits.Load() != 1 || enhancedHits.Load() != 1 {
+		t.Fatalf("expected 1 regular hit and 1 enhanced hit, got regular=%d enhanced=%d", regularHits.Load(), enhancedHits.Load())
+	}
+}
+
+func TestFederatedAllowOthersSSEHeaderTokenAndNoDeadlock(t *testing.T) {
+	var (
+		joinCalls       atomic.Int32
+		sseHeaderToken  atomic.Value
+		sseQueryToken   atomic.Value
+		sseConnected    = make(chan struct{}, 1)
+	)
+	remoteHTTP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/rest/onzoku/sessions/guest/join":
+			joinCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"guestToken":  "secret-guest-tok",
+				"serverNowMs": time.Now().UnixMilli(),
+				"session": SharedSession{
+					ID:          "remote-sec",
+					JoinCode:    "SEC123",
+					AllowOthers: true,
+					GuestAccess: GuestAccessControl,
+					Revision:    1,
+					Queue:       []string{"t1"},
+					Playing:     true,
+				},
+			})
+		case "/rest/onzoku/sessions/guest/events":
+			sseHeaderToken.Store(r.Header.Get("X-Onzoku-Session-Token"))
+			sseQueryToken.Store(r.URL.Query().Get("guestToken"))
+			select {
+			case sseConnected <- struct{}{}:
+			default:
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			<-r.Context().Done()
+		case "/rest/onzoku/sessions/guest/track":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"track": types.Child{ID: "t1", Title: "Song 1", Artist: "Artist 1"},
+			})
+		case "/rest/onzoku/sessions/guest/command":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"serverNowMs": time.Now().UnixMilli(),
+				"session": SharedSession{
+					ID:          "remote-sec",
+					JoinCode:    "SEC123",
+					AllowOthers: false,
+					GuestAccess: GuestAccessControl,
+					Revision:    2,
+					Queue:       []string{"t1"},
+					Playing:     true,
+				},
+			})
+		case "/rest/onzoku/sessions/guest/leave":
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer remoteHTTP.Close()
+
+	peerHub := NewSharedSessionHub()
+	mgr := NewFederatedSessionManager(peerHub, t.TempDir(), true, true, 10, nil)
+	defer mgr.Shutdown()
+
+	// Callback that re-enters mgr.ResolveTrack (acquiring fs.mu) synchronously on UpdateFederatedState.
+	// Before Fix 8, holding fs.mu across UpdateFederatedState caused a self-deadlock here.
+	callbackDone := make(chan struct{}, 4)
+	peerHub.SetOnSessionUpdated(func(snap SharedSession) {
+		if len(snap.Queue) > 0 {
+			if sid, rtid, ok := parseFederatedTrackID(snap.Queue[0]); ok {
+				_, _ = mgr.ResolveTrack(context.Background(), sid, rtid)
+			}
+		}
+		select {
+		case callbackDone <- struct{}{}:
+		default:
+		}
+	})
+
+	ctx := context.Background()
+	localSnap, _, err := mgr.JoinRemote(ctx, remoteHTTP.URL, "SEC123", "alice", JoinSessionRequest{
+		DeviceID: "alice-dev",
+	})
+	if err != nil {
+		t.Fatalf("JoinRemote alice: %v", err)
+	}
+
+	select {
+	case <-sseConnected:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for upstream SSE connection")
+	}
+	if got, _ := sseHeaderToken.Load().(string); got != "secret-guest-tok" {
+		t.Fatalf("upstream SSE X-Onzoku-Session-Token = %q, want %q", got, "secret-guest-tok")
+	}
+	if got, _ := sseQueryToken.Load().(string); got != "" {
+		t.Fatalf("upstream SSE should not send guestToken in URL query, got %q", got)
+	}
+
+	// ForwardCommand returns AllowOthers=false and triggers UpdateFederatedState + onSessionUpdated callback.
+	// Must complete without deadlocking on fs.mu.
+	doneCmd := make(chan error, 1)
+	go func() {
+		_, _, ferr := mgr.ForwardCommand(ctx, localSnap.ID, SessionCommandRequest{
+			SessionID: localSnap.ID,
+			DeviceID:  "alice-dev",
+			Command:   "play",
+		})
+		doneCmd <- ferr
+	}()
+	select {
+	case ferr := <-doneCmd:
+		if ferr != nil {
+			t.Fatalf("ForwardCommand: %v", ferr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("ForwardCommand deadlocked (fs.mu held across UpdateFederatedState)")
+	}
+
+	// Second local user attempting JoinRemote while AllowOthers=false must get errSessionForbidden directly
+	// without calling remote /guest/join again.
+	joinsBefore := joinCalls.Load()
+	_, _, err = mgr.JoinRemote(ctx, remoteHTTP.URL, "SEC123", "bob", JoinSessionRequest{
+		DeviceID: "bob-dev",
+	})
+	if !errors.Is(err, errSessionForbidden) {
+		t.Fatalf("JoinRemote with AllowOthers=false err = %v, want errSessionForbidden", err)
+	}
+	if joinCalls.Load() != joinsBefore {
+		t.Fatalf("JoinRemote should not hit remote server when local JoinExistingFederated returns errSessionForbidden")
 	}
 }

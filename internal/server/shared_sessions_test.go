@@ -1362,7 +1362,7 @@ func TestFederatedSessionStaleRevisionIgnored(t *testing.T) {
 		Playing:      true,
 		PositionMs:   5000,
 	}
-	hub.RegisterFederatedSession(localID, "http://127.0.0.1:9999", remoteInit, "bob", JoinSessionRequest{
+	hub.RegisterFederatedSession(localID, "http://127.0.0.1:9999", remoteInit, 0, "bob", JoinSessionRequest{
 		DeviceID: "bob-dev",
 	})
 
@@ -1686,7 +1686,7 @@ func TestFederatedSessionStartAtMsLeadAndMirror(t *testing.T) {
 		PositionUpdatedAt: now.UnixMilli(),
 		StartAtMs:         initStartAt,
 		Devices:           []SessionDevice{{DeviceID: "host-1"}},
-	}, "bob", JoinSessionRequest{DeviceID: "bob-dev"})
+	}, 0, "bob", JoinSessionRequest{DeviceID: "bob-dev"})
 	if regSnap.StartAtMs != initStartAt {
 		t.Fatalf("RegisterFederatedSession StartAtMs = %d, want %d", regSnap.StartAtMs, initStartAt)
 	}
@@ -1701,7 +1701,7 @@ func TestFederatedSessionStartAtMsLeadAndMirror(t *testing.T) {
 		PositionUpdatedAt: now.UnixMilli() + 1000,
 		StartAtMs:         nextStartAt,
 		Devices:           []SessionDevice{{DeviceID: "host-1"}, {DeviceID: "fed-peer"}},
-	})
+	}, 0)
 	if !ok {
 		t.Fatalf("UpdateFederatedState returned ok=false")
 	}
@@ -1839,5 +1839,309 @@ func TestSharedSessionEchoAttributionAtomicShuffleAndSingleOutputLead(t *testing
 	}
 	if snap.LastCommandDeviceID != "dev-phone" {
 		t.Fatalf("setQueue reorder: LastCommandDeviceID = %q, want %q", snap.LastCommandDeviceID, "dev-phone")
+	}
+}
+
+func TestSharedSessionLastCommandDeviceIDClearedAndHeartbeatNoOp(t *testing.T) {
+	hub := NewSharedSessionHub()
+	defer hub.Close()
+
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	hub.now = func() time.Time { return now }
+
+	sess, _, err := hub.Create("alice", CreateSessionRequest{
+		DeviceID:    "dev-1",
+		AllowOthers: boolPtr(true),
+		GuestAccess: GuestAccessControl,
+		Queue:       []string{"t1", "t2"},
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	// Execute a mutating command -> LastCommandDeviceID is set.
+	snap, _, err := hub.ExecuteCommand("alice", SessionCommandRequest{
+		SessionID: sess.ID,
+		DeviceID:  "dev-1",
+		Command:   "play",
+	})
+	if err != nil {
+		t.Fatalf("play: %v", err)
+	}
+	if snap.LastCommandDeviceID != "dev-1" {
+		t.Fatalf("after play LastCommandDeviceID = %q, want dev-1", snap.LastCommandDeviceID)
+	}
+
+	// Join another device -> clears LastCommandDeviceID.
+	snap, _, err = hub.Join("alice", JoinSessionRequest{
+		SessionID: sess.ID,
+		DeviceID:  "dev-2",
+	})
+	if err != nil {
+		t.Fatalf("Join: %v", err)
+	}
+	if snap.LastCommandDeviceID != "" {
+		t.Fatalf("after Join LastCommandDeviceID = %q, want empty", snap.LastCommandDeviceID)
+	}
+
+	// Set LastCommandDeviceID via pause from dev-1, then run a no-op heartbeat from dev-2.
+	snap, _, err = hub.ExecuteCommand("alice", SessionCommandRequest{
+		SessionID: sess.ID,
+		DeviceID:  "dev-1",
+		Command:   "pause",
+	})
+	if err != nil {
+		t.Fatalf("pause: %v", err)
+	}
+	if snap.LastCommandDeviceID != "dev-1" {
+		t.Fatalf("after pause LastCommandDeviceID = %q, want dev-1", snap.LastCommandDeviceID)
+	}
+	snap, _, err = hub.ExecuteCommand("alice", SessionCommandRequest{
+		SessionID: sess.ID,
+		DeviceID:  "dev-2",
+		Command:   "heartbeat",
+	})
+	if err != nil {
+		t.Fatalf("heartbeat: %v", err)
+	}
+	if snap.LastCommandDeviceID != "dev-1" {
+		t.Fatalf("no-op heartbeat overwrote LastCommandDeviceID = %q, want dev-1", snap.LastCommandDeviceID)
+	}
+
+	// JoinGuest -> clears LastCommandDeviceID.
+	guestSnap, guestTok, _, err := hub.JoinGuest(GuestJoinRequest{
+		Code:     sess.JoinCode,
+		DeviceID: "guest-1",
+	})
+	if err != nil {
+		t.Fatalf("JoinGuest: %v", err)
+	}
+	if guestSnap.LastCommandDeviceID != "" {
+		t.Fatalf("after JoinGuest LastCommandDeviceID = %q, want empty", guestSnap.LastCommandDeviceID)
+	}
+
+	// Set LastCommandDeviceID again, then LeaveGuest -> clears LastCommandDeviceID.
+	_, _, err = hub.ExecuteCommand("alice", SessionCommandRequest{
+		SessionID: sess.ID,
+		DeviceID:  "dev-1",
+		Command:   "play",
+	})
+	if err != nil {
+		t.Fatalf("play 2: %v", err)
+	}
+	afterGuestLeave, _, _, err := hub.LeaveGuest(GuestLeaveRequest{
+		SessionID:  sess.ID,
+		DeviceID:   "guest-1",
+		Code:       sess.JoinCode,
+		GuestToken: guestTok,
+	})
+	if err != nil || afterGuestLeave == nil {
+		t.Fatalf("LeaveGuest: %v", err)
+	}
+	if afterGuestLeave.LastCommandDeviceID != "" {
+		t.Fatalf("after LeaveGuest LastCommandDeviceID = %q, want empty", afterGuestLeave.LastCommandDeviceID)
+	}
+
+	// Set LastCommandDeviceID again, then Leave -> clears LastCommandDeviceID.
+	_, _, err = hub.ExecuteCommand("alice", SessionCommandRequest{
+		SessionID: sess.ID,
+		DeviceID:  "dev-1",
+		Command:   "pause",
+	})
+	if err != nil {
+		t.Fatalf("pause 2: %v", err)
+	}
+	afterLeave, _, _, err := hub.Leave("alice", LeaveSessionRequest{
+		SessionID: sess.ID,
+		DeviceID:  "dev-2",
+	})
+	if err != nil || afterLeave == nil {
+		t.Fatalf("Leave: %v", err)
+	}
+	if afterLeave.LastCommandDeviceID != "" {
+		t.Fatalf("after Leave LastCommandDeviceID = %q, want empty", afterLeave.LastCommandDeviceID)
+	}
+
+	// Reap stale device -> clears LastCommandDeviceID.
+	_, _, err = hub.Join("alice", JoinSessionRequest{SessionID: sess.ID, DeviceID: "dev-stale"})
+	if err != nil {
+		t.Fatalf("Join dev-stale: %v", err)
+	}
+	_, _, err = hub.ExecuteCommand("alice", SessionCommandRequest{SessionID: sess.ID, DeviceID: "dev-1", Command: "play"})
+	if err != nil {
+		t.Fatalf("play 3: %v", err)
+	}
+	_, _, unsub, _, err := hub.Subscribe(sess.ID, "alice", "dev-1")
+	if err != nil {
+		t.Fatalf("Subscribe dev-1: %v", err)
+	}
+	defer unsub()
+	now = now.Add(5 * time.Minute)
+	hub.mu.Lock()
+	hub.reapLocked(now.UnixMilli())
+	reapedSnap := hub.sessions[sess.ID].session.clone()
+	hub.mu.Unlock()
+	if reapedSnap.LastCommandDeviceID != "" {
+		t.Fatalf("after reapLocked LastCommandDeviceID = %q, want empty", reapedSnap.LastCommandDeviceID)
+	}
+
+	// Federated JoinExistingFederated and UpdateFederatedState clear LastCommandDeviceID.
+	fedID := "fed-clear-cmd"
+	hub.RegisterFederatedSession(fedID, "http://127.0.0.1:9999", SharedSession{
+		ID:          "remote-1",
+		AllowOthers: true,
+		Queue:       []string{"r1"},
+	}, 0, "bob", JoinSessionRequest{DeviceID: "bob-1"})
+	vol5 := 0.5
+	_, _, err = hub.ExecuteCommand("bob", SessionCommandRequest{
+		SessionID:      fedID,
+		DeviceID:       "bob-1",
+		TargetDeviceID: "bob-1",
+		Command:        "setDeviceVolume",
+		Volume:         &vol5,
+	})
+	if err != nil {
+		t.Fatalf("fed setDeviceVolume: %v", err)
+	}
+	fedJoinSnap, _, err := hub.JoinExistingFederated(fedID, "carol", JoinSessionRequest{DeviceID: "carol-1"})
+	if err != nil {
+		t.Fatalf("JoinExistingFederated: %v", err)
+	}
+	if fedJoinSnap.LastCommandDeviceID != "" {
+		t.Fatalf("after JoinExistingFederated LastCommandDeviceID = %q, want empty", fedJoinSnap.LastCommandDeviceID)
+	}
+	vol7 := 0.7
+	_, _, err = hub.ExecuteCommand("bob", SessionCommandRequest{
+		SessionID:      fedID,
+		DeviceID:       "bob-1",
+		TargetDeviceID: "bob-1",
+		Command:        "setDeviceVolume",
+		Volume:         &vol7,
+	})
+	if err != nil {
+		t.Fatalf("fed setDeviceVolume 2: %v", err)
+	}
+	fedUpdSnap, _, ok := hub.UpdateFederatedState(fedID, SharedSession{
+		ID:          "remote-1",
+		AllowOthers: true,
+		Queue:       []string{"r1"},
+	}, 0)
+	if !ok {
+		t.Fatalf("UpdateFederatedState returned false")
+	}
+	if fedUpdSnap.LastCommandDeviceID != "" {
+		t.Fatalf("after UpdateFederatedState LastCommandDeviceID = %q, want empty", fedUpdSnap.LastCommandDeviceID)
+	}
+}
+
+func TestFederatedClockSkewTranslation(t *testing.T) {
+	hub := NewSharedSessionHub()
+	defer hub.Close()
+
+	localNow := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	hub.now = func() time.Time { return localNow }
+	localMs := localNow.UnixMilli()
+
+	// Remote clock is 30 seconds ahead of local clock.
+	const skewMs int64 = 30_000
+	remoteNowMs := localMs + skewMs
+
+	regSnap, _ := hub.RegisterFederatedSession("fed-skew-1", "http://127.0.0.1:9999", SharedSession{
+		ID:                "remote-skew",
+		AllowOthers:       true,
+		Queue:             []string{"r1"},
+		Playing:           true,
+		PositionMs:        5000,
+		PositionUpdatedAt: remoteNowMs - 1000,
+		StartAtMs:         remoteNowMs + 400,
+	}, remoteNowMs, "bob", JoinSessionRequest{DeviceID: "bob-1"})
+
+	if regSnap.PositionUpdatedAt != localMs-1000 {
+		t.Fatalf("RegisterFederatedSession PositionUpdatedAt = %d, want %d", regSnap.PositionUpdatedAt, localMs-1000)
+	}
+	if regSnap.StartAtMs != localMs+400 {
+		t.Fatalf("RegisterFederatedSession StartAtMs = %d, want %d", regSnap.StartAtMs, localMs+400)
+	}
+
+	// UpdateFederatedState translates PositionUpdatedAt and preserves StartAtMs == 0.
+	updSnap, _, ok := hub.UpdateFederatedState("fed-skew-1", SharedSession{
+		ID:                "remote-skew",
+		AllowOthers:       true,
+		Queue:             []string{"r1"},
+		Playing:           true,
+		PositionMs:        6000,
+		PositionUpdatedAt: remoteNowMs - 200,
+		StartAtMs:         0,
+	}, remoteNowMs)
+	if !ok {
+		t.Fatalf("UpdateFederatedState ok=false")
+	}
+	if updSnap.PositionUpdatedAt != localMs-200 {
+		t.Fatalf("UpdateFederatedState PositionUpdatedAt = %d, want %d", updSnap.PositionUpdatedAt, localMs-200)
+	}
+	if updSnap.StartAtMs != 0 {
+		t.Fatalf("UpdateFederatedState StartAtMs = %d, want 0", updSnap.StartAtMs)
+	}
+}
+
+func TestGuestStreamParseFormQueryParams(t *testing.T) {
+	srv := newTestServer(t)
+	defer srv.Shutdown()
+	ctx := context.Background()
+
+	owner, err := srv.store.Users.GetUserByUsername(ctx, "admin")
+	if err != nil || owner == nil {
+		t.Fatalf("GetUserByUsername: %v", err)
+	}
+	audioDir := t.TempDir()
+	libID, err := srv.store.Scanner.UpsertLibrary(ctx, "GuestStreamLib", audioDir)
+	if err != nil {
+		t.Fatalf("UpsertLibrary: %v", err)
+	}
+	if err := srv.store.Users.GrantLibraryAccess(ctx, owner.ID, libID); err != nil {
+		t.Fatalf("GrantLibraryAccess: %v", err)
+	}
+	audioPath := filepath.Join(audioDir, "guest-track.mp3")
+	audioBytes := []byte("ID3\x03\x00\x00\x00\x00\x00\x00fake-mp3-data")
+	if err := os.WriteFile(audioPath, audioBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	track := &db.TrackModel{
+		ID:        "guest-stream-track-1",
+		LibraryID: sql.NullInt64{Int64: int64(libID), Valid: true},
+		FolderID:  audioDir,
+		Title:     "Guest Song",
+		Artist:    "Artist",
+		Album:     "Album",
+		Path:      audioPath,
+		Size:      int64(len(audioBytes)),
+		Suffix:    "mp3",
+		BitRate:   128,
+		Duration:  10,
+		Lyrics:    []byte("[]"),
+	}
+	if err := srv.store.Scanner.UpsertTrack(ctx, track); err != nil {
+		t.Fatalf("UpsertTrack: %v", err)
+	}
+
+	sess, _, err := srv.sharedSessions.Create("admin", CreateSessionRequest{
+		DeviceID:    "host-1",
+		AllowOthers: boolPtr(true),
+		GuestAccess: GuestAccessListen,
+		Queue:       []string{track.ID},
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	reqURL := "/rest/onzoku/sessions/guest/stream?sessionId=" + sess.ID + "&code=" + sess.JoinCode + "&id=" + track.ID + "&format=raw&maxBitRate=128&c=web"
+	req := httptest.NewRequest(http.MethodGet, reqURL, nil)
+	rec := httptest.NewRecorder()
+	srv.onzokuSessionsGuestStreamHandler(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("guest stream status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if req.Form.Get("format") != "raw" || req.Form.Get("maxBitRate") != "128" || req.Form.Get("c") != "web" {
+		t.Fatalf("expected r.ParseForm() to populate query params, got r.Form=%v", req.Form)
 	}
 }

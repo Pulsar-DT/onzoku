@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"strconv"
@@ -18,6 +19,11 @@ import (
 	"github.com/rapidfuge/onzoku/internal/types"
 )
 
+func isLosslessOrRawFormat(f string) bool {
+	s := strings.TrimSpace(f)
+	return strings.EqualFold(s, "raw") || strings.EqualFold(s, "flac")
+}
+
 func (s *Server) resolveDecision(ctx context.Context, user *types.User, r *http.Request, track *db.TrackModel) (*transcode.Decision, *types.Error) {
 	var client transcode.Params
 	if f := r.Form.Get("format"); f != "" {
@@ -29,13 +35,28 @@ func (s *Server) resolveDecision(ctx context.Context, user *types.User, r *http.
 			client.MaxBitRate = n
 		}
 	}
-	if user != nil && user.MaxBitRate > 0 && (client.MaxBitRate == 0 || client.MaxBitRate > user.MaxBitRate) {
-		client.MaxBitRate = user.MaxBitRate
+	if user != nil && user.MaxBitRate > 0 {
+		if client.MaxBitRate == 0 || client.MaxBitRate > user.MaxBitRate {
+			client.MaxBitRate = user.MaxBitRate
+		}
+		if isLosslessOrRawFormat(client.Format) {
+			client.Format = ""
+		}
 	}
 
 	var pref transcode.Pref
-	if p, err := s.store.Transcode.GetPref(ctx, user.ID, r.Form.Get("c")); err == nil && p != nil {
-		pref = transcode.Pref{Format: p.Format, BitRate: p.BitRate}
+	if user != nil {
+		if p, err := s.store.Transcode.GetPref(ctx, user.ID, r.Form.Get("c")); err == nil && p != nil {
+			pref = transcode.Pref{Format: p.Format, BitRate: p.BitRate}
+		}
+		if user.MaxBitRate > 0 {
+			if isLosslessOrRawFormat(pref.Format) {
+				pref.Format = ""
+			}
+			if pref.BitRate > user.MaxBitRate {
+				pref.BitRate = user.MaxBitRate
+			}
+		}
 	}
 
 	profiles, err := s.store.Transcode.ListProfiles(ctx)
@@ -99,7 +120,7 @@ func (s *Server) serveTranscoded(w http.ResponseWriter, r *http.Request, track *
 
 	seekSec := float64(0)
 	if v := r.Form.Get("timeOffset"); v != "" {
-		if f, err := strconv.ParseFloat(v, 64); err == nil && f > 0 {
+		if f, err := strconv.ParseFloat(v, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) && f > 0 {
 			seekSec = f
 		}
 	}

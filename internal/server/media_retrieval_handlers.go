@@ -258,8 +258,17 @@ func (s *Server) proxyRadioStream(w http.ResponseWriter, r *http.Request, ctx co
 		return
 	}
 	defer func() { _ = up.Body.Close() }()
+	if up.StatusCode < 200 || up.StatusCode >= 300 {
+		s.log.Warn("radio stream: upstream status", "station", st.ID, "status", up.StatusCode)
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+		return
+	}
 	w.Header().Set("Content-Type", sanitizeRadioContentType(up.Header.Get("Content-Type")))
 	w.Header().Set("Content-Security-Policy", "sandbox")
+	if r.Method == http.MethodHead {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
 	if _, err := io.Copy(w, up.Body); err != nil {
 		s.log.Debug("radio stream: copy", "station", st.ID, "err", err)
 	}
@@ -306,7 +315,7 @@ func (s *Server) serveMedia(w http.ResponseWriter, r *http.Request, ctx context.
 	_, _, suffix, _ := transcode.ContainerFor(dec.Profile.Format)
 	if download {
 		base := strings.TrimSuffix(filepath.Base(track.Path), filepath.Ext(track.Path))
-		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", base+suffix))
+		w.Header().Set("Content-Disposition", formatAttachmentDisposition(base+suffix))
 	}
 
 	s.log.Info("stream: transcode", "id", track.ID, "profile", dec.Profile.ID, "reason", dec.Reason)
@@ -429,12 +438,56 @@ func safeCoverContentType(data []byte) string {
 	}
 }
 
-func writeCoverBytes(w http.ResponseWriter, data []byte, cacheStatus string) {
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	f, err := os.CreateTemp(dir, ".cover-*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Chmod(perm); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
+func coverFileFingerprint(path string) (string, error) {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%d:%d", fi.ModTime().UnixNano(), fi.Size()), nil
+}
+
+func writeCoverBytes(w http.ResponseWriter, r *http.Request, data []byte, cacheStatus string) {
 	w.Header().Set("Content-Type", safeCoverContentType(data))
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 	w.Header().Set("Content-Security-Policy", "sandbox")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", coverCacheControl)
 	w.Header().Set("X-Cache", cacheStatus)
+	if r != nil && r.Method == http.MethodHead {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
 	_, _ = w.Write(data)
 }
 
@@ -467,9 +520,14 @@ func (s *Server) getCoverArtHandler(w http.ResponseWriter, r *http.Request) {
 			contentType = safeCoverContentType(imgData)
 		}
 		w.Header().Set("Content-Type", contentType)
+		w.Header().Set("Content-Length", strconv.Itoa(len(imgData)))
 		w.Header().Set("Content-Security-Policy", "sandbox")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Cache-Control", guestCoverCacheControl)
+		if r.Method == http.MethodHead {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
 		_, _ = w.Write(imgData)
 		return
 	}
@@ -485,9 +543,19 @@ func (s *Server) getCoverArtHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	cacheKey := fmt.Sprintf("art:%s:%s", id, sizeKey)
+	fp, statErr := coverFileFingerprint(path)
+	if statErr != nil {
+		if os.IsNotExist(statErr) {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
+			return
+		}
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+		return
+	}
+
+	cacheKey := fmt.Sprintf("art:%s:%s:%s", id, sizeKey, fp)
 	if imgData, ok := s.cache.Images.Get(cacheKey); ok {
-		writeCoverBytes(w, imgData, "HIT")
+		writeCoverBytes(w, r, imgData, "HIT")
 		return
 	}
 
@@ -500,8 +568,14 @@ func (s *Server) getCoverArtHandler(w http.ResponseWriter, r *http.Request) {
 		if readErr != nil {
 			return nil, readErr
 		}
+		if len(imgData) == 0 {
+			return nil, os.ErrNotExist
+		}
 		if reqSize > 0 {
 			imgData = resizeCoverImage(imgData, reqSize)
+		}
+		if len(imgData) == 0 {
+			return nil, os.ErrNotExist
 		}
 		s.cache.Images.Set(cacheKey, imgData)
 		return imgData, nil
@@ -516,7 +590,7 @@ func (s *Server) getCoverArtHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	imgData, _ := v.([]byte)
-	writeCoverBytes(w, imgData, "MISS")
+	writeCoverBytes(w, r, imgData, "MISS")
 }
 
 func (s *Server) resolveCoverPath(ctx context.Context, userID, id, size string) string {
@@ -672,6 +746,10 @@ func hashCoverPaths(paths []string) string {
 	h := sha256.New()
 	for _, p := range paths {
 		_, _ = h.Write([]byte(p))
+		if fp, err := coverFileFingerprint(p); err == nil {
+			_, _ = h.Write([]byte{':'})
+			_, _ = h.Write([]byte(fp))
+		}
 		_, _ = h.Write([]byte{0})
 	}
 	return hex.EncodeToString(h.Sum(nil)[:8])
@@ -701,7 +779,7 @@ func (s *Server) servePlaylistCover(w http.ResponseWriter, r *http.Request, ctx 
 		}
 		cacheKey := fmt.Sprintf("art:pl-%s:%s:c:%s", plID, sizeKey, fp)
 		if imgData, ok := s.cache.Images.Get(cacheKey); ok {
-			writeCoverBytes(w, imgData, "HIT")
+			writeCoverBytes(w, r, imgData, "HIT")
 			return
 		}
 		imgData, readErr := os.ReadFile(customPath)
@@ -709,11 +787,15 @@ func (s *Server) servePlaylistCover(w http.ResponseWriter, r *http.Request, ctx 
 			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 			return
 		}
+		if len(imgData) == 0 {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
+			return
+		}
 		if reqSize > 0 {
 			imgData = resizeCoverImage(imgData, reqSize)
 		}
 		s.cache.Images.Set(cacheKey, imgData)
-		writeCoverBytes(w, imgData, "MISS")
+		writeCoverBytes(w, r, imgData, "MISS")
 		return
 	}
 
@@ -725,7 +807,7 @@ func (s *Server) servePlaylistCover(w http.ResponseWriter, r *http.Request, ctx 
 
 	cacheKey := fmt.Sprintf("art:pl-%s:%s:%s", plID, sizeKey, hashCoverPaths(paths))
 	if imgData, ok := s.cache.Images.Get(cacheKey); ok {
-		writeCoverBytes(w, imgData, "HIT")
+		writeCoverBytes(w, r, imgData, "HIT")
 		return
 	}
 
@@ -735,11 +817,15 @@ func (s *Server) servePlaylistCover(w http.ResponseWriter, r *http.Request, ctx 
 			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 			return
 		}
+		if len(imgData) == 0 {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
+			return
+		}
 		if reqSize > 0 {
 			imgData = resizeCoverImage(imgData, reqSize)
 		}
 		s.cache.Images.Set(cacheKey, imgData)
-		writeCoverBytes(w, imgData, "MISS")
+		writeCoverBytes(w, r, imgData, "MISS")
 		return
 	}
 
@@ -747,7 +833,7 @@ func (s *Server) servePlaylistCover(w http.ResponseWriter, r *http.Request, ctx 
 	var firstValidRaw []byte
 	for _, p := range paths {
 		raw, readErr := os.ReadFile(p)
-		if readErr != nil {
+		if readErr != nil || len(raw) == 0 {
 			continue
 		}
 		if !isSafeCoverDimensions(raw) {
@@ -773,7 +859,7 @@ func (s *Server) servePlaylistCover(w http.ResponseWriter, r *http.Request, ctx 
 			imgData = resizeCoverImage(imgData, reqSize)
 		}
 		s.cache.Images.Set(cacheKey, imgData)
-		writeCoverBytes(w, imgData, "MISS")
+		writeCoverBytes(w, r, imgData, "MISS")
 		return
 	}
 
@@ -788,7 +874,7 @@ func (s *Server) servePlaylistCover(w http.ResponseWriter, r *http.Request, ctx 
 	}
 
 	s.cache.Images.Set(cacheKey, collageBytes)
-	writeCoverBytes(w, collageBytes, "MISS")
+	writeCoverBytes(w, r, collageBytes, "MISS")
 }
 
 func centerCropRect(srcBounds, dstRect image.Rectangle) image.Rectangle {

@@ -1,8 +1,11 @@
 package scanner
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"image"
+	"image/png"
 	"io"
 	"log/slog"
 	"net/http"
@@ -208,11 +211,15 @@ func TestMatchTrackCandidateAndCAAReleaseGroupFallback(t *testing.T) {
 		t.Fatalf("ISRC match = %+v, want old-id-1", m)
 	}
 
-	png := []byte("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc`\x00\x00\x00\x02\x00\x01H\xaf\xa4q\x00\x00\x00\x00IEND\xaeB`\x82")
+	var pngBuf bytes.Buffer
+	if err := png.Encode(&pngBuf, image.NewRGBA(image.Rect(0, 0, 1, 1))); err != nil {
+		t.Fatal(err)
+	}
+	pngBytes := pngBuf.Bytes()
 	caaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/release-group/rg-1/front" {
 			w.Header().Set("Content-Type", "image/png")
-			_, _ = w.Write(png)
+			_, _ = w.Write(pngBytes)
 			return
 		}
 		w.WriteHeader(http.StatusNotFound)

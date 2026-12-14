@@ -76,7 +76,11 @@ type Server struct {
 	listenBzSync    *integrations.ListenBrainzSyncEngine
 	artistInfo      *integrations.ArtistInfoEngine
 	albumInfo       *integrations.AlbumInfoEngine
-	discordPresence *integrations.DiscordPresenceManager
+	discordPresence    *integrations.DiscordPresenceManager
+	discordSyncMu      sync.Mutex
+	discordSyncPending map[string]SharedSession
+	discordSyncRunning bool
+	discordSyncClosed  bool
 
 	podcastWorker *podcast.Worker
 	tagger        *tagger.Manager
@@ -625,6 +629,7 @@ func (s *Server) Shutdown() {
 		if s.bgCancel != nil {
 			s.bgCancel()
 		}
+		s.stopDiscordPresenceWorker()
 		if s.federatedSessions != nil {
 			s.federatedSessions.Shutdown()
 		}

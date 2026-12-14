@@ -23,8 +23,8 @@ const (
 	ErrInvalidApiKey          = 44
 	ErrUnauthorized           = 50
 	ErrTrialOver              = 60
-	// ErrForbidden — non-admin on a PermAdmin route.
-	ErrForbidden    = 60
+	// ErrForbidden — non-admin on a PermAdmin route (Subsonic code 50: user not authorized).
+	ErrForbidden    = ErrUnauthorized
 	ErrDataNotFound = 70
 )
 
@@ -111,10 +111,10 @@ func NewError(errCode int) *types.Error {
 			Message: "Unauthorized",
 			HelpURL: HelpURL,
 		}
-	case ErrForbidden:
+	case ErrTrialOver:
 		return &types.Error{
 			Code:    ErrTrialOver,
-			Message: "Forbidden",
+			Message: "Trial period is over",
 			HelpURL: HelpURL,
 		}
 	case ErrDataNotFound:

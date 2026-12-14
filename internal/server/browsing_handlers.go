@@ -654,18 +654,6 @@ type similarScored struct {
 }
 
 func (s *Server) similarSongsForTrack(ctx context.Context, user *types.User, anchor *db.TrackModel, count int) ([]types.Child, error) {
-	if cands, ok := s.localSonicSimilar(ctx, user.ID, anchor.ID, count); ok {
-		limit := count
-		if len(cands) < limit {
-			limit = len(cands)
-		}
-		out := make([]types.Child, 0, limit)
-		for _, c := range cands[:limit] {
-			out = append(out, c.t.ToAPI())
-		}
-		return out, nil
-	}
-
 	pool, err := s.store.Tracks.GetVisibleTracks(ctx, user.ID)
 	if err != nil {
 		return nil, err
@@ -1107,19 +1095,13 @@ func (s *Server) respondAlbumInfo(w http.ResponseWriter, r *http.Request) {
 		info.Notes = a.Description
 	}
 	info.MusicBrainzID = a.MusicBrainzAlbumID
-	if a.SmallImageURL != "" || a.MediumImageURL != "" || a.LargeImageURL != "" {
+	if a.EmbedArtPath != "" || a.SmallImageURL != "" || a.MediumImageURL != "" || a.LargeImageURL != "" {
 		coverID := "al-" + a.ID
 		if tok, tokErr := s.store.Interactions.GetOrCreateCoverShare(ctx, coverID, user.ID); tokErr == nil && tok != "" {
 			base := s.publicCoverURLBase(r)
-			if a.SmallImageURL != "" {
-				info.SmallImageURL = formatPublicCoverURL(base, coverID, tok, 120)
-			}
-			if a.MediumImageURL != "" {
-				info.MediumImageURL = formatPublicCoverURL(base, coverID, tok, 220)
-			}
-			if a.LargeImageURL != "" {
-				info.LargeImageURL = formatPublicCoverURL(base, coverID, tok, 384)
-			}
+			info.SmallImageURL = formatPublicCoverURL(base, coverID, tok, 120)
+			info.MediumImageURL = formatPublicCoverURL(base, coverID, tok, 220)
+			info.LargeImageURL = formatPublicCoverURL(base, coverID, tok, 384)
 		}
 	}
 	s.albumInfo.Enqueue(ctx, a.ID)

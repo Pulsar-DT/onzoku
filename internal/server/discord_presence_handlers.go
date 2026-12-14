@@ -3,11 +3,16 @@ package server
 import (
 	"context"
 	"errors"
+	"net"
 	"net/http"
+	"net/url"
+	"strings"
 	"time"
 
+	"github.com/rapidfuge/onzoku/internal/db"
 	"github.com/rapidfuge/onzoku/internal/integrations"
 	"github.com/rapidfuge/onzoku/internal/subsonic"
+	"github.com/rapidfuge/onzoku/internal/types"
 )
 
 const maxDiscordPresenceBodyBytes = 16 << 10 // 16 KiB
@@ -66,6 +71,189 @@ func (s *Server) onzokuDiscordPresenceHandler(w http.ResponseWriter, r *http.Req
 	}
 }
 
+func discordQRSnapshotToType(snap integrations.DiscordQRSessionSnapshot) *types.OnzokuDiscordQR {
+	return &types.OnzokuDiscordQR{
+		SessionID: snap.SessionID,
+		QRURL:     snap.QRURL,
+		Status:    snap.Status,
+		Username:  snap.Username,
+		Error:     snap.Error,
+		ExpiresAt: snap.ExpiresAt,
+	}
+}
+
+func (s *Server) onzokuDiscordPresenceQRStartHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeOnzokuError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	ctx := r.Context()
+	user := subsonic.UserFromContext(ctx)
+	if user == nil {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrWrongCredentials))
+		return
+	}
+	if s.discordPresence == nil {
+		s.respondError(w, r, &types.Error{Code: subsonic.ErrGeneric, Message: "discord presence not initialized"})
+		return
+	}
+	snap, err := s.discordPresence.StartQRSession(ctx, user.ID)
+	if err != nil {
+		s.respondError(w, r, &types.Error{Code: subsonic.ErrGeneric, Message: err.Error()})
+		return
+	}
+	resp := subsonic.NewResponse(nil)
+	resp.DiscordQR = discordQRSnapshotToType(snap)
+	s.respond(w, r, resp)
+}
+
+func (s *Server) onzokuDiscordPresenceQRStatusHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeOnzokuError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	ctx := r.Context()
+	user := subsonic.UserFromContext(ctx)
+	if user == nil {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrWrongCredentials))
+		return
+	}
+	if s.discordPresence == nil {
+		s.respondError(w, r, &types.Error{Code: subsonic.ErrGeneric, Message: "discord presence not initialized"})
+		return
+	}
+	sessionID := strings.TrimSpace(r.URL.Query().Get("sessionId"))
+	if sessionID == "" {
+		sessionID = strings.TrimSpace(r.FormValue("sessionId"))
+	}
+	if sessionID == "" {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrMissingParameter))
+		return
+	}
+	snap, ok := s.discordPresence.GetQRSessionStatus(user.ID, sessionID)
+	if !ok {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
+		return
+	}
+	resp := subsonic.NewResponse(nil)
+	resp.DiscordQR = discordQRSnapshotToType(snap)
+	s.respond(w, r, resp)
+}
+
+func (s *Server) onzokuDiscordPresenceQRCancelHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeOnzokuError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	ctx := r.Context()
+	user := subsonic.UserFromContext(ctx)
+	if user == nil {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrWrongCredentials))
+		return
+	}
+	if s.discordPresence == nil {
+		s.respondError(w, r, &types.Error{Code: subsonic.ErrGeneric, Message: "discord presence not initialized"})
+		return
+	}
+	sessionID := strings.TrimSpace(r.URL.Query().Get("sessionId"))
+	if sessionID == "" && r.Body != nil {
+		var body struct {
+			SessionID string `json:"sessionId"`
+		}
+		if err := decodeJSONBodyLimited(r, &body, maxDiscordPresenceBodyBytes); err == nil {
+			sessionID = strings.TrimSpace(body.SessionID)
+		}
+	}
+	if sessionID == "" {
+		sessionID = strings.TrimSpace(r.FormValue("sessionId"))
+	}
+	if sessionID == "" {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrMissingParameter))
+		return
+	}
+	snap, ok := s.discordPresence.CancelQRSession(user.ID, sessionID)
+	if !ok {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
+		return
+	}
+	resp := subsonic.NewResponse(nil)
+	resp.DiscordQR = discordQRSnapshotToType(snap)
+	s.respond(w, r, resp)
+}
+
+func isPubliclyReachableURL(rawURL string) bool {
+	rawURL = strings.TrimSpace(rawURL)
+	if rawURL == "" {
+		return false
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "" || host == "localhost" ||
+		strings.HasSuffix(host, ".localhost") ||
+		strings.HasSuffix(host, ".local") ||
+		strings.HasSuffix(host, ".internal") ||
+		strings.HasSuffix(host, ".lan") ||
+		strings.HasSuffix(host, ".home") {
+		return false
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Server) buildDiscordTrackState(ctx context.Context, userID string, tr *db.TrackModel, playing bool, posMs int64) integrations.DiscordPlaybackState {
+	state := integrations.DiscordPlaybackState{
+		TrackTitle: tr.Title,
+		Artist:     tr.Artist,
+		Album:      tr.Album,
+		DurationMs: int64(tr.Duration * 1000),
+		PositionMs: posMs,
+		Playing:    playing,
+	}
+
+	albumMBID := strings.TrimSpace(tr.MBZReleaseGroupID)
+	if albumMBID == "" {
+		albumMBID = strings.TrimSpace(tr.MBZAlbumReleaseID)
+	}
+
+	var album *db.AlbumModel
+	if tr.AlbumID.Valid && tr.AlbumID.String != "" && s.store != nil && s.store.Albums != nil {
+		if a, err := s.store.Albums.GetAlbum(ctx, userID, tr.AlbumID.String); err == nil && a != nil {
+			album = a
+			if albumMBID == "" {
+				albumMBID = strings.TrimSpace(a.MusicBrainzReleaseGroupID)
+			}
+			if albumMBID == "" {
+				albumMBID = strings.TrimSpace(a.MusicBrainzAlbumID)
+			}
+		}
+	}
+	state.AlbumMBID = albumMBID
+
+	if s.config != nil && isPubliclyReachableURL(s.config.PublicURL) && s.store != nil && s.store.Interactions != nil {
+		var coverID string
+		if tr.EmbedArtPath != "" {
+			coverID = "mf-" + tr.ID
+		} else if album != nil && (album.EmbedArtPath != "" || album.LargeImageURL != "" || album.MediumImageURL != "" || album.SmallImageURL != "") {
+			coverID = "al-" + album.ID
+		}
+		if coverID != "" {
+			if tok, err := s.store.Interactions.GetOrCreateCoverShare(ctx, coverID, userID); err == nil && tok != "" {
+				base := strings.TrimRight(s.config.PublicURL, "/")
+				state.PublicCoverURL = formatPublicCoverURL(base, coverID, tok, 512)
+			}
+		}
+	}
+
+	return state
+}
+
 func (s *Server) onSharedSessionUpdated(snap SharedSession) {
 	if s.discordPresence == nil || s.store == nil {
 		return
@@ -74,6 +262,59 @@ func (s *Server) onSharedSessionUpdated(snap SharedSession) {
 	if ctx == nil || ctx.Err() != nil {
 		return
 	}
+
+	s.discordSyncMu.Lock()
+	if s.discordSyncClosed {
+		s.discordSyncMu.Unlock()
+		return
+	}
+	if s.discordSyncPending == nil {
+		s.discordSyncPending = make(map[string]SharedSession)
+	}
+	if prev, ok := s.discordSyncPending[snap.ID]; !ok || snap.Revision >= prev.Revision {
+		s.discordSyncPending[snap.ID] = snap
+	}
+	if !s.discordSyncRunning {
+		s.discordSyncRunning = true
+		s.bgWG.Add(1)
+		go s.runDiscordPresenceWorker(ctx)
+	}
+	s.discordSyncMu.Unlock()
+}
+
+func (s *Server) stopDiscordPresenceWorker() {
+	s.discordSyncMu.Lock()
+	s.discordSyncClosed = true
+	s.discordSyncPending = nil
+	s.discordSyncMu.Unlock()
+}
+
+func (s *Server) runDiscordPresenceWorker(ctx context.Context) {
+	defer s.bgWG.Done()
+	for {
+		s.discordSyncMu.Lock()
+		if ctx.Err() != nil || s.discordSyncClosed || len(s.discordSyncPending) == 0 {
+			s.discordSyncRunning = false
+			s.discordSyncMu.Unlock()
+			return
+		}
+		batch := s.discordSyncPending
+		s.discordSyncPending = make(map[string]SharedSession)
+		s.discordSyncMu.Unlock()
+
+		for _, snap := range batch {
+			if ctx.Err() != nil {
+				s.discordSyncMu.Lock()
+				s.discordSyncRunning = false
+				s.discordSyncMu.Unlock()
+				return
+			}
+			s.syncDiscordPresenceForSession(ctx, snap)
+		}
+	}
+}
+
+func (s *Server) syncDiscordPresenceForSession(ctx context.Context, snap SharedSession) {
 
 	// Collect unique non-guest usernames participating in this session.
 	seen := make(map[string]struct{}, len(snap.Devices))
@@ -96,10 +337,11 @@ func (s *Server) onSharedSessionUpdated(snap SharedSession) {
 	}
 
 	var currentTrackID string
-	if snap.Playing && hasActiveOutput && snap.CurrentIndex >= 0 && snap.CurrentIndex < len(snap.Queue) {
+	if hasActiveOutput && snap.CurrentIndex >= 0 && snap.CurrentIndex < len(snap.Queue) {
 		currentTrackID = snap.Queue[snap.CurrentIndex]
 	}
 	partySize := len(snap.Devices) + snap.RemoteDeviceCount
+	showParty := snap.ShowInDiscordRPC && (len(snap.Devices) > 1 || snap.IsFederated)
 	nowMs := time.Now().UTC().UnixMilli()
 
 	for _, uname := range usernames {
@@ -118,27 +360,27 @@ func (s *Server) onSharedSessionUpdated(snap SharedSession) {
 			continue
 		}
 
-		state := integrations.DiscordPlaybackState{
-			Playing:    true,
-			PositionMs: snap.LivePositionMs(nowMs),
-			PartyID:    snap.ID,
-			PartySize:  partySize,
-		}
+		var state integrations.DiscordPlaybackState
 		if sid, rtid, ok := parseFederatedTrackID(currentTrackID); ok && s.federatedSessions != nil {
 			if child, rerr := s.federatedSessions.ResolveTrack(ctx, sid, rtid); rerr == nil && child != nil {
-				state.TrackTitle = child.Title
-				state.Artist = child.Artist
-				state.Album = child.Album
-				state.DurationMs = int64(child.Duration) * 1000
+				state = integrations.DiscordPlaybackState{
+					TrackTitle: child.Title,
+					Artist:     child.Artist,
+					Album:      child.Album,
+					DurationMs: int64(child.Duration) * 1000,
+					PositionMs: snap.LivePositionMs(nowMs),
+					Playing:    snap.Playing,
+				}
 			}
 		} else if tr, terr := s.store.Tracks.GetTrack(ctx, u.ID, currentTrackID); terr == nil && tr != nil {
-			state.TrackTitle = tr.Title
-			state.Artist = tr.Artist
-			state.Album = tr.Album
-			state.DurationMs = int64(tr.Duration * 1000)
+			state = s.buildDiscordTrackState(ctx, u.ID, tr, snap.Playing, snap.LivePositionMs(nowMs))
 		}
 		if state.TrackTitle == "" && state.Artist == "" {
 			continue
+		}
+		if showParty {
+			state.PartyID = snap.ID
+			state.PartySize = partySize
 		}
 		s.discordPresence.UpdatePlayback(u.ID, state)
 	}
@@ -148,7 +390,7 @@ func (s *Server) notifyDiscordTrackPlayback(ctx context.Context, userID, trackID
 	if s.discordPresence == nil || !s.discordPresence.IsEnabled(ctx, userID) {
 		return
 	}
-	if !playing {
+	if strings.TrimSpace(trackID) == "" {
 		s.discordPresence.UpdatePlayback(userID, integrations.DiscordPlaybackState{
 			Playing: false,
 		})
@@ -156,14 +398,12 @@ func (s *Server) notifyDiscordTrackPlayback(ctx context.Context, userID, trackID
 	}
 	tr, err := s.store.Tracks.GetTrack(ctx, userID, trackID)
 	if err != nil || tr == nil {
+		if !playing {
+			s.discordPresence.UpdatePlayback(userID, integrations.DiscordPlaybackState{
+				Playing: false,
+			})
+		}
 		return
 	}
-	s.discordPresence.UpdatePlayback(userID, integrations.DiscordPlaybackState{
-		TrackTitle: tr.Title,
-		Artist:     tr.Artist,
-		Album:      tr.Album,
-		DurationMs: int64(tr.Duration * 1000),
-		PositionMs: posMS,
-		Playing:    true,
-	})
+	s.discordPresence.UpdatePlayback(userID, s.buildDiscordTrackState(ctx, userID, tr, playing, posMS))
 }
