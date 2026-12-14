@@ -1798,6 +1798,64 @@ func (h *SharedSessionHub) SubscribeGuest(sessionID, deviceID, code, guestToken 
 	return sess.clone(), sub.ch, unsub, nowMs, nil
 }
 
+// GetGuestState returns the authoritative session snapshot for a joined guest device.
+// Authenticates via (sessionId + deviceId + code [+ guestToken]) or (sessionId + guestToken).
+func (h *SharedSessionHub) GetGuestState(sessionID, deviceID, code, guestToken string) (SharedSession, int64, error) {
+	sessionID = strings.TrimSpace(sessionID)
+	deviceID = strings.TrimSpace(deviceID)
+	code = strings.ToUpper(strings.TrimSpace(code))
+	guestToken = strings.TrimSpace(guestToken)
+	if sessionID == "" {
+		return SharedSession{}, 0, fmt.Errorf("%w: sessionId is required", errSessionBadRequest)
+	}
+	if guestToken == "" && (deviceID == "" || code == "") {
+		return SharedSession{}, 0, fmt.Errorf("%w: guestToken or deviceId and code are required", errSessionBadRequest)
+	}
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	nowMs := h.nowMs()
+	h.reapLocked(nowMs)
+
+	entry := h.sessions[sessionID]
+	if entry == nil {
+		return SharedSession{}, nowMs, errSessionNotFound
+	}
+	sess := entry.session
+	if !sess.AllowOthers {
+		return SharedSession{}, nowMs, errSessionForbidden
+	}
+	if code != "" && !constantTimeEqual(sess.JoinCode, code) {
+		return SharedSession{}, nowMs, errSessionForbidden
+	}
+
+	if deviceID != "" {
+		idx, err := h.verifyGuestDeviceLocked(entry, deviceID, guestToken)
+		if err != nil {
+			return SharedSession{}, nowMs, err
+		}
+		sess.Devices[idx].LastSeenMs = nowMs
+	} else {
+		matchedDevID := ""
+		for devID, stored := range entry.guestTokens {
+			if stored != "" && constantTimeEqual(stored, guestToken) {
+				matchedDevID = devID
+				break
+			}
+		}
+		if matchedDevID == "" {
+			return SharedSession{}, nowMs, errSessionForbidden
+		}
+		idx := sess.deviceIndex(matchedDevID)
+		if idx < 0 || !sess.Devices[idx].IsGuest {
+			return SharedSession{}, nowMs, errSessionForbidden
+		}
+		sess.Devices[idx].LastSeenMs = nowMs
+	}
+
+	return sess.clone(), nowMs, nil
+}
+
 // TouchGuestDevice refreshes LastSeenMs for a guest device during active SSE ping intervals.
 func (h *SharedSessionHub) TouchGuestDevice(sessionID, deviceID, code string) int64 {
 	h.mu.Lock()

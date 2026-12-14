@@ -168,6 +168,7 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 
 	view(mux, "/rest/onzoku/sessions/guest/join", http.HandlerFunc(s.onzokuSessionsGuestJoinHandler))
 	view(mux, "/rest/onzoku/sessions/guest/events", http.HandlerFunc(s.onzokuSessionsGuestEventsHandler))
+	view(mux, "/rest/onzoku/sessions/guest/state", http.HandlerFunc(s.onzokuSessionsGuestStateHandler))
 	view(mux, "/rest/onzoku/sessions/guest/command", http.HandlerFunc(s.onzokuSessionsGuestCommandHandler))
 	view(mux, "/rest/onzoku/sessions/guest/leave", http.HandlerFunc(s.onzokuSessionsGuestLeaveHandler))
 	view(mux, "/rest/onzoku/sessions/guest/stream", http.HandlerFunc(s.onzokuSessionsGuestStreamHandler))

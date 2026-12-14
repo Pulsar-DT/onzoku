@@ -37,8 +37,9 @@ const (
 	federatedDefaultCacheMB      = 500
 	federatedMaxResponseSize     = 4 << 20   // 4 MiB for JSON responses
 	federatedMaxCoverBytes       = 16 << 20  // 16 MiB per-cover download cap
-	federatedMaxTrackBytes       = 512 << 20 // 512 MiB per-track download cap
-	federatedMinCoverSize        = 32
+	federatedMaxTrackBytes              = 512 << 20 // 512 MiB per-track download cap
+	federatedMinCoverSize               = 32
+	defaultFederatedAntiEntropyInterval = 30 * time.Second
 )
 
 func formatFederatedTrackID(localSessionID, remoteTrackID string) string {
@@ -263,9 +264,10 @@ type FederatedSessionManager struct {
 	dataDir       string
 	enabled       bool
 	allowPrivate  bool
-	maxCacheBytes int64
-	httpClient    *http.Client
-	log           *slog.Logger
+	maxCacheBytes       int64
+	antiEntropyInterval time.Duration
+	httpClient          *http.Client
+	log                 *slog.Logger
 
 	mu           sync.Mutex
 	shuttingDown bool
@@ -289,8 +291,9 @@ func NewFederatedSessionManager(hub *SharedSessionHub, dataDir string, enabled, 
 		dataDir:       dataDir,
 		enabled:       enabled,
 		allowPrivate:  allowPrivate,
-		maxCacheBytes: int64(cacheMB) * 1024 * 1024,
-		httpClient:    newFederatedHTTPClient(allowPrivate),
+		maxCacheBytes:       int64(cacheMB) * 1024 * 1024,
+		antiEntropyInterval: defaultFederatedAntiEntropyInterval,
+		httpClient:          newFederatedHTTPClient(allowPrivate),
 		log:           log,
 		sessions:      make(map[string]*federatedSession),
 		byRemote:      make(map[string]string),
@@ -340,6 +343,24 @@ func (m *FederatedSessionManager) getHTTPClient() *http.Client {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.httpClient
+}
+
+// SetAntiEntropyInterval overrides the periodic full-sync reconciliation interval (primarily for tests).
+func (m *FederatedSessionManager) SetAntiEntropyInterval(d time.Duration) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if d > 0 {
+		m.antiEntropyInterval = d
+	}
+}
+
+func (m *FederatedSessionManager) getAntiEntropyInterval() time.Duration {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.antiEntropyInterval <= 0 {
+		return defaultFederatedAntiEntropyInterval
+	}
+	return m.antiEntropyInterval
 }
 
 // JoinRemote joins a remote Onzoku server's shared session as a federated peer,
@@ -454,13 +475,14 @@ func (m *FederatedSessionManager) JoinRemote(ctx context.Context, remoteServerUR
 	m.sessions[localSessionID] = fs
 	m.byRemote[remoteKey] = localSessionID
 	m.byCode[codeKey] = localSessionID
-	m.wg.Add(1)
+	m.wg.Add(2)
 	m.mu.Unlock()
 
 	localSnap, nowMs := m.hub.RegisterFederatedSession(localSessionID, remoteBase, remoteResp.Session, localUser, deviceReq)
 
-	// Open ONE upstream SSE stream for this federated session.
+	// Open ONE upstream SSE stream and run periodic anti-entropy reconciliation for this federated session.
 	go m.runUpstreamSSE(fs)
+	go m.runAntiEntropy(fs)
 
 	// Start lookahead prefetch for currentIndex, currentIndex+1, currentIndex+2.
 	m.prefetchLookahead(fs)
@@ -791,6 +813,93 @@ func (m *FederatedSessionManager) consumeUpstreamSSE(fs *federatedSession) (clos
 			dataLines = append(dataLines, strings.TrimSpace(strings.TrimPrefix(line, "data:")))
 		}
 	}
+}
+
+func (m *FederatedSessionManager) runAntiEntropy(fs *federatedSession) {
+	defer m.wg.Done()
+
+	interval := m.getAntiEntropyInterval()
+	if interval <= 0 {
+		return
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-fs.ctx.Done():
+			return
+		case <-ticker.C:
+			if err := m.reconcileRemoteState(fs); err != nil && fs.ctx.Err() == nil {
+				m.log.Debug("federation: anti-entropy sync failed", "sessionId", fs.localSessionID, "err", err)
+			}
+		}
+	}
+}
+
+func (m *FederatedSessionManager) reconcileRemoteState(fs *federatedSession) error {
+	q := url.Values{}
+	q.Set("sessionId", fs.remoteSessionID)
+	q.Set("deviceId", fs.remoteDeviceID)
+	q.Set("code", fs.remoteJoinCode)
+
+	reqURL := fs.remoteServer + "/rest/onzoku/sessions/guest/state?" + q.Encode()
+	reqCtx, cancel := context.WithTimeout(fs.ctx, federatedRequestTimeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, reqURL, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Accept", "application/json")
+	if fs.guestToken != "" {
+		req.Header.Set("X-Onzoku-Session-Token", fs.guestToken)
+	}
+
+	resp, err := m.getHTTPClient().Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, federatedMaxResponseSize))
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return mapHTTPStatusToSessionError(resp.StatusCode, "guest state")
+	}
+
+	var payload struct {
+		Session     SharedSession `json:"session"`
+		ServerNowMs int64         `json:"serverNowMs"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return fmt.Errorf("decoding remote guest state: %w", err)
+	}
+	if payload.Session.ID == "" {
+		return fmt.Errorf("remote guest state returned empty session id")
+	}
+
+	fs.mu.Lock()
+	if fs.closed {
+		fs.mu.Unlock()
+		return nil
+	}
+	if payload.Session.Revision > 0 && payload.Session.Revision <= fs.lastRemoteRev {
+		fs.mu.Unlock()
+		return nil
+	}
+	if payload.Session.Revision > fs.lastRemoteRev {
+		fs.lastRemoteRev = payload.Session.Revision
+	}
+	fs.queue = append(fs.queue[:0], payload.Session.Queue...)
+	fs.currentIdx = payload.Session.CurrentIndex
+	m.hub.UpdateFederatedState(fs.localSessionID, payload.Session)
+	fs.mu.Unlock()
+
+	m.prefetchLookahead(fs)
+	return nil
 }
 
 func (m *FederatedSessionManager) prefetchLookahead(fs *federatedSession) {

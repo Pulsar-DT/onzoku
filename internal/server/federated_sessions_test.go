@@ -1138,3 +1138,139 @@ func TestFederatedCoverArtDedupAndCoalescing(t *testing.T) {
 		t.Fatalf("upstream coverArt fetches = %d, want 1 (dedup + coalescing)", got)
 	}
 }
+
+func TestFederatedAntiEntropyReconciliation(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Start a real host server and create a shareable session with 2 tracks.
+	t.Setenv("ONZOKU_FEDERATION", "false")
+	hostSrv := newTestServer(t)
+	defer hostSrv.Shutdown()
+
+	startIdx := 0
+	playingTrue := true
+	allowOthersTrue := true
+	hostSess, _, err := hostSrv.sharedSessions.Create("admin", CreateSessionRequest{
+		Name:         "Anti-Entropy Room",
+		DeviceID:     "host-dev-1",
+		DeviceName:   "Host Desktop",
+		Platform:     "linux",
+		Queue:        []string{"track-a", "track-b"},
+		CurrentIndex: &startIdx,
+		Playing:      &playingTrue,
+		AllowOthers:  &allowOthersTrue,
+		GuestAccess:  GuestAccessControl,
+	})
+	if err != nil {
+		t.Fatalf("host Create: %v", err)
+	}
+
+	// Verify GET /rest/onzoku/sessions/guest/state auth directly (header + query token + rejection).
+	_, guestTok, _, err := hostSrv.sharedSessions.JoinGuest(GuestJoinRequest{
+		Code:       hostSess.JoinCode,
+		DeviceID:   "probe-guest",
+		DeviceName: "Probe Guest",
+		Platform:   "test",
+	})
+	if err != nil {
+		t.Fatalf("JoinGuest probe: %v", err)
+	}
+	hostRouter := hostSrv.Router()
+	{
+		// Valid via X-Onzoku-Session-Token header + id.
+		req := httptest.NewRequest(http.MethodGet, "http://localhost/rest/onzoku/sessions/guest/state?id="+hostSess.ID, nil)
+		req.Header.Set("X-Onzoku-Session-Token", guestTok)
+		rec := httptest.NewRecorder()
+		hostRouter.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("guest/state header auth status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+		}
+		// Valid via query token + id.
+		req2 := httptest.NewRequest(http.MethodGet, "http://localhost/rest/onzoku/sessions/guest/state?id="+hostSess.ID+"&token="+guestTok, nil)
+		rec2 := httptest.NewRecorder()
+		hostRouter.ServeHTTP(rec2, req2)
+		if rec2.Code != http.StatusOK {
+			t.Fatalf("guest/state query token auth status = %d, want 200 (body=%s)", rec2.Code, rec2.Body.String())
+		}
+		// Invalid token rejected with 403.
+		req3 := httptest.NewRequest(http.MethodGet, "http://localhost/rest/onzoku/sessions/guest/state?id="+hostSess.ID+"&token=wrong-token", nil)
+		rec3 := httptest.NewRecorder()
+		hostRouter.ServeHTTP(rec3, req3)
+		if rec3.Code != http.StatusForbidden {
+			t.Fatalf("guest/state wrong token status = %d, want 403 (body=%s)", rec3.Code, rec3.Body.String())
+		}
+	}
+
+	// 2. Wrap host router so /guest/events holds the SSE connection open WITHOUT forwarding
+	//    subsequent state updates (simulating dropped SSE frames), while /guest/state is live.
+	var statePolls atomic.Int32
+	proxyHost := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/rest/onzoku/sessions/guest/events":
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			<-r.Context().Done()
+			return
+		case "/rest/onzoku/sessions/guest/state":
+			statePolls.Add(1)
+			hostRouter.ServeHTTP(w, r)
+		default:
+			hostRouter.ServeHTTP(w, r)
+		}
+	}))
+	defer proxyHost.Close()
+
+	// 3. Create peer FederatedSessionManager with a fast anti-entropy interval.
+	peerHub := NewSharedSessionHub()
+	mgr := NewFederatedSessionManager(peerHub, t.TempDir(), true, true, 10, nil)
+	mgr.SetAntiEntropyInterval(40 * time.Millisecond)
+	defer mgr.Shutdown()
+
+	localSnap, _, err := mgr.JoinRemote(ctx, proxyHost.URL, hostSess.JoinCode, "alice", JoinSessionRequest{
+		DeviceID:   "alice-dev",
+		DeviceName: "Alice Laptop",
+		Platform:   "linux",
+	})
+	if err != nil {
+		t.Fatalf("JoinRemote: %v", err)
+	}
+	if localSnap.CurrentIndex != 0 || !localSnap.Playing {
+		t.Fatalf("unexpected initial local mirror: idx=%d playing=%v", localSnap.CurrentIndex, localSnap.Playing)
+	}
+
+	// 4. Mutate host state (jump to track index 1 and pause) — SSE will NOT deliver these.
+	jumpIdx := 1
+	if _, _, err := hostSrv.sharedSessions.ExecuteCommand("admin", SessionCommandRequest{
+		SessionID: hostSess.ID,
+		Command:   "jump",
+		Index:     &jumpIdx,
+	}); err != nil {
+		t.Fatalf("host jump: %v", err)
+	}
+	if _, _, err := hostSrv.sharedSessions.ExecuteCommand("admin", SessionCommandRequest{
+		SessionID: hostSess.ID,
+		Command:   "pause",
+	}); err != nil {
+		t.Fatalf("host pause: %v", err)
+	}
+
+	// 5. Wait for anti-entropy ticker to reconcile the guest mirror to the host's latest state.
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		snap, _, ok := peerHub.GetSession(localSnap.ID)
+		if ok && snap.CurrentIndex == 1 && !snap.Playing {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for anti-entropy reconciliation (got idx=%d playing=%v, polls=%d)",
+				snap.CurrentIndex, snap.Playing, statePolls.Load())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if statePolls.Load() == 0 {
+		t.Fatalf("expected at least 1 anti-entropy state poll")
+	}
+}

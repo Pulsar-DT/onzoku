@@ -379,6 +379,37 @@ func (s *Server) onzokuSessionsGuestEventsHandler(w http.ResponseWriter, r *http
 	})
 }
 
+func (s *Server) onzokuSessionsGuestStateHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeOnzokuError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	q := r.URL.Query()
+	sessionID := strings.TrimSpace(q.Get("sessionId"))
+	if sessionID == "" {
+		sessionID = strings.TrimSpace(q.Get("id"))
+	}
+	deviceID := strings.TrimSpace(q.Get("deviceId"))
+	code := strings.TrimSpace(q.Get("code"))
+	guestToken := strings.TrimSpace(r.Header.Get("X-Onzoku-Session-Token"))
+	if guestToken == "" {
+		guestToken = strings.TrimSpace(q.Get("guestToken"))
+	}
+	if guestToken == "" {
+		guestToken = strings.TrimSpace(q.Get("token"))
+	}
+
+	snap, serverNowMs, err := s.sharedSessions.GetGuestState(sessionID, deviceID, code, guestToken)
+	if err != nil {
+		writeSessionError(w, err)
+		return
+	}
+	writeOnzokuJSON(w, http.StatusOK, map[string]any{
+		"session":     snap,
+		"serverNowMs": serverNowMs,
+	})
+}
+
 func (s *Server) onzokuSessionsGuestCommandHandler(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeOnzokuError(w, http.StatusMethodNotAllowed, "method not allowed")

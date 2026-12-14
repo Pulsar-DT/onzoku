@@ -26,10 +26,15 @@ const (
 	discordDialTimeout              = 15 * time.Second
 	discordWriteTimeout             = 10 * time.Second
 
-	discordStatusDisabled  = "disabled"
-	discordStatusIdle      = "idle"
-	discordStatusConnected = "connected"
-	discordStatusError     = "error"
+	discordStatusDisabled   = "disabled"
+	discordStatusIdle       = "idle"
+	discordStatusConnecting = "connecting"
+	discordStatusConnected  = "connected"
+	discordStatusAuthFailed = "auth_failed"
+	discordStatusError      = "error"
+
+	discordCloseAuthFailed = 4004
+	discordAuthFailedMsg   = "Discord rejected the token (close 4004)"
 
 	discordOpDispatch       = 0
 	discordOpHeartbeat      = 1
@@ -48,6 +53,7 @@ type DiscordPresenceConfig struct {
 	ShowSessionParty bool   `json:"showSessionParty"`
 	Status           string `json:"status"`
 	LastError        string `json:"lastError,omitempty"`
+	ConnectedSince   int64  `json:"connectedSince,omitempty"`
 }
 
 // DiscordPresenceUpdateRequest is the payload for updating a user's Discord presence settings.
@@ -303,11 +309,12 @@ func (m *DiscordPresenceManager) buildPublicConfig(userID string, stored storedD
 	client := m.clients[userID]
 	m.mu.Unlock()
 	if client != nil {
-		st, lastErr := client.statusSnapshot()
+		st, lastErr, connectedSince := client.statusSnapshot()
 		if st != "" {
 			cfg.Status = st
 		}
 		cfg.LastError = lastErr
+		cfg.ConnectedSince = connectedSince
 	}
 	return cfg
 }
@@ -398,6 +405,8 @@ type discordUserClient struct {
 	showSessionParty bool
 	status           string
 	lastError        string
+	connectedSince   int64
+	authFailed       bool
 	hasPending       bool
 	pendingState     DiscordPlaybackState
 }
@@ -430,13 +439,47 @@ func (c *discordUserClient) setStatus(status, lastErr string) {
 	c.mu.Lock()
 	c.status = status
 	c.lastError = lastErr
+	if status == discordStatusConnected {
+		if c.connectedSince == 0 {
+			c.connectedSince = time.Now().UnixMilli()
+		}
+	} else {
+		c.connectedSince = 0
+	}
 	c.mu.Unlock()
 }
 
-func (c *discordUserClient) statusSnapshot() (string, string) {
+func (c *discordUserClient) markAuthFailed() {
+	c.mu.Lock()
+	c.authFailed = true
+	c.hasPending = false
+	c.status = discordStatusAuthFailed
+	c.lastError = discordAuthFailedMsg
+	c.connectedSince = 0
+	c.mu.Unlock()
+}
+
+func (c *discordUserClient) isAuthFailed() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.status, c.lastError
+	return c.authFailed
+}
+
+func (c *discordUserClient) statusSnapshot() (string, string, int64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.status, c.lastError, c.connectedSince
+}
+
+func isDiscordAuthFailedErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	var closeErr *websocket.CloseError
+	if errors.As(err, &closeErr) && closeErr.Code == discordCloseAuthFailed {
+		return true
+	}
+	return websocket.IsCloseError(err, discordCloseAuthFailed)
 }
 
 func (c *discordUserClient) enqueue(state DiscordPlaybackState) {
@@ -535,6 +578,8 @@ func (c *discordUserClient) run() {
 	}()
 
 	connect := func() error {
+		c.setStatus(discordStatusConnecting, "")
+
 		c.mgr.mu.Lock()
 		gwURL := c.mgr.gatewayURL
 		dialer := c.mgr.dialer
@@ -666,6 +711,10 @@ func (c *discordUserClient) run() {
 	}
 
 	flushPending := func() {
+		if c.isAuthFailed() {
+			_, _, _ = c.popPending()
+			return
+		}
 		st, _, ok := c.peekPending()
 		if !ok {
 			return
@@ -702,8 +751,13 @@ func (c *discordUserClient) run() {
 			stopTimer(&idleTimer, &idleCh)
 			if conn == nil {
 				if err := connect(); err != nil {
-					c.mgr.log.Warn("discord presence: connect failed", "userId", c.userID, "err", err)
-					c.setStatus(discordStatusError, err.Error())
+					if isDiscordAuthFailedErr(err) {
+						c.markAuthFailed()
+						c.mgr.log.Warn("discord presence: authentication failed (close 4004), stopping retries until config is updated", "userId", c.userID)
+					} else {
+						c.mgr.log.Warn("discord presence: connect failed", "userId", c.userID, "err", err)
+						c.setStatus(discordStatusError, err.Error())
+					}
 					return
 				}
 			}
@@ -759,7 +813,11 @@ func (c *discordUserClient) run() {
 			}
 			hbReqCh = nil
 			stopTimer(&idleTimer, &idleCh)
-			if rerr != nil {
+			if isDiscordAuthFailedErr(rerr) {
+				stopTimer(&rateTimer, &rateCh)
+				c.markAuthFailed()
+				c.mgr.log.Warn("discord presence: authentication failed (close 4004), stopping retries until config is updated", "userId", c.userID)
+			} else if rerr != nil {
 				c.setStatus(discordStatusError, rerr.Error())
 			} else {
 				c.setStatus(discordStatusIdle, "")
