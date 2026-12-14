@@ -1957,7 +1957,7 @@ func TestSidecarEnhancedUpgradeFallbackAndNonEnhancedNoAutoSave(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctxWord := ctxWithLyricPref(ctx, prefsWord)
-	text, file, _, src = srv.resolveLyrics(ctxWord, track2.Artist, track2.Title, "", track2, true, false)
+	_, file, _, src = srv.resolveLyrics(ctxWord, track2.Artist, track2.Title, "", track2, true, false)
 	if !src.WordSync || file == "" || src.Source != "lrc.red" {
 		t.Fatalf("enhanced request should upgrade line-only sidecar via word-sync provider, got source=%q wordSync=%v", src.Source, src.WordSync)
 	}

@@ -326,7 +326,7 @@ func (e *Engine) materializeCover(albumID, srcPath string) (canonical, small, me
 		return "", "", "", "", err
 	}
 
-	tierExt := ext
+	var tierExt string
 	usePNGForOther := false
 	switch format {
 	case "jpeg":
