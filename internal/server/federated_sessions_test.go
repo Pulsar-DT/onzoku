@@ -19,6 +19,7 @@ import (
 
 	"github.com/rapidfuge/onzoku/internal/db"
 	"github.com/rapidfuge/onzoku/internal/subsonic"
+	"github.com/rapidfuge/onzoku/internal/types"
 )
 
 func TestFederatedSSRFGuard(t *testing.T) {
@@ -499,5 +500,212 @@ func TestFederatedSessionsTwoServerEndToEnd(t *testing.T) {
 	}
 	if _, err := os.Stat(sessTempDir); !os.IsNotExist(err) {
 		t.Fatalf("expected temp dir %s to be deleted after leave, stat err=%v", sessTempDir, err)
+	}
+}
+
+func TestFederatedJoinRemoteDuplicateErrorDoesNotPanic(t *testing.T) {
+	remoteHTTP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/rest/onzoku/sessions/guest/join":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"session": SharedSession{
+					ID:           "remote-sess-dup",
+					JoinCode:     "DUP123",
+					Queue:        []string{"t1"},
+					CurrentIndex: 0,
+				},
+				"guestToken":  "guest-tok-1",
+				"serverNowMs": time.Now().UnixMilli(),
+			})
+		case "/rest/onzoku/sessions/guest/leave":
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer remoteHTTP.Close()
+
+	hub := NewSharedSessionHub()
+	mgr := NewFederatedSessionManager(hub, t.TempDir(), true, true, 10, nil)
+	defer mgr.Shutdown()
+
+	// Seed byRemote with a local ID that does not exist in hub so JoinExistingFederated returns an error.
+	remoteKey := strings.TrimRight(remoteHTTP.URL, "/") + "\x00remote-sess-dup"
+	mgr.mu.Lock()
+	mgr.byRemote[remoteKey] = "stale-local-id"
+	mgr.mu.Unlock()
+
+	_, _, err := mgr.JoinRemote(context.Background(), remoteHTTP.URL, "DUP123", "alice", JoinSessionRequest{
+		DeviceID: "dev-alice",
+	})
+	if !errors.Is(err, errSessionNotFound) {
+		t.Fatalf("JoinRemote duplicate error = %v, want errSessionNotFound", err)
+	}
+	mgr.mu.Lock()
+	sessCount := len(mgr.sessions)
+	mgr.mu.Unlock()
+	if sessCount != 0 {
+		t.Fatalf("expected 0 sessions registered after failed duplicate join, got %d", sessCount)
+	}
+}
+
+func TestFederatedDownloadTrackFileBounded(t *testing.T) {
+	remoteHTTP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/rest/onzoku/sessions/guest/track":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"track": map[string]any{
+					"id":     r.URL.Query().Get("id"),
+					"title":  "Big Track",
+					"suffix": "mp3",
+				},
+			})
+		case "/rest/onzoku/sessions/guest/stream":
+			id := r.URL.Query().Get("id")
+			w.Header().Set("Content-Type", "audio/mpeg")
+			if id == "oversized-chunked" {
+				// Flush headers without Content-Length to exercise chunked LimitReader path.
+				w.WriteHeader(http.StatusOK)
+				if fl, ok := w.(http.Flusher); ok {
+					fl.Flush()
+				}
+				_, _ = w.Write(bytes.Repeat([]byte("A"), 4096))
+				return
+			}
+			_, _ = w.Write(bytes.Repeat([]byte("B"), 512))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer remoteHTTP.Close()
+
+	hub := NewSharedSessionHub()
+	mgr := NewFederatedSessionManager(hub, t.TempDir(), true, true, 1, nil)
+	defer mgr.Shutdown()
+	mgr.mu.Lock()
+	mgr.maxCacheBytes = 1024 // 1 KiB cap for test
+	mgr.mu.Unlock()
+
+	sessCtx, sessCancel := context.WithCancel(context.Background())
+	defer sessCancel()
+	tempDir := filepath.Join(mgr.baseTempDir(), "local-1")
+	fs := &federatedSession{
+		localSessionID:  "local-1",
+		remoteServer:    strings.TrimRight(remoteHTTP.URL, "/"),
+		remoteSessionID: "remote-1",
+		remoteJoinCode:  "CODE11",
+		tempDir:         tempDir,
+		ctx:             sessCtx,
+		cancel:          sessCancel,
+		tracks:          make(map[string]*types.Child),
+		files:           make(map[string]*prefetchedFile),
+		inflight:        make(map[string]*inflightFetch),
+	}
+
+	if _, err := mgr.downloadTrackFile(context.Background(), fs, "oversized-chunked"); err == nil || !strings.Contains(err.Error(), "exceeds maximum allowed size") {
+		t.Fatalf("oversized download err = %v, want size limit error", err)
+	}
+	entries, err := os.ReadDir(tempDir)
+	if err == nil && len(entries) != 0 {
+		t.Fatalf("expected temp dir to have no leftover files after oversized download, found %d", len(entries))
+	}
+
+	pf, err := mgr.downloadTrackFile(context.Background(), fs, "small-ok")
+	if err != nil {
+		t.Fatalf("small download err = %v, want nil", err)
+	}
+	if pf.size != 512 {
+		t.Fatalf("small download size = %d, want 512", pf.size)
+	}
+}
+
+func TestFederatedCleanupAndShutdownRaceSafe(t *testing.T) {
+	remoteHTTP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/rest/onzoku/sessions/guest/track":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"track": map[string]any{"id": r.URL.Query().Get("id"), "suffix": "mp3"},
+			})
+		case "/rest/onzoku/sessions/guest/stream":
+			w.Header().Set("Content-Type", "audio/mpeg")
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(10 * time.Millisecond):
+				_, _ = w.Write([]byte("audio-data"))
+			}
+		case "/rest/onzoku/sessions/guest/leave":
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer remoteHTTP.Close()
+
+	hub := NewSharedSessionHub()
+	mgr := NewFederatedSessionManager(hub, t.TempDir(), true, true, 10, nil)
+
+	sessCtx, sessCancel := context.WithCancel(context.Background())
+	tempDir := filepath.Join(mgr.baseTempDir(), "race-sess")
+	if err := os.MkdirAll(tempDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fs := &federatedSession{
+		localSessionID:  "race-sess",
+		remoteServer:    strings.TrimRight(remoteHTTP.URL, "/"),
+		remoteSessionID: "remote-race",
+		remoteJoinCode:  "RACE11",
+		tempDir:         tempDir,
+		ctx:             sessCtx,
+		cancel:          sessCancel,
+		tracks:          make(map[string]*types.Child),
+		files:           make(map[string]*prefetchedFile),
+		inflight:        make(map[string]*inflightFetch),
+		queue:           []string{"t1", "t2", "t3"},
+		currentIdx:      0,
+	}
+	mgr.mu.Lock()
+	mgr.sessions["race-sess"] = fs
+	mgr.mu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 20; i++ {
+			mgr.prefetchLookahead(fs)
+			_, _ = mgr.ensureTrackFileForSession(context.Background(), fs, "t"+strconv.Itoa(i%3+1))
+		}
+	}()
+
+	time.Sleep(5 * time.Millisecond)
+	mgr.Shutdown()
+	<-done
+
+	if _, err := os.Stat(tempDir); !os.IsNotExist(err) {
+		t.Fatalf("expected tempDir %s removed after Shutdown, stat err=%v", tempDir, err)
+	}
+}
+
+func TestGuestSessionEndpointsRejectOversizedJSONBody(t *testing.T) {
+	srv := newTestServer(t)
+	defer srv.Shutdown()
+	router := srv.Router()
+
+	oversized := `{"code":"` + strings.Repeat("A", maxJSONBodyBytes+1024) + `"}`
+	for _, path := range []string{
+		"/rest/onzoku/sessions/guest/join",
+		"/rest/onzoku/sessions/guest/command",
+		"/rest/onzoku/sessions/guest/leave",
+	} {
+		req := httptest.NewRequest(http.MethodPost, "http://localhost"+path, strings.NewReader(oversized))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusRequestEntityTooLarge {
+			t.Errorf("POST %s with oversized body: status = %d, want %d (body=%s)", path, rec.Code, http.StatusRequestEntityTooLarge, rec.Body.String())
+		}
 	}
 }

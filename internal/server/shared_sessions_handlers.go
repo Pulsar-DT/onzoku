@@ -64,7 +64,7 @@ func (s *Server) onzokuSessionsCreateHandler(w http.ResponseWriter, r *http.Requ
 	}
 	var req CreateSessionRequest
 	if err := decodeJSONBody(r, &req); err != nil {
-		writeSessionError(w, fmt.Errorf("%w: invalid JSON body", errSessionBadRequest))
+		writeSessionBodyError(w, err)
 		return
 	}
 	sess, serverNowMs, err := s.sharedSessions.Create(user.Username, req)
@@ -90,7 +90,7 @@ func (s *Server) onzokuSessionsJoinHandler(w http.ResponseWriter, r *http.Reques
 	}
 	var req JoinSessionRequest
 	if err := decodeJSONBody(r, &req); err != nil {
-		writeSessionError(w, fmt.Errorf("%w: invalid JSON body", errSessionBadRequest))
+		writeSessionBodyError(w, err)
 		return
 	}
 
@@ -150,7 +150,7 @@ func (s *Server) onzokuSessionsLeaveHandler(w http.ResponseWriter, r *http.Reque
 	}
 	var req LeaveSessionRequest
 	if err := decodeJSONBody(r, &req); err != nil {
-		writeSessionError(w, fmt.Errorf("%w: invalid JSON body", errSessionBadRequest))
+		writeSessionBodyError(w, err)
 		return
 	}
 	sess, deleted, serverNowMs, err := s.sharedSessions.Leave(user.Username, req)
@@ -181,7 +181,7 @@ func (s *Server) onzokuSessionsCommandHandler(w http.ResponseWriter, r *http.Req
 	}
 	var req SessionCommandRequest
 	if err := decodeJSONBody(r, &req); err != nil {
-		writeSessionError(w, fmt.Errorf("%w: invalid JSON body", errSessionBadRequest))
+		writeSessionBodyError(w, err)
 		return
 	}
 	if s.sharedSessions.IsFederatedSession(req.SessionID) {
@@ -317,14 +317,28 @@ func (s *Server) onzokuSessionsEventsHandler(w http.ResponseWriter, r *http.Requ
 	})
 }
 
+func writeSessionBodyError(w http.ResponseWriter, err error) {
+	var maxBytesErr *http.MaxBytesError
+	if errors.Is(err, errRequestBodyTooLarge) || errors.As(err, &maxBytesErr) {
+		writeOnzokuJSON(w, http.StatusRequestEntityTooLarge, map[string]any{
+			"ok":    false,
+			"code":  subsonic.ErrGeneric,
+			"error": "request body too large",
+		})
+		return
+	}
+	writeSessionError(w, fmt.Errorf("%w: invalid JSON body", errSessionBadRequest))
+}
+
 func (s *Server) onzokuSessionsGuestJoinHandler(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeOnzokuError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
 	var req GuestJoinRequest
 	if err := decodeJSONBody(r, &req); err != nil {
-		writeSessionError(w, fmt.Errorf("%w: invalid JSON body", errSessionBadRequest))
+		writeSessionBodyError(w, err)
 		return
 	}
 	sess, guestToken, serverNowMs, err := s.sharedSessions.JoinGuest(req)
@@ -367,9 +381,10 @@ func (s *Server) onzokuSessionsGuestCommandHandler(w http.ResponseWriter, r *htt
 		writeOnzokuError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
 	var req GuestCommandRequest
 	if err := decodeJSONBody(r, &req); err != nil {
-		writeSessionError(w, fmt.Errorf("%w: invalid JSON body", errSessionBadRequest))
+		writeSessionBodyError(w, err)
 		return
 	}
 	sess, serverNowMs, err := s.sharedSessions.ExecuteGuestCommand(req)
@@ -388,9 +403,10 @@ func (s *Server) onzokuSessionsGuestLeaveHandler(w http.ResponseWriter, r *http.
 		writeOnzokuError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
 	var req GuestLeaveRequest
 	if err := decodeJSONBody(r, &req); err != nil {
-		writeSessionError(w, fmt.Errorf("%w: invalid JSON body", errSessionBadRequest))
+		writeSessionBodyError(w, err)
 		return
 	}
 	sess, deleted, serverNowMs, err := s.sharedSessions.LeaveGuest(req)

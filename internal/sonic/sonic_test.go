@@ -967,3 +967,139 @@ while True:
 	}
 	_ = proc.Close()
 }
+
+func TestManagerInstallCancelledOnClose(t *testing.T) {
+	dataDir := t.TempDir()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	m := NewManager(dataDir, nil, logger)
+	m.SetLookPath(fakeLookPath(map[string]string{
+		"python3": "/usr/bin/python3",
+		"ffmpeg":  "/usr/bin/ffmpeg",
+	}))
+
+	started := make(chan struct{})
+	m.SetRunner(&fakeRunner{
+		fn: func(ctx context.Context, cmd string, args []string, stdin []byte) ([]byte, []byte, error) {
+			select {
+			case <-started:
+			default:
+				close(started)
+			}
+			<-ctx.Done()
+			return nil, nil, ctx.Err()
+		},
+	})
+
+	if err := m.Install(context.Background()); err != nil {
+		t.Fatalf("Install: %v", err)
+	}
+
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for install runner to start")
+	}
+
+	closed := make(chan struct{})
+	go func() {
+		m.Close()
+		close(closed)
+	}()
+
+	select {
+	case <-closed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close() hung waiting for in-flight Install")
+	}
+
+	if st := m.Status(context.Background()); st.Installing {
+		t.Fatalf("expected Installing=false after Close, got %+v", st)
+	}
+	if err := m.Install(context.Background()); err == nil {
+		t.Fatal("expected Install after Close to return error")
+	}
+}
+
+func TestManagerInstallAndStartAnalysisMutuallyExclusive(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	store := openTestStore(t)
+	seedTestTracks(t, ctx, store)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	m := NewManager(dataDir, store, logger)
+	createFakeVenv(t, m)
+	m.SetLookPath(fakeLookPath(map[string]string{
+		"python3": "/usr/bin/python3",
+		"ffmpeg":  "/usr/bin/ffmpeg",
+	}))
+
+	// Case 1: Analysis running -> Install must be rejected.
+	analyzeStarted := make(chan struct{})
+	releaseAnalyze := make(chan struct{})
+	var startOnce sync.Once
+	m.SetWorkerStarter(&fakeWorkerStarter{
+		startFn: func(ctx context.Context, pythonPath, analyzerPath string, env []string) (WorkerProcess, error) {
+			return &fakeWorkerProc{
+				analyzeFn: func(ctx context.Context, trackPath string, duration float64) (*AnalysisResult, error) {
+					startOnce.Do(func() { close(analyzeStarted) })
+					select {
+					case <-releaseAnalyze:
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+					return &AnalysisResult{
+						Embedding: []float32{1, 0, 0, 0},
+						Mood:      "chill",
+					}, nil
+				},
+			}, nil
+		},
+	})
+
+	if err := m.StartAnalysis(ctx, false); err != nil {
+		t.Fatalf("StartAnalysis: %v", err)
+	}
+	select {
+	case <-analyzeStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for analysis worker to start")
+	}
+
+	if err := m.Install(ctx); err == nil || !strings.Contains(err.Error(), "analysis is running") {
+		t.Fatalf("Install while analyzing err = %v, want 'analysis is running'", err)
+	}
+	close(releaseAnalyze)
+	m.Wait()
+
+	// Case 2: Install running -> StartAnalysis must be rejected.
+	installStarted := make(chan struct{})
+	releaseInstall := make(chan struct{})
+	var installOnce sync.Once
+	m.SetRunner(&fakeRunner{
+		fn: func(ctx context.Context, cmd string, args []string, stdin []byte) ([]byte, []byte, error) {
+			installOnce.Do(func() { close(installStarted) })
+			select {
+			case <-releaseInstall:
+			case <-ctx.Done():
+				return nil, nil, ctx.Err()
+			}
+			return nil, nil, errors.New("aborted for test")
+		},
+	})
+
+	if err := m.Install(ctx); err != nil {
+		t.Fatalf("Install: %v", err)
+	}
+	select {
+	case <-installStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for install to start")
+	}
+
+	if err := m.StartAnalysis(ctx, true); err == nil || !strings.Contains(err.Error(), "installation is in progress") {
+		t.Fatalf("StartAnalysis while installing err = %v, want 'installation is in progress'", err)
+	}
+	close(releaseInstall)
+	m.Wait()
+}

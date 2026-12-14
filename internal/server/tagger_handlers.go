@@ -38,13 +38,29 @@ func writeTaggerError(w http.ResponseWriter, status int, msg string) {
 	})
 }
 
+const maxJSONBodyBytes = 1 << 20 // 1 MiB
+
+var errRequestBodyTooLarge = errors.New("request body too large")
+
 func decodeJSONBody(r *http.Request, dst any) error {
+	return decodeJSONBodyLimited(r, dst, maxJSONBodyBytes)
+}
+
+func decodeJSONBodyLimited(r *http.Request, dst any, maxBytes int64) error {
 	if r.Body == nil {
 		return io.EOF
 	}
-	dec := json.NewDecoder(r.Body)
+	lr := &io.LimitedReader{R: r.Body, N: maxBytes + 1}
+	dec := json.NewDecoder(lr)
 	if err := dec.Decode(dst); err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if lr.N <= 0 || errors.As(err, &maxBytesErr) {
+			return errRequestBodyTooLarge
+		}
 		return err
+	}
+	if lr.N <= 0 {
+		return errRequestBodyTooLarge
 	}
 	return nil
 }

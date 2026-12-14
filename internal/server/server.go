@@ -649,8 +649,7 @@ func (s *Server) Shutdown() {
 			s.tagger.Wait()
 		}
 		if s.sonic != nil {
-			s.sonic.StopAnalysis()
-			s.sonic.Wait()
+			s.sonic.Close()
 		}
 
 		s.bgWG.Wait()

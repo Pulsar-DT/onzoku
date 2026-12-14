@@ -33,7 +33,8 @@ const (
 	federatedRequestTimeout  = 15 * time.Second
 	federatedLeaveTimeout    = 2 * time.Second
 	federatedDefaultCacheMB  = 500
-	federatedMaxResponseSize = 4 << 20 // 4 MiB for JSON responses
+	federatedMaxResponseSize = 4 << 20   // 4 MiB for JSON responses
+	federatedMaxTrackBytes   = 512 << 20 // 512 MiB per-track download cap
 )
 
 func formatFederatedTrackID(localSessionID, remoteTrackID string) string {
@@ -217,6 +218,7 @@ type federatedSession struct {
 	prefetchWG sync.WaitGroup
 
 	mu         sync.Mutex
+	closed     bool
 	tracks     map[string]*types.Child
 	files      map[string]*prefetchedFile
 	inflight   map[string]*inflightFetch
@@ -235,10 +237,11 @@ type FederatedSessionManager struct {
 	httpClient    *http.Client
 	log           *slog.Logger
 
-	mu       sync.Mutex
-	sessions map[string]*federatedSession // localSessionID -> session
-	byRemote map[string]string            // remoteServer+"\x00"+remoteSessionID -> localSessionID
-	byCode   map[string]string            // remoteServer+"\x00"+joinCode -> localSessionID
+	mu           sync.Mutex
+	shuttingDown bool
+	sessions     map[string]*federatedSession // localSessionID -> session
+	byRemote     map[string]string            // remoteServer+"\x00"+remoteSessionID -> localSessionID
+	byCode       map[string]string            // remoteServer+"\x00"+joinCode -> localSessionID
 
 	wg sync.WaitGroup
 }
@@ -372,12 +375,15 @@ func (m *FederatedSessionManager) JoinRemote(ctx context.Context, remoteServerUR
 
 	// Double-check for concurrent join to the same remote session.
 	m.mu.Lock()
+	if m.shuttingDown {
+		m.mu.Unlock()
+		go m.bestEffortRemoteLeave(remoteBase, remoteResp.Session.ID, remoteDeviceID, code, remoteResp.GuestToken)
+		return SharedSession{}, 0, fmt.Errorf("%w: federated session manager is shutting down", errSessionNotFound)
+	}
 	if dupLocalID, exists := m.byRemote[remoteKey]; exists {
 		m.mu.Unlock()
 		go m.bestEffortRemoteLeave(remoteBase, remoteResp.Session.ID, remoteDeviceID, code, remoteResp.GuestToken)
-		if snap, nowMs, jerr := m.hub.JoinExistingFederated(dupLocalID, localUser, deviceReq); jerr == nil {
-			return snap, nowMs, nil
-		}
+		return m.hub.JoinExistingFederated(dupLocalID, localUser, deviceReq)
 	}
 
 	tempDir := filepath.Join(m.baseTempDir(), localSessionID)
@@ -411,12 +417,12 @@ func (m *FederatedSessionManager) JoinRemote(ctx context.Context, remoteServerUR
 	m.sessions[localSessionID] = fs
 	m.byRemote[remoteKey] = localSessionID
 	m.byCode[codeKey] = localSessionID
+	m.wg.Add(1)
 	m.mu.Unlock()
 
 	localSnap, nowMs := m.hub.RegisterFederatedSession(localSessionID, remoteBase, remoteResp.Session, localUser, deviceReq)
 
 	// Open ONE upstream SSE stream for this federated session.
-	m.wg.Add(1)
 	go m.runUpstreamSSE(fs)
 
 	// Start lookahead prefetch for currentIndex, currentIndex+1, currentIndex+2.
@@ -519,6 +525,10 @@ func (m *FederatedSessionManager) CleanupSession(localSessionID string) {
 	}
 	m.mu.Unlock()
 
+	fs.mu.Lock()
+	fs.closed = true
+	fs.mu.Unlock()
+
 	fs.cancel()
 	m.hub.CloseFederatedSession(localSessionID)
 	m.bestEffortRemoteLeave(fs.remoteServer, fs.remoteSessionID, fs.remoteDeviceID, fs.remoteJoinCode, fs.guestToken)
@@ -533,6 +543,7 @@ func (m *FederatedSessionManager) CleanupSession(localSessionID string) {
 // Shutdown cleans up all active federated sessions and waits for background goroutines to exit.
 func (m *FederatedSessionManager) Shutdown() {
 	m.mu.Lock()
+	m.shuttingDown = true
 	ids := make([]string, 0, len(m.sessions))
 	for id := range m.sessions {
 		ids = append(ids, id)
@@ -544,6 +555,27 @@ func (m *FederatedSessionManager) Shutdown() {
 	}
 	m.wg.Wait()
 	_ = os.RemoveAll(m.baseTempDir())
+}
+
+// tryStartSessionTask atomically checks that neither the manager nor the session is shutting down
+// before incrementing both WaitGroups, preventing Add/Wait races and post-cleanup temp dir writes.
+func (m *FederatedSessionManager) tryStartSessionTask(fs *federatedSession) bool {
+	m.mu.Lock()
+	if m.shuttingDown {
+		m.mu.Unlock()
+		return false
+	}
+	fs.mu.Lock()
+	if fs.closed {
+		fs.mu.Unlock()
+		m.mu.Unlock()
+		return false
+	}
+	m.wg.Add(1)
+	fs.prefetchWG.Add(1)
+	fs.mu.Unlock()
+	m.mu.Unlock()
+	return true
 }
 
 func (m *FederatedSessionManager) getSession(localSessionID string) *federatedSession {
@@ -693,6 +725,10 @@ func (m *FederatedSessionManager) prefetchLookahead(fs *federatedSession) {
 		return
 	}
 	fs.mu.Lock()
+	if fs.closed {
+		fs.mu.Unlock()
+		return
+	}
 	var targets []string
 	for offset := 0; offset < federatedLookaheadCount; offset++ {
 		idx := fs.currentIdx + offset
@@ -705,6 +741,10 @@ func (m *FederatedSessionManager) prefetchLookahead(fs *federatedSession) {
 	for _, remoteTrackID := range targets {
 		tid := remoteTrackID
 		fs.mu.Lock()
+		if fs.closed {
+			fs.mu.Unlock()
+			return
+		}
 		_, haveFile := fs.files[tid]
 		_, inFlight := fs.inflight[tid]
 		fs.mu.Unlock()
@@ -712,8 +752,9 @@ func (m *FederatedSessionManager) prefetchLookahead(fs *federatedSession) {
 			continue
 		}
 
-		m.wg.Add(1)
-		fs.prefetchWG.Add(1)
+		if !m.tryStartSessionTask(fs) {
+			return
+		}
 		go func() {
 			defer m.wg.Done()
 			defer fs.prefetchWG.Done()
@@ -767,6 +808,10 @@ func (m *FederatedSessionManager) fetchTrackMetadata(ctx context.Context, fs *fe
 
 func (m *FederatedSessionManager) ensureTrackFileForSession(ctx context.Context, fs *federatedSession, remoteTrackID string) (*prefetchedFile, error) {
 	fs.mu.Lock()
+	if fs.closed {
+		fs.mu.Unlock()
+		return nil, errSessionNotFound
+	}
 	if pf, ok := fs.files[remoteTrackID]; ok {
 		if _, err := os.Stat(pf.path); err == nil {
 			pf.lastAccess = time.Now()
@@ -796,8 +841,14 @@ func (m *FederatedSessionManager) ensureTrackFileForSession(ctx context.Context,
 
 	// Run the download under fs.ctx so client cancellation doesn't abort a shared prefetch,
 	// while session cleanup cancels it immediately.
-	m.wg.Add(1)
-	fs.prefetchWG.Add(1)
+	if !m.tryStartSessionTask(fs) {
+		fs.mu.Lock()
+		inf.err = errSessionNotFound
+		delete(fs.inflight, remoteTrackID)
+		close(inf.done)
+		fs.mu.Unlock()
+		return nil, errSessionNotFound
+	}
 	go func() {
 		defer m.wg.Done()
 		defer fs.prefetchWG.Done()
@@ -830,6 +881,16 @@ func (m *FederatedSessionManager) ensureTrackFileForSession(ctx context.Context,
 	}
 }
 
+func (m *FederatedSessionManager) maxTrackDownloadBytes() int64 {
+	m.mu.Lock()
+	limit := m.maxCacheBytes
+	m.mu.Unlock()
+	if limit <= 0 || limit > federatedMaxTrackBytes {
+		return federatedMaxTrackBytes
+	}
+	return limit
+}
+
 func (m *FederatedSessionManager) downloadTrackFile(ctx context.Context, fs *federatedSession, remoteTrackID string) (*prefetchedFile, error) {
 	// Best-effort fetch metadata first so we know the file suffix for Content-Type/transcoding.
 	var metaSuffix string
@@ -858,6 +919,11 @@ func (m *FederatedSessionManager) downloadTrackFile(ctx context.Context, fs *fed
 		return nil, mapHTTPStatusToSessionError(resp.StatusCode, "remote stream")
 	}
 
+	maxBytes := m.maxTrackDownloadBytes()
+	if resp.ContentLength > maxBytes {
+		return nil, fmt.Errorf("remote track exceeds maximum allowed size (%d > %d bytes)", resp.ContentLength, maxBytes)
+	}
+
 	contentType := resp.Header.Get("Content-Type")
 	suffix := metaSuffix
 	if suffix == "" {
@@ -879,13 +945,16 @@ func (m *FederatedSessionManager) downloadTrackFile(ctx context.Context, fs *fed
 		}
 	}()
 
-	written, copyErr := io.Copy(tmpFile, resp.Body)
+	written, copyErr := io.Copy(tmpFile, io.LimitReader(resp.Body, maxBytes+1))
 	closeErr := tmpFile.Close()
 	if copyErr != nil {
 		return nil, copyErr
 	}
 	if closeErr != nil {
 		return nil, closeErr
+	}
+	if written > maxBytes {
+		return nil, fmt.Errorf("remote track exceeds maximum allowed size (%d bytes)", maxBytes)
 	}
 
 	sum := sha256.Sum256([]byte(remoteTrackID))

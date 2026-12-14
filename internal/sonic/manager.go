@@ -69,6 +69,8 @@ type Manager struct {
 	running        bool
 	currentTrack   string
 	cancelAnalysis context.CancelFunc
+	cancelInstall  context.CancelFunc
+	closed         bool
 
 	wg sync.WaitGroup
 }
@@ -265,9 +267,17 @@ func (m *Manager) Status(ctx context.Context) Status {
 // Install asynchronously creates the managed venv and installs numpy and scipy.
 func (m *Manager) Install(ctx context.Context) error {
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return errors.New("sonic manager is closed")
+	}
 	if m.installing {
 		m.mu.Unlock()
 		return errors.New("sonic analyzer installation is already in progress")
+	}
+	if m.running {
+		m.mu.Unlock()
+		return errors.New("cannot install while analysis is running")
 	}
 	lookPath := m.lookPath
 	runner := m.runner
@@ -278,23 +288,41 @@ func (m *Manager) Install(ctx context.Context) error {
 		return fmt.Errorf("python3 not found in PATH: %w", err)
 	}
 
+	bgCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Minute)
+
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		cancel()
+		return errors.New("sonic manager is closed")
+	}
 	if m.installing {
 		m.mu.Unlock()
+		cancel()
 		return errors.New("sonic analyzer installation is already in progress")
+	}
+	if m.running {
+		m.mu.Unlock()
+		cancel()
+		return errors.New("cannot install while analysis is running")
 	}
 	m.installing = true
 	m.installed = false
 	m.installChecked = false
 	m.installLog = ""
 	m.lastError = ""
+	m.cancelInstall = cancel
+	m.wg.Add(1)
 	m.mu.Unlock()
 
-	m.wg.Add(1)
 	go func() {
 		defer m.wg.Done()
-		bgCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Minute)
-		defer cancel()
+		defer func() {
+			cancel()
+			m.mu.Lock()
+			m.cancelInstall = nil
+			m.mu.Unlock()
+		}()
 
 		var logBuf strings.Builder
 		appendLog := func(line string) {
@@ -414,6 +442,10 @@ func (m *Manager) StartAnalysis(ctx context.Context, force bool) error {
 	}
 
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return errors.New("sonic manager is closed")
+	}
 	if m.running {
 		m.mu.Unlock()
 		return errors.New("sonic analysis is already running")
@@ -440,18 +472,28 @@ func (m *Manager) StartAnalysis(ctx context.Context, force bool) error {
 	bgCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		cancel()
+		return errors.New("sonic manager is closed")
+	}
 	if m.running {
 		m.mu.Unlock()
 		cancel()
 		return errors.New("sonic analysis is already running")
 	}
+	if m.installing {
+		m.mu.Unlock()
+		cancel()
+		return errors.New("sonic analyzer installation is in progress")
+	}
 	m.running = true
 	m.currentTrack = ""
 	m.lastError = ""
 	m.cancelAnalysis = cancel
+	m.wg.Add(1)
 	m.mu.Unlock()
 
-	m.wg.Add(1)
 	go func() {
 		defer m.wg.Done()
 		defer func() {
@@ -650,6 +692,33 @@ func (m *Manager) StopAnalysis() {
 	if cancel != nil {
 		cancel()
 	}
+}
+
+// StopInstall cancels any in-progress installation.
+func (m *Manager) StopInstall() {
+	m.mu.Lock()
+	cancel := m.cancelInstall
+	m.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+// Close cancels any in-progress installation or analysis and waits for all background tasks to finish.
+func (m *Manager) Close() {
+	m.mu.Lock()
+	m.closed = true
+	cancelInstall := m.cancelInstall
+	cancelAnalysis := m.cancelAnalysis
+	m.mu.Unlock()
+
+	if cancelInstall != nil {
+		cancelInstall()
+	}
+	if cancelAnalysis != nil {
+		cancelAnalysis()
+	}
+	m.wg.Wait()
 }
 
 // AnalyzeTrack runs analyzer.py on a single audio file and returns its parsed AnalysisResult.
