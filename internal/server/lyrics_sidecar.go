@@ -51,6 +51,23 @@ func (sc sidecarLyrics) primaryPath() string {
 	return sc.LyricFilePath
 }
 
+func (sc sidecarLyrics) rank() int {
+	if !sc.found() {
+		return -1
+	}
+	text := strings.TrimSpace(sc.text())
+	if text == "" {
+		return -1
+	}
+	if sc.HasWordSync {
+		return 2
+	}
+	if hasLRC(text) {
+		return 1
+	}
+	return 0
+}
+
 func sidecarBase(audioPath string) string {
 	ext := filepath.Ext(audioPath)
 	if ext == "" {
@@ -287,7 +304,7 @@ func isPermissionOrROFSError(err error) bool {
 	return os.IsPermission(err) || errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EROFS)
 }
 
-func (s *Server) autoSaveSidecarLyrics(track *db.TrackModel, text, lyricFile string) {
+func (s *Server) autoSaveSidecarLyrics(ctx context.Context, track *db.TrackModel, text, lyricFile string) {
 	if track == nil || track.Path == "" || strings.TrimSpace(text) == "" {
 		return
 	}
@@ -295,7 +312,10 @@ func (s *Server) autoSaveSidecarLyrics(track *db.TrackModel, text, lyricFile str
 	if err != nil || st.IsDir() {
 		return
 	}
-	if findSidecarLRCPath(track.Path) != "" {
+	existing := readSidecarLyrics(track.Path)
+	hasWords := strings.TrimSpace(lyricFile) != "" && lyricFileHasWords(lyricFile)
+	newRank := timingRank(lyricFile, hasWords || hasLRC(text), text)
+	if existing.found() && newRank <= existing.rank() {
 		return
 	}
 	lrcPath := sidecarLRCPath(track.Path)
@@ -303,12 +323,15 @@ func (s *Server) autoSaveSidecarLyrics(track *db.TrackModel, text, lyricFile str
 		s.log.Debug("lyrics: sidecar auto-save failed", "path", lrcPath, "err", err)
 		return
 	}
-	if strings.TrimSpace(lyricFile) != "" && lyricFileHasWords(lyricFile) {
+	if hasWords {
 		yamlPath := sidecarLyricFilePath(track.Path)
 		if err := writeSidecarAtomic(yamlPath, []byte(lyricFile)); err != nil {
 			s.log.Debug("lyrics: sidecar lyricsfile auto-save failed", "path", yamlPath, "err", err)
 		}
+	} else {
+		_ = removeSidecarFiles(track.Path, false, true)
 	}
+	s.syncTrackSidecarLyricsInDB(ctx, track, lrcPath, text)
 }
 
 func stripSidecarEntries(raw []byte) []storedLyricEntry {
@@ -662,12 +685,12 @@ func (s *Server) onzokuLyricsRefetchHandler(w http.ResponseWriter, r *http.Reque
 
 	ctx = s.ctxWithUserLyricPrefs(ctx)
 
+	var prevSidecar sidecarLyrics
 	if track.Path != "" {
-		if err := removeSidecarFiles(track.Path, true, true); err != nil {
-			s.log.Debug("lyrics: refetch remove sidecar failed", "path", track.Path, "err", err)
-		}
+		prevSidecar = readSidecarLyrics(track.Path)
 	}
-	s.syncTrackSidecarLyricsInDB(ctx, track, "", "")
+	prevRank := prevSidecar.rank()
+
 	if s.lyricProv != nil {
 		s.lyricProv.invalidateCache(ctx, track.Artist, track.Title, track.Album)
 	}
@@ -676,7 +699,12 @@ func (s *Server) onzokuLyricsRefetchHandler(w http.ResponseWriter, r *http.Reque
 	text, file, ttml, src := s.resolveLyrics(fetchCtx, track.Artist, track.Title, track.Album, track, true, true)
 
 	hasWords := file != "" && lyricFileHasWords(file)
-	if strings.TrimSpace(text) != "" && isExternalLyricsProvider(src.Source) {
+	newRank := -1
+	if strings.TrimSpace(text) != "" {
+		newRank = timingRank(file, hasWords || src.LineSync || hasLRC(text), text)
+	}
+
+	if strings.TrimSpace(text) != "" && isExternalLyricsProvider(src.Source) && (!prevSidecar.found() || newRank >= prevRank) {
 		if s.lyricProv != nil {
 			env := cacheEnvelope{
 				Text:         text,
@@ -703,11 +731,19 @@ func (s *Server) onzokuLyricsRefetchHandler(w http.ResponseWriter, r *http.Reque
 						if werr := writeSidecarAtomic(yamlPath, []byte(file)); werr != nil {
 							s.log.Debug("lyrics: refetch sidecar lyricsfile write failed", "path", yamlPath, "err", werr)
 						}
+					} else {
+						_ = removeSidecarFiles(track.Path, false, true)
 					}
 					s.syncTrackSidecarLyricsInDB(ctx, track, lrcPath, text)
 				}
 			}
 		}
+	} else if prevSidecar.found() {
+		// Keep existing sidecar lyrics if external providers returned nothing or lower-tier timing.
+		text = prevSidecar.text()
+		file = prevSidecar.LyricFile
+		hasWords = prevSidecar.HasWordSync
+		src.Source = "stored:sidecar"
 	}
 
 	source := src.Source

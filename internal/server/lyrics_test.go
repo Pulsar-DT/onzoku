@@ -1845,4 +1845,33 @@ func TestLyricsEditorEndpointsRawSaveRefetch(t *testing.T) {
 	if rawResp.Source != "stored:sidecar" || !rawResp.HasWordSync || rawResp.LRC == "" || rawResp.LyricFile == "" {
 		t.Fatalf("raw after refetch = %+v; want stored:sidecar with word sync", rawResp)
 	}
+
+	// 7. POST /rest/onzoku/lyrics/refetch preserves existing word-synced sidecar if providers return nothing or lower-tier lyrics.
+	srv.lyricProv = newTestLyricsProvider("http://127.0.0.1:1", t.TempDir())
+	w = doReq(http.MethodPost, "/rest/onzoku/lyrics/refetch.view?"+authQ(adminKey), bytes.NewReader(refetchBody), "application/json")
+	if w.Code != http.StatusOK {
+		t.Fatalf("POST refetch (provider miss) = %d %s", w.Code, w.Body.String())
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &refetchResp); err != nil {
+		t.Fatalf("decode refetch (provider miss): %v", err)
+	}
+	if refetchResp.Source != "stored:sidecar" || !refetchResp.HasWordSync || refetchResp.LRC == "" || refetchResp.LyricFile == "" {
+		t.Fatalf("refetch on provider miss should preserve existing word-sync sidecar, got: %+v", refetchResp)
+	}
+
+	// 8. autoSaveSidecarLyrics upgrades a plain sidecar when a higher-tier version is fetched.
+	plainAudio := filepath.Join(musicDir, "02 - Upgrade.flac")
+	if err := os.WriteFile(plainAudio, []byte("fake"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	plainLRC := filepath.Join(musicDir, "02 - Upgrade.lrc")
+	if err := os.WriteFile(plainLRC, []byte("Just plain lyrics\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	upTrack := &db.TrackModel{ID: trackID, Path: plainAudio}
+	srv.autoSaveSidecarLyrics(ctx, upTrack, "[00:01.00] Upgraded line\n", wordSyncFile)
+	gotSidecar := readSidecarLyrics(plainAudio)
+	if !gotSidecar.HasWordSync || !strings.Contains(gotSidecar.LRC, "Upgraded line") {
+		t.Fatalf("expected autoSaveSidecarLyrics to upgrade plain sidecar to word-sync, got: %+v", gotSidecar)
+	}
 }

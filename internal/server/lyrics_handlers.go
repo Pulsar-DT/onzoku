@@ -186,8 +186,8 @@ func (s *Server) resolveLyrics(ctx context.Context, artist, title, album string,
 	if !strings.HasPrefix(src.Source, "stored:") && text != "" {
 		src.Instrumental = src.Instrumental || !hasLyricLines(text)
 	}
-	if track != nil && track.Path != "" && text != "" && !traceOpts.SkipCache && !skipStored && isExternalLyricsProvider(src.Source) && !sidecar.hasLRC() {
-		s.autoSaveSidecarLyrics(track, text, file)
+	if track != nil && track.Path != "" && text != "" && !traceOpts.SkipCache && !skipStored && isExternalLyricsProvider(src.Source) {
+		s.autoSaveSidecarLyrics(ctx, track, text, file)
 	}
 	s.log.Debug("lyrics", "artist", artist, "title", title,
 		"source", src.Source, "timing", src.timing(), "cached", src.Cached, "ref", src.Ref)

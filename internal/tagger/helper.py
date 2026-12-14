@@ -203,7 +203,10 @@ def _configure_beets(use_acoustid: bool, acoustid_key: str) -> None:
                 beets.config["acoustid"]["apikey"] = acoustid_key
             beets.config["chroma"]["auto"] = True
             beets.config["plugins"] = ["chroma"]
-            plugins.load_plugins(["chroma"])
+            try:
+                plugins.load_plugins()
+            except TypeError:
+                plugins.load_plugins(["chroma"])
             plugins.find_plugins()
         except Exception as exc:
             print(f"warning: could not initialize chroma/AcoustID plugin: {exc}", file=sys.stderr)
@@ -314,6 +317,26 @@ def _extract_candidates(result: Any) -> list[Any]:
     return []
 
 
+def _call_tag_item(tag_item_fn: Any, item: Any) -> Any:
+    try:
+        from beets.autotag.source import Source
+    except ImportError:
+        Source = None  # type: ignore[assignment]
+    if Source is not None and hasattr(Source, "from_item"):
+        return tag_item_fn(Source.from_item(item))
+    return tag_item_fn(item)
+
+
+def _call_tag_album(tag_album_fn: Any, items: list[Any]) -> Any:
+    try:
+        from beets.autotag.source import Source
+    except ImportError:
+        Source = None  # type: ignore[assignment]
+    if Source is not None and hasattr(Source, "from_items"):
+        return tag_album_fn(Source.from_items(items))
+    return tag_album_fn(items)
+
+
 def cmd_identify(payload: dict[str, Any]) -> dict[str, Any]:
     from beets.autotag import tag_album, tag_item
     from beets.library import Item
@@ -341,7 +364,7 @@ def cmd_identify(payload: dict[str, Any]) -> dict[str, Any]:
     candidates_out: list[dict[str, Any]] = []
 
     if len(items) == 1:
-        res = tag_item(items[0])
+        res = _call_tag_item(tag_item, items[0])
         raw_candidates = _extract_candidates(res)
         before = current_tags[0]
         ext = os.path.splitext(before["path"])[1]
@@ -382,7 +405,7 @@ def cmd_identify(payload: dict[str, Any]) -> dict[str, Any]:
                 }
             )
     else:
-        res = tag_album(items)
+        res = _call_tag_album(tag_album, items)
         raw_candidates = _extract_candidates(res)
         for idx, match in enumerate(raw_candidates):
             dist = _distance_to_float(getattr(match, "distance", 1.0))
