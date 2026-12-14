@@ -44,15 +44,24 @@ EXPOSE 4100
 VOLUME ["/data"]
 ENTRYPOINT ["/usr/local/bin/onzoku"]
 
+FROM alpine:3.22 AS tagger-venv
+RUN apk add --no-cache python3 py3-pip python3-dev gcc g++ musl-dev libffi-dev rust cargo \
+    && python3 -m venv /opt/tagger-venv \
+    && /opt/tagger-venv/bin/pip install --no-cache-dir --upgrade pip \
+    && /opt/tagger-venv/bin/pip install --no-cache-dir beets pyacoustid requests \
+    && /opt/tagger-venv/bin/python -c "import beets, mediafile, acoustid, requests; print('beets', beets.__version__)"
+
 FROM alpine:3.22 AS runtime
 RUN apk add --no-cache ca-certificates tzdata ffmpeg mpv python3 py3-pip chromaprint \
     && addgroup -g 1000 onzoku \
     && adduser -u 1000 -G onzoku -s /sbin/nologin -D onzoku
 COPY --from=build --chown=1000:1000 /out/onzoku /usr/local/bin/onzoku
 COPY --from=build --chown=1000:1000 /out/data/ /data/
+COPY --from=tagger-venv /opt/tagger-venv /opt/tagger-venv
 USER onzoku
 WORKDIR /data
-ENV ONZOKU_DATA=/data
+ENV ONZOKU_DATA=/data \
+    ONZOKU_TAGGER_PYTHON=/opt/tagger-venv/bin/python
 EXPOSE 4100
 VOLUME ["/data"]
 ENTRYPOINT ["/usr/local/bin/onzoku"]

@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -177,9 +178,20 @@ func TestConfigAndQueuePersistence(t *testing.T) {
 		t.Fatalf("expected default path template, got %q", updated.PathTemplate)
 	}
 
+	// Create fake venv python so IdentifyNow sees beets installed.
+	if err := os.MkdirAll(filepath.Dir(m.VenvPython()), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(m.VenvPython(), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
 	// Add a queue item via IdentifyNow with fake runner.
 	m.SetRunner(&fakeRunner{
-		fn: func(_ context.Context, _ string, _ []string, _ []byte) ([]byte, []byte, error) {
+		fn: func(_ context.Context, _ string, args []string, _ []byte) ([]byte, []byte, error) {
+			if len(args) >= 1 && args[0] == "-c" {
+				return []byte("2.4.0\n"), nil, nil
+			}
 			b, err := json.Marshal(identifyOutput{
 				CurrentTags: []TrackTags{{Path: "/music/a.flac", Title: "Old"}},
 				Candidates:  []Candidate{{ID: "c1", Album: "Album", Artist: "Artist", Confidence: 80}},
@@ -369,9 +381,19 @@ func TestApplyWithManualOverridesAndSkipDelete(t *testing.T) {
 		rescanned = libraryID
 	})
 
+	if err := os.MkdirAll(filepath.Dir(m.VenvPython()), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(m.VenvPython(), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
 	var capturedApply applyInput
 	m.SetRunner(&fakeRunner{
 		fn: func(_ context.Context, _ string, args []string, stdin []byte) ([]byte, []byte, error) {
+			if len(args) >= 1 && args[0] == "-c" {
+				return []byte("2.4.0\n"), nil, nil
+			}
 			if len(args) >= 2 && args[1] == "identify" {
 				b, _ := json.Marshal(identifyOutput{
 					CurrentTags: []TrackTags{{Path: "/music/01.flac", Title: "Raw"}},
@@ -579,7 +601,18 @@ func TestInstallFailureRecordsError(t *testing.T) {
 		return "", errors.New("not found")
 	})
 	m.SetRunner(&fakeRunner{
-		fn: func(_ context.Context, cmd string, _ []string, _ []byte) ([]byte, []byte, error) {
+		fn: func(_ context.Context, cmd string, args []string, _ []byte) ([]byte, []byte, error) {
+			if len(args) >= 2 && args[1] == "venv" {
+				// Simulate partial venv created before pip fails.
+				venvPy := filepath.Join(m.VenvPath(), "bin", "python")
+				if err := os.MkdirAll(filepath.Dir(venvPy), 0o755); err != nil {
+					return nil, nil, err
+				}
+				if err := os.WriteFile(venvPy, []byte("#!/bin/sh\n"), 0o755); err != nil {
+					return nil, nil, err
+				}
+				return nil, nil, nil
+			}
 			if strings.HasSuffix(cmd, "pip") {
 				return nil, []byte("network unreachable"), errors.New("exit status 1")
 			}
@@ -591,6 +624,11 @@ func TestInstallFailureRecordsError(t *testing.T) {
 		t.Fatalf("StartInstall: %v", err)
 	}
 	m.Wait()
+
+	// Partial venv must be cleaned up on pip install failure.
+	if _, err := os.Stat(m.VenvPath()); !os.IsNotExist(err) {
+		t.Fatalf("expected partial venv to be removed after pip failure, stat err=%v", err)
+	}
 
 	st := m.Status(context.Background())
 	if st.Installed || st.Installing {
@@ -625,21 +663,32 @@ func TestAutoTagEnabledAndAlbumBatch(t *testing.T) {
 		t.Fatal("expected AutoTagEnabled=false when venv python is missing")
 	}
 
-	// Create fake venv python -> true.
+	// Create fake venv python with broken/missing beets -> AutoTagEnabled must remain false!
 	if err := os.MkdirAll(filepath.Dir(m.VenvPython()), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(m.VenvPython(), []byte("#!/bin/sh\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if !m.AutoTagEnabled() {
-		t.Fatal("expected AutoTagEnabled=true when enabled and venv exists")
+	m.SetRunner(&fakeRunner{
+		fn: func(_ context.Context, _ string, args []string, _ []byte) ([]byte, []byte, error) {
+			if len(args) >= 1 && args[0] == "-c" {
+				return nil, []byte("ModuleNotFoundError: No module named 'beets'"), errors.New("exit status 1")
+			}
+			return nil, nil, errors.New("unexpected")
+		},
+	})
+	if m.AutoTagEnabled() {
+		t.Fatal("expected AutoTagEnabled=false for broken/partial venv where beets probe fails")
 	}
 
 	var capturedIdentify identifyInput
 	var capturedApply applyInput
 	m.SetRunner(&fakeRunner{
 		fn: func(_ context.Context, _ string, args []string, stdin []byte) ([]byte, []byte, error) {
+			if len(args) >= 1 && args[0] == "-c" {
+				return []byte("2.4.0\n"), nil, nil
+			}
 			if len(args) >= 2 && args[1] == "identify" {
 				if err := json.Unmarshal(stdin, &capturedIdentify); err != nil {
 					return nil, nil, err
@@ -688,6 +737,10 @@ func TestAutoTagEnabledAndAlbumBatch(t *testing.T) {
 		},
 	})
 
+	if !m.AutoTagEnabled() {
+		t.Fatal("expected AutoTagEnabled=true when enabled and beets is installed")
+	}
+
 	batchFiles := []string{"/music/Uploads/01.flac", "/music/Uploads/02.flac"}
 	item, err := m.EnqueueUpload(context.Background(), 9, "/music", batchFiles)
 	if err != nil {
@@ -707,5 +760,146 @@ func TestAutoTagEnabledAndAlbumBatch(t *testing.T) {
 	}
 	if rescannedLib != 9 {
 		t.Fatalf("expected rescan for library 9, got %d", rescannedLib)
+	}
+}
+
+func TestIdentifyNowRejectsWhenBeetsNotInstalled(t *testing.T) {
+	dir := t.TempDir()
+	m := NewManager(dir, discardLogger(), nil)
+
+	item, err := m.IdentifyNow(context.Background(), 1, "/music", []string{"/music/a.flac"})
+	if err == nil {
+		t.Fatalf("expected error when beets is not installed, got item %+v", item)
+	}
+	if len(m.Queue()) != 0 {
+		t.Fatalf("expected queue to remain empty when beets is not installed, got %d items", len(m.Queue()))
+	}
+}
+
+func TestPreinstalledTaggerPythonEnv(t *testing.T) {
+	dir := t.TempDir()
+	customPy := filepath.Join(dir, "preinstalled-python")
+	if err := os.WriteFile(customPy, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ONZOKU_TAGGER_PYTHON", customPy)
+
+	m := NewManager(dir, discardLogger(), nil)
+	if got := m.VenvPython(); got != customPy {
+		t.Fatalf("VenvPython() = %q, want %q", got, customPy)
+	}
+}
+
+func TestHelperPyConfigureBeetsPlugins(t *testing.T) {
+	pyBin, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not available")
+	}
+
+	dir := t.TempDir()
+	helperPath := filepath.Join(dir, "helper.py")
+	if err := os.WriteFile(helperPath, helperPy, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	script := `
+import importlib.util, json, shutil, sys, types
+
+spec = importlib.util.spec_from_file_location("helper", sys.argv[1])
+helper = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(helper)
+
+class FakeConfig(dict):
+    def clear(self):
+        super().clear()
+    def read(self, user=False, defaults=True):
+        self["acoustid"] = {}
+        self["chroma"] = {}
+
+def run_case(use_acoustid, has_fpcalc, fail_musicbrainz):
+    cfg = FakeConfig()
+    loaded_calls = []
+    find_calls = []
+
+    beets_mod = types.ModuleType("beets")
+    beets_mod.config = cfg
+
+    plugins_mod = types.ModuleType("beets.plugins")
+    def load_plugins(names=None):
+        names = list(names) if names is not None else list(cfg.get("plugins", []))
+        if fail_musicbrainz and "musicbrainz" in names:
+            raise RuntimeError("no musicbrainz plugin")
+        loaded_calls.append(names)
+    def find_plugins():
+        find_calls.append(list(cfg.get("plugins", [])))
+    plugins_mod.load_plugins = load_plugins
+    plugins_mod.find_plugins = find_plugins
+    beets_mod.plugins = plugins_mod
+
+    sys.modules["beets"] = beets_mod
+    sys.modules["beets.plugins"] = plugins_mod
+    orig_which = shutil.which
+    shutil.which = (lambda name: "/usr/bin/fpcalc" if (has_fpcalc and name == "fpcalc") else None)
+    try:
+        helper._configure_beets(use_acoustid=use_acoustid, acoustid_key="k123")
+    finally:
+        shutil.which = orig_which
+
+    return {
+        "plugins": cfg.get("plugins"),
+        "loaded": loaded_calls,
+        "find": find_calls,
+        "apikey": cfg.get("acoustid", {}).get("apikey", ""),
+    }
+
+results = {
+    "no_acoustid": run_case(False, False, False),
+    "with_acoustid": run_case(True, True, False),
+    "legacy_beets": run_case(True, True, True),
+}
+print(json.dumps(results))
+`
+	cmd := exec.Command(pyBin, "-c", script, helperPath)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("python3 test script failed: %v\noutput: %s", err, string(out))
+	}
+
+	// Extract last JSON line (stderr warnings may precede it in CombinedOutput).
+	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+	jsonLine := lines[len(lines)-1]
+
+	var res map[string]struct {
+		Plugins []string   `json:"plugins"`
+		Loaded  [][]string `json:"loaded"`
+		Find    [][]string `json:"find"`
+		APIKey  string     `json:"apikey"`
+	}
+	if err := json.Unmarshal([]byte(jsonLine), &res); err != nil {
+		t.Fatalf("unmarshal python output %q: %v", jsonLine, err)
+	}
+
+	c1 := res["no_acoustid"]
+	if len(c1.Plugins) != 1 || c1.Plugins[0] != "musicbrainz" {
+		t.Fatalf("no_acoustid plugins = %v, want [musicbrainz]", c1.Plugins)
+	}
+	if len(c1.Loaded) != 1 || len(c1.Find) != 1 {
+		t.Fatalf("no_acoustid expected load_plugins and find_plugins to be called, got loaded=%v find=%v", c1.Loaded, c1.Find)
+	}
+
+	c2 := res["with_acoustid"]
+	if len(c2.Plugins) != 2 || c2.Plugins[0] != "musicbrainz" || c2.Plugins[1] != "chroma" {
+		t.Fatalf("with_acoustid plugins = %v, want [musicbrainz chroma]", c2.Plugins)
+	}
+	if c2.APIKey != "k123" || len(c2.Find) != 1 {
+		t.Fatalf("with_acoustid unexpected: %+v", c2)
+	}
+
+	c3 := res["legacy_beets"]
+	if len(c3.Plugins) != 1 || c3.Plugins[0] != "chroma" {
+		t.Fatalf("legacy_beets plugins = %v, want [chroma]", c3.Plugins)
+	}
+	if len(c3.Find) != 1 {
+		t.Fatalf("legacy_beets expected find_plugins to be called, got %v", c3.Find)
 	}
 }

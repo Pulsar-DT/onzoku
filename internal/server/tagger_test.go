@@ -175,6 +175,12 @@ func TestTaggerAdminLifecycle(t *testing.T) {
 	}
 
 	// 5. POST /rest/onzoku/tagger/identify with fake runner
+	if err := os.MkdirAll(filepath.Dir(srv.tagger.VenvPython()), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(srv.tagger.VenvPython(), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	albumDir := filepath.Join(lib.Path, "TestAlbum")
 	if err := os.MkdirAll(albumDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -221,6 +227,10 @@ func TestTaggerAdminLifecycle(t *testing.T) {
 	}
 	if idResp.Item == nil || idResp.Item.ID == "" || idResp.Item.Status != tagger.QueueStatusPendingReview {
 		t.Fatalf("unexpected identify item: %+v", idResp.Item)
+	}
+	absLibPath, _ := filepath.Abs(lib.Path)
+	if idResp.Item.SourceDir != absLibPath {
+		t.Fatalf("identify SourceDir = %q, want library root %q", idResp.Item.SourceDir, absLibPath)
 	}
 	itemID := idResp.Item.ID
 

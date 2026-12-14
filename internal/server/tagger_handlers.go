@@ -321,7 +321,11 @@ func (s *Server) taggerIdentifyHandler(w http.ResponseWriter, r *http.Request) {
 				libID = lib.ID
 			}
 			if sourceDir == "" {
-				sourceDir = filepath.Dir(resolved)
+				if absLib, aerr := filepath.Abs(lib.Path); aerr == nil {
+					sourceDir = absLib
+				} else {
+					sourceDir = lib.Path
+				}
 			}
 		}
 		if len(files) == 0 {
@@ -377,16 +381,19 @@ func (s *Server) taggerIdentifyHandler(w http.ResponseWriter, r *http.Request) {
 		}
 
 		libID = lib.ID
+		absLibRoot, aerr := filepath.Abs(lib.Path)
+		if aerr != nil {
+			absLibRoot = lib.Path
+		}
+		sourceDir = absLibRoot
 		if !info.IsDir() {
 			ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(targetPath)), ".")
 			if !scanner.IsAudioExt(ext) {
 				writeTaggerError(w, http.StatusBadRequest, "target file is not a supported audio file")
 				return
 			}
-			sourceDir = filepath.Dir(targetPath)
 			files = []string{targetPath}
 		} else {
-			sourceDir = targetPath
 			collected, cerr := collectAudioFilesWithinLibrary(lib.Path, targetPath)
 			if cerr != nil {
 				writeTaggerError(w, http.StatusBadRequest, cerr.Error())

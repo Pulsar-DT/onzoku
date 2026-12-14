@@ -322,6 +322,9 @@ type stubTaggerRunner struct {
 }
 
 func (r *stubTaggerRunner) Run(_ context.Context, _ string, args []string, stdin []byte) ([]byte, []byte, error) {
+	if len(args) >= 1 && args[0] == "-c" {
+		return []byte("2.4.0\n"), nil, nil
+	}
 	if len(args) >= 2 && args[1] == "identify" {
 		var in struct {
 			Files     []string `json:"files"`

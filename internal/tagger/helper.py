@@ -195,21 +195,46 @@ def _configure_beets(use_acoustid: bool, acoustid_key: str) -> None:
 
     beets.config.clear()
     beets.config.read(user=False, defaults=True)
-    beets.config["plugins"] = []
 
+    plugins_list: list[str] = ["musicbrainz"]
     if use_acoustid and shutil.which("fpcalc"):
+        if acoustid_key:
+            beets.config["acoustid"]["apikey"] = acoustid_key
+        beets.config["chroma"]["auto"] = True
+        plugins_list.append("chroma")
+
+    beets.config["plugins"] = plugins_list
+    try:
         try:
-            if acoustid_key:
-                beets.config["acoustid"]["apikey"] = acoustid_key
-            beets.config["chroma"]["auto"] = True
-            beets.config["plugins"] = ["chroma"]
+            plugins.load_plugins(plugins_list)
+        except TypeError:
+            plugins.load_plugins()
+    except Exception as exc:
+        print(
+            f"warning: could not load beets plugins {plugins_list!r}: {exc}",
+            file=sys.stderr,
+        )
+        # Retry individually so e.g. older beets < 2.4 (no 'musicbrainz' plugin) still loads 'chroma'.
+        loaded: list[str] = []
+        for name in plugins_list:
             try:
-                plugins.load_plugins()
-            except TypeError:
-                plugins.load_plugins(["chroma"])
-            plugins.find_plugins()
-        except Exception as exc:
-            print(f"warning: could not initialize chroma/AcoustID plugin: {exc}", file=sys.stderr)
+                beets.config["plugins"] = [name]
+                try:
+                    plugins.load_plugins([name])
+                except TypeError:
+                    plugins.load_plugins()
+                loaded.append(name)
+            except Exception as pexc:
+                print(
+                    f"warning: could not load beets plugin {name!r}: {pexc}",
+                    file=sys.stderr,
+                )
+        beets.config["plugins"] = loaded
+
+    try:
+        plugins.find_plugins()
+    except Exception as exc:
+        print(f"warning: could not initialize beets plugins: {exc}", file=sys.stderr)
 
 
 def _track_info_to_tags(

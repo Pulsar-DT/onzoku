@@ -653,7 +653,14 @@ func (s *Server) uploadHandler(w http.ResponseWriter, r *http.Request) {
 			if len(toEnqueue) > 0 {
 				item, err := s.tagger.EnqueueUpload(s.bgCtx, enqLibID, enqLibPath, toEnqueue)
 				if err != nil {
-					s.log.Warn("tagger: enqueue upload failed", "libraryId", enqLibID, "dir", enqLibPath, "err", err)
+					s.log.Warn("tagger: enqueue upload failed, falling back to direct ingest", "libraryId", enqLibID, "dir", enqLibPath, "err", err)
+					if s.scanner != nil {
+						for _, p := range toEnqueue {
+							if _, ierr := s.ingestUploadedAudio(ctx, p, enqLibPath, filepath.Dir(p), filepath.Base(p), enqLibID); ierr != nil {
+								s.log.Warn("upload: fallback ingest failed", "path", p, "err", ierr)
+							}
+						}
+					}
 				} else if item != nil {
 					taggerStatus = "queued"
 					taggerQueueID = item.ID
@@ -705,11 +712,13 @@ func (s *Server) ingestUploadedAudio(ctx context.Context, tmpPath, uploadRoot, d
 		if matched.Path != cleanDst {
 			oldPath = matched.Path
 		}
-	} else {
+	} else if tmpPath != cleanDst {
 		dst = uniqueUploadPath(destDir, name)
 	}
-	if err := os.Rename(tmpPath, dst); err != nil {
-		return nil, fmt.Errorf("finalize upload: %w", err)
+	if tmpPath != dst {
+		if err := os.Rename(tmpPath, dst); err != nil {
+			return nil, fmt.Errorf("finalize upload: %w", err)
+		}
 	}
 	pf, err := s.scanner.IngestOneWithID(ctx, dst, libID, preserveID)
 	if err != nil {
@@ -1151,6 +1160,7 @@ func (s *Server) onzokuUploadLibraryHandler(w http.ResponseWriter, r *http.Reque
 			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 			return
 		}
+		s.clearAuthCache()
 		s.respondOK(w, r)
 	default:
 		lib, err := s.store.Core.GetLibrary(ctx, libID)

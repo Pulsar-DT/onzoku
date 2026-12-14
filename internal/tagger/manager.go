@@ -22,10 +22,11 @@ import (
 var helperPy []byte
 
 const (
-	configFileName = "tagger-config.json"
-	queueFileName  = "tagger-queue.json"
-	helperFileName = "tagger-helper.py"
-	venvDirName    = "tagger-venv"
+	configFileName          = "tagger-config.json"
+	queueFileName           = "tagger-queue.json"
+	helperFileName          = "tagger-helper.py"
+	venvDirName             = "tagger-venv"
+	defaultSystemVenvPython = "/opt/tagger-venv/bin/python"
 )
 
 // Runner executes external commands (python3, pip, helper.py).
@@ -34,10 +35,23 @@ type Runner interface {
 	Run(ctx context.Context, cmd string, args []string, stdin []byte) (stdout, stderr []byte, err error)
 }
 
-type execRunner struct{}
+type execRunner struct {
+	dataDir string
+}
 
-func (execRunner) Run(ctx context.Context, cmd string, args []string, stdin []byte) ([]byte, []byte, error) {
+func (r execRunner) Run(ctx context.Context, cmd string, args []string, stdin []byte) ([]byte, []byte, error) {
 	c := exec.CommandContext(ctx, cmd, args...)
+	if r.dataDir != "" {
+		cfgDir := filepath.Join(r.dataDir, "tagger-config")
+		cacheDir := filepath.Join(r.dataDir, "tagger-cache")
+		_ = os.MkdirAll(cfgDir, 0o755)
+		_ = os.MkdirAll(cacheDir, 0o755)
+		c.Env = append(os.Environ(),
+			"BEETSDIR="+cfgDir,
+			"XDG_CONFIG_HOME="+cfgDir,
+			"XDG_CACHE_HOME="+cacheDir,
+		)
+	}
 	if len(stdin) > 0 {
 		c.Stdin = bytes.NewReader(stdin)
 	}
@@ -81,7 +95,7 @@ func NewManager(dataDir string, logger *slog.Logger, onRescan func(ctx context.C
 		dataDir:  dataDir,
 		logger:   logger,
 		onRescan: onRescan,
-		runner:   execRunner{},
+		runner:   execRunner{dataDir: dataDir},
 		lookPath: exec.LookPath,
 		config:   DefaultConfig(),
 		queue:    make([]*QueueItem, 0),
@@ -96,8 +110,9 @@ func NewManager(dataDir string, logger *slog.Logger, onRescan func(ctx context.C
 func (m *Manager) SetRunner(r Runner) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.versionChecked = false
 	if r == nil {
-		m.runner = execRunner{}
+		m.runner = execRunner{dataDir: m.dataDir}
 		return
 	}
 	m.runner = r
@@ -136,8 +151,18 @@ func (m *Manager) VenvPath() string {
 	return filepath.Join(m.dataDir, venvDirName)
 }
 
-// VenvPython returns the path to the python interpreter inside the managed venv.
+// VenvPython returns the path to the python interpreter used for beets.
+// It checks ONZOKU_TAGGER_PYTHON, then /opt/tagger-venv/bin/python, and falls
+// back to the managed venv under dataDir.
 func (m *Manager) VenvPython() string {
+	if envPy := strings.TrimSpace(os.Getenv("ONZOKU_TAGGER_PYTHON")); envPy != "" {
+		if _, err := os.Stat(envPy); err == nil {
+			return envPy
+		}
+	}
+	if _, err := os.Stat(defaultSystemVenvPython); err == nil {
+		return defaultSystemVenvPython
+	}
 	return filepath.Join(m.VenvPath(), "bin", "python")
 }
 
@@ -153,16 +178,63 @@ func (m *Manager) Config() Config {
 	return m.config
 }
 
-// AutoTagEnabled reports whether auto-tagging of uploads is enabled and the managed venv exists.
+// probeInstalledVersion checks whether the tagger python exists and returns the cached or probed beets version.
+func (m *Manager) probeInstalledVersion(ctx context.Context) (venvExists bool, beetsVersion string) {
+	m.mu.RLock()
+	runner := m.runner
+	installing := m.installing
+	versionChecked := m.versionChecked
+	cachedVersion := m.beetsVersion
+	m.mu.RUnlock()
+
+	venvPy := m.VenvPython()
+	_, statErr := os.Stat(venvPy)
+	venvExists = statErr == nil
+
+	beetsVersion = cachedVersion
+	if !venvExists {
+		beetsVersion = ""
+		if cachedVersion != "" || versionChecked {
+			m.mu.Lock()
+			if !m.installing {
+				m.beetsVersion = ""
+				m.versionChecked = false
+			}
+			m.mu.Unlock()
+		}
+		return false, ""
+	}
+	if !installing && !versionChecked {
+		ver, err := probeBeetsVersion(ctx, runner, venvPy)
+		m.mu.Lock()
+		if !m.installing {
+			if err == nil {
+				m.beetsVersion = ver
+				beetsVersion = ver
+			} else {
+				m.beetsVersion = ""
+				beetsVersion = ""
+			}
+			m.versionChecked = true
+		}
+		m.mu.Unlock()
+	}
+	return true, beetsVersion
+}
+
+// AutoTagEnabled reports whether auto-tagging of uploads is enabled and beets is installed.
 func (m *Manager) AutoTagEnabled() bool {
 	m.mu.RLock()
 	enabled := m.config.Enabled
+	installing := m.installing
 	m.mu.RUnlock()
-	if !enabled {
+	if !enabled || installing {
 		return false
 	}
-	_, err := os.Stat(m.VenvPython())
-	return err == nil
+	probeCtx, cancel := context.WithTimeout(m.ctx, 15*time.Second)
+	defer cancel()
+	venvExists, beetsVersion := m.probeInstalledVersion(probeCtx)
+	return venvExists && beetsVersion != ""
 }
 
 // UpdateConfig normalizes and atomically persists the tagger configuration.
@@ -205,45 +277,12 @@ func (m *Manager) GetQueueItem(id string) (*QueueItem, bool) {
 func (m *Manager) Status(ctx context.Context) Status {
 	m.mu.RLock()
 	lookPath := m.lookPath
-	runner := m.runner
-	installing := m.installing
-	versionChecked := m.versionChecked
-	cachedVersion := m.beetsVersion
 	m.mu.RUnlock()
 
 	_, pyErr := lookPath("python3")
 	_, fpErr := lookPath("fpcalc")
 
-	venvPy := m.VenvPython()
-	_, statErr := os.Stat(venvPy)
-	venvExists := statErr == nil
-
-	beetsVersion := cachedVersion
-	if !venvExists {
-		beetsVersion = ""
-		if cachedVersion != "" || versionChecked {
-			m.mu.Lock()
-			if !m.installing {
-				m.beetsVersion = ""
-				m.versionChecked = false
-			}
-			m.mu.Unlock()
-		}
-	} else if !installing && !versionChecked {
-		ver, err := probeBeetsVersion(ctx, runner, venvPy)
-		m.mu.Lock()
-		if !m.installing {
-			if err == nil {
-				m.beetsVersion = ver
-				beetsVersion = ver
-			} else {
-				m.beetsVersion = ""
-				beetsVersion = ""
-			}
-			m.versionChecked = true
-		}
-		m.mu.Unlock()
-	}
+	venvExists, beetsVersion := m.probeInstalledVersion(ctx)
 
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -345,6 +384,7 @@ func (m *Manager) StartInstall(ctx context.Context) error {
 
 		appendLog(fmt.Sprintf("Creating virtual environment at %s...", venvPath))
 		if stdout, stderr, err := runner.Run(bgCtx, pyPath, []string{"-m", "venv", venvPath}, nil); err != nil {
+			_ = os.RemoveAll(venvPath)
 			fail("create venv", stdout, stderr, err)
 			return
 		} else {
@@ -359,6 +399,7 @@ func (m *Manager) StartInstall(ctx context.Context) error {
 		pipPath := m.VenvPip()
 		appendLog("Installing beets, pyacoustid, and requests...")
 		if stdout, stderr, err := runner.Run(bgCtx, pipPath, []string{"install", "--no-cache-dir", "beets", "pyacoustid", "requests"}, nil); err != nil {
+			_ = os.RemoveAll(venvPath)
 			fail("pip install", stdout, stderr, err)
 			return
 		} else {
@@ -371,8 +412,10 @@ func (m *Manager) StartInstall(ctx context.Context) error {
 		}
 
 		appendLog("Verifying beets installation...")
-		ver, err := probeBeetsVersion(bgCtx, runner, m.VenvPython())
+		managedPy := filepath.Join(venvPath, "bin", "python")
+		ver, err := probeBeetsVersion(bgCtx, runner, managedPy)
 		if err != nil {
+			_ = os.RemoveAll(venvPath)
 			fail("verify beets", nil, nil, err)
 			return
 		}
@@ -475,6 +518,7 @@ func (m *Manager) EnqueueUpload(ctx context.Context, libraryID int, sourceDir st
 
 		out, idErr := m.runIdentify(bgCtx, sourceDir, filesCopy)
 		if idErr != nil {
+			m.logger.Warn("tagger background identification failed", "queueId", itemID, "libraryId", libraryID, "err", idErr)
 			m.setQueueError(itemID, idErr)
 			return
 		}
@@ -520,6 +564,16 @@ func (m *Manager) EnqueueUpload(ctx context.Context, libraryID int, sourceDir st
 func (m *Manager) IdentifyNow(ctx context.Context, libraryID int, sourceDir string, files []string) (*QueueItem, error) {
 	if len(files) == 0 {
 		return nil, errors.New("no files provided")
+	}
+
+	m.mu.RLock()
+	installing := m.installing
+	m.mu.RUnlock()
+	if installing {
+		return nil, errors.New("beets installation is in progress")
+	}
+	if venvExists, ver := m.probeInstalledVersion(ctx); !venvExists || ver == "" {
+		return nil, errors.New("beets is not installed")
 	}
 
 	item, err := m.createQueueItem(libraryID, sourceDir, files)

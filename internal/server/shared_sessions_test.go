@@ -2219,3 +2219,131 @@ func TestSharedSessionMetadataCommandsDoNotMutatePositionClock(t *testing.T) {
 			updated.PositionMs, updated.PositionUpdatedAt, origPosMs, origPosUpdatedAt)
 	}
 }
+
+func TestSharedSessionHubRenameAndRemoveUser(t *testing.T) {
+	hub := NewSharedSessionHub()
+	defer hub.Close()
+
+	// Alice owns sessA; Bob joins sessA.
+	sessA, _, err := hub.Create("alice", CreateSessionRequest{
+		Name:        "Alice Room",
+		DeviceID:    "alice-dev",
+		AllowOthers: boolPtr(true),
+		Queue:       []string{"t1"},
+	})
+	if err != nil {
+		t.Fatalf("Create sessA: %v", err)
+	}
+	if _, _, err := hub.Join("bob", JoinSessionRequest{
+		SessionID: sessA.ID,
+		DeviceID:  "bob-dev",
+	}); err != nil {
+		t.Fatalf("Join bob to sessA: %v", err)
+	}
+
+	// Bob owns sessB; Alice joins sessB.
+	sessB, _, err := hub.Create("bob", CreateSessionRequest{
+		Name:        "Bob Room",
+		DeviceID:    "bob-host",
+		AllowOthers: boolPtr(true),
+		Queue:       []string{"t2"},
+	})
+	if err != nil {
+		t.Fatalf("Create sessB: %v", err)
+	}
+	if _, _, err := hub.Join("alice", JoinSessionRequest{
+		SessionID: sessB.ID,
+		DeviceID:  "alice-guest-dev",
+	}); err != nil {
+		t.Fatalf("Join alice to sessB: %v", err)
+	}
+
+	// Subscribe to both sessions to verify broadcasts & channel closures.
+	_, chA, unsubA, _, err := hub.Subscribe(sessA.ID, "bob", "bob-dev")
+	if err != nil {
+		t.Fatalf("Subscribe sessA: %v", err)
+	}
+	defer unsubA()
+	_, chB, unsubB, _, err := hub.Subscribe(sessB.ID, "bob", "bob-host")
+	if err != nil {
+		t.Fatalf("Subscribe sessB: %v", err)
+	}
+	defer unsubB()
+
+	// Rename alice -> alicia.
+	hub.RenameUser("alice", "alicia")
+
+	select {
+	case snapA := <-chA:
+		if snapA.OwnerUsername != "alicia" {
+			t.Fatalf("sessA OwnerUsername = %q, want alicia", snapA.OwnerUsername)
+		}
+		foundAlicia := false
+		for _, d := range snapA.Devices {
+			if d.DeviceID == "alice-dev" && d.Username == "alicia" {
+				foundAlicia = true
+			}
+		}
+		if !foundAlicia {
+			t.Fatalf("sessA devices not updated for alicia: %+v", snapA.Devices)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for sessA rename broadcast")
+	}
+
+	select {
+	case snapB := <-chB:
+		if snapB.OwnerUsername != "bob" {
+			t.Fatalf("sessB OwnerUsername = %q, want bob", snapB.OwnerUsername)
+		}
+		foundAlicia := false
+		for _, d := range snapB.Devices {
+			if d.DeviceID == "alice-guest-dev" && d.Username == "alicia" {
+				foundAlicia = true
+			}
+		}
+		if !foundAlicia {
+			t.Fatalf("sessB devices not updated for alicia: %+v", snapB.Devices)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for sessB rename broadcast")
+	}
+
+	if oldList, _ := hub.ListForUser("alice"); len(oldList) != 0 {
+		t.Fatalf("expected 0 sessions for old username alice, got %d", len(oldList))
+	}
+	if newList, _ := hub.ListForUser("alicia"); len(newList) != 2 {
+		t.Fatalf("expected 2 sessions for new username alicia, got %d", len(newList))
+	}
+
+	// Remove alicia -> sessA (owned by alicia) is deleted & chA closed; alicia's device removed from sessB.
+	hub.RemoveUser("alicia")
+
+	select {
+	case _, ok := <-chA:
+		if ok {
+			t.Fatal("expected chA to be closed when owner alicia is removed")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for chA close")
+	}
+
+	select {
+	case snapB, ok := <-chB:
+		if !ok {
+			t.Fatal("expected sessB to remain open after removing non-owner alicia")
+		}
+		if len(snapB.Devices) != 1 || snapB.Devices[0].Username != "bob" {
+			t.Fatalf("expected only bob device left in sessB, got %+v", snapB.Devices)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for sessB update broadcast after alicia removal")
+	}
+
+	if list, _ := hub.ListForUser("alicia"); len(list) != 0 {
+		t.Fatalf("expected 0 sessions for removed user alicia, got %d", len(list))
+	}
+	if bobList, _ := hub.ListForUser("bob"); len(bobList) != 1 || bobList[0].ID != sessB.ID {
+		t.Fatalf("expected only sessB for bob, got %+v", bobList)
+	}
+}

@@ -463,6 +463,7 @@ func (s *Server) onzokuInviteAcceptHandler(w http.ResponseWriter, r *http.Reques
 
 	ctx := r.Context()
 	var finalUsername string
+	var renamedFrom string
 
 	s.inviteRedeemMu.Lock()
 	err := s.store.ExecTx(ctx, func(ts *db.Store) error {
@@ -492,6 +493,7 @@ func (s *Server) onzokuInviteAcceptHandler(w http.ResponseWriter, r *http.Reques
 					return &inviteHTTPStatusError{status: http.StatusConflict, message: "username already exists"}
 				}
 				oldUsername := user.UserName
+				renamedFrom = oldUsername
 				user.UserName = newUsername
 				if user.Name == "" || user.Name == oldUsername {
 					user.Name = newUsername
@@ -537,6 +539,9 @@ func (s *Server) onzokuInviteAcceptHandler(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	if renamedFrom != "" && finalUsername != "" && renamedFrom != finalUsername && s.sharedSessions != nil {
+		s.sharedSessions.RenameUser(renamedFrom, finalUsername)
+	}
 	s.clearAuthCache()
 	s.inviteLimiter().reset(ip)
 

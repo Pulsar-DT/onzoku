@@ -576,6 +576,126 @@ func (h *SharedSessionHub) Close() {
 	}
 }
 
+// RenameUser updates OwnerUsername and any non-guest device Username matching oldUsername,
+// broadcasting the updated state to subscribers.
+func (h *SharedSessionHub) RenameUser(oldUsername, newUsername string) {
+	if oldUsername == "" || newUsername == "" || oldUsername == newUsername {
+		return
+	}
+
+	var notifyUpdated func(SharedSession)
+	var updatedSnaps []SharedSession
+
+	h.mu.Lock()
+	nowMs := h.nowMs()
+	notifyUpdated = h.onSessionUpdated
+	for _, entry := range h.sessions {
+		changed := false
+		if !entry.session.IsFederated && entry.session.OwnerUsername == oldUsername {
+			entry.session.OwnerUsername = newUsername
+			changed = true
+		}
+		for i := range entry.session.Devices {
+			if !entry.session.Devices[i].IsGuest && entry.session.Devices[i].Username == oldUsername {
+				entry.session.Devices[i].Username = newUsername
+				changed = true
+			}
+		}
+		if changed {
+			entry.session.Revision++
+			entry.session.UpdatedAtMs = nowMs
+			h.broadcastLocked(entry)
+			if notifyUpdated != nil {
+				updatedSnaps = append(updatedSnaps, entry.session.clone())
+			}
+		}
+	}
+	h.mu.Unlock()
+
+	if notifyUpdated != nil {
+		for _, snap := range updatedSnaps {
+			notifyUpdated(snap)
+		}
+	}
+}
+
+// RemoveUser closes sessions owned by username and removes any non-guest devices belonging to username.
+func (h *SharedSessionHub) RemoveUser(username string) {
+	if username == "" {
+		return
+	}
+
+	var notifyDeleted func(string)
+	var notifyUpdated func(SharedSession)
+	var deletedFedIDs []string
+	var updatedSnaps []SharedSession
+
+	h.mu.Lock()
+	nowMs := h.nowMs()
+	notifyDeleted = h.onSessionDeleted
+	notifyUpdated = h.onSessionUpdated
+
+	for id, entry := range h.sessions {
+		if !entry.session.IsFederated && entry.session.OwnerUsername == username {
+			h.deleteSessionLocked(id, entry)
+			continue
+		}
+
+		kept := entry.session.Devices[:0]
+		removedDeviceIDs := make(map[string]bool)
+		for _, d := range entry.session.Devices {
+			if !d.IsGuest && d.Username == username {
+				removedDeviceIDs[d.DeviceID] = true
+			} else {
+				kept = append(kept, d)
+			}
+		}
+		if len(removedDeviceIDs) == 0 {
+			continue
+		}
+
+		entry.session.Devices = kept
+		for sub := range entry.subscribers {
+			if !sub.isGuest && removedDeviceIDs[sub.deviceID] {
+				if !sub.closed {
+					sub.closed = true
+					close(sub.ch)
+				}
+				delete(entry.subscribers, sub)
+			}
+		}
+
+		if len(entry.session.Devices) == 0 {
+			isFed := entry.session.IsFederated
+			h.deleteSessionLocked(id, entry)
+			if isFed && notifyDeleted != nil {
+				deletedFedIDs = append(deletedFedIDs, id)
+			}
+			continue
+		}
+
+		entry.session.LastCommandDeviceID = ""
+		entry.session.Revision++
+		entry.session.UpdatedAtMs = nowMs
+		h.broadcastLocked(entry)
+		if notifyUpdated != nil {
+			updatedSnaps = append(updatedSnaps, entry.session.clone())
+		}
+	}
+	h.mu.Unlock()
+
+	if notifyDeleted != nil {
+		for _, sid := range deletedFedIDs {
+			notifyDeleted(sid)
+		}
+	}
+	if notifyUpdated != nil {
+		for _, snap := range updatedSnaps {
+			notifyUpdated(snap)
+		}
+	}
+}
+
 func (h *SharedSessionHub) reapLocked(nowMs int64) {
 	for id, entry := range h.sessions {
 		activeSubs := make(map[string]bool, len(entry.subscribers))

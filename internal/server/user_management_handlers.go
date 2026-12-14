@@ -293,6 +293,7 @@ func (s *Server) updateUserHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	renamedFrom := ""
 	if newUsername := strings.TrimSpace(q.Get("newUsername")); newUsername != "" && newUsername != user.UserName {
 		if !isValidNewUsername(newUsername) {
 			s.respondError(w, r, &types.Error{
@@ -316,6 +317,7 @@ func (s *Server) updateUserHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		oldUsername := user.UserName
+		renamedFrom = oldUsername
 		user.UserName = newUsername
 		if user.Name == "" || user.Name == oldUsername {
 			user.Name = newUsername
@@ -356,6 +358,9 @@ func (s *Server) updateUserHandler(w http.ResponseWriter, r *http.Request) {
 	if err := s.store.Users.UpdateUser(ctx, user); err != nil {
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 		return
+	}
+	if renamedFrom != "" && s.sharedSessions != nil {
+		s.sharedSessions.RenameUser(renamedFrom, user.UserName)
 	}
 	defer s.clearAuthCache()
 
@@ -431,6 +436,9 @@ func (s *Server) deleteUserHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.queue != nil {
 		s.queue.Clear(user.ID)
+	}
+	if s.sharedSessions != nil {
+		s.sharedSessions.RemoveUser(user.UserName)
 	}
 	if deletedOwnedLib && s.cache != nil {
 		s.cache.Metadata.Clear()
@@ -545,6 +553,7 @@ func (s *Server) onzokuUserAccountHandler(w http.ResponseWriter, r *http.Request
 			return
 		}
 
+		renamedFrom := ""
 		if req.NewUsername != nil {
 			newUsername := strings.TrimSpace(*req.NewUsername)
 			if newUsername != "" && newUsername != user.UserName {
@@ -562,6 +571,7 @@ func (s *Server) onzokuUserAccountHandler(w http.ResponseWriter, r *http.Request
 					return
 				}
 				oldUsername := user.UserName
+				renamedFrom = oldUsername
 				user.UserName = newUsername
 				if user.Name == "" || user.Name == oldUsername {
 					user.Name = newUsername
@@ -590,6 +600,9 @@ func (s *Server) onzokuUserAccountHandler(w http.ResponseWriter, r *http.Request
 		if err := s.store.Users.UpdateUser(ctx, user); err != nil {
 			writeOnzokuError(w, http.StatusInternalServerError, "failed to update account")
 			return
+		}
+		if renamedFrom != "" && s.sharedSessions != nil {
+			s.sharedSessions.RenameUser(renamedFrom, user.UserName)
 		}
 		s.clearAuthCache()
 		writeOnzokuAccount(w, user)
