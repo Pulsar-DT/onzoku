@@ -193,7 +193,6 @@ func (m *Manager) probeInstalledVersion(ctx context.Context) (venvExists bool, b
 
 	beetsVersion = cachedVersion
 	if !venvExists {
-		beetsVersion = ""
 		if cachedVersion != "" || versionChecked {
 			m.mu.Lock()
 			if !m.installing {
