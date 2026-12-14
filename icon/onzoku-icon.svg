@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 84 84" fill="none">
+  <rect x="1" y="1" width="82" height="82" rx="18" fill="#111318" stroke="#222730" stroke-width="2" />
+  <g transform="translate(10, 10)">
+    <path
+      d="M25.36,40.35 A10.5,10.5 0 1,1 19.00,21.50 C26.50,21.50 37.50,42.50 45.00,42.50 A10.5,10.5 0 1,0 38.64,23.65"
+      stroke="#F4F6FA"
+      stroke-width="7.6"
+      stroke-linecap="round"
+      stroke-linejoin="round" />
+    <circle cx="19" cy="32" r="3.2" fill="#2DD4BF" />
+    <circle cx="45" cy="32" r="3.2" fill="#2DD4BF" />
+  </g>
+</svg>

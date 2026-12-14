@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="icon/onzoku-icon.png" alt="Onzoku" width="84" height="84" />
+  <img src="icon/onzoku-icon.svg" alt="Onzoku" width="84" height="84" />
   <h1>Onzoku</h1>
   <p><strong>A fast, self-hosted OpenSubsonic music server written in Go — built as the backend for <a href="https://github.com/RapidFuge/kikite">Kikite</a> (with Kikite Web bundled out of the box), featuring federated listen-along sessions, server-side Discord presence, a multi-worker sonic analyzer, real-time watching, smart playlists, synced lyrics persistence, and visual MusicBrainz tagging.</strong></p>
 
