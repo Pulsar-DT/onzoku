@@ -13,8 +13,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/rapidfuge/onzoku/internal/db"
-	"github.com/rapidfuge/onzoku/internal/scanner"
+	"github.com/pulsar-dt/onzoku/internal/db"
+	"github.com/pulsar-dt/onzoku/internal/scanner"
 )
 
 const (

@@ -4,7 +4,7 @@ import (
 	"sync"
 
 	"github.com/maypok86/otter"
-	"github.com/rapidfuge/onzoku/internal/config"
+	"github.com/pulsar-dt/onzoku/internal/config"
 )
 
 type Manager struct {

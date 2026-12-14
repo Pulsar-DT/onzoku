@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 # Multi-stage static cgo/SQLite FTS5 build with embedded Kikite Web SPA.
 # Kikite Web image only contains static HTML/JS/WASM assets (published as linux/amd64).
-ARG KIKITE_WEB_IMAGE=ghcr.io/rapidfuge/kikite:latest
+ARG KIKITE_WEB_IMAGE=ghcr.io/pulsar-dt/kikite:latest
 FROM --platform=linux/amd64 ${KIKITE_WEB_IMAGE} AS kikite-web
 
 FROM golang:1.26-alpine AS build
@@ -23,9 +23,9 @@ RUN --mount=type=cache,target=/go/pkg/mod \
     fi && \
     CGO_ENABLED=1 GOOS=linux go build -tags "${ONZOKU_TAGS}" -trimpath \
     -ldflags "-s -w -extldflags -static \
-        -X github.com/rapidfuge/onzoku/internal/subsonic.Version=${ONZOKU_VERSION} \
-        -X github.com/rapidfuge/onzoku/internal/subsonic.GitCommit=${ONZOKU_COMMIT} \
-        -X github.com/rapidfuge/onzoku/internal/subsonic.BuildDate=${ONZOKU_BUILDDATE}" \
+        -X github.com/pulsar-dt/onzoku/internal/subsonic.Version=${ONZOKU_VERSION} \
+        -X github.com/pulsar-dt/onzoku/internal/subsonic.GitCommit=${ONZOKU_COMMIT} \
+        -X github.com/pulsar-dt/onzoku/internal/subsonic.BuildDate=${ONZOKU_BUILDDATE}" \
     -o /out/onzoku ./cmd/main \
     && mkdir -p /out/data
 

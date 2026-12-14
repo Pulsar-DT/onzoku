@@ -12,8 +12,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/rapidfuge/onzoku/internal/subsonic"
-	"github.com/rapidfuge/onzoku/internal/types"
+	"github.com/pulsar-dt/onzoku/internal/subsonic"
+	"github.com/pulsar-dt/onzoku/internal/types"
 	"golang.org/x/crypto/bcrypt"
 )
 

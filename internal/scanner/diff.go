@@ -5,7 +5,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/rapidfuge/onzoku/internal/db"
+	"github.com/pulsar-dt/onzoku/internal/db"
 )
 
 // WorkKind is one unit of scanner work.

@@ -5,7 +5,7 @@ import (
 	"math/rand"
 	"sync"
 
-	"github.com/rapidfuge/onzoku/internal/types"
+	"github.com/pulsar-dt/onzoku/internal/types"
 )
 
 var errJukeboxOutOfRange = errors.New("jukebox: index out of range")

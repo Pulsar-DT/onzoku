@@ -6,7 +6,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/rapidfuge/onzoku/internal/logging"
+	"github.com/pulsar-dt/onzoku/internal/logging"
 )
 
 const (

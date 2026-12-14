@@ -12,10 +12,10 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/rapidfuge/onzoku/internal/db"
-	"github.com/rapidfuge/onzoku/internal/scanner"
-	"github.com/rapidfuge/onzoku/internal/subsonic"
-	"github.com/rapidfuge/onzoku/internal/tagger"
+	"github.com/pulsar-dt/onzoku/internal/db"
+	"github.com/pulsar-dt/onzoku/internal/scanner"
+	"github.com/pulsar-dt/onzoku/internal/subsonic"
+	"github.com/pulsar-dt/onzoku/internal/tagger"
 )
 
 type taggerLibraryInfo struct {

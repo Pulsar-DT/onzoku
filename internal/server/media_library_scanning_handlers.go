@@ -3,7 +3,7 @@ package server
 import (
 	"net/http"
 
-	"github.com/rapidfuge/onzoku/internal/subsonic"
+	"github.com/pulsar-dt/onzoku/internal/subsonic"
 )
 
 func (s *Server) getScanStatusHandler(w http.ResponseWriter, r *http.Request) {

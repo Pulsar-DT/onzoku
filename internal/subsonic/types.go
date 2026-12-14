@@ -1,6 +1,6 @@
 package subsonic
 
-import "github.com/rapidfuge/onzoku/internal/types"
+import "github.com/pulsar-dt/onzoku/internal/types"
 
 var (
 	ServerName = "Onzoku"
@@ -8,7 +8,7 @@ var (
 	ApiVersion = "1.16.1"
 	GitCommit  = "unknown"
 	BuildDate  = "unknown"
-	HelpURL    = "https://github.com/rapidfuge/onzoku"
+	HelpURL    = "https://github.com/Pulsar-DT/onzoku"
 )
 
 const (

@@ -13,7 +13,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/rapidfuge/onzoku/internal/subsonic"
+	"github.com/pulsar-dt/onzoku/internal/subsonic"
 )
 
 const (

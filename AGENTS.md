@@ -4,7 +4,7 @@ Guidance for coding agents working in the **Onzoku** repository (`/home/rain/Doc
 
 ## Overview & Repo Map
 
-Onzoku is a self-hosted **OpenSubsonic 1.16.1** music server in Go, serving as the backend for [Kikite](https://github.com/RapidFuge/kikite) (and standard Subsonic clients). It supports both **PostgreSQL** and **SQLite (FTS5)** with strict repository parity.
+Onzoku is a self-hosted **OpenSubsonic 1.16.1** music server in Go, serving as the backend for [Kikite](https://github.com/Pulsar-DT/kikite) (and standard Subsonic clients). It supports both **PostgreSQL** and **SQLite (FTS5)** with strict repository parity.
 
 | Path | Responsibility |
 |---|---|
@@ -87,7 +87,7 @@ SQLite and PostgreSQL share repository SQL via a query rewriter:
 
 ## Key Gotchas & Release Rules
 
-- **Release order (Kikite before Onzoku):** Always release **Kikite first** and wait for Kikite's `docker_web` CI job to finish publishing `ghcr.io/rapidfuge/kikite:latest` **before** tagging/releasing Onzoku — `Dockerfile` embeds the Kikite Web SPA from `ghcr.io/rapidfuge/kikite:latest`.
+- **Release order & automatic Kikite UI rebuilds:** `Dockerfile` embeds the Kikite Web SPA from `ghcr.io/pulsar-dt/kikite:latest` (configurable via `KIKITE_WEB_IMAGE`). When releasing both repos together, release **Kikite first** and wait for Kikite's `docker_web` CI job to finish publishing `ghcr.io/pulsar-dt/kikite:latest` before tagging Onzoku. For Kikite-only releases, Kikite's CI automatically sends a `repository_dispatch` (`kikite-web-updated`) event to Onzoku, which rebuilds and republishes the latest `v*.*.*` Onzoku Docker image with the updated Kikite Web bundle (without creating a new GitHub Release); this can also be triggered manually via `workflow_dispatch`.
 - **Never force-update or rewrite git tags** — always increment `vX.Y.Z` for every release.
 - **Always run `make test` and `make lint`** before committing.
 - **Keep secrets and tokens out of logs and git** — never commit `config.json`, `.env`, `.env.*`, `/data/`, or real credentials/tokens; redact auth parameters and secrets in log output.

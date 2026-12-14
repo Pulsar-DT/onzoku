@@ -14,12 +14,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/rapidfuge/onzoku/internal/config"
-	"github.com/rapidfuge/onzoku/internal/db"
-	"github.com/rapidfuge/onzoku/internal/integrations"
-	"github.com/rapidfuge/onzoku/internal/logging"
-	"github.com/rapidfuge/onzoku/internal/subsonic"
-	"github.com/rapidfuge/onzoku/internal/types"
+	"github.com/pulsar-dt/onzoku/internal/config"
+	"github.com/pulsar-dt/onzoku/internal/db"
+	"github.com/pulsar-dt/onzoku/internal/integrations"
+	"github.com/pulsar-dt/onzoku/internal/logging"
+	"github.com/pulsar-dt/onzoku/internal/subsonic"
+	"github.com/pulsar-dt/onzoku/internal/types"
 )
 
 const testQS = "v=1.16.1&c=test&f=json"

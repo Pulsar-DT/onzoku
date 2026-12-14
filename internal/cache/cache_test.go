@@ -5,7 +5,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/rapidfuge/onzoku/internal/config"
+	"github.com/pulsar-dt/onzoku/internal/config"
 )
 
 func TestCacheNew(t *testing.T) {

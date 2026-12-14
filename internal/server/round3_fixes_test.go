@@ -11,9 +11,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/rapidfuge/onzoku/internal/db"
-	"github.com/rapidfuge/onzoku/internal/subsonic"
-	"github.com/rapidfuge/onzoku/internal/types"
+	"github.com/pulsar-dt/onzoku/internal/db"
+	"github.com/pulsar-dt/onzoku/internal/subsonic"
+	"github.com/pulsar-dt/onzoku/internal/types"
 )
 
 // R3-O2: Federated sessions must mirror ShowInDiscordRPC on both RegisterFederatedSession

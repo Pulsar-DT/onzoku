@@ -7,7 +7,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/rapidfuge/onzoku/internal/types"
+	"github.com/pulsar-dt/onzoku/internal/types"
 )
 
 type Params struct {

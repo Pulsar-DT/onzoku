@@ -4,7 +4,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/rapidfuge/onzoku/internal/db"
+	"github.com/pulsar-dt/onzoku/internal/db"
 )
 
 func TestClassify(t *testing.T) {

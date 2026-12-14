@@ -4,7 +4,7 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/rapidfuge/onzoku/internal/db"
+	"github.com/pulsar-dt/onzoku/internal/db"
 )
 
 func srow(path, typ string, mtime, size int64, hash, mediaID string) db.ScanFileRow {

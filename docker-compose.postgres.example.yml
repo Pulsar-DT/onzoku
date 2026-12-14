@@ -25,7 +25,7 @@ services:
       retries: 12
 
   onzoku:
-    image: ghcr.io/rapidfuge/onzoku:latest
+    image: ghcr.io/pulsar-dt/onzoku:latest
     restart: unless-stopped
     depends_on:
       postgres:

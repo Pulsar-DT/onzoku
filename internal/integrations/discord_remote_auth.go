@@ -18,7 +18,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
-	"github.com/rapidfuge/onzoku/internal/subsonic"
+	"github.com/pulsar-dt/onzoku/internal/subsonic"
 )
 
 const (

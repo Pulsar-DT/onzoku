@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	dbsqlite "github.com/rapidfuge/onzoku/internal/db/sqlite"
+	dbsqlite "github.com/pulsar-dt/onzoku/internal/db/sqlite"
 )
 
 func TestSearchMultilingualAndCJKSubstrings(t *testing.T) {

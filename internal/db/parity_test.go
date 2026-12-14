@@ -14,9 +14,9 @@ import (
 	"testing"
 	"time"
 
-	dbpostgres "github.com/rapidfuge/onzoku/internal/db/postgres"
-	dbsqlite "github.com/rapidfuge/onzoku/internal/db/sqlite"
-	"github.com/rapidfuge/onzoku/internal/types"
+	dbpostgres "github.com/pulsar-dt/onzoku/internal/db/postgres"
+	dbsqlite "github.com/pulsar-dt/onzoku/internal/db/sqlite"
+	"github.com/pulsar-dt/onzoku/internal/types"
 )
 
 type fp struct {

@@ -14,10 +14,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/rapidfuge/onzoku/internal/config"
-	"github.com/rapidfuge/onzoku/internal/db"
-	"github.com/rapidfuge/onzoku/internal/logging"
-	"github.com/rapidfuge/onzoku/internal/subsonic"
+	"github.com/pulsar-dt/onzoku/internal/config"
+	"github.com/pulsar-dt/onzoku/internal/db"
+	"github.com/pulsar-dt/onzoku/internal/logging"
+	"github.com/pulsar-dt/onzoku/internal/subsonic"
 )
 
 func TestMain(m *testing.M) {

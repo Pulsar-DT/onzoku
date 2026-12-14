@@ -16,8 +16,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/rapidfuge/onzoku/internal/db"
-	"github.com/rapidfuge/onzoku/internal/transcode"
+	"github.com/pulsar-dt/onzoku/internal/db"
+	"github.com/pulsar-dt/onzoku/internal/transcode"
 )
 
 var v135Profile = &transcode.Profile{ID: "mp3-320", Format: "mp3", BitRate: 320}

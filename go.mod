@@ -1,4 +1,4 @@
-module github.com/rapidfuge/onzoku
+module github.com/pulsar-dt/onzoku
 
 go 1.26.0
 

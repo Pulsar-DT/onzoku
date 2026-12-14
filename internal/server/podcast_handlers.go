@@ -8,11 +8,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/rapidfuge/onzoku/internal/db"
-	"github.com/rapidfuge/onzoku/internal/podcast"
-	"github.com/rapidfuge/onzoku/internal/scanner"
-	"github.com/rapidfuge/onzoku/internal/subsonic"
-	"github.com/rapidfuge/onzoku/internal/types"
+	"github.com/pulsar-dt/onzoku/internal/db"
+	"github.com/pulsar-dt/onzoku/internal/podcast"
+	"github.com/pulsar-dt/onzoku/internal/scanner"
+	"github.com/pulsar-dt/onzoku/internal/subsonic"
+	"github.com/pulsar-dt/onzoku/internal/types"
 )
 
 func (s *Server) getPodcastsHandler(w http.ResponseWriter, r *http.Request) {

@@ -10,8 +10,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/rapidfuge/onzoku/internal/db"
-	dbsqlite "github.com/rapidfuge/onzoku/internal/db/sqlite"
+	"github.com/pulsar-dt/onzoku/internal/db"
+	dbsqlite "github.com/pulsar-dt/onzoku/internal/db/sqlite"
 )
 
 func almostEqual(a, b, tol float64) bool {

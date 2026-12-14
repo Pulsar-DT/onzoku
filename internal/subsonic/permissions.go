@@ -1,6 +1,6 @@
 package subsonic
 
-import "github.com/rapidfuge/onzoku/internal/types"
+import "github.com/pulsar-dt/onzoku/internal/types"
 
 type Permission int
 

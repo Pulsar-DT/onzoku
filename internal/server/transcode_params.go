@@ -9,8 +9,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/rapidfuge/onzoku/internal/subsonic"
-	"github.com/rapidfuge/onzoku/internal/transcode"
+	"github.com/pulsar-dt/onzoku/internal/subsonic"
+	"github.com/pulsar-dt/onzoku/internal/transcode"
 )
 
 const transcodeParamsTTL = 15 * time.Minute

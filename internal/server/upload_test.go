@@ -17,9 +17,9 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/rapidfuge/onzoku/internal/subsonic"
-	"github.com/rapidfuge/onzoku/internal/tagger"
-	"github.com/rapidfuge/onzoku/internal/types"
+	"github.com/pulsar-dt/onzoku/internal/subsonic"
+	"github.com/pulsar-dt/onzoku/internal/tagger"
+	"github.com/pulsar-dt/onzoku/internal/types"
 )
 
 func readFixture(t *testing.T, rel string) []byte {

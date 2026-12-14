@@ -8,7 +8,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/rapidfuge/onzoku/internal/subsonic"
+	"github.com/pulsar-dt/onzoku/internal/subsonic"
 )
 
 func TestUpdateUserPreservesOmittedRoles(t *testing.T) {

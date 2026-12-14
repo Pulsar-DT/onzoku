@@ -3,7 +3,7 @@ package subsonic
 import (
 	"context"
 
-	"github.com/rapidfuge/onzoku/internal/types"
+	"github.com/pulsar-dt/onzoku/internal/types"
 )
 
 type contextKey string

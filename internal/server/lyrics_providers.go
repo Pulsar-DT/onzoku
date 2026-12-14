@@ -19,7 +19,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/rapidfuge/onzoku/internal/types"
+	"github.com/pulsar-dt/onzoku/internal/types"
 )
 
 const (
@@ -35,7 +35,7 @@ const defaultLRcRedBase = "https://lrc.red"
 
 const defaultNeteaseBase = "https://interface3.music.163.com"
 
-const providerUserAgent = "Onzoku/1.0 (OpenSubsonic media server; https://github.com/rapidfuge/onzoku)"
+const providerUserAgent = "Onzoku/1.0 (OpenSubsonic media server; https://github.com/Pulsar-DT/onzoku)"
 
 type lyricsProvider struct {
 	log      *slog.Logger

@@ -23,7 +23,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Listening Stats API** (`GET /rest/onzoku/stats`): per-user total plays, listening hours, top artists, top albums, top tracks, and daily activity breakdown (`7d`, `30d`, `90d`, `365d`, `all`).
 - **Optional Visual Beets MusicBrainz Tagger** (`/rest/onzoku/tagger/*`): on-demand Python `beets` 2.x + Chromaprint (`fpcalc`) backend managed in Kikite Server Admin with review queue, confidence scoring, metadata diff preview, path templating, and upload tagging hook.
 - **EBU R128 ReplayGain Computation** (`ONZOKU_COMPUTE_REPLAYGAIN=true`): automatic loudness normalization tag computation during scans via FFmpeg when files lack embedded ReplayGain tags.
-- **Multi-Arch Docker & Bundled Kikite Web SPA**: GHCR Docker images (`ghcr.io/rapidfuge/onzoku`) build for `linux/amd64` and `linux/arm64` with the Kikite Web SPA (including Server Admin) embedded out of the box, pre-bundled with `ffmpeg`, `mpv`, `python3`, `py3-pip`, and `chromaprint`.
+- **Multi-Arch Docker & Bundled Kikite Web SPA**: GHCR Docker images (`ghcr.io/pulsar-dt/onzoku`) build for `linux/amd64` and `linux/arm64` with the Kikite Web SPA (including Server Admin) embedded out of the box, pre-bundled with `ffmpeg`, `mpv`, `python3`, `py3-pip`, and `chromaprint`.
 - **In-App Runtime Settings & Auto-Persisted Master Key**: live settings persisted in `<data>/server_settings.json` and configurable via Kikite's **Server Admin → Settings** tab; automatic master key generation when `ONZOKU_MASTER_KEY` is unset.
 - `/rest/onzoku/getQuickPicks` endpoint, authenticated `upload.view` ingestion, per-user `byModel` toggle for **lrc.red** lyrics (alongside LRCLib and NetEase), MusicBrainz post-scan enrichment, and ListenBrainz play-history sync mirror.
 
@@ -48,6 +48,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Improved bounded LRU/size-evicting cache accounting and concurrency safety (`internal/cache`).
 
 ### Changed
-- Replaced `docker-compose.yml` with `docker-compose.postgres.example.yml` (PostgreSQL 16 + Onzoku) and `docker-compose.sqlite.example.yml` (single-container SQLite) using `ghcr.io/rapidfuge/onzoku:latest`.
+- Replaced `docker-compose.yml` with `docker-compose.postgres.example.yml` (PostgreSQL 16 + Onzoku) and `docker-compose.sqlite.example.yml` (single-container SQLite) using `ghcr.io/pulsar-dt/onzoku:latest`.
 - Updated `Makefile` so `make lint` passes `--build-tags sqlite_fts5` and `make test` / `make test-full` run with `-race`.
 - Replaced the hardcoded lockfile path in `docs/conformance/conformance.sh` with a portable `${TMPDIR:-/tmp}/onzoku-conformance.lock` path.

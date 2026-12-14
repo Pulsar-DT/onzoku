@@ -4,7 +4,7 @@ import (
 	"math"
 	"sort"
 
-	"github.com/rapidfuge/onzoku/internal/db"
+	"github.com/pulsar-dt/onzoku/internal/db"
 )
 
 // CosineSimilarity computes the cosine similarity between two equal-length float32 vectors.

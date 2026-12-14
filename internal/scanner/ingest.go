@@ -8,8 +8,8 @@ import (
 	"sort"
 	"strconv"
 
-	"github.com/rapidfuge/onzoku/internal/db"
-	"github.com/rapidfuge/onzoku/internal/types"
+	"github.com/pulsar-dt/onzoku/internal/db"
+	"github.com/pulsar-dt/onzoku/internal/types"
 )
 
 // IngestOne parses a single audio file and commits it to the library.

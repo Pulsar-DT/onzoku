@@ -5,7 +5,7 @@ import (
 	"log/slog"
 	"time"
 
-	"github.com/rapidfuge/onzoku/internal/db"
+	"github.com/pulsar-dt/onzoku/internal/db"
 )
 
 // Outbox worker: one goroutine, 10 s tick, sequential.

@@ -21,7 +21,7 @@ const (
 	DefaultWikidataBase    = "https://www.wikidata.org/w/api.php"
 	mbHTTPTimeout          = 15 * time.Second
 	mbResponseCap          = 2 << 20
-	mbUserAgent            = "Onzoku/1.0 (https://github.com/rapidfuge/onzoku)"
+	mbUserAgent            = "Onzoku/1.0 (https://github.com/Pulsar-DT/onzoku)"
 )
 
 var (

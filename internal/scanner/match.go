@@ -4,7 +4,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/rapidfuge/onzoku/internal/db"
+	"github.com/pulsar-dt/onzoku/internal/db"
 )
 
 func MatchTrackCandidate(pf *ParsedFile, cands []db.TrackMatchCandidate) *db.TrackMatchCandidate {

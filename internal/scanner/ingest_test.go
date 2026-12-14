@@ -15,8 +15,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/rapidfuge/onzoku/internal/db"
-	dbsqlite "github.com/rapidfuge/onzoku/internal/db/sqlite"
+	"github.com/pulsar-dt/onzoku/internal/db"
+	dbsqlite "github.com/pulsar-dt/onzoku/internal/db/sqlite"
 )
 
 func TestIngestOne(t *testing.T) {

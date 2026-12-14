@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/rapidfuge/onzoku/internal/db"
+	"github.com/pulsar-dt/onzoku/internal/db"
 )
 
 // O1: Stale out-of-order federated state snapshots must not overwrite newer state,

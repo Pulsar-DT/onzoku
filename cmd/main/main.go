@@ -5,10 +5,10 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/rapidfuge/onzoku/internal/config"
-	"github.com/rapidfuge/onzoku/internal/logging"
-	"github.com/rapidfuge/onzoku/internal/server"
-	"github.com/rapidfuge/onzoku/internal/subsonic"
+	"github.com/pulsar-dt/onzoku/internal/config"
+	"github.com/pulsar-dt/onzoku/internal/logging"
+	"github.com/pulsar-dt/onzoku/internal/server"
+	"github.com/pulsar-dt/onzoku/internal/subsonic"
 )
 
 func main() {

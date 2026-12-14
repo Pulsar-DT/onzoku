@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	dbsqlite "github.com/rapidfuge/onzoku/internal/db/sqlite"
+	dbsqlite "github.com/pulsar-dt/onzoku/internal/db/sqlite"
 )
 
 // R3-O5: GetAlbumList must handle listType case-insensitively (and trimmed) for both

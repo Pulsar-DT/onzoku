@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/rapidfuge/onzoku/internal/types"
+	"github.com/pulsar-dt/onzoku/internal/types"
 )
 
 type JSONSlice[T any] []T

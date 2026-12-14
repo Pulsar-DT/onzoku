@@ -12,8 +12,8 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/rapidfuge/onzoku/internal/db"
-	"github.com/rapidfuge/onzoku/internal/subsonic"
+	"github.com/pulsar-dt/onzoku/internal/db"
+	"github.com/pulsar-dt/onzoku/internal/subsonic"
 )
 
 const sidecarLyricFileExt = ".lyricsfile.yaml"

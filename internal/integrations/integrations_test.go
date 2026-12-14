@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/rapidfuge/onzoku/internal/db"
-	"github.com/rapidfuge/onzoku/internal/db/sqlite"
+	"github.com/pulsar-dt/onzoku/internal/db"
+	"github.com/pulsar-dt/onzoku/internal/db/sqlite"
 )
 
 func openIntegrationsTestStore(t *testing.T) *db.Store {

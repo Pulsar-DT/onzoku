@@ -17,9 +17,9 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
-	"github.com/rapidfuge/onzoku/internal/db"
-	"github.com/rapidfuge/onzoku/internal/integrations"
-	"github.com/rapidfuge/onzoku/internal/types"
+	"github.com/pulsar-dt/onzoku/internal/db"
+	"github.com/pulsar-dt/onzoku/internal/integrations"
+	"github.com/pulsar-dt/onzoku/internal/types"
 )
 
 func TestDiscordPresenceHTTPAndPlaybackHooks(t *testing.T) {

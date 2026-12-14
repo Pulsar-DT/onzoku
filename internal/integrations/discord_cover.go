@@ -19,7 +19,7 @@ const (
 	discordCoverCacheMax      = 512
 	discordCoverHTTPTimeout   = 5 * time.Second
 	discordCoverMaxBodyBytes  = 256 << 10 // 256 KiB
-	discordMBZUserAgent       = "Onzoku/1.0 (https://github.com/rapidfuge/onzoku)"
+	discordMBZUserAgent       = "Onzoku/1.0 (https://github.com/Pulsar-DT/onzoku)"
 )
 
 // SetDiscordAPIBase overrides the Discord REST API base URL (primarily for tests).

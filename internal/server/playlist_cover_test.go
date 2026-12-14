@@ -16,8 +16,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/rapidfuge/onzoku/internal/db"
-	"github.com/rapidfuge/onzoku/internal/subsonic"
+	"github.com/pulsar-dt/onzoku/internal/db"
+	"github.com/pulsar-dt/onzoku/internal/subsonic"
 )
 
 func seedPlaylistUser(t *testing.T, srv *Server, name string, admin bool) (userID, apiKey string, libID int) {

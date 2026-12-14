@@ -9,7 +9,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/rapidfuge/onzoku/internal/db"
+	"github.com/pulsar-dt/onzoku/internal/db"
 )
 
 const (

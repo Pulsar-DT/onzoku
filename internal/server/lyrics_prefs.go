@@ -6,7 +6,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/rapidfuge/onzoku/internal/types"
+	"github.com/pulsar-dt/onzoku/internal/types"
 )
 
 type lyricPrefKey struct{}

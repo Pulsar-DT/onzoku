@@ -8,9 +8,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/rapidfuge/onzoku/internal/config"
-	dbsqlite "github.com/rapidfuge/onzoku/internal/db/sqlite"
-	"github.com/rapidfuge/onzoku/internal/logging"
+	"github.com/pulsar-dt/onzoku/internal/config"
+	dbsqlite "github.com/pulsar-dt/onzoku/internal/db/sqlite"
+	"github.com/pulsar-dt/onzoku/internal/logging"
 )
 
 func TestPlaybackManagerConcurrentReportAndSnapshot(t *testing.T) {

@@ -471,7 +471,7 @@ def _fetch_cover_art(url: str) -> bytes | None:
 
         import requests
 
-        headers = {"User-Agent": "Onzoku/1.0 (+https://github.com/rapidfuge/onzoku)"}
+        headers = {"User-Agent": "Onzoku/1.0 (+https://github.com/Pulsar-DT/onzoku)"}
         current_url = url
         resp = None
         for _ in range(MAX_COVER_REDIRECTS + 1):

@@ -8,9 +8,9 @@ VERSION   ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo de
 COMMIT    ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
 BUILDDATE ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 LDFLAGS   := -s -w \
-	-X github.com/rapidfuge/onzoku/internal/subsonic.Version=$(VERSION) \
-	-X github.com/rapidfuge/onzoku/internal/subsonic.GitCommit=$(COMMIT) \
-	-X github.com/rapidfuge/onzoku/internal/subsonic.BuildDate=$(BUILDDATE)
+	-X github.com/pulsar-dt/onzoku/internal/subsonic.Version=$(VERSION) \
+	-X github.com/pulsar-dt/onzoku/internal/subsonic.GitCommit=$(COMMIT) \
+	-X github.com/pulsar-dt/onzoku/internal/subsonic.BuildDate=$(BUILDDATE)
 
 .PHONY: build build-full frontend run run-full test test-full vet lint conformance docker docker-full docker-debug smoke ci clean
 

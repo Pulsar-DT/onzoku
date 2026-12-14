@@ -16,7 +16,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/rapidfuge/onzoku/internal/db"
+	"github.com/pulsar-dt/onzoku/internal/db"
 )
 
 //go:embed analyzer.py

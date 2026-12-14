@@ -1,6 +1,6 @@
 package server
 
-import "github.com/rapidfuge/onzoku/internal/db"
+import "github.com/pulsar-dt/onzoku/internal/db"
 
 func rankSimilar(own, fill []*db.TrackModel, count int) []*db.TrackModel {
 	seen := make(map[string]bool)

@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/rapidfuge/onzoku/internal/db"
-	"github.com/rapidfuge/onzoku/internal/subsonic"
+	"github.com/pulsar-dt/onzoku/internal/db"
+	"github.com/pulsar-dt/onzoku/internal/subsonic"
 )
 
 func TestListeningStatsAcrossTimeRanges(t *testing.T) {

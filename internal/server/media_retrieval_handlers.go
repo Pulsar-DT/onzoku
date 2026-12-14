@@ -26,10 +26,10 @@ import (
 	"golang.org/x/image/draw"
 	"golang.org/x/sync/singleflight"
 
-	"github.com/rapidfuge/onzoku/internal/db"
-	"github.com/rapidfuge/onzoku/internal/subsonic"
-	"github.com/rapidfuge/onzoku/internal/transcode"
-	"github.com/rapidfuge/onzoku/internal/types"
+	"github.com/pulsar-dt/onzoku/internal/db"
+	"github.com/pulsar-dt/onzoku/internal/subsonic"
+	"github.com/pulsar-dt/onzoku/internal/transcode"
+	"github.com/pulsar-dt/onzoku/internal/types"
 )
 
 const (

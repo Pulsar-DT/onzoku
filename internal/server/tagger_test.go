@@ -11,8 +11,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/rapidfuge/onzoku/internal/subsonic"
-	"github.com/rapidfuge/onzoku/internal/tagger"
+	"github.com/pulsar-dt/onzoku/internal/subsonic"
+	"github.com/pulsar-dt/onzoku/internal/tagger"
 )
 
 type fakeTaggerRunner struct {

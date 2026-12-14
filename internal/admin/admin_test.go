@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/rapidfuge/onzoku/internal/logging"
+	"github.com/pulsar-dt/onzoku/internal/logging"
 )
 
 func TestAction(t *testing.T) {

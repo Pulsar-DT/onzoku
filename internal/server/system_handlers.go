@@ -4,8 +4,8 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/rapidfuge/onzoku/internal/subsonic"
-	"github.com/rapidfuge/onzoku/internal/types"
+	"github.com/pulsar-dt/onzoku/internal/subsonic"
+	"github.com/pulsar-dt/onzoku/internal/types"
 )
 
 func (s *Server) pingHandler(w http.ResponseWriter, r *http.Request) {

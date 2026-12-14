@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/rapidfuge/onzoku/internal/types"
+	"github.com/pulsar-dt/onzoku/internal/types"
 )
 
 const (

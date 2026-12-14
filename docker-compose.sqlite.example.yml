@@ -10,7 +10,7 @@
 #   - OpenSubsonic API: http://localhost:4100/rest/
 services:
   onzoku:
-    image: ghcr.io/rapidfuge/onzoku:latest
+    image: ghcr.io/pulsar-dt/onzoku:latest
     restart: unless-stopped
     ports:
       - "4100:4100"

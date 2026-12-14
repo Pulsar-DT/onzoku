@@ -7,7 +7,7 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/rapidfuge/onzoku/internal/transcode"
+	"github.com/pulsar-dt/onzoku/internal/transcode"
 )
 
 func GenerateKey() (string, error) {

@@ -21,7 +21,7 @@ import (
 
 	"log/slog"
 
-	"github.com/rapidfuge/onzoku/internal/transcode"
+	"github.com/pulsar-dt/onzoku/internal/transcode"
 )
 
 type transcoder struct {

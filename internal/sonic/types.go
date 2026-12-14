@@ -3,7 +3,7 @@ package sonic
 import (
 	"runtime"
 
-	"github.com/rapidfuge/onzoku/internal/db"
+	"github.com/pulsar-dt/onzoku/internal/db"
 )
 
 // MaxWorkers returns the maximum supported number of parallel analysis workers.

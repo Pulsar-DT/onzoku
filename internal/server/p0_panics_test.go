@@ -9,10 +9,10 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/rapidfuge/onzoku/internal/db"
-	dbsqlite "github.com/rapidfuge/onzoku/internal/db/sqlite"
-	"github.com/rapidfuge/onzoku/internal/scanner"
-	"github.com/rapidfuge/onzoku/internal/types"
+	"github.com/pulsar-dt/onzoku/internal/db"
+	dbsqlite "github.com/pulsar-dt/onzoku/internal/db/sqlite"
+	"github.com/pulsar-dt/onzoku/internal/scanner"
+	"github.com/pulsar-dt/onzoku/internal/types"
 )
 
 func TestP0ClientCanDirectPlayEmptyLimitationValues(t *testing.T) {

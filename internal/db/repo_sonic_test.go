@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	dbsqlite "github.com/rapidfuge/onzoku/internal/db/sqlite"
+	dbsqlite "github.com/pulsar-dt/onzoku/internal/db/sqlite"
 )
 
 func TestPackUnpackEmbedding(t *testing.T) {

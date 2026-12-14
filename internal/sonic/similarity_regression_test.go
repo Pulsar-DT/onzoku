@@ -3,7 +3,7 @@ package sonic
 import (
 	"testing"
 
-	"github.com/rapidfuge/onzoku/internal/db"
+	"github.com/pulsar-dt/onzoku/internal/db"
 )
 
 func TestFindPathClampsCountToCandidates(t *testing.T) {

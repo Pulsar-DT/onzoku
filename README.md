@@ -1,20 +1,20 @@
 <div align="center">
   <img src="icon/onzoku-icon.svg" alt="Onzoku" width="84" height="84" />
   <h1>Onzoku</h1>
-  <p><strong>A fast, self-hosted OpenSubsonic music server written in Go — built as the backend for <a href="https://github.com/RapidFuge/kikite">Kikite</a> (with Kikite Web bundled out of the box), featuring federated listen-along sessions, server-side Discord presence, a multi-worker sonic analyzer, real-time watching, smart playlists, synced lyrics persistence, and visual MusicBrainz tagging.</strong></p>
+  <p><strong>A fast, self-hosted OpenSubsonic music server written in Go — built as the backend for <a href="https://github.com/Pulsar-DT/kikite">Kikite</a> (with Kikite Web bundled out of the box), featuring federated listen-along sessions, server-side Discord presence, a multi-worker sonic analyzer, real-time watching, smart playlists, synced lyrics persistence, and visual MusicBrainz tagging.</strong></p>
 
   <p>
-    <a href="https://github.com/RapidFuge/kikite"><img src="https://img.shields.io/badge/Companion%20Client-Kikite-2dd4bf?style=flat-square&logo=flutter&logoColor=white" alt="Companion Client: Kikite" /></a>
-    <a href="https://github.com/RapidFuge/onzoku/releases"><img src="https://img.shields.io/github/v/release/RapidFuge/onzoku?include_prereleases&style=flat-square&color=2dd4bf" alt="Release" /></a>
-    <a href="https://github.com/RapidFuge/onzoku/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/RapidFuge/onzoku/ci.yml?style=flat-square&label=CI" alt="CI" /></a>
+    <a href="https://github.com/Pulsar-DT/kikite"><img src="https://img.shields.io/badge/Companion%20Client-Kikite-2dd4bf?style=flat-square&logo=flutter&logoColor=white" alt="Companion Client: Kikite" /></a>
+    <a href="https://github.com/Pulsar-DT/onzoku/releases"><img src="https://img.shields.io/github/v/release/Pulsar-DT/onzoku?include_prereleases&style=flat-square&color=2dd4bf" alt="Release" /></a>
+    <a href="https://github.com/Pulsar-DT/onzoku/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Pulsar-DT/onzoku/ci.yml?style=flat-square&label=CI" alt="CI" /></a>
     <img src="https://img.shields.io/badge/Go-1.26-00ADD8?style=flat-square&logo=go&logoColor=white" alt="Go 1.26" />
     <img src="https://img.shields.io/badge/docker-amd64%20%7C%20arm64-2496ed?style=flat-square&logo=docker&logoColor=white" alt="Docker Multi-Arch" />
     <img src="https://img.shields.io/badge/OpenSubsonic-1.16.1-2dd4bf?style=flat-square" alt="OpenSubsonic" />
-    <a href="LICENSE"><img src="https://img.shields.io/github/license/RapidFuge/onzoku?style=flat-square" alt="License" /></a>
+    <a href="LICENSE"><img src="https://img.shields.io/github/license/Pulsar-DT/onzoku?style=flat-square" alt="License" /></a>
   </p>
 
   <p>
-    <a href="https://github.com/RapidFuge/kikite"><strong>Kikite Client (Frontend)</strong></a> •
+    <a href="https://github.com/Pulsar-DT/kikite"><strong>Kikite Client (Frontend)</strong></a> •
     <a href="#features">Features</a> •
     <a href="#quick-start">Quick Start</a> •
     <a href="#configuration">Configuration</a> •
@@ -22,13 +22,13 @@
   </p>
 </div>
 
-> **Companion Frontend:** Onzoku is a headless OpenSubsonic server and ships with the **[Kikite](https://github.com/RapidFuge/kikite)** web player and native Server Admin UI bundled in its Docker images. See the **[Kikite repository](https://github.com/RapidFuge/kikite)** for UI screenshots, desktop/mobile installers, and client features.
+> **Companion Frontend:** Onzoku is a headless OpenSubsonic server and ships with the **[Kikite](https://github.com/Pulsar-DT/kikite)** web player and native Server Admin UI bundled in its Docker images. See the **[Kikite repository](https://github.com/Pulsar-DT/kikite)** for UI screenshots, desktop/mobile installers, and client features.
 
 ---
 
 ## Features
 
-- **Full OpenSubsonic API (`1.16.1`)** — Compatible with [Kikite](https://github.com/RapidFuge/kikite), Symfonium, Feishin, Tempo, Amperfy, and standard Subsonic clients, plus Onzoku extensions (`getQuickPicks`, `smartPlaylist`, `stats`, `sonicSimilarity`, `tagger`, `transcodeProfile`, `upload.view`, synced lyrics editor, shared sessions, per-user preferences, and server Discord presence).
+- **Full OpenSubsonic API (`1.16.1`)** — Compatible with [Kikite](https://github.com/Pulsar-DT/kikite), Symfonium, Feishin, Tempo, Amperfy, and standard Subsonic clients, plus Onzoku extensions (`getQuickPicks`, `smartPlaylist`, `stats`, `sonicSimilarity`, `tagger`, `transcodeProfile`, `upload.view`, synced lyrics editor, shared sessions, per-user preferences, and server Discord presence).
 - **Shared & Federated Listen-Along Sessions** — Real-time SSE multi-device and opt-in cross-server federated listening sessions with host-configurable guest permissions, adaptive RTT-measured scheduled playback (`startAtMs`), local track prefetching, federated cover art caching (`/rest/onzoku/sessions/guest/coverArt`), and federated synced lyrics.
 - **Server-Side Per-User Discord Gateway Presence & QR Login** — Connect a Discord account once in Kikite Settings via token or **Discord QR remote-auth login** (encrypted with AES-GCM in `user_props`) so Onzoku updates your Discord "Listening to Kikite" status automatically across every device and client, including active listen-along party counts.
 - **Per-User Synced Preferences, Self-Service Accounts & Invite Links** — Sync theme, layout, and player preferences across devices per user (`GET/PUT /rest/onzoku/user/preferences`), with self-service account management (rename via `newUsername`, password & email updates without losing auth or preferences) and admin-generated **one-time user invite and password-reset links**.
@@ -47,10 +47,10 @@
 
 ### Option 1: Docker Compose — PostgreSQL (Recommended)
 
-Native multi-arch images (`linux/amd64` and `linux/arm64`) are published to GHCR with `ffmpeg`, `mpv`, `python3`, `chromaprint`, and the [Kikite](https://github.com/RapidFuge/kikite) Web SPA pre-bundled:
+Native multi-arch images (`linux/amd64` and `linux/arm64`) are published to GHCR with `ffmpeg`, `mpv`, `python3`, `chromaprint`, and the [Kikite](https://github.com/Pulsar-DT/kikite) Web SPA pre-bundled:
 
 ```bash
-curl -O https://raw.githubusercontent.com/RapidFuge/onzoku/main/docker-compose.postgres.example.yml
+curl -O https://raw.githubusercontent.com/Pulsar-DT/onzoku/main/docker-compose.postgres.example.yml
 cp docker-compose.postgres.example.yml docker-compose.yml
 # Edit POSTGRES_PASSWORD, ONZOKU_DB_DSN, and your /music volume path
 docker compose up -d
@@ -67,7 +67,7 @@ Once running:
 ### Option 2: Docker Compose — SQLite (Single Container)
 
 ```bash
-curl -O https://raw.githubusercontent.com/RapidFuge/onzoku/main/docker-compose.sqlite.example.yml
+curl -O https://raw.githubusercontent.com/Pulsar-DT/onzoku/main/docker-compose.sqlite.example.yml
 cp docker-compose.sqlite.example.yml docker-compose.yml
 # Edit your /music volume path
 docker compose up -d
@@ -78,13 +78,13 @@ docker compose up -d
 Requires **Go 1.26+** (with CGO enabled for SQLite FTS5) and **FFmpeg** on `PATH` for transcoding, ReplayGain, and the optional Sonic Analyzer.
 
 ```bash
-git clone https://github.com/RapidFuge/onzoku.git
+git clone https://github.com/Pulsar-DT/onzoku.git
 cd onzoku
 make build
 ./dist/onzoku --data ./data
 ```
 
-To embed a pre-built [Kikite](https://github.com/RapidFuge/kikite) web bundle into the Go binary:
+To embed a pre-built [Kikite](https://github.com/Pulsar-DT/kikite) web bundle into the Go binary:
 
 ```bash
 cp -r /path/to/kikite/build/web/* internal/webclient/dist/
@@ -192,7 +192,7 @@ make lint
 
 ## Companion Client
 
-Looking for a native client across **Android, iOS, macOS, Windows, Linux, Android Auto, Apple CarPlay, and Web**? Check out **[Kikite](https://github.com/RapidFuge/kikite)**.
+Looking for a native client across **Android, iOS, macOS, Windows, Linux, Android Auto, Apple CarPlay, and Web**? Check out **[Kikite](https://github.com/Pulsar-DT/kikite)**.
 
 ## License
 
