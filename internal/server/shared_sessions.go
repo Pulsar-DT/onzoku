@@ -69,9 +69,10 @@ type SharedSession struct {
 	CurrentIndex      int             `json:"currentIndex"`
 	Playing           bool            `json:"playing"`
 	PositionMs        int64           `json:"positionMs"`
-	PositionUpdatedAt int64           `json:"positionUpdatedAtMs"`
-	StartAtMs         int64           `json:"startAtMs,omitempty"`
-	Shuffle           bool            `json:"shuffle"`
+	PositionUpdatedAt   int64           `json:"positionUpdatedAtMs"`
+	StartAtMs           int64           `json:"startAtMs,omitempty"`
+	LastCommandDeviceID string          `json:"lastCommandDeviceId,omitempty"`
+	Shuffle             bool            `json:"shuffle"`
 	RepeatMode        string          `json:"repeatMode"`
 	Devices           []SessionDevice `json:"devices"`
 	IsFederated       bool            `json:"isFederated,omitempty"`
@@ -168,7 +169,13 @@ func syncLeadMsLocked(s *SharedSession) int64 {
 			}
 		}
 	}
-	if len(s.Devices) <= 1 && !isFederated {
+	activeOutputs := 0
+	for _, d := range s.Devices {
+		if d.IsOutputActive {
+			activeOutputs++
+		}
+	}
+	if activeOutputs <= 1 && !isFederated {
 		return 0
 	}
 	var maxRttMs int64
@@ -251,6 +258,16 @@ func (s *SharedSession) deviceIndex(deviceID string) int {
 		}
 	}
 	return -1
+}
+
+func filterNonEmptyTrackIDs(ids []string) []string {
+	out := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if trimmed := strings.TrimSpace(id); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
 }
 
 func cloneAudioOutputs(in []AudioOutputInfo) []AudioOutputInfo {
@@ -1187,9 +1204,15 @@ func (h *SharedSessionHub) applyCommandLocked(entry *sessionEntry, username stri
 		scheduleStartAtLocked(sess, nowMs)
 
 	case "setQueue":
-		queue := make([]string, len(req.TrackIDs))
-		copy(queue, req.TrackIDs)
+		var prevTrackID string
+		if sess.CurrentIndex >= 0 && sess.CurrentIndex < len(sess.Queue) {
+			prevTrackID = sess.Queue[sess.CurrentIndex]
+		}
+		queue := filterNonEmptyTrackIDs(req.TrackIDs)
 		sess.Queue = queue
+		if req.Shuffle != nil {
+			sess.Shuffle = *req.Shuffle
+		}
 		if len(queue) == 0 {
 			sess.CurrentIndex = 0
 			sess.Playing = false
@@ -1207,17 +1230,29 @@ func (h *SharedSessionHub) applyCommandLocked(entry *sessionEntry, username stri
 			if idx >= len(queue) {
 				idx = len(queue) - 1
 			}
+			nextTrackID := queue[idx]
+			samePlayingTrack := prevTrackID != "" && prevTrackID == nextTrackID && sess.Playing && req.Playing == nil
+			if samePlayingTrack && req.PositionMs == nil {
+				sess.snapshotPosition(nowMs)
+			}
 			sess.CurrentIndex = idx
 			if req.Playing != nil {
 				sess.Playing = *req.Playing
 			}
-			if req.PositionMs != nil && *req.PositionMs > 0 {
-				sess.PositionMs = *req.PositionMs
-			} else {
+			if req.PositionMs != nil {
+				pos := *req.PositionMs
+				if pos < 0 {
+					pos = 0
+				}
+				sess.PositionMs = pos
+				sess.PositionUpdatedAt = nowMs
+			} else if !samePlayingTrack {
 				sess.PositionMs = 0
+				sess.PositionUpdatedAt = nowMs
 			}
-			sess.PositionUpdatedAt = nowMs
-			scheduleStartAtLocked(sess, nowMs)
+			if !samePlayingTrack {
+				scheduleStartAtLocked(sess, nowMs)
+			}
 		}
 
 	case "enqueue":
@@ -1319,6 +1354,32 @@ func (h *SharedSessionHub) applyCommandLocked(entry *sessionEntry, username stri
 		}
 		sess.snapshotPosition(nowMs)
 		sess.Shuffle = *req.Shuffle
+		if len(req.TrackIDs) > 0 {
+			queue := filterNonEmptyTrackIDs(req.TrackIDs)
+			if len(queue) > 0 {
+				sess.Queue = queue
+				if req.CurrentIndex != nil {
+					idx := *req.CurrentIndex
+					if idx < 0 {
+						idx = 0
+					}
+					if idx >= len(queue) {
+						idx = len(queue) - 1
+					}
+					sess.CurrentIndex = idx
+				} else if sess.CurrentIndex >= len(queue) {
+					sess.CurrentIndex = len(queue) - 1
+				}
+				if req.PositionMs != nil {
+					pos := *req.PositionMs
+					if pos < 0 {
+						pos = 0
+					}
+					sess.PositionMs = pos
+					sess.PositionUpdatedAt = nowMs
+				}
+			}
+		}
 
 	case "setRepeat":
 		mode, ok := normalizeRepeatMode(req.RepeatMode)
@@ -1431,6 +1492,8 @@ func (h *SharedSessionHub) applyCommandLocked(entry *sessionEntry, username stri
 	default:
 		return SharedSession{}, nowMs, fmt.Errorf("%w: unknown command %q", errSessionBadRequest, cmd)
 	}
+
+	sess.LastCommandDeviceID = strings.TrimSpace(req.DeviceID)
 
 	if broadcast {
 		sess.Revision++

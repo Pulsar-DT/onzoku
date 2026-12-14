@@ -1454,12 +1454,21 @@ func TestSharedSessionScheduledStartAtMs(t *testing.T) {
 		t.Fatalf("pause: %v", err)
 	}
 
-	// 2. Multi-device local session without RTT: fallback lead is 250ms.
+	// 2. Multi-device local session without RTT: fallback lead is 250ms when both devices have active outputs.
 	if _, _, err := hub.Join("alice", JoinSessionRequest{
 		SessionID: sess.ID,
 		DeviceID:  "dev-2",
 	}); err != nil {
 		t.Fatalf("join dev-2: %v", err)
+	}
+	if _, _, err := hub.ExecuteCommand("alice", SessionCommandRequest{
+		SessionID:      sess.ID,
+		Command:        "setOutput",
+		TargetDeviceID: "dev-2",
+		Exclusive:      false,
+		Active:         true,
+	}); err != nil {
+		t.Fatalf("activate dev-2 output: %v", err)
 	}
 
 	// play -> StartAtMs == now + 250.
@@ -1565,13 +1574,22 @@ func TestSharedSessionAdaptiveRttLeadTime(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
-	// Join dev-2 with LAN rttMs = 10 -> lead = max(100, 10+80) = 100ms.
+	// Join dev-2 with LAN rttMs = 10 and activate its output -> lead = max(100, 10+80) = 100ms.
 	if _, _, err := hub.Join("alice", JoinSessionRequest{
 		SessionID: sess.ID,
 		DeviceID:  "dev-2",
 		RttMs:     10,
 	}); err != nil {
 		t.Fatalf("Join dev-2: %v", err)
+	}
+	if _, _, err := hub.ExecuteCommand("alice", SessionCommandRequest{
+		SessionID:      sess.ID,
+		Command:        "setOutput",
+		TargetDeviceID: "dev-2",
+		Exclusive:      false,
+		Active:         true,
+	}); err != nil {
+		t.Fatalf("activate dev-2 output: %v", err)
 	}
 	snap, _, err := hub.ExecuteCommand("alice", SessionCommandRequest{
 		SessionID: sess.ID,
@@ -1689,5 +1707,137 @@ func TestFederatedSessionStartAtMsLeadAndMirror(t *testing.T) {
 	}
 	if updSnap.StartAtMs != nextStartAt {
 		t.Fatalf("UpdateFederatedState StartAtMs = %d, want %d", updSnap.StartAtMs, nextStartAt)
+	}
+}
+
+func TestSharedSessionEchoAttributionAtomicShuffleAndSingleOutputLead(t *testing.T) {
+	hub := NewSharedSessionHub()
+	defer hub.Close()
+
+	now := time.UnixMilli(1_700_000_000_000)
+	hub.now = func() time.Time { return now }
+
+	sess, _, err := hub.Create("alice", CreateSessionRequest{
+		DeviceID:     "dev-desktop",
+		Queue:        []string{"t1", "t2", "t3", "t4"},
+		CurrentIndex: intPtr(1),
+		Playing:      boolPtr(false),
+		PositionMs:   int64Ptr(5000),
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	// Join a second device as remote controller (IsOutputActive == false).
+	if _, _, err := hub.Join("alice", JoinSessionRequest{
+		SessionID: sess.ID,
+		DeviceID:  "dev-phone",
+		RttMs:     120,
+	}); err != nil {
+		t.Fatalf("Join dev-phone: %v", err)
+	}
+
+	// 1. Single active output with remote controller: syncLeadMsLocked returns 0 and play has StartAtMs == 0.
+	singleOutSess := &SharedSession{
+		Devices: []SessionDevice{
+			{DeviceID: "dev-desktop", IsOutputActive: true, RttMs: 50},
+			{DeviceID: "dev-phone", IsOutputActive: false, RttMs: 120},
+		},
+	}
+	if lead := syncLeadMsLocked(singleOutSess); lead != 0 {
+		t.Fatalf("syncLeadMsLocked with 1 active output = %d, want 0", lead)
+	}
+
+	snap, _, err := hub.ExecuteCommand("alice", SessionCommandRequest{
+		SessionID: sess.ID,
+		DeviceID:  "  dev-phone  ",
+		Command:   "play",
+	})
+	if err != nil {
+		t.Fatalf("play: %v", err)
+	}
+	if snap.StartAtMs != 0 {
+		t.Fatalf("play with 1 active output: StartAtMs = %d, want 0", snap.StartAtMs)
+	}
+	// 2. LastCommandDeviceID is populated and trimmed on every command.
+	if snap.LastCommandDeviceID != "dev-phone" {
+		t.Fatalf("LastCommandDeviceID = %q, want %q", snap.LastCommandDeviceID, "dev-phone")
+	}
+
+	// Enable output on dev-phone so multi-output pre-roll would normally trigger.
+	snap, _, err = hub.ExecuteCommand("alice", SessionCommandRequest{
+		SessionID:      sess.ID,
+		DeviceID:       "dev-desktop",
+		Command:        "setOutput",
+		TargetDeviceID: "dev-phone",
+		Exclusive:      false,
+		Active:         true,
+	})
+	if err != nil {
+		t.Fatalf("setOutput dev-phone: %v", err)
+	}
+	if snap.LastCommandDeviceID != "dev-desktop" {
+		t.Fatalf("LastCommandDeviceID after setOutput = %q, want %q", snap.LastCommandDeviceID, "dev-desktop")
+	}
+
+	// 3. Atomic setShuffle with TrackIDs + CurrentIndex + PositionMs updates in 1 revision with StartAtMs == 0.
+	revBefore := snap.Revision
+	now = now.Add(2 * time.Second)
+	snap, _, err = hub.ExecuteCommand("alice", SessionCommandRequest{
+		SessionID:    sess.ID,
+		DeviceID:     "dev-desktop",
+		Command:      "setShuffle",
+		Shuffle:      boolPtr(true),
+		TrackIDs:     []string{"t2", "", "  ", "t4", "t1", "t3"},
+		CurrentIndex: intPtr(0),
+		PositionMs:   int64Ptr(7200),
+	})
+	if err != nil {
+		t.Fatalf("atomic setShuffle: %v", err)
+	}
+	if snap.Revision != revBefore+1 {
+		t.Fatalf("atomic setShuffle revision = %d, want %d", snap.Revision, revBefore+1)
+	}
+	if !snap.Shuffle {
+		t.Fatalf("atomic setShuffle: Shuffle = false, want true")
+	}
+	wantQueue := []string{"t2", "t4", "t1", "t3"}
+	if !reflect.DeepEqual(snap.Queue, wantQueue) {
+		t.Fatalf("atomic setShuffle: Queue = %v, want %v", snap.Queue, wantQueue)
+	}
+	if snap.CurrentIndex != 0 || snap.PositionMs != 7200 {
+		t.Fatalf("atomic setShuffle: CurrentIndex=%d PositionMs=%d, want 0/7200", snap.CurrentIndex, snap.PositionMs)
+	}
+	if snap.StartAtMs != 0 {
+		t.Fatalf("atomic setShuffle: StartAtMs = %d, want 0", snap.StartAtMs)
+	}
+	if snap.LastCommandDeviceID != "dev-desktop" {
+		t.Fatalf("atomic setShuffle: LastCommandDeviceID = %q, want %q", snap.LastCommandDeviceID, "dev-desktop")
+	}
+
+	// 4. setQueue reordering around the unchanged playing track ("t2") with Shuffle=false skips pre-roll (StartAtMs == 0).
+	now = now.Add(1 * time.Second)
+	snap, _, err = hub.ExecuteCommand("alice", SessionCommandRequest{
+		SessionID:    sess.ID,
+		DeviceID:     "dev-phone",
+		Command:      "setQueue",
+		TrackIDs:     []string{"t1", "t2", "t3", "t4"},
+		CurrentIndex: intPtr(1),
+		Shuffle:      boolPtr(false),
+	})
+	if err != nil {
+		t.Fatalf("setQueue reorder: %v", err)
+	}
+	if snap.Shuffle {
+		t.Fatalf("setQueue reorder: Shuffle = true, want false")
+	}
+	if snap.StartAtMs != 0 {
+		t.Fatalf("setQueue reorder around active track: StartAtMs = %d, want 0", snap.StartAtMs)
+	}
+	if snap.PositionMs != 8200 {
+		t.Fatalf("setQueue reorder around active track: PositionMs = %d, want 8200", snap.PositionMs)
+	}
+	if snap.LastCommandDeviceID != "dev-phone" {
+		t.Fatalf("setQueue reorder: LastCommandDeviceID = %q, want %q", snap.LastCommandDeviceID, "dev-phone")
 	}
 }
