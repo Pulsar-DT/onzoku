@@ -1007,14 +1007,30 @@ func mergeTrackOverride(base, ov TrackTags) TrackTags {
 	if ov.Title != "" {
 		out.Title = ov.Title
 	}
-	if ov.Artist != "" {
+	if len(ov.Artists) > 0 {
+		out.Artists = append([]string(nil), ov.Artists...)
+		if ov.Artist != "" {
+			out.Artist = ov.Artist
+		} else {
+			out.Artist = strings.Join(ov.Artists, "; ")
+		}
+	} else if ov.Artist != "" {
 		out.Artist = ov.Artist
+		out.Artists = nil
 	}
 	if ov.Album != "" {
 		out.Album = ov.Album
 	}
-	if ov.AlbumArtist != "" {
+	if len(ov.AlbumArtists) > 0 {
+		out.AlbumArtists = append([]string(nil), ov.AlbumArtists...)
+		if ov.AlbumArtist != "" {
+			out.AlbumArtist = ov.AlbumArtist
+		} else {
+			out.AlbumArtist = strings.Join(ov.AlbumArtists, "; ")
+		}
+	} else if ov.AlbumArtist != "" {
 		out.AlbumArtist = ov.AlbumArtist
+		out.AlbumArtists = nil
 	}
 	if ov.Genre != "" {
 		out.Genre = ov.Genre
@@ -1059,13 +1075,26 @@ func newQueueID() string {
 	return hex.EncodeToString(b[:])
 }
 
+func cloneTrackTags(t TrackTags) TrackTags {
+	if t.Artists != nil {
+		t.Artists = append([]string(nil), t.Artists...)
+	}
+	if t.AlbumArtists != nil {
+		t.AlbumArtists = append([]string(nil), t.AlbumArtists...)
+	}
+	return t
+}
+
 func cloneQueueItem(src *QueueItem) QueueItem {
 	cp := *src
 	if src.Files != nil {
 		cp.Files = append([]string(nil), src.Files...)
 	}
 	if src.CurrentTags != nil {
-		cp.CurrentTags = append([]TrackTags(nil), src.CurrentTags...)
+		cp.CurrentTags = make([]TrackTags, len(src.CurrentTags))
+		for i, t := range src.CurrentTags {
+			cp.CurrentTags[i] = cloneTrackTags(t)
+		}
 	}
 	if src.AppliedPaths != nil {
 		cp.AppliedPaths = append([]string(nil), src.AppliedPaths...)
@@ -1075,7 +1104,12 @@ func cloneQueueItem(src *QueueItem) QueueItem {
 		for i, c := range src.Candidates {
 			cc := c
 			if c.Tracks != nil {
-				cc.Tracks = append([]TrackMatch(nil), c.Tracks...)
+				cc.Tracks = make([]TrackMatch, len(c.Tracks))
+				for j, tm := range c.Tracks {
+					tm.Before = cloneTrackTags(tm.Before)
+					tm.After = cloneTrackTags(tm.After)
+					cc.Tracks[j] = tm
+				}
 			}
 			cp.Candidates[i] = cc
 		}

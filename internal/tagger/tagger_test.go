@@ -9,9 +9,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
+
+	"go.senan.xyz/taglib"
+
+	"github.com/pulsar-dt/onzoku/internal/scanner"
 )
 
 type runnerCall struct {
@@ -901,5 +906,329 @@ print(json.dumps(results))
 	}
 	if len(c3.Find) != 1 {
 		t.Fatalf("legacy_beets expected find_plugins to be called, got %v", c3.Find)
+	}
+}
+
+func TestHelperPyMultiArtistTagging(t *testing.T) {
+	pyBin, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not available")
+	}
+
+	dir := t.TempDir()
+	helperPath := filepath.Join(dir, "helper.py")
+	if err := os.WriteFile(helperPath, helperPy, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dummyAudio := filepath.Join(dir, "track.flac")
+	if err := os.WriteFile(dummyAudio, []byte("fake"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	script := `
+import importlib.util, json, sys, types
+
+spec = importlib.util.spec_from_file_location("helper", sys.argv[1])
+helper = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(helper)
+audio_path = sys.argv[2]
+
+class FakeInfo:
+    def __init__(self, **kw):
+        for k, v in kw.items():
+            setattr(self, k, v)
+
+before = {"path": audio_path, "filename": "track.flac", "duration": 200, "format": "FLAC"}
+
+# 1. Track with multiple artists in info.artists and '&' join in info.artist
+t_amp = helper._track_info_to_tags(
+    FakeInfo(title="Die With A Smile", artist="Lady Gaga & Bruno Mars", artists=["Lady Gaga", "Bruno Mars"], index=1, year=2024),
+    before,
+    album_info=FakeInfo(album="Die With A Smile", artist="Lady Gaga & Bruno Mars", artists=["Lady Gaga", "Bruno Mars"], year=2024),
+)
+
+# 2. Track with 'feat.' join phrase
+t_feat = helper._track_info_to_tags(
+    FakeInfo(title="Get Lucky", artist="Daft Punk feat. Pharrell Williams", artists=["Daft Punk", "Pharrell Williams"], index=8, year=2013),
+    before,
+    album_info=FakeInfo(album="Random Access Memories", artist="Daft Punk", artists=["Daft Punk"], year=2013),
+)
+
+# 3. Track with '×' join phrase
+t_cross = helper._track_info_to_tags(
+    FakeInfo(title="Collab", artist="Artist A × Artist B", artists=["Artist A", "Artist B"], index=1, year=2025),
+    before,
+)
+
+# 4. Fallback when artists list is missing (feat., ×, semicolon, and single bands with &/,/)
+t_fallback_feat = helper._track_info_to_tags(
+    FakeInfo(title="Song", artist="Artist A feat. Artist B ft. Artist C"),
+    before,
+)
+t_fallback_cross = helper._track_info_to_tags(
+    FakeInfo(title="Song", artist="Artist A × Artist B"),
+    before,
+)
+t_single_amp = helper._track_info_to_tags(
+    FakeInfo(title="The Sound of Silence", artist="Simon & Garfunkel", artists=["Simon & Garfunkel"]),
+    before,
+)
+t_single_amp_no_list = helper._track_info_to_tags(
+    FakeInfo(title="September", artist="Earth, Wind & Fire"),
+    before,
+)
+t_single_slash_no_list = helper._track_info_to_tags(
+    FakeInfo(title="Back in Black", artist="AC/DC"),
+    before,
+)
+t_credit_fallback = helper._track_info_to_tags(
+    FakeInfo(title="Credit", artist="JAY-Z & Kanye West", artists=None, artists_credit=["JAY-Z", "Kanye West"]),
+    before,
+)
+
+# 5. Fake mediafile module for read_mediafile_tags and cmd_apply
+written_records = []
+
+class FakeMediaFile:
+    def __init__(self, path):
+        self.path = path
+        self.title = "Existing"
+        self.artist = "Lady Gaga & Bruno Mars"
+        self.artists = ["Lady Gaga", "Bruno Mars"]
+        self.album = "Single"
+        self.albumartist = "Lady Gaga & Bruno Mars"
+        self.albumartists = ["Lady Gaga", "Bruno Mars"]
+        self.genre = "Pop"
+        self.year = 2024
+        self.track = 1
+        self.tracktotal = 1
+        self.disc = 1
+        self.disctotal = 1
+        self.length = 200.0
+        self.format = "FLAC"
+        self.mb_trackid = ""
+        self.mb_albumid = ""
+        self.images = []
+    def save(self):
+        written_records.append({
+            "artist": self.artist,
+            "artists": self.artists,
+            "albumartist": self.albumartist,
+            "albumartists": self.albumartists,
+        })
+
+mf_mod = types.ModuleType("mediafile")
+mf_mod.MediaFile = FakeMediaFile
+mf_mod.Image = object
+mf_mod.ImageType = types.SimpleNamespace(front=3)
+sys.modules["mediafile"] = mf_mod
+
+read_tags = helper.read_mediafile_tags(audio_path)
+
+# Apply with explicit artists/albumArtists lists
+helper.cmd_apply({
+    "tracks": [
+        {
+            "path": audio_path,
+            "title": "Collab",
+            "artist": "Artist A & Artist B",
+            "artists": ["Artist A", "Artist B"],
+            "album": "Joint LP",
+            "albumArtist": "Album A & Album B",
+            "albumArtists": ["Album A", "Album B"],
+        },
+        {
+            "path": audio_path,
+            "title": "Manual Override",
+            "artist": "Solo One; Solo Two",
+            "album": "Split",
+            "albumArtist": "AA One; AA Two",
+        },
+    ],
+    "organizeFiles": False,
+    "fetchArt": False,
+})
+
+print(json.dumps({
+    "t_amp": t_amp,
+    "t_feat": t_feat,
+    "t_cross": t_cross,
+    "t_fallback_feat": t_fallback_feat,
+    "t_fallback_cross": t_fallback_cross,
+    "t_single_amp": t_single_amp,
+    "t_single_amp_no_list": t_single_amp_no_list,
+    "t_single_slash_no_list": t_single_slash_no_list,
+    "t_credit_fallback": t_credit_fallback,
+    "read_tags": read_tags,
+    "written": written_records,
+}))
+`
+	cmd := exec.Command(pyBin, "-c", script, helperPath, dummyAudio)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("python3 multi-artist test failed: %v\noutput: %s", err, string(out))
+	}
+
+	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+	var res struct {
+		TAmp                TrackTags `json:"t_amp"`
+		TFeat               TrackTags `json:"t_feat"`
+		TCross              TrackTags `json:"t_cross"`
+		TFallbackFeat       TrackTags `json:"t_fallback_feat"`
+		TFallbackCross      TrackTags `json:"t_fallback_cross"`
+		TSingleAmp          TrackTags `json:"t_single_amp"`
+		TSingleAmpNoList    TrackTags `json:"t_single_amp_no_list"`
+		TSingleSlashNoList  TrackTags `json:"t_single_slash_no_list"`
+		TCreditFallback     TrackTags `json:"t_credit_fallback"`
+		ReadTags            TrackTags `json:"read_tags"`
+		Written             []struct {
+			Artist       string   `json:"artist"`
+			Artists      []string `json:"artists"`
+			AlbumArtist  string   `json:"albumartist"`
+			AlbumArtists []string `json:"albumartists"`
+		} `json:"written"`
+	}
+	if err := json.Unmarshal([]byte(lines[len(lines)-1]), &res); err != nil {
+		t.Fatalf("unmarshal python output: %v\nraw: %s", err, string(out))
+	}
+
+	if res.TAmp.Artist != "Lady Gaga; Bruno Mars" || !reflect.DeepEqual(res.TAmp.Artists, []string{"Lady Gaga", "Bruno Mars"}) {
+		t.Fatalf("t_amp artist mismatch: %+v", res.TAmp)
+	}
+	if res.TAmp.AlbumArtist != "Lady Gaga; Bruno Mars" || !reflect.DeepEqual(res.TAmp.AlbumArtists, []string{"Lady Gaga", "Bruno Mars"}) {
+		t.Fatalf("t_amp albumArtist mismatch: %+v", res.TAmp)
+	}
+	if res.TFeat.Artist != "Daft Punk; Pharrell Williams" || !reflect.DeepEqual(res.TFeat.Artists, []string{"Daft Punk", "Pharrell Williams"}) {
+		t.Fatalf("t_feat mismatch: %+v", res.TFeat)
+	}
+	if res.TFeat.AlbumArtist != "Daft Punk" || !reflect.DeepEqual(res.TFeat.AlbumArtists, []string{"Daft Punk"}) {
+		t.Fatalf("t_feat albumArtist mismatch: %+v", res.TFeat)
+	}
+	if res.TCross.Artist != "Artist A; Artist B" || !reflect.DeepEqual(res.TCross.Artists, []string{"Artist A", "Artist B"}) {
+		t.Fatalf("t_cross mismatch: %+v", res.TCross)
+	}
+	if res.TFallbackFeat.Artist != "Artist A; Artist B; Artist C" || !reflect.DeepEqual(res.TFallbackFeat.Artists, []string{"Artist A", "Artist B", "Artist C"}) {
+		t.Fatalf("t_fallback_feat mismatch: %+v", res.TFallbackFeat)
+	}
+	if res.TFallbackCross.Artist != "Artist A; Artist B" {
+		t.Fatalf("t_fallback_cross mismatch: %+v", res.TFallbackCross)
+	}
+	if res.TSingleAmp.Artist != "Simon & Garfunkel" || !reflect.DeepEqual(res.TSingleAmp.Artists, []string{"Simon & Garfunkel"}) {
+		t.Fatalf("t_single_amp should not split '&': %+v", res.TSingleAmp)
+	}
+	if res.TSingleAmpNoList.Artist != "Earth, Wind & Fire" {
+		t.Fatalf("t_single_amp_no_list should not split ',' or '&': %+v", res.TSingleAmpNoList)
+	}
+	if res.TSingleSlashNoList.Artist != "AC/DC" {
+		t.Fatalf("t_single_slash_no_list should not split '/': %+v", res.TSingleSlashNoList)
+	}
+	if res.TCreditFallback.Artist != "JAY-Z; Kanye West" || !reflect.DeepEqual(res.TCreditFallback.Artists, []string{"JAY-Z", "Kanye West"}) {
+		t.Fatalf("t_credit_fallback mismatch: %+v", res.TCreditFallback)
+	}
+	if res.ReadTags.Artist != "Lady Gaga; Bruno Mars" || !reflect.DeepEqual(res.ReadTags.Artists, []string{"Lady Gaga", "Bruno Mars"}) {
+		t.Fatalf("read_mediafile_tags should prefer multi-value mf.artists: %+v", res.ReadTags)
+	}
+	if res.ReadTags.AlbumArtist != "Lady Gaga; Bruno Mars" || !reflect.DeepEqual(res.ReadTags.AlbumArtists, []string{"Lady Gaga", "Bruno Mars"}) {
+		t.Fatalf("read_mediafile_tags should prefer multi-value mf.albumartists: %+v", res.ReadTags)
+	}
+
+	if len(res.Written) != 2 {
+		t.Fatalf("expected 2 cmd_apply writes, got %d", len(res.Written))
+	}
+	if res.Written[0].Artist != "Artist A; Artist B" ||
+		!reflect.DeepEqual(res.Written[0].Artists, []string{"Artist A", "Artist B"}) ||
+		res.Written[0].AlbumArtist != "Album A; Album B" ||
+		!reflect.DeepEqual(res.Written[0].AlbumArtists, []string{"Album A", "Album B"}) {
+		t.Fatalf("cmd_apply write[0] mismatch: %+v", res.Written[0])
+	}
+	if res.Written[1].Artist != "Solo One; Solo Two" ||
+		!reflect.DeepEqual(res.Written[1].Artists, []string{"Solo One", "Solo Two"}) ||
+		res.Written[1].AlbumArtist != "AA One; AA Two" ||
+		!reflect.DeepEqual(res.Written[1].AlbumArtists, []string{"AA One", "AA Two"}) {
+		t.Fatalf("cmd_apply write[1] mismatch: %+v", res.Written[1])
+	}
+}
+
+func TestMultiArtistOverrideAndScannerRoundTrip(t *testing.T) {
+	// 1. Verify mergeTrackOverride keeps Artist/Artists and AlbumArtist/AlbumArtists in sync.
+	base := TrackTags{
+		Path:         "/music/01.flac",
+		Artist:       "Artist A; Artist B",
+		Artists:      []string{"Artist A", "Artist B"},
+		AlbumArtist:  "Album A; Album B",
+		AlbumArtists: []string{"Album A", "Album B"},
+	}
+	mergedStr := mergeTrackOverride(base, TrackTags{
+		Artist:      "Artist X; Artist Y",
+		AlbumArtist: "Album X",
+	})
+	if mergedStr.Artist != "Artist X; Artist Y" || mergedStr.Artists != nil {
+		t.Fatalf("string override should clear stale Artists slice: %+v", mergedStr)
+	}
+	if mergedStr.AlbumArtist != "Album X" || mergedStr.AlbumArtists != nil {
+		t.Fatalf("string override should clear stale AlbumArtists slice: %+v", mergedStr)
+	}
+
+	mergedList := mergeTrackOverride(base, TrackTags{
+		Artists:      []string{"One", "Two"},
+		AlbumArtists: []string{"Three", "Four"},
+	})
+	if mergedList.Artist != "One; Two" || !reflect.DeepEqual(mergedList.Artists, []string{"One", "Two"}) {
+		t.Fatalf("list override mismatch: %+v", mergedList)
+	}
+	if mergedList.AlbumArtist != "Three; Four" || !reflect.DeepEqual(mergedList.AlbumArtists, []string{"Three", "Four"}) {
+		t.Fatalf("album list override mismatch: %+v", mergedList)
+	}
+
+	// 2. Round-trip tags written in the tagger's format through Onzoku's scanner.ParseFile.
+	fixture := filepath.Join("..", "..", "test", "data", "fixtures", "album1", "track-a.flac")
+	raw, err := os.ReadFile(fixture)
+	if err != nil {
+		t.Skipf("audio fixture not available at %s: %v", fixture, err)
+	}
+	tmpPath := filepath.Join(t.TempDir(), "collab.flac")
+	if err := os.WriteFile(tmpPath, raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	tags := map[string][]string{
+		"TITLE":        {"Die With A Smile"},
+		"ALBUM":        {"Die With A Smile"},
+		"ARTIST":       {"Lady Gaga; Bruno Mars"},
+		"ARTISTS":      {"Lady Gaga", "Bruno Mars"},
+		"ALBUMARTIST":  {"Lady Gaga; Bruno Mars"},
+		"ALBUMARTISTS": {"Lady Gaga", "Bruno Mars"},
+		"DATE":         {"2024"},
+		"TRACKNUMBER":  {"1"},
+	}
+	if err := taglib.WriteTags(tmpPath, tags, taglib.Clear); err != nil {
+		t.Fatalf("taglib.WriteTags: %v", err)
+	}
+
+	parsed, err := scanner.ParseFile(tmpPath)
+	if err != nil {
+		t.Fatalf("scanner.ParseFile: %v", err)
+	}
+	if len(parsed.Artists) != 2 || parsed.Artists[0].Name != "Lady Gaga" || parsed.Artists[1].Name != "Bruno Mars" {
+		t.Fatalf("scanner parsed artists = %+v, want [Lady Gaga, Bruno Mars]", parsed.Artists)
+	}
+	if len(parsed.Album.Artists) != 2 || parsed.Album.Artists[0].Name != "Lady Gaga" || parsed.Album.Artists[1].Name != "Bruno Mars" {
+		t.Fatalf("scanner parsed album artists = %+v, want [Lady Gaga, Bruno Mars]", parsed.Album.Artists)
+	}
+	if parsed.Track.Artist != "Lady Gaga" {
+		t.Fatalf("track primary artist = %q, want Lady Gaga", parsed.Track.Artist)
+	}
+	if parsed.Track.DisplayArtist != "Lady Gaga & Bruno Mars" {
+		t.Fatalf("track displayArtist = %q, want Lady Gaga & Bruno Mars", parsed.Track.DisplayArtist)
+	}
+	if parsed.Track.AlbumArtist != "Lady Gaga; Bruno Mars" {
+		t.Fatalf("track albumArtist = %q, want Lady Gaga; Bruno Mars", parsed.Track.AlbumArtist)
+	}
+	if parsed.Track.DisplayAlbumArtist != "Lady Gaga & Bruno Mars" {
+		t.Fatalf("track displayAlbumArtist = %q, want Lady Gaga & Bruno Mars", parsed.Track.DisplayAlbumArtist)
+	}
+	if len(parsed.Track.ArtistsJSON) != 2 || len(parsed.Track.AlbumArtistsJSON) != 2 {
+		t.Fatalf("expected 2 ArtistsJSON and 2 AlbumArtistsJSON, got artists=%+v albumArtists=%+v",
+			parsed.Track.ArtistsJSON, parsed.Track.AlbumArtistsJSON)
 	}
 }

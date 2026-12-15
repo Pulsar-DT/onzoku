@@ -41,11 +41,17 @@ func RenderPath(tmpl string, tags TrackTags, ext string) string {
 	}
 
 	artist := strings.TrimSpace(tags.Artist)
+	if artist == "" && len(tags.Artists) > 0 {
+		artist = strings.TrimSpace(strings.Join(tags.Artists, "; "))
+	}
 	if artist == "" {
 		artist = "Unknown Artist"
 	}
 
 	albumArtist := strings.TrimSpace(tags.AlbumArtist)
+	if albumArtist == "" && len(tags.AlbumArtists) > 0 {
+		albumArtist = strings.TrimSpace(strings.Join(tags.AlbumArtists, "; "))
+	}
 	if albumArtist == "" {
 		albumArtist = artist
 	}

@@ -2,16 +2,20 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -349,9 +353,15 @@ func TestFFmpegArgsLowLatencyFlags(t *testing.T) {
 			if !hasFlagPair(args, "-movflags", "frag_keyframe+empty_moov+default_base_moof") {
 				t.Errorf("format %s missing fragmented movflags: %v", format, args)
 			}
+			if !hasFlagPair(args, "-frag_duration", "1000000") {
+				t.Errorf("format %s missing -frag_duration 1000000: %v", format, args)
+			}
 		default:
 			if slices.Contains(args, "-page_duration") {
 				t.Errorf("format %s unexpectedly has -page_duration: %v", format, args)
+			}
+			if slices.Contains(args, "-frag_duration") {
+				t.Errorf("format %s unexpectedly has -frag_duration: %v", format, args)
 			}
 		}
 	}
@@ -437,5 +447,107 @@ func TestServeTranscodedHeadMissAndSafariRangeProbe(t *testing.T) {
 	}
 	if probeW.Body.String() != payload[:2] {
 		t.Fatalf("Safari probe body = %q, want %q", probeW.Body.String(), payload[:2])
+	}
+}
+
+func TestAACTranscodeLinearPipeAndCache(t *testing.T) {
+	ffmpegPath, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("ffmpeg not installed")
+	}
+
+	tmpDir := t.TempDir()
+	srcFlac := filepath.Join(tmpDir, "source.flac")
+
+	// 180s is long enough that an unfragmented audio-only MP4 produces a >32 KiB
+	// single moof box, which triggers backward-seek failures in linear demuxers
+	// (ffmpeg/libmpv) if -frag_duration is missing.
+	gen := exec.Command(ffmpegPath,
+		"-hide_banner", "-loglevel", "error",
+		"-f", "lavfi", "-i", "sine=frequency=440:duration=180",
+		"-f", "flac", srcFlac,
+	)
+	if out, err := gen.CombinedOutput(); err != nil {
+		t.Fatalf("generate test flac: %v (%s)", err, string(out))
+	}
+
+	cacheDir := filepath.Join(tmpDir, "cache")
+	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+		t.Fatalf("mkdir cache: %v", err)
+	}
+	tc := newTranscoder(ffmpegPath, cacheDir, 64, 2, nil)
+	profile := &transcode.Profile{ID: "aac-96", Format: "aac", BitRate: 96}
+	_, _, suffix, _ := transcode.ContainerFor(profile.Format)
+	cachePath, err := tc.cachePathFor("aac-linear-track", 1, profile.ID, suffix)
+	if err != nil {
+		t.Fatalf("cachePathFor: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	// Pipe encoder output directly into a non-seekable ffmpeg linear consumer.
+	pr, pw := io.Pipe()
+	dec := exec.CommandContext(ctx, ffmpegPath,
+		"-hide_banner", "-v", "warning",
+		"-i", "pipe:0",
+		"-f", "null", "-",
+	)
+	dec.Stdin = pr
+	var decStderr bytes.Buffer
+	dec.Stderr = &decStderr
+	if err := dec.Start(); err != nil {
+		t.Fatalf("start linear decoder: %v", err)
+	}
+
+	encErr := tc.encode(ctx, srcFlac, profile, 0, cachePath, pw)
+	_ = pw.Close()
+	decErr := dec.Wait()
+	_ = pr.Close()
+
+	if encErr != nil {
+		t.Fatalf("encode aac-96: %v", encErr)
+	}
+	if decErr != nil {
+		t.Fatalf("linear pipe decode failed: %v (stderr: %s)", decErr, strings.TrimSpace(decStderr.String()))
+	}
+	if warnings := strings.TrimSpace(decStderr.String()); warnings != "" {
+		t.Fatalf("unexpected linear pipe decoder warnings/errors: %s", warnings)
+	}
+
+	cachedBytes, err := os.ReadFile(cachePath)
+	if err != nil {
+		t.Fatalf("read cached m4a: %v", err)
+	}
+	if len(cachedBytes) == 0 {
+		t.Fatal("cached m4a is empty")
+	}
+	if moofCount := bytes.Count(cachedBytes, []byte("moof")); moofCount < 100 {
+		t.Fatalf("expected ~180 fragmented moof boxes in cached m4a, got %d", moofCount)
+	}
+
+	if ffprobePath, err := exec.LookPath("ffprobe"); err == nil {
+		out, err := exec.CommandContext(ctx, ffprobePath,
+			"-v", "error",
+			"-select_streams", "a:0",
+			"-show_entries", "stream=codec_name:format=duration",
+			"-of", "default=noprint_wrappers=1",
+			cachePath,
+		).CombinedOutput()
+		if err != nil {
+			t.Fatalf("ffprobe cached m4a: %v (%s)", err, string(out))
+		}
+		probeStr := string(out)
+		if !strings.Contains(probeStr, "codec_name=aac") {
+			t.Fatalf("expected codec_name=aac in cached m4a, got: %s", probeStr)
+		}
+		for _, line := range strings.Split(probeStr, "\n") {
+			if val, ok := strings.CutPrefix(strings.TrimSpace(line), "duration="); ok {
+				dur, err := strconv.ParseFloat(val, 64)
+				if err != nil || dur < 179.0 || dur > 181.0 {
+					t.Fatalf("unexpected cached m4a duration=%q (parsed=%v err=%v)", val, dur, err)
+				}
+			}
+		}
 	}
 }

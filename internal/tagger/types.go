@@ -76,22 +76,24 @@ type Status struct {
 
 // TrackTags represents metadata for a single audio track.
 type TrackTags struct {
-	Path          string `json:"path,omitempty"`
-	Filename      string `json:"filename,omitempty"`
-	Title         string `json:"title"`
-	Artist        string `json:"artist"`
-	Album         string `json:"album"`
-	AlbumArtist   string `json:"albumArtist"`
-	Genre         string `json:"genre"`
-	Year          int    `json:"year"`
-	Track         int    `json:"track"`
-	TrackTotal    int    `json:"trackTotal"`
-	Disc          int    `json:"disc"`
-	DiscTotal     int    `json:"discTotal"`
-	Duration      int    `json:"duration"`
-	Format        string `json:"format,omitempty"`
-	MBRecordingID string `json:"mbRecordingId,omitempty"`
-	MBReleaseID   string `json:"mbReleaseId,omitempty"`
+	Path          string   `json:"path,omitempty"`
+	Filename      string   `json:"filename,omitempty"`
+	Title         string   `json:"title"`
+	Artist        string   `json:"artist"`
+	Artists       []string `json:"artists,omitempty"`
+	Album         string   `json:"album"`
+	AlbumArtist   string   `json:"albumArtist"`
+	AlbumArtists  []string `json:"albumArtists,omitempty"`
+	Genre         string   `json:"genre"`
+	Year          int      `json:"year"`
+	Track         int      `json:"track"`
+	TrackTotal    int      `json:"trackTotal"`
+	Disc          int      `json:"disc"`
+	DiscTotal     int      `json:"discTotal"`
+	Duration      int      `json:"duration"`
+	Format        string   `json:"format,omitempty"`
+	MBRecordingID string   `json:"mbRecordingId,omitempty"`
+	MBReleaseID   string   `json:"mbReleaseId,omitempty"`
 }
 
 // TrackMatch pairs an audio file's existing tags with a candidate's proposed tags.

@@ -296,7 +296,11 @@ func ffmpegArgs(src string, profileID, format string, bitrateKbps int, srcCodec 
 	container, _, _, _ := transcode.ContainerFor(format)
 	switch container {
 	case "mp4":
-		args = append(args, "-movflags", "frag_keyframe+empty_moov+default_base_moof")
+		// frag_keyframe only splits on video keyframes; because -vn strips video,
+		// audio-only MP4 requires -frag_duration (microseconds) so FFmpeg emits
+		// small ~1s moof+mdat fragments instead of buffering the whole track into
+		// a single oversized moof that forces backward seeks in linear streams.
+		args = append(args, "-movflags", "frag_keyframe+empty_moov+default_base_moof", "-frag_duration", "1000000")
 	case "ogg":
 		args = append(args, "-page_duration", "100000")
 	}

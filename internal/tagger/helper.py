@@ -25,9 +25,18 @@ COVER_ART_TIMEOUT_SECONDS = 10
 MAX_COVER_REDIRECTS = 5
 DEFAULT_PATH_TEMPLATE = "$albumartist/$album ($year)/$track - $title"
 DEFAULT_SINGLETON_TEMPLATE = "$artist/$title"
+ARTIST_SEPARATOR = "; "
 
 _UUID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+
+# Explicit multi-artist join tokens that are safe to split when only a combined
+# string is available (never split on '&', ',', or '/' because single artists
+# like "Simon & Garfunkel", "Earth, Wind & Fire", or "AC/DC" contain them).
+_ARTIST_SPLIT_RE = re.compile(
+    r"(?:\s*;\s*|\s+(?:feat\.|ft\.|featuring|×)\s+)",
+    re.IGNORECASE,
 )
 
 
@@ -70,6 +79,69 @@ def _str_or_empty(val: Any) -> str:
     return str(val).strip()
 
 
+def _split_artist_string(value: Any) -> list[str]:
+    text = _str_or_empty(value)
+    if not text:
+        return []
+    parts: list[str] = []
+    seen: set[str] = set()
+    for part in _ARTIST_SPLIT_RE.split(text):
+        cleaned = part.strip()
+        if not cleaned:
+            continue
+        key = cleaned.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        parts.append(cleaned)
+    return parts
+
+
+def _normalize_artists(raw_list: Any, fallback_str: Any = "") -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+
+    if isinstance(raw_list, (list, tuple)):
+        for entry in raw_list:
+            for name in _split_artist_string(entry):
+                key = name.casefold()
+                if key in seen:
+                    continue
+                seen.add(key)
+                out.append(name)
+
+    if out:
+        return out
+
+    return _split_artist_string(fallback_str)
+
+
+def _join_artists(artists: list[str]) -> str:
+    return ARTIST_SEPARATOR.join(artists)
+
+
+def _extract_info_artists(info: Any) -> list[str]:
+    if info is None:
+        return []
+    for attr in ("artists", "artists_credit"):
+        vals = _normalize_artists(getattr(info, attr, None))
+        if vals:
+            return vals
+    for attr in ("artist", "artist_credit"):
+        vals = _split_artist_string(getattr(info, attr, ""))
+        if vals:
+            return vals
+    return []
+
+
+def _read_mediafile_artists(mf: Any, list_attr: str, str_attr: str) -> list[str]:
+    list_vals = _normalize_artists(getattr(mf, list_attr, None))
+    str_vals = _split_artist_string(getattr(mf, str_attr, ""))
+    if len(list_vals) > 1 or (list_vals and len(str_vals) <= 1):
+        return list_vals
+    return str_vals
+
+
 def _sanitize_segment(value: str, fallback: str = "") -> str:
     cleaned_chars: list[str] = []
     for ch in value:
@@ -100,8 +172,10 @@ def render_path(tmpl: str, tags: dict[str, Any], ext: str) -> str:
     if not tmpl or not tmpl.strip():
         tmpl = DEFAULT_PATH_TEMPLATE
 
-    artist = _str_or_empty(tags.get("artist")) or "Unknown Artist"
-    album_artist = _str_or_empty(tags.get("albumArtist")) or artist
+    artist = _join_artists(_normalize_artists(tags.get("artists"), tags.get("artist", ""))) or "Unknown Artist"
+    album_artist = _join_artists(
+        _normalize_artists(tags.get("albumArtists"), tags.get("albumArtist", ""))
+    ) or artist
     album = _str_or_empty(tags.get("album")) or "Unknown Album"
     title = _str_or_empty(tags.get("title")) or "Untitled"
     genre = _str_or_empty(tags.get("genre")) or "Unknown Genre"
@@ -157,8 +231,10 @@ def read_mediafile_tags(path: str) -> dict[str, Any]:
             "filename": filename,
             "title": "",
             "artist": "",
+            "artists": [],
             "album": "",
             "albumArtist": "",
+            "albumArtists": [],
             "genre": "",
             "year": 0,
             "track": 0,
@@ -169,13 +245,18 @@ def read_mediafile_tags(path: str) -> dict[str, Any]:
             "format": ext,
         }
 
+    artists = _read_mediafile_artists(mf, "artists", "artist")
+    album_artists = _read_mediafile_artists(mf, "albumartists", "albumartist")
+
     return {
         "path": path,
         "filename": filename,
         "title": _str_or_empty(getattr(mf, "title", "")),
-        "artist": _str_or_empty(getattr(mf, "artist", "")),
+        "artist": _join_artists(artists),
+        "artists": artists,
         "album": _str_or_empty(getattr(mf, "album", "")),
-        "albumArtist": _str_or_empty(getattr(mf, "albumartist", "")),
+        "albumArtist": _join_artists(album_artists),
+        "albumArtists": album_artists,
         "genre": _str_or_empty(getattr(mf, "genre", "")),
         "year": _int_or_zero(getattr(mf, "year", 0)),
         "track": _int_or_zero(getattr(mf, "track", 0)),
@@ -243,7 +324,7 @@ def _track_info_to_tags(
     album_info: Any | None = None,
 ) -> dict[str, Any]:
     album = ""
-    album_artist = ""
+    album_artists: list[str] = []
     year = 0
     mb_release_id = ""
     genre = before.get("genre", "")
@@ -252,7 +333,7 @@ def _track_info_to_tags(
 
     if album_info is not None:
         album = _str_or_empty(getattr(album_info, "album", ""))
-        album_artist = _str_or_empty(getattr(album_info, "artist", ""))
+        album_artists = _extract_info_artists(album_info)
         year = _int_or_zero(getattr(album_info, "year", 0))
         mb_release_id = _str_or_empty(getattr(album_info, "album_id", ""))
         if getattr(album_info, "tracks", None):
@@ -261,7 +342,12 @@ def _track_info_to_tags(
             disc_total = _int_or_zero(album_info.mediums)
 
     title = _str_or_empty(getattr(info, "title", "")) or before.get("title", "")
-    artist = _str_or_empty(getattr(info, "artist", "")) or album_artist or before.get("artist", "")
+    artists = (
+        _extract_info_artists(info)
+        or album_artists
+        or _normalize_artists(before.get("artists"), before.get("artist", ""))
+    )
+    artist = _join_artists(artists)
     track_num = _int_or_zero(getattr(info, "index", 0)) or _int_or_zero(
         getattr(info, "medium_index", 0)
     ) or before.get("track", 0)
@@ -272,8 +358,16 @@ def _track_info_to_tags(
 
     if not album:
         album = _str_or_empty(getattr(info, "album", "")) or before.get("album", "")
-    if not album_artist:
-        album_artist = artist or before.get("albumArtist", "")
+    if not album_artists:
+        album_artists = (
+            _normalize_artists(
+                getattr(info, "albumartists", None),
+                getattr(info, "albumartist", ""),
+            )
+            or artists
+            or _normalize_artists(before.get("albumArtists"), before.get("albumArtist", ""))
+        )
+    album_artist = _join_artists(album_artists)
     if not year:
         year = _int_or_zero(getattr(info, "year", 0)) or before.get("year", 0)
     if not mb_release_id:
@@ -286,8 +380,10 @@ def _track_info_to_tags(
         "filename": before.get("filename", ""),
         "title": title,
         "artist": artist,
+        "artists": artists,
         "album": album,
         "albumArtist": album_artist,
+        "albumArtists": album_artists,
         "genre": genre,
         "year": year,
         "track": track_num,
@@ -465,7 +561,7 @@ def cmd_identify(payload: dict[str, Any]) -> dict[str, Any]:
                     "id": cand_id,
                     "dataSource": _str_or_empty(getattr(info, "data_source", "")) or "MusicBrainz",
                     "album": _str_or_empty(getattr(info, "album", "")),
-                    "artist": _str_or_empty(getattr(info, "artist", "")),
+                    "artist": _join_artists(_extract_info_artists(info)),
                     "year": _int_or_zero(getattr(info, "year", 0)),
                     "country": _str_or_empty(getattr(info, "country", "")),
                     "media": _str_or_empty(getattr(info, "media", "")),
@@ -618,11 +714,22 @@ def cmd_apply(payload: dict[str, Any]) -> dict[str, Any]:
         if not os.path.isfile(src_path):
             raise FileNotFoundError(f"audio file not found: {src_path}")
 
+        artists = _normalize_artists(track.get("artists"), track.get("artist", ""))
+        artist_str = _join_artists(artists)
+        album_artists = _normalize_artists(
+            track.get("albumArtists"), track.get("albumArtist", "")
+        )
+        album_artist_str = _join_artists(album_artists)
+
         mf = MediaFile(src_path)
         mf.title = _str_or_empty(track.get("title", "")) or None
-        mf.artist = _str_or_empty(track.get("artist", "")) or None
+        mf.artist = artist_str or None
+        if hasattr(mf, "artists"):
+            mf.artists = artists or None
         mf.album = _str_or_empty(track.get("album", "")) or None
-        mf.albumartist = _str_or_empty(track.get("albumArtist", "")) or None
+        mf.albumartist = album_artist_str or None
+        if hasattr(mf, "albumartists"):
+            mf.albumartists = album_artists or None
         mf.genre = _str_or_empty(track.get("genre", "")) or None
 
         year = _int_or_zero(track.get("year", 0))
