@@ -347,7 +347,7 @@ func (s *Server) getStarredHandler(w http.ResponseWriter, r *http.Request) {
 			}
 			if m.LargeImageURL != "" {
 				ar.CoverArt = "ar-" + m.ID
-				ar.ArtistImageURL = s.publicCoverURL(ctx, r, user.ID, "ar-"+m.ID, 0)
+				ar.ArtistImageURL = s.artistImageURL(ctx, r, user.ID, m.ID, m.LargeImageURL)
 			}
 			artists = append(artists, ar)
 		}
@@ -415,7 +415,7 @@ func (s *Server) getStarred2Handler(w http.ResponseWriter, r *http.Request) {
 	artists := make([]types.ArtistID3, 0, len(aIDs))
 	for _, id := range aIDs {
 		if m := artistModels[id]; m != nil {
-			artists = append(artists, m.ToAPI())
+			artists = append(artists, s.artistToAPI(ctx, r, user.ID, m))
 		}
 	}
 

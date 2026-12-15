@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.0.38] - 2026-12-15
+
+### Added
+- **Federated Listen-Along Peer-Track Routing:** Added `/rest/onzoku/sessions/peer/{track,stream,coverArt,lyrics}` with per-session allowlists, `X-Onzoku-Session-Token` auth, SSRF protection, zero-hop local short-circuiting, and transitive host proxying so guests can queue tracks from their own servers without becoming `"Unknown Track"`.
+- **Listen-Along Explicit Seek Tracking (`SeekRevision`):** Added monotonic `SeekRevision` on `SharedSession` (propagated across federated mirrors) so clients only reposition mid-song on explicit user seeks rather than routine heartbeats/drift.
+- **Kikite Download Callout on `/session/<CODE>`:** Added a `"Don't have Kikite? Download Kikite..."` link to the privacy-preserving Listen-Along handoff page.
+
+### Fixed
+- **Full `artistImageUrl` Across All Endpoints:** Ensured `artistImageUrl` always resolves to a full absolute `http(s)://...` URL across `getArtists`, `getArtist`, `getArtistInfo`, `getArtistInfo2` (including `similarArtist`), `search`/`search2`/`search3`, and `getStarred`/`getStarred2` while preserving external URLs.
+- **Discord RPC Listen-Along Thumbnails:** Added federated `publicCover.view` cover token minting & resolution, disc-art fallback in `buildDiscordTrackState`, reverse-proxy observed public base URL fallback for background session sync, and avoided caching transient MusicBrainz/CAA errors as empty.
+- **Same-Server Cross-Library Listen-Along Track Access:** Allowed active session members with disjoint library permissions to resolve metadata, streams, cover art, and lyrics for tracks queued by other session members.
+
 ## [0.0.37] - 2026-12-15
 
 ### Added

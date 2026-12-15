@@ -378,6 +378,17 @@ func (s *Server) getLyricsBySongIdHandler(w http.ResponseWriter, r *http.Request
 			s.respondError(w, r, subsonic.NewError(subsonic.ErrForbidden))
 			return
 		}
+		if localTrack, _, isLocal := s.resolveLocalContributedTrack(ctx, localSessionID, remoteTrackID); isLocal {
+			response := subsonic.NewResponse(nil)
+			response.LyricsList = &types.LyricsList{}
+			if text, file, ttml, src := s.resolveLyrics(ctx, localTrack.Artist, localTrack.Title, localTrack.Album, localTrack, enhanced, false); text != "" {
+				response.LyricsList.StructuredLyrics = []types.StructuredLyrics{
+					*buildStructuredLyrics(localTrack, text, file, ttml, enhanced, src),
+				}
+			}
+			s.respond(w, r, response)
+			return
+		}
 		lyrics, err := s.federatedSessions.ResolveLyrics(ctx, localSessionID, remoteTrackID, enhanced)
 		if err != nil {
 			if errors.Is(err, errSessionForbidden) {
@@ -397,8 +408,12 @@ func (s *Server) getLyricsBySongIdHandler(w http.ResponseWriter, r *http.Request
 
 	track, err := s.store.Tracks.GetTrack(ctx, user.ID, id)
 	if err != nil || track == nil {
-		s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
-		return
+		if fallbackTrack, _ := s.resolveSessionTrackFallback(ctx, user.Username, id); fallbackTrack != nil {
+			track = fallbackTrack
+		} else {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
+			return
+		}
 	}
 
 	response := subsonic.NewResponse(nil)

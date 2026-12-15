@@ -65,8 +65,10 @@ type Server struct {
 	scanTickerWG sync.WaitGroup
 	transcoder   *transcoder
 
-	settingsMu      sync.RWMutex
-	settingsWriteMu sync.Mutex
+	settingsMu          sync.RWMutex
+	settingsWriteMu     sync.Mutex
+	observedPublicURLMu sync.RWMutex
+	observedPublicURL   string
 
 	mb           *integrations.MusicBrainzClient
 	listenBz     *integrations.ListenBrainzClient

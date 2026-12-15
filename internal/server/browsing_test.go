@@ -460,3 +460,210 @@ func TestGetAlbumInvalidatedAfterScan(t *testing.T) {
 		t.Fatalf("second getAlbum songCount=%d songs=%d, want 2 (stale metadata cache)", second.Album.SongCount, len(second.Album.Song))
 	}
 }
+
+func TestArtistImageURLAlwaysAbsolute(t *testing.T) {
+	srv := newTestServer(t)
+	userID, apiKey, libID := seedLibraryUser(t, srv, "artistimg", true)
+	trackID, _, artistID := seedSingleTrack(t, srv, libID)
+	ctx := context.Background()
+
+	// Seed a second artist with an external HTTPS image URL and a third with a relative /rest/... path.
+	extArtistID := "artist-ext-url"
+	extURL := "https://assets.fanart.tv/fanart/music/ext/artistthumb/ext.jpg"
+	relArtistID := "artist-rel-url"
+	relPath := "/rest/publicCover.view?id=ar-" + relArtistID + "&token=reltok"
+	for _, a := range []*db.ArtistModel{
+		{ID: extArtistID, Name: "External Artist", OrderArtistName: "external artist", SortArtistName: "external artist", FullText: "external artist", LargeImageURL: extURL},
+		{ID: relArtistID, Name: "Relative Artist", OrderArtistName: "relative artist", SortArtistName: "relative artist", FullText: "relative artist", LargeImageURL: relPath},
+	} {
+		if err := srv.store.Artists.CreateArtist(ctx, a); err != nil {
+			t.Fatalf("create artist %s: %v", a.ID, err)
+		}
+	}
+	// Link all three artists to the library track so library-scoped artist queries return them.
+	if err := srv.store.Scanner.SetTrackArtists(ctx, trackID, []db.ArtistRole{
+		{ArtistID: artistID},
+		{ArtistID: extArtistID},
+		{ArtistID: relArtistID},
+	}); err != nil {
+		t.Fatalf("link artists: %v", err)
+	}
+
+	// Give the first artist a local art file and list the external artist as similar.
+	artFile := filepath.Join(t.TempDir(), "artist.png")
+	pngBytes := []byte("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde")
+	if err := os.WriteFile(artFile, pngBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.store.Artists.SetArtistExternalInfo(ctx, artistID, "Bio", "https://musicbrainz.org/artist/local", "mbid-local", db.JSONSlice[string]{"External Artist", "Relative Artist"}, artFile); err != nil {
+		t.Fatal(err)
+	}
+
+	// Star all three artists so getStarred / getStarred2 return them.
+	for _, aid := range []string{artistID, extArtistID, relArtistID} {
+		if err := srv.store.Interactions.SetArtistStarred(ctx, userID, aid, true); err != nil {
+			t.Fatalf("star %s: %v", aid, err)
+		}
+	}
+
+	assertFullLocalPublicCover := func(t *testing.T, label, got string) {
+		t.Helper()
+		if !strings.HasPrefix(got, "http://") && !strings.HasPrefix(got, "https://") {
+			t.Fatalf("%s = %q, want full http(s):// URL", label, got)
+		}
+		if !strings.Contains(got, "/rest/publicCover.view?") || !strings.Contains(got, "token=") {
+			t.Fatalf("%s = %q, want publicCover URL with token", label, got)
+		}
+	}
+
+	// 1. getArtists
+	artistsEnv := callREST(t, srv, http.MethodGet, "getArtists.view?"+testQS+"&apiKey="+apiKey)
+	if artistsEnv.Status != "ok" || artistsEnv.Artists == nil {
+		t.Fatalf("getArtists = %+v", artistsEnv)
+	}
+	byID := make(map[string]string)
+	for _, idx := range artistsEnv.Artists.Index {
+		for _, a := range idx.Artist {
+			byID[a.ID] = a.ArtistImageURL
+		}
+	}
+	assertFullLocalPublicCover(t, "getArtists[local]", byID[artistID])
+	if byID[extArtistID] != extURL {
+		t.Fatalf("getArtists[external] = %q, want %q", byID[extArtistID], extURL)
+	}
+	if !strings.HasPrefix(byID[relArtistID], "http://") && !strings.HasPrefix(byID[relArtistID], "https://") {
+		t.Fatalf("getArtists[relative] = %q, want full http(s):// URL", byID[relArtistID])
+	}
+	if !strings.HasSuffix(byID[relArtistID], relPath) {
+		t.Fatalf("getArtists[relative] = %q, want suffix %q", byID[relArtistID], relPath)
+	}
+
+	// 2. getArtist (cache miss + cache hit under forwarded HTTPS proxy host)
+	arEnv := callREST(t, srv, http.MethodGet, "getArtist.view?"+testQS+"&apiKey="+apiKey+"&id="+artistID)
+	if arEnv.Status != "ok" || arEnv.Artist == nil {
+		t.Fatalf("getArtist = %+v", arEnv)
+	}
+	assertFullLocalPublicCover(t, "getArtist[local]", arEnv.Artist.ArtistImageURL)
+
+	proxyReq := httptest.NewRequest(http.MethodGet, "/rest/getArtist.view?"+testQS+"&apiKey="+apiKey+"&id="+artistID, nil)
+	proxyReq.Header.Set("X-Forwarded-Proto", "https")
+	proxyReq.Header.Set("X-Forwarded-Host", "music.example.com")
+	proxyRec := httptest.NewRecorder()
+	srv.Router().ServeHTTP(proxyRec, proxyReq)
+	var proxyWrap struct {
+		SubsonicResponse struct {
+			Status string `json:"status"`
+			Artist *struct {
+				ArtistImageURL string `json:"artistImageUrl"`
+			} `json:"artist"`
+		} `json:"subsonic-response"`
+	}
+	if err := json.Unmarshal(proxyRec.Body.Bytes(), &proxyWrap); err != nil {
+		t.Fatalf("decode proxied getArtist: %v (body=%s)", err, proxyRec.Body.String())
+	}
+	if proxyWrap.SubsonicResponse.Artist == nil || !strings.HasPrefix(proxyWrap.SubsonicResponse.Artist.ArtistImageURL, "https://music.example.com/rest/publicCover.view?") {
+		t.Fatalf("proxied cached getArtist artistImageUrl = %+v, want https://music.example.com/rest/publicCover.view?...", proxyWrap.SubsonicResponse.Artist)
+	}
+
+	extArEnv := callREST(t, srv, http.MethodGet, "getArtist.view?"+testQS+"&apiKey="+apiKey+"&id="+extArtistID)
+	if extArEnv.Status != "ok" || extArEnv.Artist == nil || extArEnv.Artist.ArtistImageURL != extURL {
+		t.Fatalf("getArtist[external] = %+v, want %q", extArEnv.Artist, extURL)
+	}
+
+	// 3. getArtistInfo & getArtistInfo2 (including similarArtist)
+	info1 := callREST(t, srv, http.MethodGet, "getArtistInfo.view?"+testQS+"&apiKey="+apiKey+"&id="+artistID)
+	if info1.Status != "ok" || info1.ArtistInfo == nil {
+		t.Fatalf("getArtistInfo = %+v", info1)
+	}
+	assertFullLocalPublicCover(t, "getArtistInfo[local]", info1.ArtistInfo.LargeImageURL)
+
+	info1Ext := callREST(t, srv, http.MethodGet, "getArtistInfo.view?"+testQS+"&apiKey="+apiKey+"&id="+extArtistID)
+	if info1Ext.Status != "ok" || info1Ext.ArtistInfo == nil || info1Ext.ArtistInfo.LargeImageURL != extURL {
+		t.Fatalf("getArtistInfo[external] = %+v, want %q", info1Ext.ArtistInfo, extURL)
+	}
+
+	info2 := callREST(t, srv, http.MethodGet, "getArtistInfo2.view?"+testQS+"&apiKey="+apiKey+"&id="+artistID)
+	if info2.Status != "ok" || info2.ArtistInfo2 == nil {
+		t.Fatalf("getArtistInfo2 = %+v", info2)
+	}
+	assertFullLocalPublicCover(t, "getArtistInfo2[local]", info2.ArtistInfo2.LargeImageURL)
+	if len(info2.ArtistInfo2.SimilarArtist) != 2 {
+		t.Fatalf("getArtistInfo2 similarArtist len = %d, want 2", len(info2.ArtistInfo2.SimilarArtist))
+	}
+	for _, sa := range info2.ArtistInfo2.SimilarArtist {
+		if sa.ID == extArtistID && sa.ArtistImageURL != extURL {
+			t.Fatalf("similarArtist[external] = %q, want %q", sa.ArtistImageURL, extURL)
+		}
+		if sa.ID == relArtistID && (!strings.HasPrefix(sa.ArtistImageURL, "http://") && !strings.HasPrefix(sa.ArtistImageURL, "https://")) {
+			t.Fatalf("similarArtist[relative] = %q, want full http(s):// URL", sa.ArtistImageURL)
+		}
+	}
+
+	// 4. search2 & search3 (both FTS query and empty-query listing)
+	s2 := callREST(t, srv, http.MethodGet, "search2.view?"+testQS+"&apiKey="+apiKey+"&query=Artist")
+	if s2.Status != "ok" || s2.SearchResult2 == nil || len(s2.SearchResult2.Artist) == 0 {
+		t.Fatalf("search2 = %+v", s2)
+	}
+	for _, a := range s2.SearchResult2.Artist {
+		if a.ID == artistID {
+			assertFullLocalPublicCover(t, "search2[local]", a.ArtistImageURL)
+		} else if a.ID == extArtistID && a.ArtistImageURL != extURL {
+			t.Fatalf("search2[external] = %q, want %q", a.ArtistImageURL, extURL)
+		} else if a.ID == relArtistID && !strings.HasPrefix(a.ArtistImageURL, "http://") && !strings.HasPrefix(a.ArtistImageURL, "https://") {
+			t.Fatalf("search2[relative] = %q, want full http(s):// URL", a.ArtistImageURL)
+		}
+	}
+
+	s3 := callREST(t, srv, http.MethodGet, "search3.view?"+testQS+"&apiKey="+apiKey+"&query=Artist")
+	if s3.Status != "ok" || s3.SearchResult3 == nil || len(s3.SearchResult3.Artist) == 0 {
+		t.Fatalf("search3 = %+v", s3)
+	}
+	for _, a := range s3.SearchResult3.Artist {
+		if a.ID == artistID {
+			assertFullLocalPublicCover(t, "search3[local]", a.ArtistImageURL)
+		} else if a.ID == extArtistID && a.ArtistImageURL != extURL {
+			t.Fatalf("search3[external] = %q, want %q", a.ArtistImageURL, extURL)
+		} else if a.ID == relArtistID && !strings.HasPrefix(a.ArtistImageURL, "http://") && !strings.HasPrefix(a.ArtistImageURL, "https://") {
+			t.Fatalf("search3[relative] = %q, want full http(s):// URL", a.ArtistImageURL)
+		}
+	}
+
+	s3Empty := callREST(t, srv, http.MethodGet, "search3.view?"+testQS+"&apiKey="+apiKey+"&query=")
+	if s3Empty.Status != "ok" || s3Empty.SearchResult3 == nil || len(s3Empty.SearchResult3.Artist) == 0 {
+		t.Fatalf("search3(empty) = %+v", s3Empty)
+	}
+	for _, a := range s3Empty.SearchResult3.Artist {
+		if a.ArtistImageURL != "" && !strings.HasPrefix(a.ArtistImageURL, "http://") && !strings.HasPrefix(a.ArtistImageURL, "https://") {
+			t.Fatalf("search3(empty)[%s] = %q, want full http(s):// URL", a.ID, a.ArtistImageURL)
+		}
+	}
+
+	// 5. getStarred & getStarred2
+	st1 := callREST(t, srv, http.MethodGet, "getStarred.view?"+testQS+"&apiKey="+apiKey)
+	if st1.Status != "ok" || st1.Starred == nil || len(st1.Starred.Artist) != 3 {
+		t.Fatalf("getStarred = %+v", st1)
+	}
+	for _, a := range st1.Starred.Artist {
+		if a.ID == artistID {
+			assertFullLocalPublicCover(t, "getStarred[local]", a.ArtistImageURL)
+		} else if a.ID == extArtistID && a.ArtistImageURL != extURL {
+			t.Fatalf("getStarred[external] = %q, want %q", a.ArtistImageURL, extURL)
+		} else if a.ID == relArtistID && !strings.HasPrefix(a.ArtistImageURL, "http://") && !strings.HasPrefix(a.ArtistImageURL, "https://") {
+			t.Fatalf("getStarred[relative] = %q, want full http(s):// URL", a.ArtistImageURL)
+		}
+	}
+
+	st2 := callREST(t, srv, http.MethodGet, "getStarred2.view?"+testQS+"&apiKey="+apiKey)
+	if st2.Status != "ok" || st2.Starred2 == nil || len(st2.Starred2.Artist) != 3 {
+		t.Fatalf("getStarred2 = %+v", st2)
+	}
+	for _, a := range st2.Starred2.Artist {
+		if a.ID == artistID {
+			assertFullLocalPublicCover(t, "getStarred2[local]", a.ArtistImageURL)
+		} else if a.ID == extArtistID && a.ArtistImageURL != extURL {
+			t.Fatalf("getStarred2[external] = %q, want %q", a.ArtistImageURL, extURL)
+		} else if a.ID == relArtistID && !strings.HasPrefix(a.ArtistImageURL, "http://") && !strings.HasPrefix(a.ArtistImageURL, "https://") {
+			t.Fatalf("getStarred2[relative] = %q, want full http(s):// URL", a.ArtistImageURL)
+		}
+	}
+}

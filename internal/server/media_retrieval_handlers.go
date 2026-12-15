@@ -195,6 +195,10 @@ func (s *Server) streamHandler(w http.ResponseWriter, r *http.Request) {
 			s.respondError(w, r, subsonic.NewError(subsonic.ErrForbidden))
 			return
 		}
+		if localTrack, _, isLocal := s.resolveLocalContributedTrack(ctx, localSessionID, remoteTrackID); isLocal {
+			s.serveMedia(w, r, ctx, user, localTrack, false)
+			return
+		}
 		localPath, err := s.federatedSessions.EnsureTrackFile(ctx, localSessionID, remoteTrackID)
 		if err != nil {
 			if errors.Is(err, errSessionForbidden) {
@@ -218,6 +222,10 @@ func (s *Server) streamHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	if err == nil && track != nil {
 		s.serveMedia(w, r, ctx, user, track, false)
+		return
+	}
+	if fallbackTrack, _ := s.resolveSessionTrackFallback(ctx, user.Username, id); fallbackTrack != nil {
+		s.serveMedia(w, r, ctx, user, fallbackTrack, false)
 		return
 	}
 
@@ -507,6 +515,23 @@ func (s *Server) getCoverArtHandler(w http.ResponseWriter, r *http.Request) {
 			s.respondError(w, r, subsonic.NewError(subsonic.ErrForbidden))
 			return
 		}
+		if localTrack, ownerID, isLocal := s.resolveLocalContributedTrack(ctx, localSessionID, remoteTrackID); isLocal {
+			path := s.resolveTrackCoverPath(r, ownerID, localTrack, sizeKey)
+			if path == "" {
+				s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
+				return
+			}
+			imgData, readErr := os.ReadFile(path)
+			if readErr != nil {
+				s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
+				return
+			}
+			if reqSize > 0 {
+				imgData = resizeCoverImage(imgData, reqSize)
+			}
+			writeCoverBytes(w, r, imgData, "MISS")
+			return
+		}
 		imgData, contentType, err := s.federatedSessions.EnsureCoverArt(ctx, localSessionID, remoteTrackID, reqSize)
 		if err != nil {
 			if errors.Is(err, errSessionForbidden) {
@@ -538,6 +563,11 @@ func (s *Server) getCoverArtHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	path := s.resolveCoverPath(ctx, user.ID, id, sizeKey)
+	if path == "" {
+		if fallbackTrack, ownerID := s.resolveSessionTrackFallback(ctx, user.Username, id); fallbackTrack != nil {
+			path = s.resolveTrackCoverPath(r, ownerID, fallbackTrack, sizeKey)
+		}
+	}
 	if path == "" {
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
 		return

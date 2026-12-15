@@ -435,6 +435,19 @@ func (s *Server) publicCoverViewHandler(w http.ResponseWriter, r *http.Request) 
 			s.publicCoverError(w, http.StatusNotFound, "cover not found\n")
 			return
 		}
+		if localSessionID, remoteTrackID, ok := parseFederatedTrackID(id); ok {
+			if s.federatedSessions == nil {
+				s.publicCoverError(w, http.StatusNotFound, "cover not found\n")
+				return
+			}
+			imgData, _, ferr := s.federatedSessions.EnsureCoverArt(ctx, localSessionID, remoteTrackID, reqSize)
+			if ferr != nil || len(imgData) == 0 {
+				s.publicCoverError(w, http.StatusNotFound, "cover not found\n")
+				return
+			}
+			s.writePublicCover(w, r, imgData)
+			return
+		}
 		path = s.resolveCoverPath(ctx, cs.UserID, id, sizeKey)
 	} else {
 		if shareID == "" || id == "" {

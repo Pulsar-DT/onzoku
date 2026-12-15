@@ -46,6 +46,15 @@ func formatFederatedTrackID(localSessionID, remoteTrackID string) string {
 	return federatedTrackPrefix + localSessionID + ":" + remoteTrackID
 }
 
+func peerTrackKey(serverURL, peerSessionID, peerTrackID string) string {
+	sum := sha256.Sum256([]byte(serverURL + "\x00" + peerSessionID + "\x00" + peerTrackID))
+	return "peer-" + hex.EncodeToString(sum[:8])
+}
+
+func isSafeFederatedPart(s string) bool {
+	return s != "" && !strings.ContainsAny(s, "/\\\x00") && !strings.Contains(s, "..")
+}
+
 func parseFederatedTrackID(id string) (localSessionID, remoteTrackID string, ok bool) {
 	if !strings.HasPrefix(id, federatedTrackPrefix) {
 		return "", "", false
@@ -237,33 +246,90 @@ type federatedLyricsKey struct {
 	enhanced bool
 }
 
+type contributedTrack struct {
+	TrackID  string
+	Username string
+	PeerKey  string
+}
+
 type federatedSession struct {
 	localSessionID  string
+	isHostedPeer    bool
 	remoteServer    string
 	remoteSessionID string
 	remoteJoinCode  string
 	remoteDeviceID  string
 	guestToken      string
+	sourceToken     string
 	tempDir         string
 
 	ctx        context.Context
 	cancel     context.CancelFunc
 	prefetchWG sync.WaitGroup
 
-	mu             sync.Mutex
-	closed         bool
-	lastRemoteRev  int64
-	tracks         map[string]*types.Child
-	remoteCoverIDs map[string]string
-	covers         map[string]*cachedCover
-	coverInflight  map[string]*inflightCoverFetch
-	lyrics         map[federatedLyricsKey][]types.StructuredLyrics
-	lyricsInflight map[federatedLyricsKey]*inflightLyricsFetch
-	metaPrefetched map[string]bool
-	files          map[string]*prefetchedFile
-	inflight       map[string]*inflightFetch
-	queue          []string
-	currentIdx     int
+	mu                sync.Mutex
+	closed            bool
+	lastRemoteRev     int64
+	tracks            map[string]*types.Child
+	remoteCoverIDs    map[string]string
+	covers            map[string]*cachedCover
+	coverInflight     map[string]*inflightCoverFetch
+	lyrics            map[federatedLyricsKey][]types.StructuredLyrics
+	lyricsInflight    map[federatedLyricsKey]*inflightLyricsFetch
+	metaPrefetched    map[string]bool
+	files             map[string]*prefetchedFile
+	inflight          map[string]*inflightFetch
+	queue             []string
+	currentIdx        int
+	contributedTracks map[string]contributedTrack
+	contributedByKey  map[string]contributedTrack
+	peerSources       map[string]SessionTrackSource
+}
+
+func (fs *federatedSession) lookupLocalContributedLocked(remoteTrackID string) (contributedTrack, bool) {
+	if fs.isHostedPeer || len(fs.contributedByKey) == 0 {
+		return contributedTrack{}, false
+	}
+	if _, innerKey, ok := parseFederatedTrackID(remoteTrackID); ok {
+		if ct, found := fs.contributedByKey[innerKey]; found {
+			return ct, true
+		}
+	}
+	if ct, found := fs.contributedByKey[remoteTrackID]; found {
+		return ct, true
+	}
+	return contributedTrack{}, false
+}
+
+func (fs *federatedSession) resolveRemoteEndpoint(remoteTrackID, kind string, extra url.Values) (string, string, error) {
+	if fs.isHostedPeer {
+		fs.mu.Lock()
+		src, ok := fs.peerSources[remoteTrackID]
+		fs.mu.Unlock()
+		if !ok {
+			return "", "", errSessionNotFound
+		}
+		q := url.Values{}
+		for k, vs := range extra {
+			for _, v := range vs {
+				q.Add(k, v)
+			}
+		}
+		q.Set("sessionId", src.SessionID)
+		q.Set("id", src.TrackID)
+		return src.ServerURL + "/rest/onzoku/sessions/peer/" + kind + "?" + q.Encode(), src.Token, nil
+	}
+
+	q := url.Values{}
+	for k, vs := range extra {
+		for _, v := range vs {
+			q.Add(k, v)
+		}
+	}
+	q.Set("sessionId", fs.remoteSessionID)
+	q.Set("code", fs.remoteJoinCode)
+	q.Set("id", remoteTrackID)
+	return fs.remoteServer + "/rest/onzoku/sessions/guest/" + kind + "?" + q.Encode(), "", nil
 }
 
 // FederatedSessionManager manages server-to-server federated listening sessions,
@@ -457,32 +523,42 @@ func (m *FederatedSessionManager) JoinRemote(ctx context.Context, remoteServerUR
 		return SharedSession{}, 0, fmt.Errorf("creating federated temp dir: %w", err)
 	}
 
+	sourceToken, tokErr := generateGuestToken()
+	if tokErr != nil {
+		m.mu.Unlock()
+		go m.bestEffortRemoteLeave(remoteBase, remoteResp.Session.ID, remoteDeviceID, code, remoteResp.GuestToken)
+		return SharedSession{}, 0, fmt.Errorf("generating peer track token: %w", tokErr)
+	}
+
 	sessCtx, sessCancel := context.WithCancel(context.Background())
 	queueCopy := make([]string, len(remoteResp.Session.Queue))
 	copy(queueCopy, remoteResp.Session.Queue)
 
 	fs := &federatedSession{
-		localSessionID:  localSessionID,
-		remoteServer:    remoteBase,
-		remoteSessionID: remoteResp.Session.ID,
-		remoteJoinCode:  code,
-		remoteDeviceID:  remoteDeviceID,
-		guestToken:      remoteResp.GuestToken,
-		tempDir:         tempDir,
-		ctx:             sessCtx,
-		cancel:          sessCancel,
-		tracks:          make(map[string]*types.Child),
-		remoteCoverIDs:  make(map[string]string),
-		covers:          make(map[string]*cachedCover),
-		coverInflight:   make(map[string]*inflightCoverFetch),
-		lyrics:          make(map[federatedLyricsKey][]types.StructuredLyrics),
-		lyricsInflight:  make(map[federatedLyricsKey]*inflightLyricsFetch),
-		metaPrefetched:  make(map[string]bool),
-		files:           make(map[string]*prefetchedFile),
-		inflight:        make(map[string]*inflightFetch),
-		queue:           queueCopy,
-		currentIdx:      remoteResp.Session.CurrentIndex,
-		lastRemoteRev:   remoteResp.Session.Revision,
+		localSessionID:    localSessionID,
+		remoteServer:      remoteBase,
+		remoteSessionID:   remoteResp.Session.ID,
+		remoteJoinCode:    code,
+		remoteDeviceID:    remoteDeviceID,
+		guestToken:        remoteResp.GuestToken,
+		sourceToken:       sourceToken,
+		tempDir:           tempDir,
+		ctx:               sessCtx,
+		cancel:            sessCancel,
+		tracks:            make(map[string]*types.Child),
+		remoteCoverIDs:    make(map[string]string),
+		covers:            make(map[string]*cachedCover),
+		coverInflight:     make(map[string]*inflightCoverFetch),
+		lyrics:            make(map[federatedLyricsKey][]types.StructuredLyrics),
+		lyricsInflight:    make(map[federatedLyricsKey]*inflightLyricsFetch),
+		metaPrefetched:    make(map[string]bool),
+		files:             make(map[string]*prefetchedFile),
+		inflight:          make(map[string]*inflightFetch),
+		queue:             queueCopy,
+		currentIdx:        remoteResp.Session.CurrentIndex,
+		lastRemoteRev:     remoteResp.Session.Revision,
+		contributedTracks: make(map[string]contributedTrack),
+		contributedByKey:  make(map[string]contributedTrack),
 	}
 
 	m.sessions[localSessionID] = fs
@@ -514,22 +590,83 @@ func (m *FederatedSessionManager) JoinRemote(ctx context.Context, remoteServerUR
 
 // ForwardCommand forwards a playback or queue mutation command to the remote host.
 func (m *FederatedSessionManager) ForwardCommand(ctx context.Context, localSessionID string, cmdReq SessionCommandRequest) (SharedSession, int64, error) {
+	return m.ForwardCommandForUser(ctx, localSessionID, "", "", nil, cmdReq)
+}
+
+// ForwardCommandForUser forwards a playback or queue mutation command to the remote host.
+// When a guest adds tracks from their own local server (non-federated track IDs that exist locally),
+// it registers them in the peer's contributed-tracks allowlist and attaches TrackSources so the host
+// (and other guests) route metadata/stream/cover/lyrics requests back to this peer server.
+func (m *FederatedSessionManager) ForwardCommandForUser(
+	ctx context.Context,
+	localSessionID string,
+	localUsername string,
+	localPublicURL string,
+	isLocalTrack func(ctx context.Context, trackID string) bool,
+	cmdReq SessionCommandRequest,
+) (SharedSession, int64, error) {
 	fs := m.getSession(localSessionID)
-	if fs == nil {
+	if fs == nil || fs.isHostedPeer {
 		return SharedSession{}, 0, errSessionNotFound
 	}
+
+	m.mu.Lock()
+	allowPrivate := m.allowPrivate
+	m.mu.Unlock()
 
 	forwarded := cmdReq
 	forwarded.SessionID = fs.remoteSessionID
 	forwarded.DeviceID = fs.remoteDeviceID
+	var trackSources map[string]SessionTrackSource
 	if len(cmdReq.TrackIDs) > 0 {
 		mapped := make([]string, len(cmdReq.TrackIDs))
+		isQueueCmd := strings.TrimSpace(cmdReq.Command) == "enqueue" || strings.TrimSpace(cmdReq.Command) == "setQueue"
+		var cleanPubURL string
 		for i, tid := range cmdReq.TrackIDs {
 			if sid, rtid, ok := parseFederatedTrackID(tid); ok && sid == localSessionID {
 				mapped[i] = rtid
-			} else {
-				mapped[i] = tid
+				continue
 			}
+			if isQueueCmd && isLocalTrack != nil && localUsername != "" && isLocalTrack(ctx, tid) {
+				if cleanPubURL == "" {
+					if strings.TrimSpace(localPublicURL) == "" {
+						return SharedSession{}, 0, fmt.Errorf("%w: server publicUrl must be configured to add local tracks to a federated session", errSessionBadRequest)
+					}
+					u, uerr := validateFederatedURL(localPublicURL, allowPrivate)
+					if uerr != nil {
+						return SharedSession{}, 0, fmt.Errorf("%w: invalid server publicUrl for federated track sharing: %v", errSessionBadRequest, uerr)
+					}
+					cleanPubURL = u
+				}
+				pk := peerTrackKey(cleanPubURL, localSessionID, tid)
+				fs.mu.Lock()
+				if fs.contributedTracks == nil {
+					fs.contributedTracks = make(map[string]contributedTrack)
+				}
+				if fs.contributedByKey == nil {
+					fs.contributedByKey = make(map[string]contributedTrack)
+				}
+				ct := contributedTrack{
+					TrackID:  tid,
+					Username: localUsername,
+					PeerKey:  pk,
+				}
+				fs.contributedTracks[tid] = ct
+				fs.contributedByKey[pk] = ct
+				tok := fs.sourceToken
+				fs.mu.Unlock()
+
+				if trackSources == nil {
+					trackSources = make(map[string]SessionTrackSource)
+				}
+				trackSources[tid] = SessionTrackSource{
+					ServerURL: cleanPubURL,
+					SessionID: localSessionID,
+					Token:     tok,
+					TrackID:   tid,
+				}
+			}
+			mapped[i] = tid
 		}
 		forwarded.TrackIDs = mapped
 	}
@@ -538,6 +675,7 @@ func (m *FederatedSessionManager) ForwardCommand(ctx context.Context, localSessi
 		SessionCommandRequest: forwarded,
 		Code:                  fs.remoteJoinCode,
 		GuestToken:            fs.guestToken,
+		TrackSources:          trackSources,
 	}
 
 	var remoteResp struct {
@@ -572,6 +710,127 @@ func (m *FederatedSessionManager) ForwardCommand(ctx context.Context, localSessi
 	}
 	m.prefetchLookahead(fs)
 	return localSnap, nowMs, nil
+}
+
+// RegisterHostedPeerTrack registers a guest-contributed track on a hosted session
+// and returns the canonical namespaced track ID (`fed:<hostSessionID>:<peerKey>`).
+func (m *FederatedSessionManager) RegisterHostedPeerTrack(hostSessionID string, src SessionTrackSource) (string, error) {
+	hostSessionID = strings.TrimSpace(hostSessionID)
+	src.SessionID = strings.TrimSpace(src.SessionID)
+	src.Token = strings.TrimSpace(src.Token)
+	src.TrackID = strings.TrimSpace(src.TrackID)
+	if !isSafeFederatedPart(hostSessionID) || !isSafeFederatedPart(src.SessionID) || !isSafeFederatedPart(src.TrackID) || src.Token == "" {
+		return "", fmt.Errorf("%w: invalid track source fields", errSessionBadRequest)
+	}
+
+	m.mu.Lock()
+	allowPrivate := m.allowPrivate
+	shuttingDown := m.shuttingDown
+	m.mu.Unlock()
+	if shuttingDown {
+		return "", fmt.Errorf("%w: federated session manager is shutting down", errSessionNotFound)
+	}
+
+	cleanURL, err := validateFederatedURL(src.ServerURL, allowPrivate)
+	if err != nil {
+		return "", err
+	}
+	src.ServerURL = cleanURL
+	pk := peerTrackKey(cleanURL, src.SessionID, src.TrackID)
+
+	m.mu.Lock()
+	if m.shuttingDown {
+		m.mu.Unlock()
+		return "", fmt.Errorf("%w: federated session manager is shutting down", errSessionNotFound)
+	}
+	fs, exists := m.sessions[hostSessionID]
+	if !exists {
+		tempDir := filepath.Join(m.baseTempDir(), hostSessionID)
+		if mkErr := os.MkdirAll(tempDir, 0o755); mkErr != nil {
+			m.mu.Unlock()
+			return "", fmt.Errorf("creating hosted peer temp dir: %w", mkErr)
+		}
+		sessCtx, sessCancel := context.WithCancel(context.Background())
+		fs = &federatedSession{
+			localSessionID: hostSessionID,
+			isHostedPeer:   true,
+			tempDir:        tempDir,
+			ctx:            sessCtx,
+			cancel:         sessCancel,
+			tracks:         make(map[string]*types.Child),
+			remoteCoverIDs: make(map[string]string),
+			covers:         make(map[string]*cachedCover),
+			coverInflight:  make(map[string]*inflightCoverFetch),
+			lyrics:         make(map[federatedLyricsKey][]types.StructuredLyrics),
+			lyricsInflight: make(map[federatedLyricsKey]*inflightLyricsFetch),
+			files:          make(map[string]*prefetchedFile),
+			inflight:       make(map[string]*inflightFetch),
+			peerSources:    make(map[string]SessionTrackSource),
+		}
+		m.sessions[hostSessionID] = fs
+	}
+	m.mu.Unlock()
+
+	fs.mu.Lock()
+	if fs.closed {
+		fs.mu.Unlock()
+		return "", errSessionNotFound
+	}
+	if fs.peerSources == nil {
+		fs.peerSources = make(map[string]SessionTrackSource)
+	}
+	fs.peerSources[pk] = src
+	fs.mu.Unlock()
+
+	return formatFederatedTrackID(hostSessionID, pk), nil
+}
+
+// ValidatePeerTrackAccess verifies that a remote host server is authorized to fetch
+// a track that a user on this peer server contributed to localSessionID.
+// Returns the contributing local username on success.
+func (m *FederatedSessionManager) ValidatePeerTrackAccess(localSessionID, token, trackID string) (string, error) {
+	localSessionID = strings.TrimSpace(localSessionID)
+	token = strings.TrimSpace(token)
+	trackID = strings.TrimSpace(trackID)
+	if localSessionID == "" || token == "" || trackID == "" {
+		return "", fmt.Errorf("%w: sessionId, token, and id are required", errSessionBadRequest)
+	}
+	fs := m.getSession(localSessionID)
+	if fs == nil || fs.isHostedPeer {
+		return "", errSessionNotFound
+	}
+	if !constantTimeEqual(fs.sourceToken, token) {
+		return "", errSessionForbidden
+	}
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	if fs.closed {
+		return "", errSessionNotFound
+	}
+	ct, ok := fs.contributedTracks[trackID]
+	if !ok {
+		return "", errSessionForbidden
+	}
+	return ct.Username, nil
+}
+
+// LookupLocalContributedTrack checks if remoteTrackID on a federated peer session refers to
+// a track contributed by this server itself, allowing local resolution without a network hop.
+func (m *FederatedSessionManager) LookupLocalContributedTrack(localSessionID, remoteTrackID string) (trackID, username string, ok bool) {
+	fs := m.getSession(localSessionID)
+	if fs == nil || fs.isHostedPeer {
+		return "", "", false
+	}
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	if fs.closed {
+		return "", "", false
+	}
+	ct, found := fs.lookupLocalContributedLocked(remoteTrackID)
+	if !found {
+		return "", "", false
+	}
+	return ct.TrackID, ct.Username, true
 }
 
 // ResolveTrack returns cached (or on-demand fetched) track metadata with a namespaced federated ID.
@@ -626,13 +885,15 @@ func (m *FederatedSessionManager) CleanupSession(localSessionID string) {
 		return
 	}
 	delete(m.sessions, localSessionID)
-	remoteKey := fs.remoteServer + "\x00" + fs.remoteSessionID
-	if m.byRemote[remoteKey] == localSessionID {
-		delete(m.byRemote, remoteKey)
-	}
-	codeKey := fs.remoteServer + "\x00" + fs.remoteJoinCode
-	if m.byCode[codeKey] == localSessionID {
-		delete(m.byCode, codeKey)
+	if !fs.isHostedPeer {
+		remoteKey := fs.remoteServer + "\x00" + fs.remoteSessionID
+		if m.byRemote[remoteKey] == localSessionID {
+			delete(m.byRemote, remoteKey)
+		}
+		codeKey := fs.remoteServer + "\x00" + fs.remoteJoinCode
+		if m.byCode[codeKey] == localSessionID {
+			delete(m.byCode, codeKey)
+		}
 	}
 	m.mu.Unlock()
 
@@ -641,8 +902,10 @@ func (m *FederatedSessionManager) CleanupSession(localSessionID string) {
 	fs.mu.Unlock()
 
 	fs.cancel()
-	m.hub.CloseFederatedSession(localSessionID)
-	m.bestEffortRemoteLeave(fs.remoteServer, fs.remoteSessionID, fs.remoteDeviceID, fs.remoteJoinCode, fs.guestToken)
+	if !fs.isHostedPeer {
+		m.hub.CloseFederatedSession(localSessionID)
+		m.bestEffortRemoteLeave(fs.remoteServer, fs.remoteSessionID, fs.remoteDeviceID, fs.remoteJoinCode, fs.guestToken)
+	}
 
 	// Wait for any in-flight prefetch goroutines for this session to stop writing before removing tempDir.
 	fs.prefetchWG.Wait()
@@ -950,7 +1213,10 @@ func (m *FederatedSessionManager) prefetchLookahead(fs *federatedSession) {
 	for offset := 0; offset < federatedLookaheadCount; offset++ {
 		idx := fs.currentIdx + offset
 		if idx >= 0 && idx < len(fs.queue) {
-			audioTargets = append(audioTargets, fs.queue[idx])
+			tid := fs.queue[idx]
+			if _, isLocal := fs.lookupLocalContributedLocked(tid); !isLocal {
+				audioTargets = append(audioTargets, tid)
+			}
 		}
 	}
 
@@ -973,6 +1239,9 @@ func (m *FederatedSessionManager) prefetchLookahead(fs *federatedSession) {
 		for i := start; i < end; i++ {
 			tid := fs.queue[i]
 			if seen[tid] || fs.metaPrefetched[tid] {
+				continue
+			}
+			if _, isLocal := fs.lookupLocalContributedLocked(tid); isLocal {
 				continue
 			}
 			seen[tid] = true
@@ -1048,10 +1317,10 @@ func (m *FederatedSessionManager) fetchTrackMetadata(ctx context.Context, fs *fe
 	}
 	fs.mu.Unlock()
 
-	q := url.Values{}
-	q.Set("sessionId", fs.remoteSessionID)
-	q.Set("code", fs.remoteJoinCode)
-	q.Set("id", remoteTrackID)
+	reqURL, token, err := fs.resolveRemoteEndpoint(remoteTrackID, "track", nil)
+	if err != nil {
+		return nil, err
+	}
 
 	var resp struct {
 		Track       types.Child `json:"track"`
@@ -1059,7 +1328,7 @@ func (m *FederatedSessionManager) fetchTrackMetadata(ctx context.Context, fs *fe
 	}
 	reqCtx, cancel := context.WithTimeout(ctx, federatedRequestTimeout)
 	defer cancel()
-	if err := m.doJSONRequest(reqCtx, http.MethodGet, fs.remoteServer+"/rest/onzoku/sessions/guest/track?"+q.Encode(), nil, &resp); err != nil {
+	if err := m.doJSONRequestWithToken(reqCtx, http.MethodGet, reqURL, token, nil, &resp); err != nil {
 		return nil, err
 	}
 
@@ -1275,21 +1544,24 @@ func writeFederatedCoverCache(tempDir, cacheKey string, data []byte) (string, er
 }
 
 func (m *FederatedSessionManager) downloadCoverArt(ctx context.Context, fs *federatedSession, remoteTrackID string, size int) ([]byte, string, error) {
-	q := url.Values{}
-	q.Set("sessionId", fs.remoteSessionID)
-	q.Set("code", fs.remoteJoinCode)
-	q.Set("id", remoteTrackID)
+	extra := url.Values{}
 	if size > 0 {
-		q.Set("size", strconv.Itoa(size))
+		extra.Set("size", strconv.Itoa(size))
+	}
+	reqURL, token, err := fs.resolveRemoteEndpoint(remoteTrackID, "coverArt", extra)
+	if err != nil {
+		return nil, "", err
 	}
 
 	reqCtx, cancel := context.WithTimeout(ctx, federatedRequestTimeout)
 	defer cancel()
 
-	reqURL := fs.remoteServer + "/rest/onzoku/sessions/guest/coverArt?" + q.Encode()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, reqURL, nil)
 	if err != nil {
 		return nil, "", err
+	}
+	if token != "" {
+		req.Header.Set("X-Onzoku-Session-Token", token)
 	}
 
 	resp, err := m.getHTTPClient().Do(req)
@@ -1365,21 +1637,21 @@ func (m *FederatedSessionManager) fetchTrackLyrics(ctx context.Context, fs *fede
 		defer m.wg.Done()
 		defer fs.prefetchWG.Done()
 
-		q := url.Values{}
-		q.Set("sessionId", fs.remoteSessionID)
-		q.Set("code", fs.remoteJoinCode)
-		q.Set("id", remoteTrackID)
+		extra := url.Values{}
 		if enhanced {
-			q.Set("enhanced", "true")
+			extra.Set("enhanced", "true")
 		}
+		reqURL, token, err := fs.resolveRemoteEndpoint(remoteTrackID, "lyrics", extra)
 
 		var resp struct {
 			StructuredLyrics []types.StructuredLyrics `json:"structuredLyrics"`
 			ServerNowMs      int64                    `json:"serverNowMs"`
 		}
-		reqCtx, cancel := context.WithTimeout(fs.ctx, federatedRequestTimeout)
-		err := m.doJSONRequest(reqCtx, http.MethodGet, fs.remoteServer+"/rest/onzoku/sessions/guest/lyrics?"+q.Encode(), nil, &resp)
-		cancel()
+		if err == nil {
+			reqCtx, cancel := context.WithTimeout(fs.ctx, federatedRequestTimeout)
+			err = m.doJSONRequestWithToken(reqCtx, http.MethodGet, reqURL, token, nil, &resp)
+			cancel()
+		}
 
 		fs.mu.Lock()
 		inf.err = err
@@ -1505,15 +1777,16 @@ func (m *FederatedSessionManager) downloadTrackFile(ctx context.Context, fs *fed
 		metaSuffix = sanitizeSuffix(meta.Suffix)
 	}
 
-	q := url.Values{}
-	q.Set("sessionId", fs.remoteSessionID)
-	q.Set("code", fs.remoteJoinCode)
-	q.Set("id", remoteTrackID)
-
-	reqURL := fs.remoteServer + "/rest/onzoku/sessions/guest/stream?" + q.Encode()
+	reqURL, token, err := fs.resolveRemoteEndpoint(remoteTrackID, "stream", nil)
+	if err != nil {
+		return nil, err
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 	if err != nil {
 		return nil, err
+	}
+	if token != "" {
+		req.Header.Set("X-Onzoku-Session-Token", token)
 	}
 
 	resp, err := m.getHTTPClient().Do(req)
@@ -1670,6 +1943,10 @@ func (m *FederatedSessionManager) evictCacheIfNeeded(keepSessionID, keepTrackID 
 }
 
 func (m *FederatedSessionManager) doJSONRequest(ctx context.Context, method, targetURL string, body any, out any) error {
+	return m.doJSONRequestWithToken(ctx, method, targetURL, "", body, out)
+}
+
+func (m *FederatedSessionManager) doJSONRequestWithToken(ctx context.Context, method, targetURL, token string, body any, out any) error {
 	var bodyReader io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
@@ -1686,6 +1963,9 @@ func (m *FederatedSessionManager) doJSONRequest(ctx context.Context, method, tar
 		req.Header.Set("Content-Type", "application/json")
 	}
 	req.Header.Set("Accept", "application/json")
+	if token != "" {
+		req.Header.Set("X-Onzoku-Session-Token", token)
+	}
 
 	resp, err := m.getHTTPClient().Do(req)
 	if err != nil {

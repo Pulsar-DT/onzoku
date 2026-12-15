@@ -427,6 +427,7 @@ func (w *statusWriter) Flush() {
 
 func (s *Server) accessLog(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.observeRequestPublicBase(r)
 		if p := r.URL.Path; strings.HasPrefix(p, "/assets/") || strings.HasPrefix(p, "/canvaskit/") {
 			next.ServeHTTP(w, r)
 			return

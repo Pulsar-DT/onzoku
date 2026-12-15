@@ -69,9 +69,10 @@ type SharedSession struct {
 	Queue             []string        `json:"queue"`
 	CurrentIndex      int             `json:"currentIndex"`
 	Playing           bool            `json:"playing"`
-	PositionMs        int64           `json:"positionMs"`
+	PositionMs          int64           `json:"positionMs"`
 	PositionUpdatedAt   int64           `json:"positionUpdatedAtMs"`
 	StartAtMs           int64           `json:"startAtMs,omitempty"`
+	SeekRevision        int64           `json:"seekRevision,omitempty"`
 	LastCommandDeviceID string          `json:"lastCommandDeviceId,omitempty"`
 	Shuffle             bool            `json:"shuffle"`
 	RepeatMode        string          `json:"repeatMode"`
@@ -381,6 +382,7 @@ type sessionEntry struct {
 	session       *SharedSession
 	subscribers   map[*sessionSubscriber]struct{}
 	guestTokens   map[string]string
+	trackOwners   map[string]string
 	lastRemoteRev int64
 }
 
@@ -468,12 +470,21 @@ type GuestJoinRequest struct {
 	GuestToken     string            `json:"guestToken,omitempty"`
 }
 
+// SessionTrackSource describes a peer server that owns a guest-contributed track.
+type SessionTrackSource struct {
+	ServerURL string `json:"serverUrl"`
+	SessionID string `json:"sessionId"`
+	Token     string `json:"token"`
+	TrackID   string `json:"trackId"`
+}
+
 // GuestCommandRequest is the payload for a guest issuing a session command.
 type GuestCommandRequest struct {
 	SessionCommandRequest
-	Code       string `json:"code"`
-	JoinCode   string `json:"joinCode"`
-	GuestToken string `json:"guestToken"`
+	Code         string                        `json:"code"`
+	JoinCode     string                        `json:"joinCode"`
+	GuestToken   string                        `json:"guestToken"`
+	TrackSources map[string]SessionTrackSource `json:"trackSources,omitempty"`
 }
 
 // GuestLeaveRequest is the payload for a guest leaving a shared session.
@@ -1037,10 +1048,17 @@ func (h *SharedSessionHub) Create(username string, req CreateSessionRequest) (Sh
 		UpdatedAtMs: nowMs,
 	}
 
+	trackOwners := make(map[string]string, len(queue))
+	for _, tid := range queue {
+		if tid != "" {
+			trackOwners[tid] = username
+		}
+	}
 	entry := &sessionEntry{
 		session:     sess,
 		subscribers: make(map[*sessionSubscriber]struct{}),
 		guestTokens: make(map[string]string),
+		trackOwners: trackOwners,
 	}
 	h.sessions[sess.ID] = entry
 	h.byJoinCode[sess.JoinCode] = sess.ID
@@ -1286,6 +1304,7 @@ func (h *SharedSessionHub) applyCommandLocked(entry *sessionEntry, username stri
 		}
 		sess.PositionMs = pos
 		sess.PositionUpdatedAt = nowMs
+		sess.SeekRevision++
 		scheduleStartAtLocked(sess, nowMs)
 
 	case "next":
@@ -1383,6 +1402,9 @@ func (h *SharedSessionHub) applyCommandLocked(entry *sessionEntry, username stri
 				}
 				sess.PositionMs = pos
 				sess.PositionUpdatedAt = nowMs
+				if samePlayingTrack {
+					sess.SeekRevision++
+				}
 			} else if !samePlayingTrack {
 				sess.PositionMs = 0
 				sess.PositionUpdatedAt = nowMs
@@ -2087,8 +2109,105 @@ func (h *SharedSessionHub) TouchGuestDevice(sessionID, deviceID, code string) in
 	return nowMs
 }
 
+// RecordTrackOwners records which local username contributed each track ID to a session.
+// Existing entries are preserved unless empty.
+func (h *SharedSessionHub) RecordTrackOwners(sessionID string, owners map[string]string) {
+	if sessionID == "" || len(owners) == 0 {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	entry, ok := h.sessions[sessionID]
+	if !ok {
+		return
+	}
+	if entry.trackOwners == nil {
+		entry.trackOwners = make(map[string]string, len(owners))
+	}
+	for tid, uname := range owners {
+		tid = strings.TrimSpace(tid)
+		uname = strings.TrimSpace(uname)
+		if tid == "" || uname == "" {
+			continue
+		}
+		if _, exists := entry.trackOwners[tid]; !exists {
+			entry.trackOwners[tid] = uname
+		}
+	}
+}
+
+// FindSessionTrackOwner checks whether requesterUsername is a member of any active
+// non-federated shared session whose queue currently contains trackID.
+// If so, it returns the username that owns/contributed that track (falling back to the session owner).
+func (h *SharedSessionHub) FindSessionTrackOwner(requesterUsername, trackID string) (string, bool) {
+	requesterUsername = strings.TrimSpace(requesterUsername)
+	trackID = strings.TrimSpace(trackID)
+	if requesterUsername == "" || trackID == "" {
+		return "", false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.reapLocked(h.nowMs())
+	for _, entry := range h.sessions {
+		if entry.session.IsFederated {
+			continue
+		}
+		if !entry.session.hasMember(requesterUsername) {
+			continue
+		}
+		for _, qid := range entry.session.Queue {
+			if qid == trackID {
+				if owner := entry.trackOwners[trackID]; owner != "" {
+					return owner, true
+				}
+				if entry.session.OwnerUsername != "" {
+					return entry.session.OwnerUsername, true
+				}
+				return "", false
+			}
+		}
+	}
+	return "", false
+}
+
+// ValidateGuestQueueCommand verifies guest credentials and that the session permits queue mutations
+// (GuestAccessQueue) before registering external track sources.
+func (h *SharedSessionHub) ValidateGuestQueueCommand(req GuestCommandRequest) (string, error) {
+	sessionID := strings.TrimSpace(req.SessionID)
+	deviceID := strings.TrimSpace(req.DeviceID)
+	code := resolveGuestCode(req.Code, req.JoinCode)
+	cmd := strings.TrimSpace(req.Command)
+	if sessionID == "" || deviceID == "" || code == "" || cmd == "" {
+		return "", fmt.Errorf("%w: sessionId, deviceId, code, and command are required", errSessionBadRequest)
+	}
+	if cmd != "enqueue" && cmd != "setQueue" {
+		return "", fmt.Errorf("%w: trackSources are only valid for enqueue or setQueue", errSessionBadRequest)
+	}
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	nowMs := h.nowMs()
+	h.reapLocked(nowMs)
+
+	entry, err := h.verifyGuestEntryLocked(sessionID, code)
+	if err != nil {
+		return "", err
+	}
+	if _, err := h.verifyGuestDeviceLocked(entry, deviceID, req.GuestToken); err != nil {
+		return "", err
+	}
+	allowed, known := guestCommandAllowed(entry.session.GuestAccess, cmd)
+	if !known {
+		return "", fmt.Errorf("%w: unknown command %q", errSessionBadRequest, cmd)
+	}
+	if !allowed {
+		return "", errSessionForbidden
+	}
+	return entry.session.ID, nil
+}
+
 // ValidateGuestTrackAccess verifies that a shareable session matches code and that trackID is currently in session.Queue.
-// It returns the session owner's username on success.
+// It returns the track contributor's username (falling back to the session owner's username) on success.
 func (h *SharedSessionHub) ValidateGuestTrackAccess(sessionID, code, trackID string) (string, int64, error) {
 	sessionID = strings.TrimSpace(sessionID)
 	code = strings.ToUpper(strings.TrimSpace(code))
@@ -2108,6 +2227,9 @@ func (h *SharedSessionHub) ValidateGuestTrackAccess(sessionID, code, trackID str
 	}
 	for _, qid := range entry.session.Queue {
 		if qid == trackID {
+			if owner := entry.trackOwners[trackID]; owner != "" {
+				return owner, nowMs, nil
+			}
 			return entry.session.OwnerUsername, nowMs, nil
 		}
 	}
@@ -2189,6 +2311,7 @@ func (h *SharedSessionHub) RegisterFederatedSession(localSessionID, remoteServer
 		PositionMs:        remoteSnap.PositionMs,
 		PositionUpdatedAt: posUpdated,
 		StartAtMs:         startAtMs,
+		SeekRevision:      remoteSnap.SeekRevision,
 		Shuffle:           remoteSnap.Shuffle,
 		RepeatMode:        repeatMode,
 		IsFederated:       true,
@@ -2374,6 +2497,7 @@ func (h *SharedSessionHub) UpdateFederatedState(localSessionID string, remoteSna
 	} else {
 		sess.StartAtMs = remoteSnap.StartAtMs
 	}
+	sess.SeekRevision = remoteSnap.SeekRevision
 	sess.Shuffle = remoteSnap.Shuffle
 	sess.RemoteDeviceCount = len(remoteSnap.Devices)
 	if remoteSnap.RepeatMode != "" {

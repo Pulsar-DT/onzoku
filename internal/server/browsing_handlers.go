@@ -202,7 +202,7 @@ func (s *Server) getArtistsHandler(w http.ResponseWriter, r *http.Request) {
 	indicesMap := make(map[string][]types.ArtistID3)
 	for _, a := range artists {
 		letter := indexLetter(a.Name)
-		indicesMap[letter] = append(indicesMap[letter], a.ToAPI())
+		indicesMap[letter] = append(indicesMap[letter], s.artistToAPI(ctx, r, user.ID, a))
 	}
 
 	var indices []types.IndexID3
@@ -231,8 +231,10 @@ func (s *Server) getArtistHandler(w http.ResponseWriter, r *http.Request) {
 
 	cacheKey := fmt.Sprintf("artist:%s:%s", user.ID, id)
 	if cached, ok := s.cache.Metadata.Get(cacheKey); ok {
+		cp := *cached.(*types.ArtistWithAlbumsID3)
+		cp.ArtistImageURL = s.resolveArtistImageURLForRequest(r, cp.ArtistImageURL)
 		resp := subsonic.NewResponse(nil)
-		resp.Artist = cached.(*types.ArtistWithAlbumsID3)
+		resp.Artist = &cp
 		s.respond(w, r, resp)
 		return
 	}
@@ -258,7 +260,7 @@ func (s *Server) getArtistHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	artistData := &types.ArtistWithAlbumsID3{
-		ArtistID3: artist.ToAPI(),
+		ArtistID3: s.artistToAPI(ctx, r, user.ID, artist),
 		Album:     apiAlbums,
 	}
 
@@ -332,6 +334,17 @@ func (s *Server) getSongHandler(w http.ResponseWriter, r *http.Request) {
 			s.respondError(w, r, subsonic.NewError(subsonic.ErrForbidden))
 			return
 		}
+		if localTrack, _, isLocal := s.resolveLocalContributedTrack(ctx, localSessionID, remoteTrackID); isLocal {
+			songData := localTrack.ToAPI()
+			songData.ID = id
+			if songData.CoverArt != "" {
+				songData.CoverArt = id
+			}
+			resp := subsonic.NewResponse(nil)
+			resp.Song = &songData
+			s.respond(w, r, resp)
+			return
+		}
 		child, err := s.federatedSessions.ResolveTrack(ctx, localSessionID, remoteTrackID)
 		if err != nil {
 			if errors.Is(err, errSessionForbidden) {
@@ -362,6 +375,16 @@ func (s *Server) getSongHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if track == nil {
+		if fallbackTrack, _ := s.resolveSessionTrackFallback(ctx, user.Username, id); fallbackTrack != nil {
+			songData := fallbackTrack.ToAPI()
+			if songData.CoverArt != "" {
+				songData.CoverArt = id
+			}
+			resp := subsonic.NewResponse(nil)
+			resp.Song = &songData
+			s.respond(w, r, resp)
+			return
+		}
 		s.log.Debug("getsong: get track (DBG no row)", "id", id, "user", user.ID)
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
 		return
@@ -987,6 +1010,61 @@ func (s *Server) publicCoverURL(ctx context.Context, r *http.Request, userID, co
 	return formatPublicCoverURL(s.publicCoverURLBase(r), coverID, tok, size)
 }
 
+func isAbsoluteHTTPURL(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if len(trimmed) < 8 {
+		return false
+	}
+	lower := strings.ToLower(trimmed)
+	return strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://")
+}
+
+// artistImageURL resolves a stored artist image reference (external http(s) URL,
+// server-relative /rest/... path, or local art file path) into a full absolute URL.
+func (s *Server) artistImageURL(ctx context.Context, r *http.Request, userID, artistID, raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	if isAbsoluteHTTPURL(raw) {
+		return raw
+	}
+	if strings.HasPrefix(raw, "/rest/") {
+		return s.requestPublicBase(r) + raw
+	}
+	if artistID == "" {
+		return ""
+	}
+	return s.publicCoverURL(ctx, r, userID, "ar-"+artistID, 0)
+}
+
+// resolveArtistImageURLForRequest ensures an already-populated ArtistImageURL
+// (such as one read from the metadata cache) is a full absolute URL using the
+// current request's public base if it points to this server's /rest/ endpoints,
+// while preserving external http(s):// URLs intact.
+func (s *Server) resolveArtistImageURLForRequest(r *http.Request, raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	if strings.HasPrefix(raw, "/rest/") {
+		return s.requestPublicBase(r) + raw
+	}
+	if isAbsoluteHTTPURL(raw) {
+		if u, err := url.Parse(raw); err == nil && u.Path == "/rest/publicCover.view" {
+			return s.requestPublicBase(r) + u.RequestURI()
+		}
+		return raw
+	}
+	return ""
+}
+
+func (s *Server) artistToAPI(ctx context.Context, r *http.Request, userID string, m *db.ArtistModel) types.ArtistID3 {
+	api := m.ToAPI()
+	api.ArtistImageURL = s.artistImageURL(ctx, r, userID, m.ID, m.LargeImageURL)
+	return api
+}
+
 func parseSimilarParams(q url.Values) (int, bool) {
 	count := 0
 	if v := q.Get("count"); v != "" {
@@ -1003,11 +1081,11 @@ func parseSimilarParams(q url.Values) (int, bool) {
 	return count, includeNotPresent
 }
 
-func (s *Server) fillSimilarArtists(ctx context.Context, user *types.User, a *db.ArtistModel, count int, includeNotPresent bool) []types.ArtistID3 {
+func (s *Server) fillSimilarArtists(ctx context.Context, r *http.Request, user *types.User, a *db.ArtistModel, count int, includeNotPresent bool) []types.ArtistID3 {
 	out := make([]types.ArtistID3, 0, len(a.SimilarArtists))
 	for _, n := range a.SimilarArtists {
 		if sa, err := s.store.Artists.GetArtistByName(ctx, user.ID, n); err == nil && sa != nil {
-			out = append(out, sa.ToAPI())
+			out = append(out, s.artistToAPI(ctx, r, user.ID, sa))
 		} else if includeNotPresent {
 			out = append(out, types.ArtistID3{Name: n})
 		}
@@ -1037,7 +1115,7 @@ func (s *Server) getArtistInfoHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	info.MusicBrainzID = a.MusicBrainzArtistID
 	if a.LargeImageURL != "" {
-		info.LargeImageURL = s.publicCoverURL(ctx, r, user.ID, "ar-"+a.ID, 0)
+		info.LargeImageURL = s.artistImageURL(ctx, r, user.ID, a.ID, a.LargeImageURL)
 	}
 	s.artistInfo.Enqueue(ctx, a.ID)
 	resp := subsonic.NewResponse(nil)
@@ -1064,10 +1142,10 @@ func (s *Server) getArtistInfo2Handler(w http.ResponseWriter, r *http.Request) {
 	}
 	info.MusicBrainzID = a.MusicBrainzArtistID
 	if a.LargeImageURL != "" {
-		info.LargeImageURL = s.publicCoverURL(ctx, r, user.ID, "ar-"+a.ID, 0)
+		info.LargeImageURL = s.artistImageURL(ctx, r, user.ID, a.ID, a.LargeImageURL)
 	}
 	count, includeNotPresent := parseSimilarParams(r.Form)
-	info.SimilarArtist = s.fillSimilarArtists(ctx, user, a, count, includeNotPresent)
+	info.SimilarArtist = s.fillSimilarArtists(ctx, r, user, a, count, includeNotPresent)
 	s.artistInfo.Enqueue(ctx, a.ID)
 	resp := subsonic.NewResponse(nil)
 	resp.ArtistInfo2 = info
@@ -1088,6 +1166,31 @@ func (s *Server) respondAlbumInfo(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimPrefix(r.Form.Get("id"), "al-")
 	if id == "" {
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrMissingParameter))
+		return
+	}
+	if localSessionID, remoteTrackID, ok := parseFederatedTrackID(id); ok {
+		if s.federatedSessions == nil || s.sharedSessions == nil || !s.sharedSessions.IsUserInSession(localSessionID, user.Username) {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrForbidden))
+			return
+		}
+		child, ferr := s.federatedSessions.ResolveTrack(ctx, localSessionID, remoteTrackID)
+		if ferr != nil || child == nil {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
+			return
+		}
+		info := &types.AlbumInfo{}
+		if strings.TrimSpace(child.CoverArt) != "" {
+			coverID := formatFederatedTrackID(localSessionID, remoteTrackID)
+			if tok, tokErr := s.store.Interactions.GetOrCreateCoverShare(ctx, coverID, user.ID); tokErr == nil && tok != "" {
+				base := s.publicCoverURLBase(r)
+				info.SmallImageURL = formatPublicCoverURL(base, coverID, tok, 120)
+				info.MediumImageURL = formatPublicCoverURL(base, coverID, tok, 220)
+				info.LargeImageURL = formatPublicCoverURL(base, coverID, tok, 384)
+			}
+		}
+		resp := subsonic.NewResponse(nil)
+		resp.AlbumInfo = info
+		s.respond(w, r, resp)
 		return
 	}
 	a, err := s.store.Albums.GetAlbum(ctx, user.ID, id)

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -251,7 +252,18 @@ func (s *Server) onzokuSessionsCommandHandler(w http.ResponseWriter, r *http.Req
 				writeSessionError(w, errSessionForbidden)
 				return
 			}
-			sess, serverNowMs, err := s.federatedSessions.ForwardCommand(r.Context(), req.SessionID, req)
+			isLocalTrack := func(ctx context.Context, tid string) bool {
+				t, err := s.store.Tracks.GetTrack(ctx, user.ID, tid)
+				return err == nil && t != nil
+			}
+			sess, serverNowMs, err := s.federatedSessions.ForwardCommandForUser(
+				r.Context(),
+				req.SessionID,
+				user.Username,
+				s.effectivePublicURL(),
+				isLocalTrack,
+				req,
+			)
 			if err != nil {
 				writeSessionError(w, err)
 				return
@@ -267,6 +279,25 @@ func (s *Server) onzokuSessionsCommandHandler(w http.ResponseWriter, r *http.Req
 	if err != nil {
 		writeSessionError(w, err)
 		return
+	}
+	cmd := strings.TrimSpace(req.Command)
+	if (cmd == "enqueue" || cmd == "setQueue") && len(req.TrackIDs) > 0 {
+		owners := make(map[string]string, len(req.TrackIDs))
+		for _, tid := range req.TrackIDs {
+			tid = strings.TrimSpace(tid)
+			if tid == "" {
+				continue
+			}
+			if _, _, isFed := parseFederatedTrackID(tid); isFed {
+				continue
+			}
+			if t, terr := s.store.Tracks.GetTrack(r.Context(), user.ID, tid); terr == nil && t != nil {
+				owners[tid] = user.Username
+			}
+		}
+		if len(owners) > 0 {
+			s.sharedSessions.RecordTrackOwners(sess.ID, owners)
+		}
 	}
 	writeOnzokuJSON(w, http.StatusOK, map[string]any{
 		"session":     s.decorateSessionPublicURL(sess),
@@ -499,6 +530,38 @@ func (s *Server) onzokuSessionsGuestCommandHandler(w http.ResponseWriter, r *htt
 	if strings.TrimSpace(req.GuestToken) == "" {
 		req.GuestToken = strings.TrimSpace(r.Header.Get("X-Onzoku-Session-Token"))
 	}
+	if len(req.TrackSources) > 0 {
+		hostSessionID, verr := s.sharedSessions.ValidateGuestQueueCommand(req)
+		if verr != nil {
+			s.recordGuestAuthResult(ip, verr)
+			writeSessionError(w, verr)
+			return
+		}
+		if s.federatedSessions == nil {
+			writeSessionError(w, errSessionForbidden)
+			return
+		}
+		rewritten := make(map[string]string, len(req.TrackSources))
+		for origID, src := range req.TrackSources {
+			canonicalID, rerr := s.federatedSessions.RegisterHostedPeerTrack(hostSessionID, src)
+			if rerr != nil {
+				writeSessionError(w, rerr)
+				return
+			}
+			rewritten[origID] = canonicalID
+		}
+		if len(req.TrackIDs) > 0 {
+			mapped := make([]string, len(req.TrackIDs))
+			for i, tid := range req.TrackIDs {
+				if cid, ok := rewritten[tid]; ok {
+					mapped[i] = cid
+				} else {
+					mapped[i] = tid
+				}
+			}
+			req.TrackIDs = mapped
+		}
+	}
 	sess, serverNowMs, err := s.sharedSessions.ExecuteGuestCommand(req)
 	s.recordGuestAuthResult(ip, err)
 	if err != nil {
@@ -569,6 +632,28 @@ func (s *Server) onzokuSessionsGuestStreamHandler(w http.ResponseWriter, r *http
 		return
 	}
 
+	if err := r.ParseForm(); err != nil {
+		writeOnzokuError(w, http.StatusBadRequest, "invalid query parameters")
+		return
+	}
+
+	if sid, peerKey, ok := parseFederatedTrackID(trackID); ok && sid == sessionID {
+		if s.federatedSessions == nil {
+			writeSessionError(w, errSessionNotFound)
+			return
+		}
+		localPath, ferr := s.federatedSessions.EnsureTrackFile(ctx, sid, peerKey)
+		if ferr != nil {
+			writeSessionError(w, ferr)
+			return
+		}
+		meta, _ := s.federatedSessions.ResolveTrack(ctx, sid, peerKey)
+		track := buildFederatedTrackModel(trackID, localPath, meta)
+		guestUser := &types.User{ID: "guest:" + sessionID, StreamRole: true}
+		s.serveMedia(w, r, ctx, guestUser, track, false)
+		return
+	}
+
 	ownerModel, err := s.store.Users.GetUserByUsername(ctx, ownerUsername)
 	if err != nil || ownerModel == nil {
 		writeSessionError(w, errSessionNotFound)
@@ -580,10 +665,6 @@ func (s *Server) onzokuSessionsGuestStreamHandler(w http.ResponseWriter, r *http
 		return
 	}
 
-	if err := r.ParseForm(); err != nil {
-		writeOnzokuError(w, http.StatusBadRequest, "invalid query parameters")
-		return
-	}
 	owner := &types.User{ID: ownerModel.ID, StreamRole: true}
 	s.serveMedia(w, r, ctx, owner, track, false)
 }
@@ -607,6 +688,23 @@ func (s *Server) onzokuSessionsGuestTrackHandler(w http.ResponseWriter, r *http.
 	s.recordGuestAuthResult(ip, err)
 	if err != nil {
 		writeSessionError(w, err)
+		return
+	}
+
+	if sid, peerKey, ok := parseFederatedTrackID(trackID); ok && sid == sessionID {
+		if s.federatedSessions == nil {
+			writeSessionError(w, errSessionNotFound)
+			return
+		}
+		child, ferr := s.federatedSessions.ResolveTrack(ctx, sid, peerKey)
+		if ferr != nil {
+			writeSessionError(w, ferr)
+			return
+		}
+		writeOnzokuJSON(w, http.StatusOK, map[string]any{
+			"track":       child,
+			"serverNowMs": serverNowMs,
+		})
 		return
 	}
 
@@ -693,6 +791,30 @@ func (s *Server) onzokuSessionsGuestCoverArtHandler(w http.ResponseWriter, r *ht
 		return
 	}
 
+	if sid, peerKey, ok := parseFederatedTrackID(trackID); ok && sid == sessionID {
+		if s.federatedSessions == nil {
+			writeSessionError(w, errSessionNotFound)
+			return
+		}
+		imgData, contentType, ferr := s.federatedSessions.EnsureCoverArt(ctx, sid, peerKey, reqSize)
+		if ferr != nil {
+			writeSessionError(w, ferr)
+			return
+		}
+		if contentType == "" {
+			contentType = safeCoverContentType(imgData)
+		}
+		w.Header().Set("Content-Type", contentType)
+		w.Header().Set("Content-Security-Policy", "sandbox")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Cache-Control", guestCoverCacheControl)
+		w.WriteHeader(http.StatusOK)
+		if r.Method != http.MethodHead {
+			_, _ = w.Write(imgData)
+		}
+		return
+	}
+
 	ownerModel, err := s.store.Users.GetUserByUsername(ctx, ownerUsername)
 	if err != nil || ownerModel == nil {
 		writeSessionError(w, errSessionNotFound)
@@ -775,6 +897,27 @@ func (s *Server) onzokuSessionsGuestLyricsHandler(w http.ResponseWriter, r *http
 		return
 	}
 
+	if sid, peerKey, ok := parseFederatedTrackID(trackID); ok && sid == sessionID {
+		if s.federatedSessions == nil {
+			writeSessionError(w, errSessionNotFound)
+			return
+		}
+		enhanced := strings.EqualFold(strings.TrimSpace(q.Get("enhanced")), "true")
+		structured, ferr := s.federatedSessions.ResolveLyrics(ctx, sid, peerKey, enhanced)
+		if ferr != nil {
+			writeSessionError(w, ferr)
+			return
+		}
+		if structured == nil {
+			structured = make([]types.StructuredLyrics, 0)
+		}
+		writeOnzokuJSON(w, http.StatusOK, map[string]any{
+			"structuredLyrics": structured,
+			"serverNowMs":      serverNowMs,
+		})
+		return
+	}
+
 	ownerModel, err := s.store.Users.GetUserByUsername(ctx, ownerUsername)
 	if err != nil || ownerModel == nil {
 		writeSessionError(w, errSessionNotFound)
@@ -796,4 +939,193 @@ func (s *Server) onzokuSessionsGuestLyricsHandler(w http.ResponseWriter, r *http
 		"structuredLyrics": structured,
 		"serverNowMs":      serverNowMs,
 	})
+}
+
+func (s *Server) validatePeerTrackRequest(w http.ResponseWriter, r *http.Request) (string, string, *db.UserModel, *db.TrackModel, bool) {
+	ip, ok := s.checkGuestRateLimit(w, r)
+	if !ok {
+		return "", "", nil, nil, false
+	}
+	if s.federatedSessions == nil {
+		writeSessionError(w, errSessionNotFound)
+		return "", "", nil, nil, false
+	}
+	q := r.URL.Query()
+	sessionID := strings.TrimSpace(q.Get("sessionId"))
+	trackID := strings.TrimSpace(q.Get("id"))
+	token := strings.TrimSpace(r.Header.Get("X-Onzoku-Session-Token"))
+	if token == "" {
+		token = strings.TrimSpace(q.Get("token"))
+	}
+
+	username, err := s.federatedSessions.ValidatePeerTrackAccess(sessionID, token, trackID)
+	s.recordGuestAuthResult(ip, err)
+	if err != nil {
+		writeSessionError(w, err)
+		return "", "", nil, nil, false
+	}
+
+	ctx := r.Context()
+	ownerModel, err := s.store.Users.GetUserByUsername(ctx, username)
+	if err != nil || ownerModel == nil {
+		writeSessionError(w, errSessionNotFound)
+		return "", "", nil, nil, false
+	}
+	track, err := s.store.Tracks.GetTrack(ctx, ownerModel.ID, trackID)
+	if err != nil || track == nil {
+		writeSessionError(w, errSessionNotFound)
+		return "", "", nil, nil, false
+	}
+	return sessionID, trackID, ownerModel, track, true
+}
+
+func (s *Server) onzokuSessionsPeerTrackHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeOnzokuError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	_, _, _, track, ok := s.validatePeerTrackRequest(w, r)
+	if !ok {
+		return
+	}
+	writeOnzokuJSON(w, http.StatusOK, map[string]any{
+		"track":       track.ToAPI(),
+		"serverNowMs": s.sharedSessions.nowMs(),
+	})
+}
+
+func (s *Server) onzokuSessionsPeerStreamHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		writeOnzokuError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	_, _, ownerModel, track, ok := s.validatePeerTrackRequest(w, r)
+	if !ok {
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		writeOnzokuError(w, http.StatusBadRequest, "invalid query parameters")
+		return
+	}
+	owner := &types.User{ID: ownerModel.ID, StreamRole: true}
+	s.serveMedia(w, r, r.Context(), owner, track, false)
+}
+
+func (s *Server) onzokuSessionsPeerCoverArtHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		writeOnzokuError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	_, _, ownerModel, track, ok := s.validatePeerTrackRequest(w, r)
+	if !ok {
+		return
+	}
+	reqSize, sizeKey := parseGuestCoverSize(r.URL.Query().Get("size"))
+	path := s.resolveTrackCoverPath(r, ownerModel.ID, track, sizeKey)
+	if path == "" {
+		writeSessionError(w, errSessionNotFound)
+		return
+	}
+	cacheKey := fmt.Sprintf("guest-art:%s:%s", path, sizeKey)
+	imgData, hit := s.cache.Images.Get(cacheKey)
+	if !hit {
+		flightKey := fmt.Sprintf("%p:%s", s, cacheKey)
+		v, ferr, _ := coverArtFlight.Do(flightKey, func() (any, error) {
+			if cached, ok := s.cache.Images.Get(cacheKey); ok {
+				return cached, nil
+			}
+			data, readErr := os.ReadFile(path)
+			if readErr != nil {
+				return nil, readErr
+			}
+			if reqSize > 0 {
+				data = resizeCoverImage(data, reqSize)
+			}
+			s.cache.Images.Set(cacheKey, data)
+			return data, nil
+		})
+		if ferr != nil {
+			if os.IsNotExist(ferr) {
+				writeSessionError(w, errSessionNotFound)
+				return
+			}
+			writeOnzokuError(w, http.StatusInternalServerError, "failed to read cover art")
+			return
+		}
+		imgData, _ = v.([]byte)
+	}
+	if len(imgData) == 0 {
+		writeSessionError(w, errSessionNotFound)
+		return
+	}
+	w.Header().Set("Content-Type", safeCoverContentType(imgData))
+	w.Header().Set("Content-Security-Policy", "sandbox")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", guestCoverCacheControl)
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(imgData)
+	}
+}
+
+func (s *Server) onzokuSessionsPeerLyricsHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeOnzokuError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	_, _, _, track, ok := s.validatePeerTrackRequest(w, r)
+	if !ok {
+		return
+	}
+	enhanced := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("enhanced")), "true")
+	structured := make([]types.StructuredLyrics, 0)
+	if text, file, ttml, src := s.resolveLyrics(r.Context(), track.Artist, track.Title, track.Album, track, enhanced, false); text != "" {
+		structured = append(structured, *buildStructuredLyrics(track, text, file, ttml, enhanced, src))
+	}
+	writeOnzokuJSON(w, http.StatusOK, map[string]any{
+		"structuredLyrics": structured,
+		"serverNowMs":      s.sharedSessions.nowMs(),
+	})
+}
+
+// resolveSessionTrackFallback looks up a track via the track's contributor/owner
+// when the requesting user is a member of an active shared session containing trackID.
+func (s *Server) resolveSessionTrackFallback(ctx context.Context, requesterUsername, trackID string) (*db.TrackModel, string) {
+	if s.sharedSessions == nil {
+		return nil, ""
+	}
+	ownerUsername, ok := s.sharedSessions.FindSessionTrackOwner(requesterUsername, trackID)
+	if !ok || ownerUsername == "" {
+		return nil, ""
+	}
+	ownerModel, err := s.store.Users.GetUserByUsername(ctx, ownerUsername)
+	if err != nil || ownerModel == nil {
+		return nil, ""
+	}
+	track, err := s.store.Tracks.GetTrack(ctx, ownerModel.ID, trackID)
+	if err != nil || track == nil {
+		return nil, ""
+	}
+	return track, ownerModel.ID
+}
+
+// resolveLocalContributedTrack resolves a federated track ID directly from the local DB
+// when it refers to a track contributed by this peer server itself (avoiding loopback HTTP).
+func (s *Server) resolveLocalContributedTrack(ctx context.Context, localSessionID, remoteTrackID string) (*db.TrackModel, string, bool) {
+	if s.federatedSessions == nil {
+		return nil, "", false
+	}
+	localTrackID, contributorUsername, ok := s.federatedSessions.LookupLocalContributedTrack(localSessionID, remoteTrackID)
+	if !ok {
+		return nil, "", false
+	}
+	ownerModel, err := s.store.Users.GetUserByUsername(ctx, contributorUsername)
+	if err != nil || ownerModel == nil {
+		return nil, "", false
+	}
+	track, err := s.store.Tracks.GetTrack(ctx, ownerModel.ID, localTrackID)
+	if err != nil || track == nil {
+		return nil, "", false
+	}
+	return track, ownerModel.ID, true
 }

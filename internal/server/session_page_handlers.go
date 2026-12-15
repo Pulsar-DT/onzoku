@@ -34,6 +34,9 @@ var sessionHandoffTmpl = template.Must(template.New("session_handoff").Parse(`<!
   .detail-row:last-child { margin-bottom: 0; }
   .detail-label { font-size: .75rem; text-transform: uppercase; letter-spacing: .06em; color: #9ca3af; }
   .detail-value { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: .95rem; color: #eceef2; word-break: break-all; }
+  .get-kikite { margin-top: 1.5rem; padding-top: 1rem; border-top: 1px solid #262a34; font-size: .9rem; color: #9ca3af; }
+  .get-kikite a { color: #60a5fa; text-decoration: none; font-weight: 500; }
+  .get-kikite a:hover { text-decoration: underline; }
 </style>
 </head>
 <body>
@@ -57,6 +60,7 @@ var sessionHandoffTmpl = template.Must(template.New("session_handoff").Parse(`<!
   </div>
 {{- end}}
 </div>
+<p class="get-kikite">Don&#39;t have Kikite? <a href="https://github.com/Pulsar-DT/kikite/releases/latest" target="_blank" rel="noopener noreferrer">Download Kikite for Linux, macOS, Windows, Android &amp; iOS &rarr;</a></p>
 </body>
 </html>`))
 

@@ -187,6 +187,11 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	view(mux, "/rest/onzoku/sessions/guest/coverArt", http.HandlerFunc(s.onzokuSessionsGuestCoverArtHandler))
 	view(mux, "/rest/onzoku/sessions/guest/lyrics", http.HandlerFunc(s.onzokuSessionsGuestLyricsHandler))
 
+	view(mux, "/rest/onzoku/sessions/peer/stream", http.HandlerFunc(s.onzokuSessionsPeerStreamHandler))
+	view(mux, "/rest/onzoku/sessions/peer/track", http.HandlerFunc(s.onzokuSessionsPeerTrackHandler))
+	view(mux, "/rest/onzoku/sessions/peer/coverArt", http.HandlerFunc(s.onzokuSessionsPeerCoverArtHandler))
+	view(mux, "/rest/onzoku/sessions/peer/lyrics", http.HandlerFunc(s.onzokuSessionsPeerLyricsHandler))
+
 	view(mux, "/rest/onzoku/tagger/status", s.authenticated(subsonic.PermNone, s.taggerStatusHandler))
 	view(mux, "/rest/onzoku/tagger/install", s.authenticated(subsonic.PermAdmin, s.taggerInstallHandler))
 	view(mux, "/rest/onzoku/tagger/uninstall", s.authenticated(subsonic.PermAdmin, s.taggerUninstallHandler))

@@ -10,9 +10,16 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
+	"image"
+	"image/color"
+	"image/png"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -711,5 +718,300 @@ func TestSharedSessionSoloHostDiscordRPCJoinButton(t *testing.T) {
 	actLAN := readOP3()
 	if actLAN.Party != nil || len(actLAN.Buttons) != 0 || actLAN.Metadata != nil {
 		t.Fatalf("expected party/buttons/metadata omitted for LAN HTTP PublicURL, got %+v", actLAN)
+	}
+}
+
+func makeDiscordTestPNG(t *testing.T) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, 4, 4))
+	for y := 0; y < 4; y++ {
+		for x := 0; x < 4; x++ {
+			img.Set(x, y, color.RGBA{R: 0x33, G: 0x66, B: 0x99, A: 0xff})
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("png.Encode: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func TestDiscordPresenceFederatedListenAlongPublicCoverAndFallbacks(t *testing.T) {
+	t.Setenv("ONZOKU_FEDERATION", "true")
+	t.Setenv("ONZOKU_FEDERATION_ALLOW_PRIVATE", "true")
+
+	pngBytes := makeDiscordTestPNG(t)
+	remoteTrackID := "remote-tr-1"
+	remoteSessionID := "remote-sess-1"
+	joinCode := "JOIN42"
+
+	remoteHost := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/rest/onzoku/sessions/guest/join":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"guestToken":  "gtok-1",
+				"deviceId":    "remote-dev-1",
+				"serverNowMs": time.Now().UTC().UnixMilli(),
+				"session": map[string]any{
+					"id":           remoteSessionID,
+					"name":         "Remote Room",
+					"joinCode":     joinCode,
+					"allowOthers":  true,
+					"playing":      true,
+					"currentIndex": 0,
+					"queue":        []string{remoteTrackID},
+					"devices": []map[string]any{
+						{"deviceId": "host-dev", "name": "Host", "isOutputActive": true},
+					},
+				},
+			})
+		case "/rest/onzoku/sessions/guest/events":
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			<-r.Context().Done()
+		case "/rest/onzoku/sessions/guest/track":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"serverNowMs": time.Now().UTC().UnixMilli(),
+				"track": types.Child{
+					ID:       remoteTrackID,
+					Title:    "Federated Anthem",
+					Artist:   "Remote Artist",
+					Album:    "Remote Album",
+					AlbumID:  "remote-album-99",
+					CoverArt: "al-remote-album-99",
+					Duration: 210,
+				},
+			})
+		case "/rest/onzoku/sessions/guest/coverArt":
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(pngBytes)
+		case "/rest/onzoku/sessions/guest/leave":
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer remoteHost.Close()
+
+	srv := newTestServer(t)
+	defer srv.Shutdown()
+	srv.config.PublicURL = "" // Force reliance on reverse-proxy observed public base URL.
+
+	// Mock Discord gateway + external-assets API.
+	op3Ch := make(chan map[string]any, 16)
+	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		_ = conn.WriteJSON(map[string]any{
+			"op": 10,
+			"d":  map[string]any{"heartbeat_interval": 10000},
+		})
+		for {
+			_, raw, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			var msg map[string]any
+			if json.Unmarshal(raw, &msg) == nil {
+				if op, ok := msg["op"].(float64); ok && int(op) == 3 {
+					select {
+					case op3Ch <- msg:
+					default:
+					}
+				}
+			}
+		}
+	}))
+	defer gw.Close()
+
+	var proxiedCoverURL atomic.Value
+	mockDiscordAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/external-assets") {
+			var body struct {
+				URLs []string `json:"urls"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if len(body.URLs) > 0 {
+				proxiedCoverURL.Store(body.URLs[0])
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode([]map[string]string{
+				{
+					"url":                 body.URLs[0],
+					"external_asset_path": "external/fed123/https/music.example.com/publicCover.png",
+				},
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer mockDiscordAPI.Close()
+
+	srv.discordPresence.SetGatewayURL("ws" + strings.TrimPrefix(gw.URL, "http"))
+	srv.discordPresence.SetDiscordAPIBase(mockDiscordAPI.URL)
+	srv.discordPresence.SetMinUpdateInterval(15 * time.Millisecond)
+
+	ctx := context.Background()
+	admin, err := srv.store.Users.GetUserByUsername(ctx, "admin")
+	if err != nil || admin == nil {
+		t.Fatalf("GetUserByUsername admin: %v", err)
+	}
+
+	router := srv.Router()
+
+	// 1. Simulate an incoming reverse-proxied request so the server observes the public base URL.
+	pingReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:4533/rest/ping.view?u=admin&p=password&v=1.16.1&c=test&f=json", nil)
+	pingReq.Header.Set("X-Forwarded-Host", "music.example.com")
+	pingReq.Header.Set("X-Forwarded-Proto", "https")
+	pingRec := httptest.NewRecorder()
+	router.ServeHTTP(pingRec, pingReq)
+	if pingRec.Code != http.StatusOK {
+		t.Fatalf("ping status=%d body=%s", pingRec.Code, pingRec.Body.String())
+	}
+	if got := srv.discordPublicBaseURL(); got != "https://music.example.com" {
+		t.Fatalf("discordPublicBaseURL() = %q, want https://music.example.com", got)
+	}
+
+	// 2. Join remote federated session as admin.
+	snap, _, err := srv.federatedSessions.JoinRemote(ctx, remoteHost.URL, joinCode, "admin", JoinSessionRequest{
+		DeviceID: "local-dev-1",
+	})
+	if err != nil {
+		t.Fatalf("JoinRemote: %v", err)
+	}
+	fedTrackID := formatFederatedTrackID(snap.ID, remoteTrackID)
+
+	// 3. Verify buildDiscordFederatedTrackState populates PublicCoverURL using observed base URL.
+	state, ok := srv.buildDiscordFederatedTrackState(ctx, admin.ID, fedTrackID, true, 5000)
+	if !ok {
+		t.Fatalf("buildDiscordFederatedTrackState returned ok=false")
+	}
+	if !strings.HasPrefix(state.PublicCoverURL, "https://music.example.com/rest/publicCover.view?") ||
+		!strings.Contains(state.PublicCoverURL, "token=") ||
+		!strings.Contains(state.PublicCoverURL, "size=512") {
+		t.Fatalf("unexpected federated PublicCoverURL: %q", state.PublicCoverURL)
+	}
+
+	// 4. Verify /rest/publicCover.view serves the federated cover with the valid token and rejects bad tokens.
+	parsedCover, err := url.Parse(state.PublicCoverURL)
+	if err != nil {
+		t.Fatalf("url.Parse(%q): %v", state.PublicCoverURL, err)
+	}
+	pubReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:4533"+parsedCover.RequestURI(), nil)
+	pubRec := httptest.NewRecorder()
+	router.ServeHTTP(pubRec, pubReq)
+	if pubRec.Code != http.StatusOK {
+		t.Fatalf("publicCover fed status=%d body=%q", pubRec.Code, pubRec.Body.String())
+	}
+	if ct := pubRec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "image/") || pubRec.Body.Len() == 0 {
+		t.Fatalf("publicCover fed returned ct=%q len=%d, want non-empty image/*", ct, pubRec.Body.Len())
+	}
+
+	badTokReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:4533/rest/publicCover.view?id="+url.QueryEscape(fedTrackID)+"&token=bogus", nil)
+	badTokRec := httptest.NewRecorder()
+	router.ServeHTTP(badTokRec, badTokReq)
+	if badTokRec.Code != http.StatusNotFound {
+		t.Fatalf("publicCover fed with bad token status=%d, want 404", badTokRec.Code)
+	}
+
+	// 5. Verify /rest/getAlbumInfo2.view?id=fed:<sid>:<rtid> returns publicCover URLs.
+	aiReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:4533/rest/getAlbumInfo2.view?id="+url.QueryEscape(fedTrackID)+"&u=admin&p=password&v=1.16.1&c=test&f=json", nil)
+	aiReq.Header.Set("X-Forwarded-Host", "music.example.com")
+	aiReq.Header.Set("X-Forwarded-Proto", "https")
+	aiRec := httptest.NewRecorder()
+	router.ServeHTTP(aiRec, aiReq)
+	if aiRec.Code != http.StatusOK || !strings.Contains(aiRec.Body.String(), "/rest/publicCover.view?") {
+		t.Fatalf("getAlbumInfo2 fed status=%d body=%s", aiRec.Code, aiRec.Body.String())
+	}
+
+	// 6. Verify notifyDiscordTrackPlayback handles fed:<sid>:<rtid> cleanly and proxies its PublicCoverURL.
+	enabled := true
+	tok := "discord-fed-token"
+	imgServer := "server"
+	if _, err := srv.discordPresence.SaveConfig(ctx, admin.ID, integrations.DiscordPresenceUpdateRequest{
+		Enabled:       &enabled,
+		Token:         &tok,
+		ImagePriority: &imgServer,
+	}); err != nil {
+		t.Fatalf("SaveConfig: %v", err)
+	}
+	srv.notifyDiscordTrackPlayback(ctx, admin.ID, fedTrackID, 12000, true)
+
+	select {
+	case msg := <-op3Ch:
+		b, _ := json.Marshal(msg)
+		if !strings.Contains(string(b), "Federated Anthem") || !strings.Contains(string(b), "mp:external/fed123/") {
+			t.Fatalf("expected federated track title and proxied cover asset in OP 3, got: %s", b)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for Discord OP 3 for federated track")
+	}
+	if got, _ := proxiedCoverURL.Load().(string); got != state.PublicCoverURL {
+		t.Fatalf("external-assets received %q, want %q", got, state.PublicCoverURL)
+	}
+
+	// 7. Verify buildDiscordTrackState disc-specific art fallback (GetDiscArtPath).
+	libID, err := srv.store.Core.CreateLibrary(ctx, "DiscArtLib", t.TempDir())
+	if err != nil {
+		t.Fatalf("CreateLibrary: %v", err)
+	}
+	if err := srv.store.Users.GrantLibraryAccess(ctx, admin.ID, libID); err != nil {
+		t.Fatalf("GrantLibraryAccess: %v", err)
+	}
+	discArtFile := filepath.Join(t.TempDir(), "disc2.png")
+	if err := os.WriteFile(discArtFile, pngBytes, 0o600); err != nil {
+		t.Fatalf("WriteFile discArt: %v", err)
+	}
+	if err := srv.store.Scanner.CreateAlbum(ctx, "disc-album-1", libID, "Double Disc Album", "Double Disc Album"); err != nil {
+		t.Fatalf("CreateAlbum: %v", err)
+	}
+	// Track 1 on disc 2 carries DiscArtPath; Track 2 on disc 2 has no EmbedArtPath or DiscArtPath of its own.
+	if err := srv.store.Tracks.CreateTrack(ctx, &db.TrackModel{
+		ID:          "disc-tr-1",
+		Title:       "Disc 2 Opener",
+		Artist:      "Artist",
+		Album:       "Double Disc Album",
+		AlbumID:     sql.NullString{String: "disc-album-1", Valid: true},
+		DiscNumber:  2,
+		DiscArtPath: discArtFile,
+		Duration:    180,
+		Path:        "/music/d2t1.flac",
+		Suffix:      "flac",
+		LibraryID:   sql.NullInt64{Int64: int64(libID), Valid: true},
+		Lyrics:      []byte("[]"),
+	}); err != nil {
+		t.Fatalf("CreateTrack 1: %v", err)
+	}
+	if _, err := srv.store.DB().ExecContext(ctx, `UPDATE media_file SET disc_art_path = ? WHERE id = ?`, discArtFile, "disc-tr-1"); err != nil {
+		t.Fatalf("UPDATE disc_art_path: %v", err)
+	}
+	tr2 := &db.TrackModel{
+		ID:         "disc-tr-2",
+		Title:      "Disc 2 Closer",
+		Artist:     "Artist",
+		Album:      "Double Disc Album",
+		AlbumID:    sql.NullString{String: "disc-album-1", Valid: true},
+		DiscNumber: 2,
+		Duration:   200,
+		Path:       "/music/d2t2.flac",
+		Suffix:     "flac",
+		LibraryID:  sql.NullInt64{Int64: int64(libID), Valid: true},
+		Lyrics:     []byte("[]"),
+	}
+	if err := srv.store.Tracks.CreateTrack(ctx, tr2); err != nil {
+		t.Fatalf("CreateTrack 2: %v", err)
+	}
+	discState := srv.buildDiscordTrackState(ctx, admin.ID, tr2, true, 0)
+	if !strings.Contains(discState.PublicCoverURL, "id=al-disc-album-1-d2") {
+		t.Fatalf("expected disc-specific cover ID al-disc-album-1-d2 in PublicCoverURL, got %q", discState.PublicCoverURL)
 	}
 }

@@ -179,12 +179,9 @@ func isValidRequestHost(host string) bool {
 	return true
 }
 
-func (s *Server) requestPublicBase(r *http.Request) string {
-	if base := s.effectivePublicURL(); base != "" {
-		return base
-	}
+func requestHeaderPublicBase(r *http.Request) string {
 	if r == nil {
-		return s.effectivePublicURLBase()
+		return ""
 	}
 	host := ""
 	if xfh := strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Host"), ",")[0]); isValidRequestHost(xfh) {
@@ -196,7 +193,7 @@ func (s *Server) requestPublicBase(r *http.Request) string {
 		}
 	}
 	if host == "" {
-		return s.effectivePublicURLBase()
+		return ""
 	}
 	scheme := "http"
 	if proto := strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Proto"), ",")[0]); strings.EqualFold(proto, "https") {
@@ -205,6 +202,51 @@ func (s *Server) requestPublicBase(r *http.Request) string {
 		scheme = "https"
 	}
 	return scheme + "://" + host
+}
+
+func (s *Server) observeRequestPublicBase(r *http.Request) {
+	if s == nil || r == nil {
+		return
+	}
+	base := strings.TrimRight(requestHeaderPublicBase(r), "/")
+	if !isPubliclyReachableURL(base) {
+		return
+	}
+	s.observedPublicURLMu.RLock()
+	cur := s.observedPublicURL
+	s.observedPublicURLMu.RUnlock()
+	if cur == base {
+		return
+	}
+	s.observedPublicURLMu.Lock()
+	s.observedPublicURL = base
+	s.observedPublicURLMu.Unlock()
+}
+
+func (s *Server) discordPublicBaseURL() string {
+	if s == nil {
+		return ""
+	}
+	if pub := s.effectivePublicURL(); isPubliclyReachableURL(pub) {
+		return pub
+	}
+	s.observedPublicURLMu.RLock()
+	obs := s.observedPublicURL
+	s.observedPublicURLMu.RUnlock()
+	if isPubliclyReachableURL(obs) {
+		return obs
+	}
+	return ""
+}
+
+func (s *Server) requestPublicBase(r *http.Request) string {
+	if base := s.effectivePublicURL(); base != "" {
+		return base
+	}
+	if base := requestHeaderPublicBase(r); base != "" {
+		return base
+	}
+	return s.effectivePublicURLBase()
 }
 
 func (s *Server) sharePublicURLForRequest(r *http.Request, shareID string) string {

@@ -63,7 +63,7 @@ func (s *Server) searchHandler(w http.ResponseWriter, r *http.Request) {
 	count := parseSearchCount(q.Get("count"))
 	offset := parseSearchOffset(q.Get("offset"))
 
-	artists, err := s.hydrateSearchArtists(ctx, user, artistQ, count, offset, 0)
+	artists, err := s.hydrateSearchArtists(ctx, r, user, artistQ, count, offset, 0)
 	if err != nil {
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 		return
@@ -89,7 +89,7 @@ func (s *Server) searchHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 // hydrateSearchArtists resolves an FTS query to legacy Artist rows.
-func (s *Server) hydrateSearchArtists(ctx context.Context, user *types.User, query string, count, offset, libID int) ([]types.Artist, error) {
+func (s *Server) hydrateSearchArtists(ctx context.Context, r *http.Request, user *types.User, query string, count, offset, libID int) ([]types.Artist, error) {
 	artists := make([]types.Artist, 0)
 	if count <= 0 {
 		return artists, nil
@@ -126,13 +126,13 @@ func (s *Server) hydrateSearchArtists(ctx context.Context, user *types.User, que
 		if data, ok := cached[id]; ok {
 			artists = append(artists, types.Artist{
 				ID: data.ID, Name: data.Name, CoverArt: data.CoverArt,
-				ArtistImageURL: data.ArtistImageURL, Starred: data.Starred,
+				ArtistImageURL: s.resolveArtistImageURLForRequest(r, data.ArtistImageURL), Starred: data.Starred,
 				UserRating: data.UserRating,
 			})
 			continue
 		}
 		if m, ok := fetched[id]; ok && m != nil {
-			api := m.ToAPI()
+			api := s.artistToAPI(ctx, r, user.ID, m)
 			artists = append(artists, types.Artist{
 				ID: api.ID, Name: api.Name, CoverArt: api.CoverArt,
 				ArtistImageURL: api.ArtistImageURL, Starred: api.Starred,
@@ -297,7 +297,7 @@ func (s *Server) search2Handler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	artists, err := s.hydrateSearchArtists(ctx, user, query, aCount, aOffset, libID)
+	artists, err := s.hydrateSearchArtists(ctx, r, user, query, aCount, aOffset, libID)
 	if err != nil {
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 		return
@@ -367,7 +367,7 @@ func (s *Server) search3Handler(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			for _, m := range aModels {
-				artists = append(artists, m.ToAPI())
+				artists = append(artists, s.artistToAPI(ctx, r, user.ID, m))
 			}
 		}
 
@@ -421,11 +421,13 @@ func (s *Server) search3Handler(w http.ResponseWriter, r *http.Request) {
 				}
 				for _, id := range aIds {
 					if data, ok := cachedArtists[id]; ok {
-						artists = append(artists, data.ArtistID3)
+						ar := data.ArtistID3
+						ar.ArtistImageURL = s.resolveArtistImageURLForRequest(r, ar.ArtistImageURL)
+						artists = append(artists, ar)
 						continue
 					}
 					if m, ok := fetchedArtists[id]; ok && m != nil {
-						artists = append(artists, m.ToAPI())
+						artists = append(artists, s.artistToAPI(ctx, r, user.ID, m))
 					}
 				}
 			}

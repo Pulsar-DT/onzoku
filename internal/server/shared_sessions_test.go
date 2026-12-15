@@ -2347,3 +2347,125 @@ func TestSharedSessionHubRenameAndRemoveUser(t *testing.T) {
 		t.Fatalf("expected only sessB for bob, got %+v", bobList)
 	}
 }
+
+func TestSharedSessionSeekRevisionTracking(t *testing.T) {
+	hub := NewSharedSessionHub()
+	defer hub.Close()
+
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	hub.now = func() time.Time { return now }
+
+	sess, _, err := hub.Create("alice", CreateSessionRequest{
+		DeviceID:    "dev-1",
+		AllowOthers: boolPtr(true),
+		Queue:       []string{"t1", "t2"},
+		Playing:     boolPtr(true),
+		PositionMs:  int64Ptr(10_000),
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if sess.SeekRevision != 0 {
+		t.Fatalf("initial SeekRevision = %d, want 0", sess.SeekRevision)
+	}
+
+	// Routine operations (Join, heartbeat, enqueue, setRepeat, setShuffle, pause, play)
+	// must NOT increment SeekRevision.
+	now = now.Add(2 * time.Second)
+	snap, _, err := hub.Join("bob", JoinSessionRequest{
+		SessionID: sess.ID,
+		DeviceID:  "dev-2",
+	})
+	if err != nil {
+		t.Fatalf("Join: %v", err)
+	}
+	if snap.SeekRevision != 0 {
+		t.Fatalf("after Join SeekRevision = %d, want 0", snap.SeekRevision)
+	}
+
+	now = now.Add(2 * time.Second)
+	snap, _, err = hub.ExecuteCommand("alice", SessionCommandRequest{
+		SessionID: sess.ID,
+		DeviceID:  "dev-1",
+		Command:   "enqueue",
+		TrackIDs:  []string{"t3"},
+		Mode:      "end",
+	})
+	if err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	if snap.SeekRevision != 0 {
+		t.Fatalf("after enqueue SeekRevision = %d, want 0", snap.SeekRevision)
+	}
+
+	snap, _, err = hub.ExecuteCommand("alice", SessionCommandRequest{
+		SessionID:  sess.ID,
+		DeviceID:   "dev-1",
+		Command:    "setRepeat",
+		RepeatMode: "all",
+	})
+	if err != nil {
+		t.Fatalf("setRepeat: %v", err)
+	}
+	if snap.SeekRevision != 0 {
+		t.Fatalf("after setRepeat SeekRevision = %d, want 0", snap.SeekRevision)
+	}
+
+	snap, _, err = hub.ExecuteCommand("alice", SessionCommandRequest{
+		SessionID: sess.ID,
+		DeviceID:  "dev-1",
+		Command:   "heartbeat",
+		DeviceName: "Alice Desk",
+	})
+	if err != nil {
+		t.Fatalf("heartbeat: %v", err)
+	}
+	if snap.SeekRevision != 0 {
+		t.Fatalf("after heartbeat SeekRevision = %d, want 0", snap.SeekRevision)
+	}
+
+	// Explicit seek DOES increment SeekRevision.
+	snap, _, err = hub.ExecuteCommand("alice", SessionCommandRequest{
+		SessionID:  sess.ID,
+		DeviceID:   "dev-1",
+		Command:    "seek",
+		PositionMs: int64Ptr(45_000),
+	})
+	if err != nil {
+		t.Fatalf("seek 1: %v", err)
+	}
+	if snap.SeekRevision != 1 {
+		t.Fatalf("after seek 1 SeekRevision = %d, want 1", snap.SeekRevision)
+	}
+
+	// Subsequent seek increments SeekRevision monotonically.
+	snap, _, err = hub.ExecuteCommand("alice", SessionCommandRequest{
+		SessionID:  sess.ID,
+		DeviceID:   "dev-1",
+		Command:    "seek",
+		PositionMs: int64Ptr(90_000),
+	})
+	if err != nil {
+		t.Fatalf("seek 2: %v", err)
+	}
+	if snap.SeekRevision != 2 {
+		t.Fatalf("after seek 2 SeekRevision = %d, want 2", snap.SeekRevision)
+	}
+
+	// Federated mirror preserves and propagates SeekRevision.
+	fedReg, _ := hub.RegisterFederatedSession("fed-seek-1", "http://127.0.0.1:9999", snap, now.UnixMilli(), "carol", JoinSessionRequest{
+		DeviceID: "carol-1",
+	})
+	if fedReg.SeekRevision != 2 {
+		t.Fatalf("RegisterFederatedSession SeekRevision = %d, want 2", fedReg.SeekRevision)
+	}
+	snap.Revision++
+	snap.SeekRevision = 3
+	fedUpd, _, ok := hub.UpdateFederatedState("fed-seek-1", snap, now.UnixMilli())
+	if !ok {
+		t.Fatalf("UpdateFederatedState returned false")
+	}
+	if fedUpd.SeekRevision != 3 {
+		t.Fatalf("UpdateFederatedState SeekRevision = %d, want 3", fedUpd.SeekRevision)
+	}
+}

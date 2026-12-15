@@ -88,6 +88,10 @@ func (m *DiscordPresenceManager) resolveCoverURL(ctx context.Context, st Discord
 	}
 }
 
+func isTransientCoverHTTPStatus(code int) bool {
+	return code == http.StatusTooManyRequests || code >= 500
+}
+
 func (m *DiscordPresenceManager) resolveMusicBrainzCoverURL(ctx context.Context, st DiscordPlaybackState) string {
 	mbid := strings.TrimSpace(st.AlbumMBID)
 	artist := st.FormattedArtist()
@@ -113,21 +117,26 @@ func (m *DiscordPresenceManager) resolveMusicBrainzCoverURL(ctx context.Context,
 	defer cancel()
 
 	var resolved string
+	var transientErr bool
 	if mbid != "" {
-		resolved = m.fetchCAACoverURL(reqCtx, mbid)
+		resolved, transientErr = m.fetchCAACoverURL(reqCtx, mbid)
 	} else {
-		if rgID := m.lookupMBZReleaseGroup(reqCtx, artist, album); rgID != "" {
-			resolved = m.fetchCAACoverURL(reqCtx, rgID)
+		var rgID string
+		rgID, transientErr = m.lookupMBZReleaseGroup(reqCtx, artist, album)
+		if rgID != "" {
+			resolved, transientErr = m.fetchCAACoverURL(reqCtx, rgID)
 		}
 	}
 
-	m.coverMu.Lock()
-	boundedCachePut(m.coverURLCache, cacheKey, resolved, discordCoverCacheMax)
-	m.coverMu.Unlock()
+	if resolved != "" || !transientErr {
+		m.coverMu.Lock()
+		boundedCachePut(m.coverURLCache, cacheKey, resolved, discordCoverCacheMax)
+		m.coverMu.Unlock()
+	}
 	return resolved
 }
 
-func (m *DiscordPresenceManager) lookupMBZReleaseGroup(ctx context.Context, artist, album string) string {
+func (m *DiscordPresenceManager) lookupMBZReleaseGroup(ctx context.Context, artist, album string) (string, bool) {
 	m.mu.Lock()
 	mbzBase := m.musicBrainzBase
 	client := m.httpClient
@@ -141,18 +150,21 @@ func (m *DiscordPresenceManager) lookupMBZReleaseGroup(ctx context.Context, arti
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return ""
+		return "", false
 	}
 	req.Header.Set("User-Agent", discordMBZUserAgent)
 	req.Header.Set("Accept", "application/json")
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return ""
+		return "", true
 	}
 	defer func() { _ = resp.Body.Close() }()
+	if isTransientCoverHTTPStatus(resp.StatusCode) {
+		return "", true
+	}
 	if resp.StatusCode != http.StatusOK {
-		return ""
+		return "", false
 	}
 
 	var parsed struct {
@@ -161,20 +173,21 @@ func (m *DiscordPresenceManager) lookupMBZReleaseGroup(ctx context.Context, arti
 		} `json:"release-groups"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, discordCoverMaxBodyBytes)).Decode(&parsed); err != nil {
-		return ""
+		return "", true
 	}
 	if len(parsed.ReleaseGroups) == 0 {
-		return ""
+		return "", false
 	}
-	return strings.TrimSpace(parsed.ReleaseGroups[0].ID)
+	return strings.TrimSpace(parsed.ReleaseGroups[0].ID), false
 }
 
-func (m *DiscordPresenceManager) fetchCAACoverURL(ctx context.Context, mbid string) string {
+func (m *DiscordPresenceManager) fetchCAACoverURL(ctx context.Context, mbid string) (string, bool) {
 	m.mu.Lock()
 	caaBase := m.caaBase
 	client := m.httpClient
 	m.mu.Unlock()
 
+	hadTransient := false
 	for _, kind := range []string{"release-group", "release"} {
 		endpoint := caaBase + "/" + kind + "/" + url.PathEscape(mbid)
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
@@ -186,11 +199,20 @@ func (m *DiscordPresenceManager) fetchCAACoverURL(ctx context.Context, mbid stri
 
 		resp, err := client.Do(req)
 		if err != nil {
+			hadTransient = true
 			continue
 		}
 		bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, discordCoverMaxBodyBytes))
 		_ = resp.Body.Close()
-		if readErr != nil || resp.StatusCode != http.StatusOK {
+		if readErr != nil {
+			hadTransient = true
+			continue
+		}
+		if isTransientCoverHTTPStatus(resp.StatusCode) {
+			hadTransient = true
+			continue
+		}
+		if resp.StatusCode != http.StatusOK {
 			continue
 		}
 
@@ -224,10 +246,10 @@ func (m *DiscordPresenceManager) fetchCAACoverURL(ctx context.Context, mbid stri
 			chosen = "https://" + strings.TrimPrefix(chosen, "http://")
 		}
 		if chosen != "" {
-			return chosen
+			return chosen, false
 		}
 	}
-	return ""
+	return "", hadTransient
 }
 
 func (m *DiscordPresenceManager) proxyDiscordExternalAsset(ctx context.Context, clientID, userToken, coverURL string) string {

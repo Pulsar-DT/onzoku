@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/url"
@@ -251,11 +252,16 @@ func (s *Server) buildDiscordTrackState(ctx context.Context, userID string, tr *
 	}
 	state.AlbumMBID = albumMBID
 
-	if pubURL := s.effectivePublicURL(); isPubliclyReachableURL(pubURL) && s.store != nil && s.store.Interactions != nil {
+	if pubURL := s.discordPublicBaseURL(); pubURL != "" && s.store != nil && s.store.Interactions != nil {
 		var coverID string
 		if tr.EmbedArtPath != "" {
 			coverID = "mf-" + tr.ID
-		} else if album != nil && (album.EmbedArtPath != "" || album.LargeImageURL != "" || album.MediumImageURL != "" || album.SmallImageURL != "") {
+		} else if album != nil && tr.DiscNumber > 0 && s.store.Tracks != nil {
+			if p, err := s.store.Tracks.GetDiscArtPath(ctx, album.ID, tr.DiscNumber); err == nil && p != "" {
+				coverID = fmt.Sprintf("al-%s-d%d", album.ID, tr.DiscNumber)
+			}
+		}
+		if coverID == "" && album != nil && (album.EmbedArtPath != "" || album.LargeImageURL != "" || album.MediumImageURL != "" || album.SmallImageURL != "") {
 			coverID = "al-" + album.ID
 		}
 		if coverID != "" {
@@ -266,6 +272,39 @@ func (s *Server) buildDiscordTrackState(ctx context.Context, userID string, tr *
 	}
 
 	return state
+}
+
+func (s *Server) buildDiscordFederatedTrackState(ctx context.Context, userID, trackID string, playing bool, posMs int64) (integrations.DiscordPlaybackState, bool) {
+	sid, rtid, ok := parseFederatedTrackID(trackID)
+	if !ok || s.federatedSessions == nil {
+		return integrations.DiscordPlaybackState{}, false
+	}
+	child, err := s.federatedSessions.ResolveTrack(ctx, sid, rtid)
+	if err != nil || child == nil {
+		return integrations.DiscordPlaybackState{}, false
+	}
+	state := integrations.DiscordPlaybackState{
+		TrackTitle:    child.Title,
+		Artist:        child.Artist,
+		DisplayArtist: child.DisplayArtist,
+		Artists:       artistID3Names(child.Artists),
+		Album:         child.Album,
+		DurationMs:    int64(child.Duration) * 1000,
+		PositionMs:    posMs,
+		Playing:       playing,
+	}
+	coverArt := strings.TrimSpace(child.CoverArt)
+	if isPubliclyReachableURL(coverArt) {
+		state.PublicCoverURL = coverArt
+	} else if coverArt != "" && s.store != nil && s.store.Interactions != nil {
+		if pubURL := s.discordPublicBaseURL(); pubURL != "" {
+			coverID := formatFederatedTrackID(sid, rtid)
+			if tok, tokErr := s.store.Interactions.GetOrCreateCoverShare(ctx, coverID, userID); tokErr == nil && tok != "" {
+				state.PublicCoverURL = formatPublicCoverURL(pubURL, coverID, tok, 512)
+			}
+		}
+	}
+	return state, true
 }
 
 func (s *Server) onSharedSessionUpdated(snap SharedSession) {
@@ -369,7 +408,7 @@ func (s *Server) syncDiscordPresenceForSession(ctx context.Context, snap SharedS
 			}
 		}
 		if base == "" {
-			if pub := strings.TrimSpace(s.effectivePublicURL()); strings.HasPrefix(pub, "https://") && isPubliclyReachableURL(pub) {
+			if pub := strings.TrimSpace(s.discordPublicBaseURL()); strings.HasPrefix(pub, "https://") {
 				base = pub
 			}
 		}
@@ -396,18 +435,9 @@ func (s *Server) syncDiscordPresenceForSession(ctx context.Context, snap SharedS
 		}
 
 		var state integrations.DiscordPlaybackState
-		if sid, rtid, ok := parseFederatedTrackID(currentTrackID); ok && s.federatedSessions != nil {
-			if child, rerr := s.federatedSessions.ResolveTrack(ctx, sid, rtid); rerr == nil && child != nil {
-				state = integrations.DiscordPlaybackState{
-					TrackTitle:    child.Title,
-					Artist:        child.Artist,
-					DisplayArtist: child.DisplayArtist,
-					Artists:       artistID3Names(child.Artists),
-					Album:         child.Album,
-					DurationMs:    int64(child.Duration) * 1000,
-					PositionMs:    snap.LivePositionMs(nowMs),
-					Playing:       snap.Playing,
-				}
+		if _, _, isFed := parseFederatedTrackID(currentTrackID); isFed {
+			if fedState, ok := s.buildDiscordFederatedTrackState(ctx, u.ID, currentTrackID, snap.Playing, snap.LivePositionMs(nowMs)); ok {
+				state = fedState
 			}
 		} else if tr, terr := s.store.Tracks.GetTrack(ctx, u.ID, currentTrackID); terr == nil && tr != nil {
 			state = s.buildDiscordTrackState(ctx, u.ID, tr, snap.Playing, snap.LivePositionMs(nowMs))
@@ -448,10 +478,26 @@ func (s *Server) notifyDiscordTrackPlayback(ctx context.Context, userID, trackID
 	if s.discordPresence == nil || !s.discordPresence.IsEnabled(ctx, userID) {
 		return
 	}
-	if strings.TrimSpace(trackID) == "" {
+	trackID = strings.TrimSpace(trackID)
+	if trackID == "" {
 		s.discordPresence.UpdatePlayback(userID, integrations.DiscordPlaybackState{
 			Playing: false,
 		})
+		return
+	}
+	if sid, _, isFed := parseFederatedTrackID(trackID); isFed {
+		u, uerr := s.store.Users.GetUser(ctx, userID)
+		if uerr == nil && u != nil && s.sharedSessions != nil && s.sharedSessions.IsUserInSession(sid, u.UserName) {
+			if state, ok := s.buildDiscordFederatedTrackState(ctx, userID, trackID, playing, posMS); ok {
+				s.discordPresence.UpdatePlayback(userID, state)
+				return
+			}
+		}
+		if !playing {
+			s.discordPresence.UpdatePlayback(userID, integrations.DiscordPlaybackState{
+				Playing: false,
+			})
+		}
 		return
 	}
 	tr, err := s.store.Tracks.GetTrack(ctx, userID, trackID)

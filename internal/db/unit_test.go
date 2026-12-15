@@ -142,9 +142,17 @@ func TestModelToAPIEmission(t *testing.T) {
 		t.Errorf("groupings: %v", c.Groupings)
 	}
 
-	a := &ArtistModel{ID: "a1", Name: "Test Artist", Disambiguation: "German electronic duo"}
-	if got := a.ToAPI(); got.Disambiguation != "German electronic duo" {
-		t.Errorf("disambiguation: %q", got.Disambiguation)
+	a := &ArtistModel{ID: "a1", Name: "Test Artist", Disambiguation: "German electronic duo", LargeImageURL: "/var/lib/onzoku/art/a1.jpg"}
+	if got := a.ToAPI(); got.Disambiguation != "German electronic duo" || got.ArtistImageURL != "" {
+		t.Errorf("local artist art should not leak into ToAPI(): disambiguation=%q artistImageUrl=%q", got.Disambiguation, got.ArtistImageURL)
+	}
+	a.LargeImageURL = "/rest/publicCover.view?id=ar-a1&token=tok"
+	if got := a.ToAPI(); got.ArtistImageURL != "" {
+		t.Errorf("relative artistImageUrl should not leak from ToAPI(): %q", got.ArtistImageURL)
+	}
+	a.LargeImageURL = "https://assets.fanart.tv/fanart/music/a1/artistthumb/thumb.jpg"
+	if got := a.ToAPI(); got.ArtistImageURL != "https://assets.fanart.tv/fanart/music/a1/artistthumb/thumb.jpg" {
+		t.Errorf("external artistImageUrl should be preserved in ToAPI(): %q", got.ArtistImageURL)
 	}
 
 	r := &RadioStationModel{ID: "r1", Name: "Station", StreamURL: "https://s.example/live"}

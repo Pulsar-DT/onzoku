@@ -135,12 +135,25 @@ type ArtistModel struct {
 	UserRating int
 }
 
+func isAbsoluteHTTPURL(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if len(s) < 8 {
+		return false
+	}
+	lower := strings.ToLower(s)
+	return strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://")
+}
+
 func (m *ArtistModel) ToAPI() types.ArtistID3 {
+	artistImageURL := ""
+	if trimmed := strings.TrimSpace(m.LargeImageURL); isAbsoluteHTTPURL(trimmed) {
+		artistImageURL = trimmed
+	}
 	artist := types.ArtistID3{
 		ID:             m.ID,
 		Name:           m.Name,
 		CoverArt:       "ar-" + m.ID,
-		ArtistImageURL: m.LargeImageURL,
+		ArtistImageURL: artistImageURL,
 		AlbumCount:     m.AlbumCount,
 		UserRating:     m.UserRating,
 		MusicBrainzID:  m.MusicBrainzArtistID,
