@@ -345,6 +345,21 @@ func (r *ArtistRepo) SetArtistExternalInfo(ctx context.Context, id, bio, externa
 	return err
 }
 
+func artistInLibrariesClause(alias string, unique []int) (string, []any) {
+	ph := strings.Repeat("?,", len(unique)-1) + "?"
+	clause := `(EXISTS (SELECT 1 FROM library_artist la WHERE la.artist_id = ` + alias + `.id AND la.library_id IN (` + ph + `))` +
+		` OR EXISTS (SELECT 1 FROM album al WHERE al.album_artist_id = ` + alias + `.id AND al.library_id IN (` + ph + `))` +
+		` OR EXISTS (SELECT 1 FROM media_file mf WHERE mf.artist_id = ` + alias + `.id AND mf.library_id IN (` + ph + `))` +
+		` OR EXISTS (SELECT 1 FROM media_file_artists mfa JOIN media_file mf ON mf.id = mfa.media_file_id WHERE mfa.artist_id = ` + alias + `.id AND mf.library_id IN (` + ph + `)))`
+	args := make([]any, 0, len(unique)*4)
+	for range 4 {
+		for _, id := range unique {
+			args = append(args, id)
+		}
+	}
+	return clause, args
+}
+
 // ListArtistsPendingInfo lists artists with no recorded MusicBrainz enrichment attempt yet.
 func (r *ArtistRepo) ListArtistsPendingInfo(ctx context.Context) ([]*ArtistModel, error) {
 	rows, err := r.db.QueryContext(ctx,
@@ -369,10 +384,51 @@ func (r *ArtistRepo) ListArtistsPendingInfo(ctx context.Context) ([]*ArtistModel
 	return out, nil
 }
 
+// ListArtistsPendingInfoForLibraries lists artists in the given libraries with no recorded MusicBrainz enrichment attempt yet.
+func (r *ArtistRepo) ListArtistsPendingInfoForLibraries(ctx context.Context, libraryIDs []int) ([]*ArtistModel, error) {
+	unique := dedupeLibraryIDs(libraryIDs)
+	if len(unique) == 0 {
+		return nil, nil
+	}
+	clause, args := artistInLibrariesClause("a", unique)
+	rows, err := r.db.QueryContext(ctx,
+		`SELECT a.id, a.name, a.mbz_artist_id, a.similar_artists, a.large_image_url
+		 FROM artist a
+		 LEFT JOIN mb_artist_info m ON m.artist_id = a.id
+		 WHERE m.artist_id IS NULL AND `+clause+` ORDER BY a.name ASC`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func(rows *sql.Rows) {
+		_ = rows.Close()
+	}(rows)
+	var out []*ArtistModel
+	for rows.Next() {
+		a := &ArtistModel{}
+		if err := rows.Scan(&a.ID, &a.Name, &a.MusicBrainzArtistID, &a.SimilarArtists, &a.LargeImageURL); err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, nil
+}
+
 // CountArtists is the library-wide artist row count.
 func (r *ArtistRepo) CountArtists(ctx context.Context) (int, error) {
 	var n int
 	err := r.db.QueryRowContext(ctx, `SELECT count(*) FROM artist`).Scan(&n)
+	return n, err
+}
+
+// CountArtistsForLibraries counts artists associated with the given libraries.
+func (r *ArtistRepo) CountArtistsForLibraries(ctx context.Context, libraryIDs []int) (int, error) {
+	unique := dedupeLibraryIDs(libraryIDs)
+	if len(unique) == 0 {
+		return 0, nil
+	}
+	clause, args := artistInLibrariesClause("a", unique)
+	var n int
+	err := r.db.QueryRowContext(ctx, `SELECT count(*) FROM artist a WHERE `+clause, args...).Scan(&n)
 	return n, err
 }
 

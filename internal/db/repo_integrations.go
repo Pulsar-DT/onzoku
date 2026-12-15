@@ -466,6 +466,25 @@ func (r *IntegrationsRepo) CountMBArtistInfo(ctx context.Context) (ok, missing i
 	return ok, missing, nil
 }
 
+// CountMBArtistInfoForLibraries counts recorded artist enrichment outcomes for artists in the given libraries.
+func (r *IntegrationsRepo) CountMBArtistInfoForLibraries(ctx context.Context, libraryIDs []int) (ok, missing int, err error) {
+	unique := dedupeLibraryIDs(libraryIDs)
+	if len(unique) == 0 {
+		return 0, 0, nil
+	}
+	clause, args := artistInLibrariesClause("a", unique)
+	if err := r.db.QueryRowContext(ctx,
+		`SELECT
+			COALESCE(SUM(CASE WHEN m.status = 'ok' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN m.status = 'missing' THEN 1 ELSE 0 END), 0)
+		 FROM mb_artist_info m
+		 JOIN artist a ON a.id = m.artist_id
+		 WHERE `+clause, args...).Scan(&ok, &missing); err != nil {
+		return 0, 0, fmt.Errorf("count mb artist info for libraries: %w", err)
+	}
+	return ok, missing, nil
+}
+
 // MarkMBAlbumInfo records the outcome of one album's MusicBrainz lookup.
 func (r *IntegrationsRepo) MarkMBAlbumInfo(ctx context.Context, albumID, status string) error {
 	if _, err := r.db.ExecContext(ctx,
@@ -500,6 +519,29 @@ func (r *IntegrationsRepo) CountMBAlbumInfo(ctx context.Context) (ok, missing in
 			COALESCE(SUM(CASE WHEN status = 'missing' THEN 1 ELSE 0 END), 0)
 		 FROM mb_album_info`).Scan(&ok, &missing); err != nil {
 		return 0, 0, fmt.Errorf("count mb album info: %w", err)
+	}
+	return ok, missing, nil
+}
+
+// CountMBAlbumInfoForLibraries counts recorded album enrichment outcomes for albums in the given libraries.
+func (r *IntegrationsRepo) CountMBAlbumInfoForLibraries(ctx context.Context, libraryIDs []int) (ok, missing int, err error) {
+	unique := dedupeLibraryIDs(libraryIDs)
+	if len(unique) == 0 {
+		return 0, 0, nil
+	}
+	ph := strings.Repeat("?,", len(unique)-1) + "?"
+	args := make([]any, len(unique))
+	for i, id := range unique {
+		args[i] = id
+	}
+	if err := r.db.QueryRowContext(ctx,
+		`SELECT
+			COALESCE(SUM(CASE WHEN m.status = 'ok' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN m.status = 'missing' THEN 1 ELSE 0 END), 0)
+		 FROM mb_album_info m
+		 JOIN album al ON al.id = m.album_id
+		 WHERE al.library_id IN (`+ph+`)`, args...).Scan(&ok, &missing); err != nil {
+		return 0, 0, fmt.Errorf("count mb album info for libraries: %w", err)
 	}
 	return ok, missing, nil
 }

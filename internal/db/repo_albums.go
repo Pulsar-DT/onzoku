@@ -373,10 +373,61 @@ func (r *AlbumRepo) ListAlbumsPendingInfo(ctx context.Context) ([]*AlbumModel, e
 	return out, nil
 }
 
+// ListAlbumsPendingInfoForLibraries lists albums in the given libraries with no recorded MusicBrainz enrichment attempt yet.
+func (r *AlbumRepo) ListAlbumsPendingInfoForLibraries(ctx context.Context, libraryIDs []int) ([]*AlbumModel, error) {
+	unique := dedupeLibraryIDs(libraryIDs)
+	if len(unique) == 0 {
+		return nil, nil
+	}
+	ph := strings.Repeat("?,", len(unique)-1) + "?"
+	args := make([]any, len(unique))
+	for i, id := range unique {
+		args[i] = id
+	}
+	rows, err := r.db.QueryContext(ctx,
+		`SELECT al.id, al.name, al.album_artist, al.mbz_album_id, al.mbz_release_group_id, al.description,
+		        al.embed_art_path, al.small_image_url, al.medium_image_url, al.large_image_url
+		 FROM album al
+		 LEFT JOIN mb_album_info m ON m.album_id = al.id
+		 WHERE m.album_id IS NULL AND al.library_id IN (`+ph+`) ORDER BY al.name ASC`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func(rows *sql.Rows) {
+		_ = rows.Close()
+	}(rows)
+	var out []*AlbumModel
+	for rows.Next() {
+		a := &AlbumModel{}
+		if err := rows.Scan(&a.ID, &a.Name, &a.AlbumArtist, &a.MusicBrainzAlbumID, &a.MusicBrainzReleaseGroupID, &a.Description,
+			&a.EmbedArtPath, &a.SmallImageURL, &a.MediumImageURL, &a.LargeImageURL); err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, nil
+}
+
 // CountAlbums is the library-wide album row count.
 func (r *AlbumRepo) CountAlbums(ctx context.Context) (int, error) {
 	var n int
 	err := r.db.QueryRowContext(ctx, `SELECT count(*) FROM album`).Scan(&n)
+	return n, err
+}
+
+// CountAlbumsForLibraries counts albums belonging to the given libraries.
+func (r *AlbumRepo) CountAlbumsForLibraries(ctx context.Context, libraryIDs []int) (int, error) {
+	unique := dedupeLibraryIDs(libraryIDs)
+	if len(unique) == 0 {
+		return 0, nil
+	}
+	ph := strings.Repeat("?,", len(unique)-1) + "?"
+	args := make([]any, len(unique))
+	for i, id := range unique {
+		args[i] = id
+	}
+	var n int
+	err := r.db.QueryRowContext(ctx, `SELECT count(*) FROM album WHERE library_id IN (`+ph+`)`, args...).Scan(&n)
 	return n, err
 }
 

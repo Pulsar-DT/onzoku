@@ -326,8 +326,8 @@ func TestPermissionSplitSonicPerLibrary(t *testing.T) {
 }
 
 // TestPermissionSplitListenBrainzAndMusicBrainz verifies non-admins can manage their own
-// ListenBrainz link/unlink/sync/status, cannot act on another user, and cannot trigger
-// MusicBrainz enrichment.
+// ListenBrainz link/unlink/sync/status, cannot act on another user, and can trigger
+// MusicBrainz enrichment scoped to their accessible libraries (and not inaccessible ones).
 func TestPermissionSplitListenBrainzAndMusicBrainz(t *testing.T) {
 	lbSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/1/validate-token" && r.Header.Get("Authorization") == "Token lb-valid" {
@@ -346,11 +346,55 @@ func TestPermissionSplitListenBrainzAndMusicBrainz(t *testing.T) {
 	}))
 	defer lbSrv.Close()
 
+	mbSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"artists":[],"release-groups":[],"releases":[]}`))
+	}))
+	defer mbSrv.Close()
+
 	srv := newTestServer(t)
 	srv.listenBz = integrations.NewListenBrainzClient(lbSrv.URL)
+	srv.mb.BaseURL = mbSrv.URL
+	srv.mb.WikipediaBase = mbSrv.URL
+	srv.mb.WikidataBase = mbSrv.URL
+	srv.mb.Limiter = nil
 
-	_, adminKey, _ := seedLibraryUser(t, srv, "intadmin", true)
-	_, bobKey, _ := seedLibraryUser(t, srv, "intbob", false)
+	_, adminKey, libAdmin := seedLibraryUser(t, srv, "intadmin", true)
+	_, bobKey, libBob := seedLibraryUser(t, srv, "intbob", false)
+
+	// Seed one artist + album + track in libAdmin and one in libBob.
+	ctx := context.Background()
+	seedMBItem := func(libID int, artistID, artistName, albumID, albumName, trackID string) {
+		if err := srv.store.Scanner.UpsertArtist(ctx, artistID, artistName, artistName); err != nil {
+			t.Fatal(err)
+		}
+		if err := srv.store.Scanner.CreateAlbum(ctx, albumID, libID, albumName, albumName); err != nil {
+			t.Fatal(err)
+		}
+		if err := srv.store.Tracks.CreateTrack(ctx, &db.TrackModel{
+			ID:                 trackID,
+			LibraryID:          sql.NullInt64{Int64: int64(libID), Valid: true},
+			FolderID:           "/music",
+			Path:               "/music/" + trackID + ".flac",
+			Title:              trackID,
+			Artist:             artistName,
+			ArtistID:           sql.NullString{String: artistID, Valid: true},
+			Album:              albumName,
+			AlbumID:            sql.NullString{String: albumID, Valid: true},
+			AlbumArtist:        artistName,
+			SortTitle:          trackID,
+			SortName:           trackID,
+			DisplayArtist:      artistName,
+			DisplayAlbumArtist: artistName,
+			Suffix:             "flac",
+			Duration:           180,
+			Lyrics:             []byte("[]"),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seedMBItem(libAdmin, "mb-ar-admin", "Admin Artist", "mb-al-admin", "Admin Album", "mb-tr-admin")
+	seedMBItem(libBob, "mb-ar-bob", "Bob Artist", "mb-al-bob", "Bob Album", "mb-tr-bob")
 
 	// Non-admin (alice) can view own integrations, link, sync, unlink.
 	if r := callREST(t, srv, http.MethodGet, "onzoku/integrations?"+testQS+"&apiKey=alice-key-1"); r.Status != "ok" {
@@ -381,14 +425,97 @@ func TestPermissionSplitListenBrainzAndMusicBrainz(t *testing.T) {
 		t.Fatalf("alice own lb unlink = %+v", r)
 	}
 
-	// Non-admin cannot trigger MusicBrainz artistInfo or albumInfo enrichment.
+	// Integrations status counts are scoped by libraryId / user's accessible libraries.
+	if r := callREST(t, srv, http.MethodGet, "onzoku/integrations?"+testQS+"&apiKey="+bobKey); r.Status != "ok" || r.Integrations == nil || r.Integrations.ArtistInfo == nil || r.Integrations.AlbumInfo == nil || r.Integrations.ArtistInfo.Total != 1 || r.Integrations.AlbumInfo.Total != 1 {
+		t.Fatalf("bob integrations (default scope) = %+v, want artist/album total=1", r)
+	}
+	if r := callREST(t, srv, http.MethodGet, "onzoku/integrations?"+testQS+"&apiKey="+bobKey+"&libraryId="+strconv.Itoa(libBob)); r.Status != "ok" || r.Integrations == nil || r.Integrations.ArtistInfo.Total != 1 || r.Integrations.AlbumInfo.Total != 1 {
+		t.Fatalf("bob integrations?libraryId=libBob = %+v, want artist/album total=1", r)
+	}
+	if r := callREST(t, srv, http.MethodGet, "onzoku/integrations?"+testQS+"&apiKey="+bobKey+"&libraryId="+strconv.Itoa(libAdmin)); r.Status != "failed" || r.Error == nil || r.Error.Code != subsonic.ErrForbidden {
+		t.Fatalf("bob integrations?libraryId=libAdmin = %+v, want ErrForbidden", r)
+	}
+	if r := callREST(t, srv, http.MethodGet, "onzoku/integrations?"+testQS+"&apiKey="+adminKey); r.Status != "ok" || r.Integrations == nil || r.Integrations.ArtistInfo.Total != 2 || r.Integrations.AlbumInfo.Total != 2 {
+		t.Fatalf("admin integrations (global) = %+v, want artist/album total=2", r)
+	}
+	if r := callREST(t, srv, http.MethodGet, "onzoku/integrations?"+testQS+"&apiKey="+adminKey+"&libraryId="+strconv.Itoa(libAdmin)); r.Status != "ok" || r.Integrations == nil || r.Integrations.ArtistInfo.Total != 1 || r.Integrations.AlbumInfo.Total != 1 {
+		t.Fatalf("admin integrations?libraryId=libAdmin = %+v, want artist/album total=1", r)
+	}
+
+	// Non-admin with no accessible libraries (alice) gets ErrForbidden on MusicBrainz pass.
 	for _, ep := range []string{
-		"onzoku/integrations/musicBrainz/artistInfo?" + testQS + "&apiKey=" + bobKey,
-		"onzoku/integrations/musicBrainz/albumInfo?" + testQS + "&apiKey=" + bobKey,
+		"onzoku/integrations/musicBrainz/artistInfo?" + testQS + "&apiKey=alice-key-1",
+		"onzoku/integrations/musicBrainz/albumInfo?" + testQS + "&apiKey=alice-key-1",
 	} {
 		if r := callREST(t, srv, http.MethodPost, ep); r.Status != "failed" || r.Error == nil || r.Error.Code != subsonic.ErrForbidden {
-			t.Fatalf("bob musicBrainz %s = %+v, want ErrForbidden", ep, r)
+			t.Fatalf("alice (no libs) %s = %+v, want ErrForbidden", ep, r)
 		}
+	}
+
+	// Non-admin (bob) gets ErrForbidden when targeting an inaccessible libraryId (query and JSON body).
+	for _, ep := range []string{
+		"onzoku/integrations/musicBrainz/artistInfo?" + testQS + "&apiKey=" + bobKey + "&libraryId=" + strconv.Itoa(libAdmin),
+		"onzoku/integrations/musicBrainz/albumInfo?" + testQS + "&apiKey=" + bobKey + "&libraryId=" + strconv.Itoa(libAdmin),
+	} {
+		if r := callREST(t, srv, http.MethodPost, ep); r.Status != "failed" || r.Error == nil || r.Error.Code != subsonic.ErrForbidden {
+			t.Fatalf("bob inaccessible libraryId %s = %+v, want ErrForbidden", ep, r)
+		}
+	}
+	for _, ep := range []string{"artistInfo", "albumInfo"} {
+		body, _ := json.Marshal(map[string]int{"libraryId": libAdmin})
+		req := httptest.NewRequest(http.MethodPost, "http://localhost/rest/onzoku/integrations/musicBrainz/"+ep+"?"+testQS+"&apiKey="+bobKey, bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		srv.Router().ServeHTTP(w, req)
+		env := decodeSubsonic(t, w.Body.Bytes())
+		if env.Status != "failed" || env.Error == nil || env.Error.Code != subsonic.ErrForbidden {
+			t.Fatalf("bob JSON libraryId=libAdmin /%s = %+v, want ErrForbidden", ep, env)
+		}
+	}
+
+	// Non-admin (bob) CAN trigger MusicBrainz artistInfo and albumInfo enrichment scoped to libBob,
+	// leaving libAdmin untouched.
+	for _, ep := range []string{
+		"onzoku/integrations/musicBrainz/artistInfo?" + testQS + "&apiKey=" + bobKey + "&libraryId=" + strconv.Itoa(libBob),
+		"onzoku/integrations/musicBrainz/albumInfo?" + testQS + "&apiKey=" + bobKey + "&libraryId=" + strconv.Itoa(libBob),
+	} {
+		if r := callREST(t, srv, http.MethodPost, ep); r.Status != "ok" {
+			t.Fatalf("bob musicBrainz %s = %+v, want ok", ep, r)
+		}
+	}
+	srv.artistInfo.Wait()
+	srv.albumInfo.Wait()
+
+	if st, err := srv.store.Integrations.GetMBArtistInfo(ctx, "mb-ar-bob"); err != nil || st == "" {
+		t.Fatalf("expected mb-ar-bob to be processed, got status=%q err=%v", st, err)
+	}
+	if st, err := srv.store.Integrations.GetMBAlbumInfo(ctx, "mb-al-bob"); err != nil || st == "" {
+		t.Fatalf("expected mb-al-bob to be processed, got status=%q err=%v", st, err)
+	}
+	if st, err := srv.store.Integrations.GetMBArtistInfo(ctx, "mb-ar-admin"); err != nil || st != "" {
+		t.Fatalf("expected mb-ar-admin (inaccessible libAdmin) NOT to be processed, got status=%q err=%v", st, err)
+	}
+	if st, err := srv.store.Integrations.GetMBAlbumInfo(ctx, "mb-al-admin"); err != nil || st != "" {
+		t.Fatalf("expected mb-al-admin (inaccessible libAdmin) NOT to be processed, got status=%q err=%v", st, err)
+	}
+
+	// Admin CAN trigger global MusicBrainz enrichment, processing remaining libAdmin items.
+	for _, ep := range []string{
+		"onzoku/integrations/musicBrainz/artistInfo?" + testQS + "&apiKey=" + adminKey,
+		"onzoku/integrations/musicBrainz/albumInfo?" + testQS + "&apiKey=" + adminKey,
+	} {
+		if r := callREST(t, srv, http.MethodPost, ep); r.Status != "ok" {
+			t.Fatalf("admin musicBrainz %s = %+v, want ok", ep, r)
+		}
+	}
+	srv.artistInfo.Wait()
+	srv.albumInfo.Wait()
+
+	if st, err := srv.store.Integrations.GetMBArtistInfo(ctx, "mb-ar-admin"); err != nil || st == "" {
+		t.Fatalf("expected mb-ar-admin to be processed by admin, got status=%q err=%v", st, err)
+	}
+	if st, err := srv.store.Integrations.GetMBAlbumInfo(ctx, "mb-al-admin"); err != nil || st == "" {
+		t.Fatalf("expected mb-al-admin to be processed by admin, got status=%q err=%v", st, err)
 	}
 
 	// Admin CAN act on another user's ListenBrainz.

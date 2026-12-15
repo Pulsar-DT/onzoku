@@ -2,6 +2,8 @@ package server
 
 import (
 	"context"
+	"errors"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -77,12 +79,65 @@ func parseScrobblesParams(fromS, toS, limitS string) (time.Time, time.Time, int,
 	return from, to, limit, nil
 }
 
+func parseOptionalLibraryIDWithBody(r *http.Request) (int, error) {
+	libraryID, err := parseOptionalLibraryIDParam(r)
+	if err != nil {
+		return 0, err
+	}
+	if r.Body != nil {
+		var body struct {
+			LibraryID int `json:"libraryId"`
+		}
+		if err := decodeJSONBody(r, &body); err == nil {
+			if body.LibraryID < 0 {
+				return 0, errors.New("invalid libraryId")
+			}
+			if body.LibraryID > 0 && libraryID == 0 {
+				libraryID = body.LibraryID
+			}
+		} else if !errors.Is(err, io.EOF) {
+			return 0, errors.New("invalid JSON body: " + err.Error())
+		}
+	}
+	return libraryID, nil
+}
+
 func (s *Server) onzokuIntegrationsHandler(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	user := subsonic.UserFromContext(ctx)
 	target, code := s.onzokuResolveUser(ctx, r.Form.Get("user"))
 	if code != 0 {
 		s.respondError(w, r, subsonic.NewError(code))
 		return
+	}
+
+	libraryID, err := parseOptionalLibraryIDParam(r)
+	if err != nil {
+		s.respondError(w, r, &types.Error{
+			Code:    subsonic.ErrGeneric,
+			Message: err.Error(),
+		})
+		return
+	}
+
+	var (
+		artistInfo *types.ArtistInfoStatus
+		albumInfo  *types.AlbumInfoStatus
+	)
+	if libraryID > 0 {
+		if !canAccessLibrary(user, libraryID) {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrForbidden))
+			return
+		}
+		libs := []int{libraryID}
+		artistInfo = s.mbArtistInfoStatusForLibraries(ctx, libs)
+		albumInfo = s.mbAlbumInfoStatusForLibraries(ctx, libs)
+	} else if !user.AdminRole {
+		artistInfo = s.mbArtistInfoStatusForLibraries(ctx, user.Folder)
+		albumInfo = s.mbAlbumInfoStatusForLibraries(ctx, user.Folder)
+	} else {
+		artistInfo = s.mbArtistInfoStatus(ctx)
+		albumInfo = s.mbAlbumInfoStatus(ctx)
 	}
 
 	lb, err := s.store.Integrations.GetListenBrainzLink(ctx, target.ID)
@@ -93,8 +148,8 @@ func (s *Server) onzokuIntegrationsHandler(w http.ResponseWriter, r *http.Reques
 
 	resp := subsonic.NewResponse(nil)
 	resp.Integrations = &types.Integrations{
-		ArtistInfo:       s.mbArtistInfoStatus(ctx),
-		AlbumInfo:        s.mbAlbumInfoStatus(ctx),
+		ArtistInfo:       artistInfo,
+		AlbumInfo:        albumInfo,
 		ListenBrainz:     lbStatus(lb),
 		ListenBrainzSync: s.listenBrainzSyncStatus(ctx, target.ID, lb),
 	}
@@ -157,9 +212,21 @@ func (s *Server) mbArtistInfoStatus(ctx context.Context) *types.ArtistInfoStatus
 	}
 }
 
+func (s *Server) mbArtistInfoStatusForLibraries(ctx context.Context, libraryIDs []int) *types.ArtistInfoStatus {
+	st := s.artistInfo.StatusForLibraries(ctx, libraryIDs)
+	return &types.ArtistInfoStatus{
+		Enabled:  st.Enabled,
+		Running:  st.Running,
+		Total:    st.Total,
+		Enriched: st.Enriched,
+		Missing:  st.Missing,
+	}
+}
+
 func (s *Server) musicBrainzArtistInfoHandler(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	if c := subsonic.UserFromContext(ctx); c == nil || !c.AdminRole {
+	user := subsonic.UserFromContext(ctx)
+	if user == nil {
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrForbidden))
 		return
 	}
@@ -167,6 +234,21 @@ func (s *Server) musicBrainzArtistInfoHandler(w http.ResponseWriter, r *http.Req
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrUnauthorized))
 		return
 	}
+
+	libraryID, err := parseOptionalLibraryIDWithBody(r)
+	if err != nil {
+		s.respondError(w, r, &types.Error{
+			Code:    subsonic.ErrGeneric,
+			Message: err.Error(),
+		})
+		return
+	}
+	if libraryID > 0 && !canAccessLibrary(user, libraryID) {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrForbidden))
+		return
+	}
+
+	var status *types.ArtistInfoStatus
 	if name := r.Form.Get("artist"); name != "" {
 		target, code := s.onzokuResolveUser(ctx, r.Form.Get("user"))
 		if code != 0 {
@@ -179,13 +261,34 @@ func (s *Server) musicBrainzArtistInfoHandler(w http.ResponseWriter, r *http.Req
 		}
 		s.artistInfo.Enqueue(ctx, id)
 		s.log.Info("mb artist-info triggered", "artist", id)
+		if libraryID > 0 {
+			status = s.mbArtistInfoStatusForLibraries(ctx, []int{libraryID})
+		} else if !user.AdminRole {
+			status = s.mbArtistInfoStatusForLibraries(ctx, user.Folder)
+		} else {
+			status = s.mbArtistInfoStatus(ctx)
+		}
+	} else if libraryID > 0 {
+		libs := []int{libraryID}
+		s.artistInfo.StartPassForLibraries(ctx, libs)
+		s.log.Info("mb artist-info pass triggered", "libraryId", libraryID)
+		status = s.mbArtistInfoStatusForLibraries(ctx, libs)
+	} else if !user.AdminRole {
+		if len(user.Folder) == 0 {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrForbidden))
+			return
+		}
+		s.artistInfo.StartPassForLibraries(ctx, user.Folder)
+		s.log.Info("mb artist-info pass triggered", "libraries", user.Folder)
+		status = s.mbArtistInfoStatusForLibraries(ctx, user.Folder)
 	} else {
 		s.artistInfo.StartPass(ctx)
 		s.log.Info("mb artist-info pass triggered")
+		status = s.mbArtistInfoStatus(ctx)
 	}
 
 	resp := subsonic.NewResponse(nil)
-	resp.Integrations = &types.Integrations{ArtistInfo: s.mbArtistInfoStatus(ctx)}
+	resp.Integrations = &types.Integrations{ArtistInfo: status}
 	s.respond(w, r, resp)
 }
 
@@ -200,9 +303,21 @@ func (s *Server) mbAlbumInfoStatus(ctx context.Context) *types.AlbumInfoStatus {
 	}
 }
 
+func (s *Server) mbAlbumInfoStatusForLibraries(ctx context.Context, libraryIDs []int) *types.AlbumInfoStatus {
+	st := s.albumInfo.StatusForLibraries(ctx, libraryIDs)
+	return &types.AlbumInfoStatus{
+		Enabled:  st.Enabled,
+		Running:  st.Running,
+		Total:    st.Total,
+		Enriched: st.Enriched,
+		Missing:  st.Missing,
+	}
+}
+
 func (s *Server) musicBrainzAlbumInfoHandler(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	if c := subsonic.UserFromContext(ctx); c == nil || !c.AdminRole {
+	user := subsonic.UserFromContext(ctx)
+	if user == nil {
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrForbidden))
 		return
 	}
@@ -210,6 +325,21 @@ func (s *Server) musicBrainzAlbumInfoHandler(w http.ResponseWriter, r *http.Requ
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrUnauthorized))
 		return
 	}
+
+	libraryID, err := parseOptionalLibraryIDWithBody(r)
+	if err != nil {
+		s.respondError(w, r, &types.Error{
+			Code:    subsonic.ErrGeneric,
+			Message: err.Error(),
+		})
+		return
+	}
+	if libraryID > 0 && !canAccessLibrary(user, libraryID) {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrForbidden))
+		return
+	}
+
+	var status *types.AlbumInfoStatus
 	if name := r.Form.Get("album"); name != "" {
 		target, code := s.onzokuResolveUser(ctx, r.Form.Get("user"))
 		if code != 0 {
@@ -222,13 +352,34 @@ func (s *Server) musicBrainzAlbumInfoHandler(w http.ResponseWriter, r *http.Requ
 		}
 		s.albumInfo.Enqueue(ctx, id)
 		s.log.Info("mb album-info triggered", "album", id)
+		if libraryID > 0 {
+			status = s.mbAlbumInfoStatusForLibraries(ctx, []int{libraryID})
+		} else if !user.AdminRole {
+			status = s.mbAlbumInfoStatusForLibraries(ctx, user.Folder)
+		} else {
+			status = s.mbAlbumInfoStatus(ctx)
+		}
+	} else if libraryID > 0 {
+		libs := []int{libraryID}
+		s.albumInfo.StartPassForLibraries(ctx, libs)
+		s.log.Info("mb album-info pass triggered", "libraryId", libraryID)
+		status = s.mbAlbumInfoStatusForLibraries(ctx, libs)
+	} else if !user.AdminRole {
+		if len(user.Folder) == 0 {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrForbidden))
+			return
+		}
+		s.albumInfo.StartPassForLibraries(ctx, user.Folder)
+		s.log.Info("mb album-info pass triggered", "libraries", user.Folder)
+		status = s.mbAlbumInfoStatusForLibraries(ctx, user.Folder)
 	} else {
 		s.albumInfo.StartPass(ctx)
 		s.log.Info("mb album-info pass triggered")
+		status = s.mbAlbumInfoStatus(ctx)
 	}
 
 	resp := subsonic.NewResponse(nil)
-	resp.Integrations = &types.Integrations{AlbumInfo: s.mbAlbumInfoStatus(ctx)}
+	resp.Integrations = &types.Integrations{AlbumInfo: status}
 	s.respond(w, r, resp)
 }
 

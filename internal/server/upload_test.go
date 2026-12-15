@@ -144,6 +144,7 @@ func TestArchiveUploadAndIntegrationsSurface(t *testing.T) {
 	if r := callREST(t, srv, http.MethodGet, "onzoku/integrations?"+testQS+"&apiKey=alice-key-1&user=bob"); r.Status != "failed" || r.Error.Code != subsonic.ErrForbidden {
 		t.Fatalf("alice user=bob = %+v, want 60", r)
 	}
+	// Non-admin with no accessible libraries cannot trigger a MusicBrainz enrichment pass.
 	if r := callREST(t, srv, http.MethodGet, "onzoku/integrations/musicBrainz/artistInfo?"+testQS+"&apiKey=alice-key-1"); r.Status != "failed" || r.Error.Code != subsonic.ErrForbidden {
 		t.Fatalf("alice musicBrainz/artistInfo = %+v, want 60", r)
 	}

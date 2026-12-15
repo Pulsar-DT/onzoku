@@ -90,6 +90,18 @@ func (e *ArtistInfoEngine) Running() bool {
 }
 
 func (e *ArtistInfoEngine) StartPass(ctx context.Context) {
+	e.startPass(ctx, nil)
+}
+
+func (e *ArtistInfoEngine) StartPassForLibraries(ctx context.Context, libraryIDs []int) {
+	if len(libraryIDs) == 0 {
+		return
+	}
+	libs := append([]int(nil), libraryIDs...)
+	e.startPass(ctx, libs)
+}
+
+func (e *ArtistInfoEngine) startPass(ctx context.Context, libraryIDs []int) {
 	if !e.Enabled() {
 		return
 	}
@@ -111,7 +123,7 @@ func (e *ArtistInfoEngine) StartPass(ctx context.Context) {
 		}()
 		runCtx, cancel := context.WithTimeout(baseCtx, SyncRunTimeout)
 		defer cancel()
-		if n, err := e.runPass(runCtx); err != nil {
+		if n, err := e.runPassForLibraries(runCtx, libraryIDs); err != nil {
 			e.log.Warn("artist-info pass", "processed", n, "err", err)
 		} else {
 			e.log.Info("artist-info pass done", "processed", n)
@@ -120,7 +132,19 @@ func (e *ArtistInfoEngine) StartPass(ctx context.Context) {
 }
 
 func (e *ArtistInfoEngine) runPass(ctx context.Context) (int, error) {
-	pending, err := e.artists.ListArtistsPendingInfo(ctx)
+	return e.runPassForLibraries(ctx, nil)
+}
+
+func (e *ArtistInfoEngine) runPassForLibraries(ctx context.Context, libraryIDs []int) (int, error) {
+	var (
+		pending []*db.ArtistModel
+		err     error
+	)
+	if len(libraryIDs) > 0 {
+		pending, err = e.artists.ListArtistsPendingInfoForLibraries(ctx, libraryIDs)
+	} else {
+		pending, err = e.artists.ListArtistsPendingInfo(ctx)
+	}
 	if err != nil {
 		return 0, err
 	}
@@ -236,6 +260,16 @@ func (e *ArtistInfoEngine) Status(ctx context.Context) ArtistInfoStats {
 	return st
 }
 
+func (e *ArtistInfoEngine) StatusForLibraries(ctx context.Context, libraryIDs []int) ArtistInfoStats {
+	st := ArtistInfoStats{Enabled: e.Enabled(), Running: e.Running()}
+	if !st.Enabled || len(libraryIDs) == 0 {
+		return st
+	}
+	st.Total, _ = e.artists.CountArtistsForLibraries(ctx, libraryIDs)
+	st.Enriched, st.Missing, _ = e.repo.CountMBArtistInfoForLibraries(ctx, libraryIDs)
+	return st
+}
+
 type AlbumInfoEngine struct {
 	albums          *db.AlbumRepo
 	repo            *db.IntegrationsRepo
@@ -296,6 +330,18 @@ func (e *AlbumInfoEngine) Running() bool {
 }
 
 func (e *AlbumInfoEngine) StartPass(ctx context.Context) {
+	e.startPass(ctx, nil)
+}
+
+func (e *AlbumInfoEngine) StartPassForLibraries(ctx context.Context, libraryIDs []int) {
+	if len(libraryIDs) == 0 {
+		return
+	}
+	libs := append([]int(nil), libraryIDs...)
+	e.startPass(ctx, libs)
+}
+
+func (e *AlbumInfoEngine) startPass(ctx context.Context, libraryIDs []int) {
 	if !e.Enabled() {
 		return
 	}
@@ -317,7 +363,7 @@ func (e *AlbumInfoEngine) StartPass(ctx context.Context) {
 		}()
 		runCtx, cancel := context.WithTimeout(baseCtx, SyncRunTimeout)
 		defer cancel()
-		n, err := e.runPass(runCtx)
+		n, err := e.runPassForLibraries(runCtx, libraryIDs)
 		if err != nil {
 			e.log.Warn("album-info pass", "processed", n, "err", err)
 		} else {
@@ -330,7 +376,19 @@ func (e *AlbumInfoEngine) StartPass(ctx context.Context) {
 }
 
 func (e *AlbumInfoEngine) runPass(ctx context.Context) (int, error) {
-	pending, err := e.albums.ListAlbumsPendingInfo(ctx)
+	return e.runPassForLibraries(ctx, nil)
+}
+
+func (e *AlbumInfoEngine) runPassForLibraries(ctx context.Context, libraryIDs []int) (int, error) {
+	var (
+		pending []*db.AlbumModel
+		err     error
+	)
+	if len(libraryIDs) > 0 {
+		pending, err = e.albums.ListAlbumsPendingInfoForLibraries(ctx, libraryIDs)
+	} else {
+		pending, err = e.albums.ListAlbumsPendingInfo(ctx)
+	}
 	if err != nil {
 		return 0, err
 	}
@@ -415,6 +473,16 @@ func (e *AlbumInfoEngine) Status(ctx context.Context) AlbumInfoStats {
 	}
 	st.Total, _ = e.albums.CountAlbums(ctx)
 	st.Enriched, st.Missing, _ = e.repo.CountMBAlbumInfo(ctx)
+	return st
+}
+
+func (e *AlbumInfoEngine) StatusForLibraries(ctx context.Context, libraryIDs []int) AlbumInfoStats {
+	st := AlbumInfoStats{Enabled: e.Enabled(), Running: e.Running()}
+	if !st.Enabled || len(libraryIDs) == 0 {
+		return st
+	}
+	st.Total, _ = e.albums.CountAlbumsForLibraries(ctx, libraryIDs)
+	st.Enriched, st.Missing, _ = e.repo.CountMBAlbumInfoForLibraries(ctx, libraryIDs)
 	return st
 }
 
