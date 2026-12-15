@@ -196,6 +196,11 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	view(mux, "/rest/onzoku/tagger/apply", s.authenticated(subsonic.PermAdmin, s.taggerApplyHandler))
 	view(mux, "/rest/onzoku/tagger/skip", s.authenticated(subsonic.PermAdmin, s.taggerSkipHandler))
 	view(mux, "/rest/onzoku/tagger/delete", s.authenticated(subsonic.PermAdmin, s.taggerDeleteHandler))
+	view(mux, "/rest/onzoku/tagger/enqueue-library", s.authenticated(subsonic.PermAdmin, s.taggerEnqueueLibraryHandler))
+
+	view(mux, "/rest/onzoku/tags/song", s.authenticated(subsonic.PermAdmin, s.onzokuTagsSongHandler))
+	view(mux, "/rest/onzoku/tags/album", s.authenticated(subsonic.PermAdmin, s.onzokuTagsAlbumHandler))
+	view(mux, "/rest/onzoku/tags/artist", s.authenticated(subsonic.PermAdmin, s.onzokuTagsArtistHandler))
 
 	view(mux, "/rest/onzoku/sonic/status", s.authenticated(subsonic.PermAdmin, s.sonicStatusHandler))
 	view(mux, "/rest/onzoku/sonic/install", s.authenticated(subsonic.PermAdmin, s.sonicInstallHandler))

@@ -130,6 +130,8 @@ type QueueItem struct {
 	Status              string      `json:"status"`
 	LibraryID           int         `json:"libraryId"`
 	SourceDir           string      `json:"sourceDir"`
+	IsLibraryItem       bool        `json:"isLibraryItem,omitempty"`
+	Label               string      `json:"label,omitempty"`
 	Files               []string    `json:"files"`
 	CurrentTags         []TrackTags `json:"currentTags,omitempty"`
 	Candidates          []Candidate `json:"candidates,omitempty"`

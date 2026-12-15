@@ -559,6 +559,63 @@ func (m *Manager) EnqueueUpload(ctx context.Context, libraryID int, sourceDir st
 	return &item, nil
 }
 
+// EnqueueLibrary creates a library-sourced queue item for existing library files and runs
+// identification asynchronously. Library items are never auto-applied, never move/delete
+// files on Apply, and Delete/Skip only touch queue metadata — never audio files on disk.
+func (m *Manager) EnqueueLibrary(ctx context.Context, libraryID int, paths []string, label string) (*QueueItem, error) {
+	if len(paths) == 0 {
+		return nil, errors.New("no files provided")
+	}
+
+	sourceDir := filepath.Dir(paths[0])
+	item, err := m.createLibraryQueueItem(libraryID, sourceDir, paths, strings.TrimSpace(label))
+	if err != nil {
+		return nil, err
+	}
+
+	itemID := item.ID
+	filesCopy := append([]string(nil), paths...)
+
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return &item, nil
+	}
+	m.wg.Add(1)
+	m.mu.Unlock()
+
+	go func() {
+		defer m.wg.Done()
+		bgCtx, cancel := context.WithTimeout(m.ctx, 5*time.Minute)
+		defer cancel()
+
+		out, idErr := m.runIdentify(bgCtx, sourceDir, filesCopy)
+		if idErr != nil {
+			m.logger.Warn("tagger library identification failed", "queueId", itemID, "libraryId", libraryID, "err", idErr)
+			m.setQueueError(itemID, idErr)
+			return
+		}
+
+		m.mu.Lock()
+		qItem := m.findQueueItemLocked(itemID)
+		if qItem == nil {
+			m.mu.Unlock()
+			return
+		}
+		qItem.CurrentTags = out.CurrentTags
+		qItem.Candidates = out.Candidates
+		qItem.Status = QueueStatusPendingReview
+		qItem.Error = ""
+		qItem.UpdatedAt = time.Now().UTC()
+		if err := m.saveQueueLocked(); err != nil {
+			m.logger.Error("failed to save tagger queue", "err", err)
+		}
+		m.mu.Unlock()
+	}()
+
+	return &item, nil
+}
+
 // IdentifyNow synchronously identifies files and adds the result to the queue as pending_review.
 func (m *Manager) IdentifyNow(ctx context.Context, libraryID int, sourceDir string, files []string) (*QueueItem, error) {
 	if len(files) == 0 {
@@ -627,6 +684,11 @@ func (m *Manager) Apply(ctx context.Context, req ApplyRequest) (*QueueItem, erro
 	organize := cfg.OrganizeFiles
 	if req.OrganizeFiles != nil {
 		organize = *req.OrganizeFiles
+	}
+	// Safety invariant: existing library items are always tagged in-place so their
+	// paths stay intact and no audio files are moved or deleted.
+	if itemSnap.IsLibraryItem {
+		organize = false
 	}
 	fetchArt := cfg.FetchArt
 	if req.FetchArt != nil {
@@ -706,7 +768,8 @@ func (m *Manager) Apply(ctx context.Context, req ApplyRequest) (*QueueItem, erro
 	return &result, nil
 }
 
-// Skip marks a queue item as skipped.
+// Skip marks a queue item as skipped. It never touches audio files on disk
+// (critical for IsLibraryItem entries).
 func (m *Manager) Skip(id string) (*QueueItem, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -724,7 +787,8 @@ func (m *Manager) Skip(id string) (*QueueItem, error) {
 	return &cp, nil
 }
 
-// Delete removes a queue item permanently from the queue.
+// Delete removes a queue item permanently from the queue. It never deletes
+// audio files on disk (critical for IsLibraryItem entries).
 func (m *Manager) Delete(id string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -779,15 +843,25 @@ func (m *Manager) runIdentify(ctx context.Context, sourceDir string, files []str
 }
 
 func (m *Manager) createQueueItem(libraryID int, sourceDir string, files []string) (QueueItem, error) {
+	return m.createQueueItemWithOpts(libraryID, sourceDir, files, false, "")
+}
+
+func (m *Manager) createLibraryQueueItem(libraryID int, sourceDir string, files []string, label string) (QueueItem, error) {
+	return m.createQueueItemWithOpts(libraryID, sourceDir, files, true, label)
+}
+
+func (m *Manager) createQueueItemWithOpts(libraryID int, sourceDir string, files []string, isLibraryItem bool, label string) (QueueItem, error) {
 	now := time.Now().UTC()
 	item := &QueueItem{
-		ID:        newQueueID(),
-		CreatedAt: now,
-		UpdatedAt: now,
-		Status:    QueueStatusIdentifying,
-		LibraryID: libraryID,
-		SourceDir: sourceDir,
-		Files:     append([]string(nil), files...),
+		ID:            newQueueID(),
+		CreatedAt:     now,
+		UpdatedAt:     now,
+		Status:        QueueStatusIdentifying,
+		LibraryID:     libraryID,
+		SourceDir:     sourceDir,
+		IsLibraryItem: isLibraryItem,
+		Label:         label,
+		Files:         append([]string(nil), files...),
 	}
 
 	m.mu.Lock()

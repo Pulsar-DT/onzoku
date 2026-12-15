@@ -493,6 +493,22 @@ func (r *TrackRepo) GetArtistTracksAlbumOrder(ctx context.Context, userID, artis
 	return r.scanTracks(ctx, query, args...)
 }
 
+// GetTracksAssociatedWithArtist returns all visible tracks associated with an artist via
+// primary artist_id, media_file_artists co-artist rows, album.album_artist_id, or album_artist text.
+func (r *TrackRepo) GetTracksAssociatedWithArtist(ctx context.Context, userID, artistID, artistName string) ([]*TrackModel, error) {
+	where := `(t.artist_id = ? OR EXISTS (SELECT 1 FROM media_file_artists mfa WHERE mfa.media_file_id = t.id AND mfa.artist_id = ?) OR EXISTS (SELECT 1 FROM album al WHERE al.id = t.album_id AND al.album_artist_id = ?)`
+	args := []any{userID, artistID, artistID, artistID}
+	if trimmed := strings.TrimSpace(artistName); trimmed != "" {
+		where += ` OR LOWER(t.album_artist) LIKE ?`
+		args = append(args, "%"+strings.ToLower(trimmed)+"%")
+	}
+	where += `) AND t.library_id` + userLibAccess
+	args = append(args, userID)
+
+	query := queryGetTrackBase + ` WHERE ` + where + ` ORDER BY t.album ASC, t.disc_number ASC, t.track_number ASC, t.id ASC`
+	return r.scanTracks(ctx, query, args...)
+}
+
 // GetVisibleTracks lists every track the user can see, deterministic sort_title order, no cap.
 func (r *TrackRepo) GetVisibleTracks(ctx context.Context, userID string) ([]*TrackModel, error) {
 	query := queryGetTrackBase + ` WHERE t.library_id` + userLibAccess + ` ORDER BY t.sort_title ASC, t.id ASC`
