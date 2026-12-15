@@ -13,7 +13,7 @@ Onzoku is a self-hosted **OpenSubsonic 1.16.1** music server in Go, serving as t
 | `internal/db/` | Repository interfaces, shared queries, and `TestRepoParity` (`parity_test.go`) |
 | `internal/db/sqlite/` | SQLite driver + numbered migrations (`000_core.sql`..`027_sonic_embeddings.sql`) |
 | `internal/db/postgres/` | PostgreSQL driver, single schema (`ddl.sql`), SQLite→Postgres SQL rewriter (`rewrite.go`) |
-| `internal/server/` | HTTP routing (`routes.go`), OpenSubsonic & `/rest/onzoku/*` handlers, runtime settings (`runtime_settings.go`), shared/federated sessions, Discord gateway presence, uploads, shares |
+| `internal/server/` | HTTP routing (`routes.go`), OpenSubsonic & `/rest/onzoku/*` handlers, runtime settings (`runtime_settings.go`), shared/guest/federated sessions, `/session/<CODE>` handoff, Discord gateway presence, existing-library tag editing, uploads, shares |
 | `internal/subsonic/` | OpenSubsonic XML/JSON response envelope, auth, version ldflags |
 | `internal/scanner/` | Library scanner, metadata extraction, `fsnotify` watcher, EBU R128 ReplayGain |
 | `internal/transcode/` | FFmpeg on-demand transcoding, profiles, disk cache |
@@ -76,6 +76,8 @@ SQLite and PostgreSQL share repository SQL via a query rewriter:
 - Implements **OpenSubsonic 1.16.1** under `/rest/*` plus Onzoku extensions under `/rest/onzoku/*`.
 - Always register OpenSubsonic endpoints using the `view(mux, path, h)` helper in `internal/server/routes.go` — it registers both `/rest/<name>` and `/rest/<name>.view` automatically.
 - **No standalone `/admin/` UI**: Server administration lives inside Kikite Web (served at `/` via `embed_web` or `ONZOKU_WEB_DIR`) and talks to `/rest/onzoku/*` admin endpoints. Do not add `/admin/` HTML routes.
+- **Per-user & per-library permission scoping**: Standard authenticated users (`PermNone` at route level, scoped inside handlers to their own account or accessible libraries) manage personal API keys, preferences, lyrics provider rankings, ListenBrainz integration, per-library MusicBrainz enrichment, per-library sonic analysis, tagging queue, and existing-library tag editing (`/rest/onzoku/tags/{song,album,artist}`, `/rest/onzoku/tagger/enqueue-library`). Keep server-wide runtime config, user management, transcode profile mutations, and backend Python venv installation/config (`PermAdmin`) admin-only.
+- **Listen-Along handoff, guest & peer routes**: Keep `GET /session/<CODE>` (`session_page_handlers.go`) strictly privacy-preserving (never query DB or live session state). Temporary guest routes live under `/rest/onzoku/sessions/guest/*`; federated peer-track routes live under `/rest/onzoku/sessions/peer/*` (`X-Onzoku-Session-Token`, per-session allowlists, SSRF checks). See [`docs/contracts.md`](docs/contracts.md) for full invariants across lyrics, uploads, dual-DB parity, permissions, sessions/federation, Discord RPC, and OpenSubsonic/streaming.
 
 ## Config & Runtime Settings Precedence
 

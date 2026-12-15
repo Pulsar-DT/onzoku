@@ -8,8 +8,8 @@ Authoritative invariants for subsystems whose behavior must stay consistent acro
 
 Source: `internal/server/lyrics_handlers.go`, `lyrics_providers.go`, `lyrics_prefs.go`, `lyrics_ttml.go`, `lyrics_netease.go`, `lyrics_sidecar.go`.
 
-- **Sidecar priority & upgrade**: Local sidecars (`.lrc`, `.lyricsfile.yaml`) next to the audio file are served directly without external calls unless bypassed (`skipStored` / trace). On `enhanced=true` requests where a sidecar only has line/plain lyrics, resolution falls through to word-sync providers (auto-saving external hits back to sidecars) while keeping the sidecar as a guaranteed fallback.
-- **Tiered word-priority walk**: Default order is:
+- **Sidecar priority, upgrade & provenance**: Local sidecars (`.lrc`, `.lyricsfile.yaml`) next to the audio file are served directly without external calls unless bypassed (`skipStored` / trace). On `enhanced=true` requests where a sidecar only has line/plain lyrics, resolution falls through to word-sync providers (auto-saving external hits back to sidecars while **preserving external provider provenance** in cached `.lrc` sidecars) while keeping the sidecar as a guaranteed fallback.
+- **Per-user provider priority & tiered word-priority walk**: Provider rankings (`getLyricProviders` / `setLyricProviders`) are scoped per authenticated user. Default order is:
   `lrclib:word → lrc.red:word → netease:word → embedded:line → lrclib:line → lrc.red:line → netease:line → embedded:plain → lrclib:plain`.
   Each external provider is fetched at most once per request, paced by a 1-slot semaphore (`1s` min gap, `12s` HTTP timeout). Classic (`enhanced=false`) requests skip `word` tiers; legacy non-tiered prefs hold non-word hits as fallback while continuing the walk for word sync.
 - **Provider lookup & duration rules**:
@@ -56,3 +56,51 @@ Source: `internal/db/postgres/rewrite.go`, `internal/db/postgres/ddl.sql`, `inte
   - **FTS5 → Postgres full-text**: `WHERE text_content MATCH ?` / `ORDER BY rank` rewrites to `(tv @@ <per-token prefix tsquery> OR <escaped per-token ILIKE AND>)` ordered by `ts_rank(tv, ...) DESC`.
   - **Upserts**: `INSERT OR REPLACE INTO` / `INSERT OR IGNORE INTO` rewrites to `ON CONFLICT (<pk>) DO UPDATE SET ...` / `DO NOTHING` using the `upsertPK` table map. Any new upserted table must be added to `upsertPK`.
 - **Parity verification**: `TestRepoParity` (`internal/db/parity_test.go`) runs identical repository suites against SQLite and PostgreSQL (when `ONZOKU_PARITY_PG_DSN` is set) and asserts identical normalized fingerprints.
+
+---
+
+## 4. Permission Scoping (Per-User & Per-Library vs. Server Admin)
+
+Source: `internal/server/routes.go`, `tagger_handlers.go`, `tag_edit_handlers.go`, `sonic_handlers.go`, `integrations_handlers.go`, `lyrics_handlers.go`, `api_key_handlers.go`.
+
+- **Per-user scoped features** (available to any authenticated user, strictly isolated to the caller's own account):
+  - Personal API keys (`/rest/onzoku/apiKey`), synced preferences (`/rest/onzoku/user/preferences`), self-service account updates (`/rest/onzoku/user/account`), Discord Gateway presence & QR login (`/rest/onzoku/user/discord-presence`, `/rest/onzoku/discordPresence/*`), per-user lyrics provider rankings (`/rest/getLyricProviders`, `/rest/setLyricProviders`), and per-user ListenBrainz linking/unlinking/sync (`/rest/onzoku/integrations/listenBrainz/*`).
+- **Per-library scoped features** (available to any authenticated user, authorized against the caller's accessible libraries):
+  - Tagging queue (`/rest/onzoku/tagger/{status,queue,identify,apply,skip,delete}`), safe Beets re-tagging of existing library items (`/rest/onzoku/tagger/enqueue-library`), and direct existing-library tag editing (`/rest/onzoku/tags/{song,album,artist}`). Multi-artist tags in the Beets tagger helper and path templates are separated with `"; "`.
+  - Per-library sonic analysis (`/rest/onzoku/sonic/{status,analyze}`) and per-library MusicBrainz artist/album enrichment with live progress reporting (`/rest/onzoku/integrations/musicBrainz/{artistInfo,albumInfo}`).
+- **Admin-only (`PermAdmin`)**:
+  - Server-wide runtime configuration (`/rest/onzoku/settings`, `/rest/onzoku/server`, `/rest/onzoku/logs*`, `/rest/onzoku/library`), user administration & one-time invite/reset links, transcode profile mutations & cache clearing, and backend Python venv installation/configuration (`/rest/onzoku/tagger/{install,uninstall,config,previewPath}`, `/rest/onzoku/sonic/{install,uninstall,config,stop}`).
+
+---
+
+## 5. Listen-Along Sessions, Guest Access & Federation Routing
+
+Source: `internal/server/shared_sessions.go`, `shared_sessions_handlers.go`, `federated_sessions.go`, `session_page_handlers.go`.
+
+- **Privacy-preserving `GET /session/<CODE>` URI handoff**:
+  - Never queries `sharedSessions` or the database so unauthenticated visitors cannot probe session existence, host identity, or track metadata.
+  - Immediately hands off to `kikite://session/<CODE>?server=<url>` via `<meta http-equiv="refresh">`, offers **Open in Kikite**, conditional **Open in Web App** (`?web=1`), and a **Download Kikite** callout.
+  - Enforces strict privacy/security headers: `Referrer-Policy: no-referrer`, `Cache-Control: no-store`, `X-Robots-Tag: noindex, nofollow`, `X-Frame-Options: SAMEORIGIN`, and strict `Content-Security-Policy`.
+- **Temporary Guest Listen-Along**:
+  - Unauthenticated guest session lifecycle and media endpoints live under `/rest/onzoku/sessions/guest/{join,leave,state,command,events,stream,track,coverArt,lyrics}`, governed by host-configurable guest permissions and session tokens.
+- **Federated peer-track routing (`/rest/onzoku/sessions/peer/{track,stream,coverArt,lyrics}`)**:
+  - Authenticated via `X-Onzoku-Session-Token` and restricted by per-session track/peer allowlists.
+  - Enforces SSRF validation on outbound peer URLs, zero-hop local short-circuiting when a track resolves to the local server, and transitive host proxying so guests can queue tracks from their own servers without resolving as `"Unknown Track"`.
+- **Cross-library access & monotonic seek sync**:
+  - **Same-server cross-library fallback**: Active session members with disjoint library permissions can resolve track metadata, streams, cover art, and lyrics for tracks queued by other members of the same session.
+  - **Explicit seek tracking (`SeekRevision`)**: `SharedSession` maintains a monotonic `SeekRevision` (propagated across federated mirrors) that increments only on explicit user seeks; clients reposition mid-song only when `SeekRevision` advances, avoiding drift/heartbeat resyncs, while metadata-only commands remain off the playback clock.
+
+---
+
+## 6. Discord Gateway Presence, OpenSubsonic & Streaming Invariants
+
+Source: `internal/server/discord_presence_handlers.go`, `internal/server/handlers.go`, `internal/transcode/`.
+
+- **Discord Gateway Presence**:
+  - Formats multi-artist tracks cleanly across server-side presence updates.
+  - Emits Gateway `buttons` + `metadata.button_urls` (**"Join Listen-Along"**) for shareable sessions with a public `https://` URL, including solo hosts with `showInDiscordRpc` + `allowOthers` enabled before a second listener joins.
+  - Mints and resolves federated Listen-Along cover thumbnails via `publicCover.view`, falls back to disc art in `buildDiscordTrackState` when album cover art is absent, falls back to the reverse-proxy observed public base URL for background session sync, and does not cache transient MusicBrainz/Cover Art Archive errors as empty.
+- **OpenSubsonic & Transcode Streaming**:
+  - `getTopSongs` returns full artist discographies up to **5,000 tracks**, ordering played tracks first and backfilling unplayed tracks in album order.
+  - `artistImageUrl` always resolves to a full absolute `http(s)://...` URL across `getArtists`, `getArtist`, `getArtistInfo`, `getArtistInfo2` (including `similarArtist`), `search`/`search2`/`search3`, and `getStarred`/`getStarred2` while preserving external URLs.
+  - Fragmented MP4/AAC FFmpeg transcodes include `-frag_duration 1000000` for smooth linear streaming playback.
