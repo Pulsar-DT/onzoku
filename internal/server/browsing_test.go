@@ -263,6 +263,48 @@ func TestTopSongsListenBrainzChain(t *testing.T) {
 	}
 }
 
+func TestTopSongsIncludesUnplayedAndLargeCount(t *testing.T) {
+	srv := newTestServer(t)
+	u, apiKey, _ := seedLibraryUser(t, srv, "topsongs", true)
+	grantUploadRole(t, srv, u)
+	for _, f := range []string{"track-a.flac", "track-b.ogg"} {
+		data := readFixture(t, filepath.Join("album1", f))
+		env := postUpload(t, srv, apiKey, "", f, data)
+		if env.Status != "ok" {
+			t.Fatalf("upload %s: %+v", f, env)
+		}
+	}
+
+	ctx := context.Background()
+	ar, err := srv.store.Artists.GetArtistByName(ctx, u, "Test Artist")
+	if err != nil || ar == nil {
+		t.Fatalf("artist lookup: %v %v", ar, err)
+	}
+	tracks, err := srv.store.Tracks.GetArtistTracksAlbumOrder(ctx, u, ar.ID, 10)
+	if err != nil || len(tracks) != 2 {
+		t.Fatalf("tracks = %d, err = %v", len(tracks), err)
+	}
+	// Record a play only on the second track ("Track B").
+	scrob := callREST(t, srv, http.MethodGet, "scrobble.view?"+testQS+"&apiKey="+apiKey+"&id="+url.QueryEscape(tracks[1].ID)+"&submission=true")
+	if scrob.Status != "ok" {
+		t.Fatalf("scrobble: %+v", scrob)
+	}
+
+	env := callREST(t, srv, http.MethodGet, "getTopSongs.view?"+testQS+"&apiKey="+apiKey+"&artist="+url.QueryEscape("Test Artist")+"&count=1000")
+	if env.Error != nil {
+		t.Fatalf("getTopSongs: %+v", env.Error)
+	}
+	var titles []string
+	if env.TopSongs != nil {
+		for _, s := range env.TopSongs.Song {
+			titles = append(titles, s.Title)
+		}
+	}
+	if !reflect.DeepEqual(titles, []string{"Track B", "Track A"}) {
+		t.Fatalf("top songs with partial play history = %v, want [Track B Track A]", titles)
+	}
+}
+
 func TestBrowsingValidationAndCoreEndpoints(t *testing.T) {
 	srv := newTestServer(t)
 	_, apiKey, libID := seedLibraryUser(t, srv, "browse", true)

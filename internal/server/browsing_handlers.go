@@ -376,6 +376,8 @@ func (s *Server) getSongHandler(w http.ResponseWriter, r *http.Request) {
 	s.respond(w, r, resp)
 }
 
+const maxTopSongsCount = 5000
+
 func (s *Server) getTopSongsHandler(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	user := subsonic.UserFromContext(ctx)
@@ -384,8 +386,8 @@ func (s *Server) getTopSongsHandler(w http.ResponseWriter, r *http.Request) {
 	count, _ := strconv.Atoi(q.Get("count"))
 	if count <= 0 {
 		count = 50
-	} else if count > maxListSize {
-		count = maxListSize
+	} else if count > maxTopSongsCount {
+		count = maxTopSongsCount
 	}
 
 	var (
@@ -484,6 +486,26 @@ func (s *Server) artistTopSongs(ctx context.Context, user *types.User, artist *d
 	if models, perr := s.store.Tracks.GetTopSongsByArtist(ctx, user.ID, artist.ID, count); perr != nil {
 		return nil, perr
 	} else if len(models) > 0 {
+		if len(models) >= count {
+			return models, nil
+		}
+		all, aerr := s.store.Tracks.GetArtistTracksAlbumOrder(ctx, user.ID, artist.ID, count)
+		if aerr != nil {
+			return nil, aerr
+		}
+		seen := make(map[string]bool, len(models))
+		for _, m := range models {
+			seen[m.ID] = true
+		}
+		for _, t := range all {
+			if len(models) >= count {
+				break
+			}
+			if !seen[t.ID] {
+				seen[t.ID] = true
+				models = append(models, t)
+			}
+		}
 		return models, nil
 	}
 	return s.store.Tracks.GetArtistTracksAlbumOrder(ctx, user.ID, artist.ID, count)
