@@ -6,8 +6,69 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.0.36] - 2026-12-14
+
+### Fixed
+- **Server-Side Discord Rich Presence Join Button**: emitted Gateway `buttons` + `metadata.button_urls` ("Join Listen-Along") for shareable sessions with a public `https://` URL, and allowed solo hosts with `showInDiscordRpc` + `allowOthers` enabled to show the party/invite button before a second listener joins.
+
+## [0.0.35] - 2026-12-14
+
+### Added
+- **Full Artist Discography in `getTopSongs`**: raised the `getTopSongs` cap to 5,000 tracks and backfilled unplayed tracks in album order after played tracks so clients can load an artist's complete track list.
+
+## [0.0.34] - 2026-12-14
+
+### Fixed
+- **Multi-Artist Discord Rich Presence**: formatted multi-artist tracks cleanly in server-side Discord RPC updates.
+
+## [0.0.33] - 2026-12-14
+
+### Added
+- **Per-Library MusicBrainz Enrichment**: opened MusicBrainz artist/album enrichment (`/rest/onzoku/integrations/musicBrainz/*`) to all authenticated users, scoped per accessible library with live progress reporting.
+
+## [0.0.32] - 2026-12-14
+
 ### Changed
-- Documentation, contributor guidance (`AGENTS.md`), `.editorconfig`, `.gitignore`, and `config.example.json` updates to align with current configuration keys and build commands.
+- **Per-User & Per-Library Permission Scoping**: opened tagging, existing-library tag editing, lyrics provider rankings, sonic analysis, ListenBrainz integration, and personal API key management to standard authenticated users (scoped to their accessible libraries/accounts), keeping server-wide installation and runtime configuration admin-only.
+
+## [0.0.31] - 2026-12-14
+
+### Added
+- **Existing-Library Tag Editor & Safe Beets Re-Tagging**: added `/rest/onzoku/tags/song`, `/rest/onzoku/tags/album`, and `/rest/onzoku/tags/artist` for direct tag editing on existing library items, plus `/rest/onzoku/tagger/enqueue-library` for safe Beets re-tagging.
+
+### Fixed
+- **Multi-Artist Tagger Formatting**: separated multi-artist tags with `"; "` in the Beets tagger helper and path templates.
+- **Linear AAC/MP4 Transcode Streaming**: added `-frag_duration 1000000` to fragmented MP4/AAC FFmpeg transcodes for smooth linear streaming playback.
+- **Lyrics Sidecar Provenance**: preserved external provider provenance metadata when auto-saving fetched lyrics to `.lrc` sidecars.
+
+## [0.0.30] - 2026-12-14
+
+### Fixed
+- Removed an ineffectual `beetsVersion` assignment in the tagger package to satisfy `golangci-lint`.
+
+## [0.0.29] - 2026-12-14
+
+### Changed
+- **Docker Beets Venv & Tagger Hardening**: pre-built the Beets Python venv in the Docker image, enabled the `musicbrainz` plugin, hardened tagger lifecycle management, and invalidated auth/session caches on user changes.
+- **CI & Org Migration**: migrated module/organization references to `Pulsar-DT`, added `kikite-web-updated` dispatch support, and gated Onzoku releases on Kikite dispatch and unreleased tag detection.
+
+## [0.0.28] - 2026-12-14
+
+### Fixed
+- Kept metadata-only shared session commands off the playback clock to avoid spurious playback resyncs, and executed server-side Discord presence updates asynchronously.
+
+## [0.0.27] - 2026-12-14
+
+### Changed
+- Documented the Kikite-before-Onzoku release order in `AGENTS.md`.
+
+## [0.0.26] - 2026-12-14
+
+### Added
+- **Live `PublicURL` Runtime Setting**: made `PublicURL` configurable at runtime without restarting, propagated `publicUrl` on shared sessions, and fixed cover URL fallback resolution.
+
+### Changed
+- Added `AGENTS.md`, replaced obsolete tech-spec/milestones with concise `docs/contracts.md`, improved docs/config accuracy, and sped up Docker/CI builds.
 
 ## [0.0.25] — Current Release Series (`v0.0.13` – `v0.0.25`)
 

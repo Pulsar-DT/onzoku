@@ -567,3 +567,149 @@ func TestDiscordPresenceMultiArtistTrackState(t *testing.T) {
 	srv.notifyDiscordTrackPlayback(ctx, admin.ID, "multi-artist-track-2", 0, true)
 	waitForState("Get Lucky", "Daft Punk, Pharrell Williams & Nile Rodgers")
 }
+
+func TestSharedSessionSoloHostDiscordRPCJoinButton(t *testing.T) {
+	srv := newTestServer(t)
+	defer srv.Shutdown()
+
+	op3Ch := make(chan map[string]any, 16)
+	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		_ = conn.WriteJSON(map[string]any{"op": 10, "d": map[string]any{"heartbeat_interval": 10000}})
+		for {
+			_, raw, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			var msg map[string]any
+			if json.Unmarshal(raw, &msg) == nil {
+				if op, ok := msg["op"].(float64); ok && int(op) == 3 {
+					select {
+					case op3Ch <- msg:
+					default:
+					}
+				}
+			}
+		}
+	}))
+	defer gw.Close()
+
+	srv.discordPresence.SetGatewayURL("ws" + strings.TrimPrefix(gw.URL, "http"))
+	srv.discordPresence.SetMinUpdateInterval(10 * time.Millisecond)
+	srv.config.PublicURL = "https://music.example.com/"
+
+	ctx := context.Background()
+	admin, err := srv.store.Users.GetUserByUsername(ctx, "admin")
+	if err != nil || admin == nil {
+		t.Fatalf("GetUserByUsername admin: %v", err)
+	}
+	libID, err := srv.store.Core.CreateLibrary(ctx, "Music", t.TempDir())
+	if err != nil {
+		t.Fatalf("CreateLibrary: %v", err)
+	}
+	_ = srv.store.Users.GrantLibraryAccess(ctx, admin.ID, libID)
+	if err := srv.store.Tracks.CreateTrack(ctx, &db.TrackModel{
+		ID:        "solo-btn-track-1",
+		Title:     "Starlight",
+		Artist:    "Muse",
+		Album:     "Black Holes",
+		Duration:  240,
+		Path:      "/music/starlight.flac",
+		Suffix:    "flac",
+		LibraryID: sql.NullInt64{Int64: int64(libID), Valid: true},
+		Lyrics:    []byte("[]"),
+	}); err != nil {
+		t.Fatalf("CreateTrack: %v", err)
+	}
+
+	enabled := true
+	tok := "discord-solo-sess-token"
+	imgNone := "none"
+	if _, err := srv.discordPresence.SaveConfig(ctx, admin.ID, integrations.DiscordPresenceUpdateRequest{
+		Enabled:       &enabled,
+		Token:         &tok,
+		ImagePriority: &imgNone,
+	}); err != nil {
+		t.Fatalf("SaveConfig: %v", err)
+	}
+
+	// Create solo shareable session (only 1 device: admin) and enable ShowInDiscordRPC.
+	allowOthers := true
+	playing := true
+	sess, _, err := srv.sharedSessions.Create("admin", CreateSessionRequest{
+		Name:        "Solo Host Room",
+		DeviceID:    "dev-solo-host",
+		Queue:       []string{"solo-btn-track-1"},
+		Playing:     &playing,
+		AllowOthers: &allowOthers,
+	})
+	if err != nil {
+		t.Fatalf("Create session: %v", err)
+	}
+	trVal := true
+	sess, _, err = srv.sharedSessions.ExecuteCommand("admin", SessionCommandRequest{
+		SessionID:        sess.ID,
+		Command:          "setDiscordRpc",
+		ShowInDiscordRPC: &trVal,
+	})
+	if err != nil {
+		t.Fatalf("setDiscordRpc: %v", err)
+	}
+
+	type op3Act struct {
+		Party *struct {
+			ID   string `json:"id"`
+			Size []int  `json:"size"`
+		} `json:"party"`
+		Buttons  []string `json:"buttons"`
+		Metadata *struct {
+			ButtonURLs []string `json:"button_urls"`
+		} `json:"metadata"`
+	}
+	readOP3 := func() op3Act {
+		t.Helper()
+		select {
+		case msg := <-op3Ch:
+			b, _ := json.Marshal(msg)
+			var frame struct {
+				D struct {
+					Activities []op3Act `json:"activities"`
+				} `json:"d"`
+			}
+			if err := json.Unmarshal(b, &frame); err != nil || len(frame.D.Activities) != 1 {
+				t.Fatalf("unexpected OP 3 frame: %s", b)
+			}
+			return frame.D.Activities[0]
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for OP 3")
+			return op3Act{}
+		}
+	}
+
+	// 1. Public HTTPS URL -> solo host emits party [1, 2], Join Listen-Along button, and button_urls.
+	srv.syncDiscordPresenceForSession(ctx, sess)
+	wantURL := "https://music.example.com/session/" + sess.JoinCode
+	act := readOP3()
+	if act.Party == nil || act.Party.ID != sess.ID || len(act.Party.Size) != 2 || act.Party.Size[0] != 1 || act.Party.Size[1] != 2 {
+		t.Fatalf("expected solo party [1, 2], got %+v", act.Party)
+	}
+	if len(act.Buttons) != 1 || act.Buttons[0] != "Join Listen-Along" {
+		t.Fatalf("expected Join Listen-Along button, got %+v", act.Buttons)
+	}
+	if act.Metadata == nil || len(act.Metadata.ButtonURLs) != 1 || act.Metadata.ButtonURLs[0] != wantURL {
+		t.Fatalf("expected button_urls=[%q], got %+v", wantURL, act.Metadata)
+	}
+
+	// 2. Non-HTTPS / LAN PublicURL -> buttons and metadata omitted.
+	srv.config.PublicURL = "http://192.168.1.50:4533"
+	srv.syncDiscordPresenceForSession(ctx, sess)
+	actLAN := readOP3()
+	if actLAN.Party != nil || len(actLAN.Buttons) != 0 || actLAN.Metadata != nil {
+		t.Fatalf("expected party/buttons/metadata omitted for LAN HTTP PublicURL, got %+v", actLAN)
+	}
+}

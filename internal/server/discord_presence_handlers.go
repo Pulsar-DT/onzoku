@@ -354,8 +354,29 @@ func (s *Server) syncDiscordPresenceForSession(ctx context.Context, snap SharedS
 	if hasActiveOutput && snap.CurrentIndex >= 0 && snap.CurrentIndex < len(snap.Queue) {
 		currentTrackID = snap.Queue[snap.CurrentIndex]
 	}
-	partySize := len(snap.Devices) + snap.RemoteDeviceCount
-	showParty := snap.ShowInDiscordRPC && (len(snap.Devices) > 1 || snap.IsFederated)
+	totalListeners := len(snap.Devices) + snap.RemoteDeviceCount
+	if totalListeners < 1 {
+		totalListeners = 1
+	}
+	joinCode := strings.TrimSpace(snap.JoinCode)
+	showParty := snap.ShowInDiscordRPC && (totalListeners > 1 || snap.IsFederated || (snap.AllowOthers && joinCode != ""))
+	var inviteURL string
+	if showParty && snap.AllowOthers && joinCode != "" {
+		var base string
+		if snap.IsFederated {
+			if rs := strings.TrimSpace(snap.RemoteServer); strings.HasPrefix(rs, "https://") {
+				base = rs
+			}
+		}
+		if base == "" {
+			if pub := strings.TrimSpace(s.effectivePublicURL()); strings.HasPrefix(pub, "https://") && isPubliclyReachableURL(pub) {
+				base = pub
+			}
+		}
+		if base != "" {
+			inviteURL = strings.TrimRight(base, "/") + "/session/" + url.PathEscape(joinCode)
+		}
+	}
 	nowMs := time.Now().UTC().UnixMilli()
 
 	for _, uname := range usernames {
@@ -396,7 +417,8 @@ func (s *Server) syncDiscordPresenceForSession(ctx context.Context, snap SharedS
 		}
 		if showParty {
 			state.PartyID = snap.ID
-			state.PartySize = partySize
+			state.PartySize = totalListeners
+			state.InviteURL = inviteURL
 		}
 		s.discordPresence.UpdatePlayback(u.ID, state)
 	}

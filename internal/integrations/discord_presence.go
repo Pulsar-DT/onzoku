@@ -90,6 +90,7 @@ type DiscordPlaybackState struct {
 	Playing        bool
 	PartyID        string
 	PartySize      int
+	InviteURL      string
 }
 
 // FormatDiscordArtist formats a track's artist credit identically to Kikite's desktop
@@ -1145,10 +1146,18 @@ func (c *discordUserClient) writePresence(conn *websocket.Conn, st DiscordPlayba
 			act["assets"] = assets
 		}
 
-		if st.PartySize > 1 && st.PartyID != "" {
+		inviteURL := strings.TrimSpace(st.InviteURL)
+		hasValidInvite := strings.HasPrefix(inviteURL, "https://") && len(inviteURL) <= 512
+		if st.PartyID != "" && (st.PartySize > 1 || hasValidInvite) {
 			act["party"] = map[string]any{
 				"id":   st.PartyID,
-				"size": []int{st.PartySize, st.PartySize},
+				"size": []int{max(1, st.PartySize), max(st.PartySize, 2)},
+			}
+		}
+		if hasValidInvite {
+			act["buttons"] = []string{"Join Listen-Along"}
+			act["metadata"] = map[string]any{
+				"button_urls": []string{inviteURL},
 			}
 		}
 		activities = append(activities, act)

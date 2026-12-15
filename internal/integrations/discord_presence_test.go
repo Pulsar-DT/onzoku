@@ -1342,3 +1342,122 @@ func TestDiscordPresenceMultiArtistPayload(t *testing.T) {
 		t.Fatalf("p2 state = %q, want %q", p2.Activities[0].State, "Daft Punk, Pharrell Williams & Nile Rodgers")
 	}
 }
+
+func TestDiscordPresenceSoloHostJoinButtonAndNonHTTPSOmission(t *testing.T) {
+	if err := subsonic.InitMasterKey(""); err != nil {
+		t.Fatalf("InitMasterKey: %v", err)
+	}
+	store := openIntegrationsTestStore(t)
+	ctx := context.Background()
+
+	userID := "user-discord-solo-btn"
+	if err := store.Users.CreateUser(ctx, &db.UserModel{
+		ID:        userID,
+		UserName:  "solo-btn-user",
+		Name:      "Solo Button User",
+		Password:  "enc",
+		CreatedAt: time.Now(),
+		UpdatedAt: time.Now(),
+	}); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+
+	gw := newMockDiscordGateway(t, 5000)
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	mgr := NewDiscordPresenceManager(store.Users, log)
+	mgr.SetGatewayURL(gw.wsURL())
+	mgr.SetMinUpdateInterval(10 * time.Millisecond)
+	defer mgr.Close()
+
+	enabled := true
+	tok := "discord-solo-btn-token"
+	imgNone := "none"
+	if _, err := mgr.SaveConfig(ctx, userID, DiscordPresenceUpdateRequest{
+		Enabled:       &enabled,
+		Token:         &tok,
+		ImagePriority: &imgNone,
+	}); err != nil {
+		t.Fatalf("SaveConfig: %v", err)
+	}
+
+	type op3Activity struct {
+		Party *struct {
+			ID   string `json:"id"`
+			Size []int  `json:"size"`
+		} `json:"party"`
+		Buttons  []string `json:"buttons"`
+		Metadata *struct {
+			ButtonURLs []string `json:"button_urls"`
+		} `json:"metadata"`
+	}
+	decodeAct := func(f mockDiscordFrame) op3Activity {
+		t.Helper()
+		var p struct {
+			Activities []op3Activity `json:"activities"`
+		}
+		if err := json.Unmarshal(f.D, &p); err != nil || len(p.Activities) != 1 {
+			t.Fatalf("decode OP 3: err=%v raw=%s", err, f.D)
+		}
+		return p.Activities[0]
+	}
+
+	// 1. Solo host with valid HTTPS invite URL emits party [1, 2], buttons, and metadata.button_urls.
+	inviteURL := "https://music.example.com/session/K7M9P2"
+	mgr.UpdatePlayback(userID, DiscordPlaybackState{
+		TrackTitle: "Starlight",
+		Artist:     "Muse",
+		DurationMs: 240_000,
+		Playing:    true,
+		PartyID:    "sess-solo-1",
+		PartySize:  1,
+		InviteURL:  inviteURL,
+	})
+	_ = gw.waitForOp(t, discordOpIdentify, 3*time.Second)
+	act1 := decodeAct(gw.waitForOp(t, discordOpPresenceUpdate, 3*time.Second))
+	if act1.Party == nil || act1.Party.ID != "sess-solo-1" || len(act1.Party.Size) != 2 || act1.Party.Size[0] != 1 || act1.Party.Size[1] != 2 {
+		t.Fatalf("expected solo party [1, 2], got %+v", act1.Party)
+	}
+	if len(act1.Buttons) != 1 || act1.Buttons[0] != "Join Listen-Along" {
+		t.Fatalf("expected Join Listen-Along button, got %+v", act1.Buttons)
+	}
+	if act1.Metadata == nil || len(act1.Metadata.ButtonURLs) != 1 || act1.Metadata.ButtonURLs[0] != inviteURL {
+		t.Fatalf("expected metadata.button_urls=[%q], got %+v", inviteURL, act1.Metadata)
+	}
+
+	// 2. Non-HTTPS invite URL is safely omitted (and solo party without valid invite is omitted).
+	mgr.UpdatePlayback(userID, DiscordPlaybackState{
+		TrackTitle: "Starlight",
+		Artist:     "Muse",
+		DurationMs: 240_000,
+		Playing:    true,
+		PartyID:    "sess-solo-http",
+		PartySize:  1,
+		InviteURL:  "http://192.168.1.50:4533/session/K7M9P2",
+	})
+	act2 := decodeAct(gw.waitForOp(t, discordOpPresenceUpdate, 3*time.Second))
+	if act2.Party != nil {
+		t.Fatalf("expected no party for solo host with non-HTTPS URL, got %+v", act2.Party)
+	}
+	if len(act2.Buttons) != 0 || act2.Metadata != nil {
+		t.Fatalf("expected buttons & metadata omitted for non-HTTPS URL, got buttons=%+v metadata=%+v", act2.Buttons, act2.Metadata)
+	}
+
+	// 3. Overly long HTTPS URL (> 512 chars) is safely omitted, while multi-listener party still emits.
+	longURL := "https://music.example.com/session/" + strings.Repeat("A", 500)
+	mgr.UpdatePlayback(userID, DiscordPlaybackState{
+		TrackTitle: "Starlight",
+		Artist:     "Muse",
+		DurationMs: 240_000,
+		Playing:    true,
+		PartyID:    "sess-multi-long",
+		PartySize:  3,
+		InviteURL:  longURL,
+	})
+	act3 := decodeAct(gw.waitForOp(t, discordOpPresenceUpdate, 3*time.Second))
+	if act3.Party == nil || act3.Party.ID != "sess-multi-long" || len(act3.Party.Size) != 2 || act3.Party.Size[0] != 3 || act3.Party.Size[1] != 3 {
+		t.Fatalf("expected multi party [3, 3], got %+v", act3.Party)
+	}
+	if len(act3.Buttons) != 0 || act3.Metadata != nil {
+		t.Fatalf("expected buttons & metadata omitted for >512 URL, got buttons=%+v metadata=%+v", act3.Buttons, act3.Metadata)
+	}
+}
