@@ -18,6 +18,7 @@
     <a href="#features">Features</a> •
     <a href="#quick-start">Quick Start</a> •
     <a href="#configuration">Configuration</a> •
+    <a href="#documentation--wiki">Documentation</a> •
     <a href="#development">Development</a>
   </p>
 </div>
@@ -166,6 +167,21 @@ See [`config.example.json`](config.example.json) for a full JSON template.
 | `ONZOKU_NETEASE_BASE` | — | Custom NetEase lyrics API base URL |
 
 </details>
+
+---
+
+## Documentation & Wiki
+
+Full guides are available on the **[GitHub Wiki](https://github.com/Pulsar-DT/onzoku/wiki)** and in the in-repo **[`docs/`](docs/README.md)** directory:
+
+- **[Getting Started](docs/getting-started.md)** — Docker Compose (PostgreSQL & SQLite), building from source, first-run admin setup, embedded Kikite Web App, and reverse proxies
+- **[Configuration & Environment](docs/configuration-and-environment.md)** — CLI flags, `ONZOKU_*` environment variables, `config.json`, live settings, SQLite FTS5 / PostgreSQL, and FFmpeg transcoding
+- **[Libraries, Permissions & Users](docs/libraries-permissions-and-users.md)** — Multi-library architecture, per-user & per-library vs. `PermAdmin` boundaries, personal API keys, and scanning
+- **[Listen-Along & Federation](docs/listen-along-and-federation.md)** — Shared sessions, temporary guests, cross-server peer-track routing, `GET /session/<CODE>` handoff, and `SeekRevision`
+- **[Discord RPC & Integrations](docs/discord-rpc-and-integrations.md)** — Server-side Discord Gateway Presence & QR login, Join Listen-Along buttons, ListenBrainz, and MusicBrainz
+- **[Lyrics, Tagging & Beets](docs/lyrics-tagging-and-beets.md)** — Multi-provider synced lyrics, Beets + Chromaprint tagger, direct existing-library tag editing, and Sonic Analyzer
+- **[API & OpenSubsonic](docs/api-and-opensubsonic.md)** — OpenSubsonic 1.16.1 compliance, `/rest/onzoku/*` extensions, and [Domain Contracts](docs/contracts.md)
+- **[Troubleshooting & FAQ](docs/troubleshooting-and-faq.md)** — Reverse proxy / SSE tips, FFmpeg diagnostics, permissions, federation, and backups
 
 ---
 
