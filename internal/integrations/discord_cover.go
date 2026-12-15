@@ -90,7 +90,7 @@ func (m *DiscordPresenceManager) resolveCoverURL(ctx context.Context, st Discord
 
 func (m *DiscordPresenceManager) resolveMusicBrainzCoverURL(ctx context.Context, st DiscordPlaybackState) string {
 	mbid := strings.TrimSpace(st.AlbumMBID)
-	artist := strings.TrimSpace(st.Artist)
+	artist := st.FormattedArtist()
 	album := strings.TrimSpace(st.Album)
 
 	var cacheKey string

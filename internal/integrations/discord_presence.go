@@ -80,6 +80,8 @@ type DiscordPresenceUpdateRequest struct {
 type DiscordPlaybackState struct {
 	TrackTitle     string
 	Artist         string
+	DisplayArtist  string
+	Artists        []string
 	Album          string
 	AlbumMBID      string
 	PublicCoverURL string
@@ -88,6 +90,46 @@ type DiscordPlaybackState struct {
 	Playing        bool
 	PartyID        string
 	PartySize      int
+}
+
+// FormatDiscordArtist formats a track's artist credit identically to Kikite's desktop
+// Discord RPC: preferring DisplayArtist, then joining multi-artist lists as "A & B" /
+// "A, B & C", and falling back to the primary Artist field.
+func FormatDiscordArtist(displayArtist string, artists []string, fallbackArtist string) string {
+	if s := strings.TrimSpace(displayArtist); s != "" {
+		return s
+	}
+	if len(artists) > 0 {
+		clean := make([]string, 0, len(artists))
+		seen := make(map[string]struct{}, len(artists))
+		for _, a := range artists {
+			name := strings.TrimSpace(a)
+			if name == "" {
+				continue
+			}
+			key := strings.ToLower(name)
+			if _, ok := seen[key]; ok {
+				continue
+			}
+			seen[key] = struct{}{}
+			clean = append(clean, name)
+		}
+		switch len(clean) {
+		case 0:
+		case 1:
+			return clean[0]
+		case 2:
+			return clean[0] + " & " + clean[1]
+		default:
+			return strings.Join(clean[:len(clean)-1], ", ") + " & " + clean[len(clean)-1]
+		}
+	}
+	return strings.TrimSpace(fallbackArtist)
+}
+
+// FormattedArtist returns the resolved multi-artist display string for Discord presence.
+func (s DiscordPlaybackState) FormattedArtist() string {
+	return FormatDiscordArtist(s.DisplayArtist, s.Artists, s.Artist)
 }
 
 type storedDiscordPresence struct {
@@ -1035,7 +1077,8 @@ func (c *discordUserClient) run() {
 
 func (c *discordUserClient) writePresence(conn *websocket.Conn, st DiscordPlaybackState, opts discordPresenceOptions) error {
 	activities := make([]map[string]any, 0, 1)
-	if (st.Playing || opts.ShowWhenPaused) && (st.TrackTitle != "" || st.Artist != "") {
+	artistText := st.FormattedArtist()
+	if (st.Playing || opts.ShowWhenPaused) && (st.TrackTitle != "" || artistText != "") {
 		effectiveClientID := strings.TrimSpace(opts.ClientID)
 		if effectiveClientID == "" {
 			effectiveClientID = DefaultDiscordClientID
@@ -1068,8 +1111,8 @@ func (c *discordUserClient) writePresence(conn *websocket.Conn, st DiscordPlayba
 		if st.TrackTitle != "" {
 			act["details"] = st.TrackTitle
 		}
-		if st.Artist != "" {
-			act["state"] = st.Artist
+		if artistText != "" {
+			act["state"] = artistText
 		}
 
 		if opts.ShowTimestamps && st.Playing {

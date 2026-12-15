@@ -437,3 +437,133 @@ func TestDiscordPresenceQREndpoints(t *testing.T) {
 		t.Fatalf("unexpected qr/cancel response: %+v", cancelResp.SubsonicResponse)
 	}
 }
+
+func TestDiscordPresenceMultiArtistTrackState(t *testing.T) {
+	srv := newTestServer(t)
+	defer srv.Shutdown()
+
+	op3Ch := make(chan map[string]any, 16)
+	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		_ = conn.WriteJSON(map[string]any{"op": 10, "d": map[string]any{"heartbeat_interval": 10000}})
+		for {
+			_, raw, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			var msg map[string]any
+			if json.Unmarshal(raw, &msg) == nil {
+				if op, ok := msg["op"].(float64); ok && int(op) == 3 {
+					select {
+					case op3Ch <- msg:
+					default:
+					}
+				}
+			}
+		}
+	}))
+	defer gw.Close()
+
+	srv.discordPresence.SetGatewayURL("ws" + strings.TrimPrefix(gw.URL, "http"))
+	srv.discordPresence.SetMinUpdateInterval(10 * time.Millisecond)
+
+	ctx := context.Background()
+	admin, err := srv.store.Users.GetUserByUsername(ctx, "admin")
+	if err != nil || admin == nil {
+		t.Fatalf("GetUserByUsername admin: %v", err)
+	}
+	libID, err := srv.store.Core.CreateLibrary(ctx, "Music", t.TempDir())
+	if err != nil {
+		t.Fatalf("CreateLibrary: %v", err)
+	}
+	if err := srv.store.Users.GrantLibraryAccess(ctx, admin.ID, libID); err != nil {
+		t.Fatalf("GrantLibraryAccess: %v", err)
+	}
+
+	// Track 1: has DisplayArtist + ArtistsJSON.
+	if err := srv.store.Tracks.CreateTrack(ctx, &db.TrackModel{
+		ID:            "multi-artist-track-1",
+		Title:         "Die With A Smile",
+		Artist:        "Lady Gaga",
+		DisplayArtist: "Lady Gaga & Bruno Mars",
+		ArtistsJSON: db.JSONSlice[types.ArtistID3]{
+			{ID: "ar-1", Name: "Lady Gaga"},
+			{ID: "ar-2", Name: "Bruno Mars"},
+		},
+		Album:     "Mayhem",
+		Duration:  251,
+		Path:      "/music/dwas.flac",
+		Suffix:    "flac",
+		LibraryID: sql.NullInt64{Int64: int64(libID), Valid: true},
+		Lyrics:    []byte("[]"),
+	}); err != nil {
+		t.Fatalf("CreateTrack 1: %v", err)
+	}
+
+	// Track 2: empty DisplayArtist, populated ArtistsJSON (3 artists).
+	if err := srv.store.Tracks.CreateTrack(ctx, &db.TrackModel{
+		ID:     "multi-artist-track-2",
+		Title:  "Get Lucky",
+		Artist: "Daft Punk",
+		ArtistsJSON: db.JSONSlice[types.ArtistID3]{
+			{ID: "ar-3", Name: "Daft Punk"},
+			{ID: "ar-4", Name: "Pharrell Williams"},
+			{ID: "ar-5", Name: "Nile Rodgers"},
+		},
+		Album:     "Random Access Memories",
+		Duration:  369,
+		Path:      "/music/get-lucky.flac",
+		Suffix:    "flac",
+		LibraryID: sql.NullInt64{Int64: int64(libID), Valid: true},
+		Lyrics:    []byte("[]"),
+	}); err != nil {
+		t.Fatalf("CreateTrack 2: %v", err)
+	}
+
+	enabled := true
+	tok := "discord-multi-server-token"
+	imgNone := "none"
+	if _, err := srv.discordPresence.SaveConfig(ctx, admin.ID, integrations.DiscordPresenceUpdateRequest{
+		Enabled:       &enabled,
+		Token:         &tok,
+		ImagePriority: &imgNone,
+	}); err != nil {
+		t.Fatalf("SaveConfig: %v", err)
+	}
+
+	waitForState := func(wantDetails, wantState string) {
+		t.Helper()
+		select {
+		case msg := <-op3Ch:
+			b, _ := json.Marshal(msg)
+			var frame struct {
+				D struct {
+					Activities []struct {
+						Details string `json:"details"`
+						State   string `json:"state"`
+					} `json:"activities"`
+				} `json:"d"`
+			}
+			if err := json.Unmarshal(b, &frame); err != nil || len(frame.D.Activities) != 1 {
+				t.Fatalf("unexpected OP 3 frame: %s", b)
+			}
+			act := frame.D.Activities[0]
+			if act.Details != wantDetails || act.State != wantState {
+				t.Fatalf("OP 3 activity = (%q, %q), want (%q, %q)", act.Details, act.State, wantDetails, wantState)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for OP 3 (%q / %q)", wantDetails, wantState)
+		}
+	}
+
+	srv.notifyDiscordTrackPlayback(ctx, admin.ID, "multi-artist-track-1", 0, true)
+	waitForState("Die With A Smile", "Lady Gaga & Bruno Mars")
+
+	srv.notifyDiscordTrackPlayback(ctx, admin.ID, "multi-artist-track-2", 0, true)
+	waitForState("Get Lucky", "Daft Punk, Pharrell Williams & Nile Rodgers")
+}

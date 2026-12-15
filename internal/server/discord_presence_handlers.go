@@ -207,14 +207,29 @@ func isPubliclyReachableURL(rawURL string) bool {
 	return true
 }
 
+func artistID3Names(artists []types.ArtistID3) []string {
+	if len(artists) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(artists))
+	for _, a := range artists {
+		if name := strings.TrimSpace(a.Name); name != "" {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
 func (s *Server) buildDiscordTrackState(ctx context.Context, userID string, tr *db.TrackModel, playing bool, posMs int64) integrations.DiscordPlaybackState {
 	state := integrations.DiscordPlaybackState{
-		TrackTitle: tr.Title,
-		Artist:     tr.Artist,
-		Album:      tr.Album,
-		DurationMs: int64(tr.Duration * 1000),
-		PositionMs: posMs,
-		Playing:    playing,
+		TrackTitle:    tr.Title,
+		Artist:        tr.Artist,
+		DisplayArtist: tr.DisplayArtist,
+		Artists:       artistID3Names(tr.ArtistsJSON),
+		Album:         tr.Album,
+		DurationMs:    int64(tr.Duration * 1000),
+		PositionMs:    posMs,
+		Playing:       playing,
 	}
 
 	albumMBID := strings.TrimSpace(tr.MBZReleaseGroupID)
@@ -363,18 +378,20 @@ func (s *Server) syncDiscordPresenceForSession(ctx context.Context, snap SharedS
 		if sid, rtid, ok := parseFederatedTrackID(currentTrackID); ok && s.federatedSessions != nil {
 			if child, rerr := s.federatedSessions.ResolveTrack(ctx, sid, rtid); rerr == nil && child != nil {
 				state = integrations.DiscordPlaybackState{
-					TrackTitle: child.Title,
-					Artist:     child.Artist,
-					Album:      child.Album,
-					DurationMs: int64(child.Duration) * 1000,
-					PositionMs: snap.LivePositionMs(nowMs),
-					Playing:    snap.Playing,
+					TrackTitle:    child.Title,
+					Artist:        child.Artist,
+					DisplayArtist: child.DisplayArtist,
+					Artists:       artistID3Names(child.Artists),
+					Album:         child.Album,
+					DurationMs:    int64(child.Duration) * 1000,
+					PositionMs:    snap.LivePositionMs(nowMs),
+					Playing:       snap.Playing,
 				}
 			}
 		} else if tr, terr := s.store.Tracks.GetTrack(ctx, u.ID, currentTrackID); terr == nil && tr != nil {
 			state = s.buildDiscordTrackState(ctx, u.ID, tr, snap.Playing, snap.LivePositionMs(nowMs))
 		}
-		if state.TrackTitle == "" && state.Artist == "" {
+		if state.TrackTitle == "" && state.FormattedArtist() == "" {
 			continue
 		}
 		if showParty {

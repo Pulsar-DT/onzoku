@@ -1177,3 +1177,168 @@ func TestDiscordQRStartRacingWithClose(t *testing.T) {
 		t.Fatalf("StartQRSession hung after Close()")
 	}
 }
+
+func TestFormatDiscordArtist(t *testing.T) {
+	tests := []struct {
+		name          string
+		displayArtist string
+		artists       []string
+		fallback      string
+		want          string
+	}{
+		{
+			name:          "prefers displayArtist over artists and fallback",
+			displayArtist: "  Lady Gaga & Bruno Mars  ",
+			artists:       []string{"Lady Gaga", "Bruno Mars"},
+			fallback:      "Lady Gaga",
+			want:          "Lady Gaga & Bruno Mars",
+		},
+		{
+			name:          "single artist in list",
+			displayArtist: "",
+			artists:       []string{"Radiohead"},
+			fallback:      "Fallback",
+			want:          "Radiohead",
+		},
+		{
+			name:          "two artists joined with ampersand",
+			displayArtist: "",
+			artists:       []string{"Lady Gaga", "Bruno Mars"},
+			fallback:      "Lady Gaga",
+			want:          "Lady Gaga & Bruno Mars",
+		},
+		{
+			name:          "three artists joined with comma and ampersand",
+			displayArtist: "",
+			artists:       []string{"Artist A", "Artist B", "Artist C"},
+			fallback:      "Artist A",
+			want:          "Artist A, Artist B & Artist C",
+		},
+		{
+			name:          "filters blank and duplicate artist names",
+			displayArtist: "   ",
+			artists:       []string{"", "  ", "Daft Punk", "daft punk", "Pharrell Williams", "Nile Rodgers"},
+			fallback:      "Daft Punk",
+			want:          "Daft Punk, Pharrell Williams & Nile Rodgers",
+		},
+		{
+			name:          "falls back to primary artist when display and list empty",
+			displayArtist: "",
+			artists:       []string{"", "   "},
+			fallback:      "  Queen  ",
+			want:          "Queen",
+		},
+		{
+			name:          "all empty returns empty",
+			displayArtist: "",
+			artists:       nil,
+			fallback:      "",
+			want:          "",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := FormatDiscordArtist(tc.displayArtist, tc.artists, tc.fallback)
+			if got != tc.want {
+				t.Fatalf("FormatDiscordArtist(%q, %v, %q) = %q, want %q", tc.displayArtist, tc.artists, tc.fallback, got, tc.want)
+			}
+			st := DiscordPlaybackState{
+				DisplayArtist: tc.displayArtist,
+				Artists:       tc.artists,
+				Artist:        tc.fallback,
+			}
+			if st.FormattedArtist() != tc.want {
+				t.Fatalf("FormattedArtist() = %q, want %q", st.FormattedArtist(), tc.want)
+			}
+		})
+	}
+}
+
+func TestDiscordPresenceMultiArtistPayload(t *testing.T) {
+	if err := subsonic.InitMasterKey(""); err != nil {
+		t.Fatalf("InitMasterKey: %v", err)
+	}
+	store := openIntegrationsTestStore(t)
+	ctx := context.Background()
+
+	userID := "user-discord-multiartist"
+	if err := store.Users.CreateUser(ctx, &db.UserModel{
+		ID:        userID,
+		UserName:  "discord-multi",
+		Name:      "Discord Multi",
+		Password:  "enc",
+		CreatedAt: time.Now(),
+		UpdatedAt: time.Now(),
+	}); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+
+	gw := newMockDiscordGateway(t, 5000)
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	mgr := NewDiscordPresenceManager(store.Users, log)
+	mgr.SetGatewayURL(gw.wsURL())
+	mgr.SetMinUpdateInterval(10 * time.Millisecond)
+	defer mgr.Close()
+
+	enabled := true
+	tok := "multi-artist-token"
+	imgNone := "none"
+	if _, err := mgr.SaveConfig(ctx, userID, DiscordPresenceUpdateRequest{
+		Enabled:       &enabled,
+		Token:         &tok,
+		ImagePriority: &imgNone,
+	}); err != nil {
+		t.Fatalf("SaveConfig: %v", err)
+	}
+
+	// 1. DisplayArtist present -> used as state.
+	mgr.UpdatePlayback(userID, DiscordPlaybackState{
+		TrackTitle:    "Die With A Smile",
+		Artist:        "Lady Gaga",
+		DisplayArtist: "Lady Gaga & Bruno Mars",
+		Artists:       []string{"Lady Gaga", "Bruno Mars"},
+		Album:         "Mayhem",
+		DurationMs:    251_000,
+		Playing:       true,
+	})
+
+	_ = gw.waitForOp(t, discordOpIdentify, 3*time.Second)
+	f1 := gw.waitForOp(t, discordOpPresenceUpdate, 3*time.Second)
+	var p1 struct {
+		Activities []struct {
+			Details string `json:"details"`
+			State   string `json:"state"`
+		} `json:"activities"`
+	}
+	if err := json.Unmarshal(f1.D, &p1); err != nil || len(p1.Activities) != 1 {
+		t.Fatalf("decode p1: err=%v raw=%s", err, f1.D)
+	}
+	if p1.Activities[0].State != "Lady Gaga & Bruno Mars" {
+		t.Fatalf("p1 state = %q, want %q", p1.Activities[0].State, "Lady Gaga & Bruno Mars")
+	}
+
+	// 2. DisplayArtist empty, Artists slice populated -> joined as "A, B & C".
+	mgr.UpdatePlayback(userID, DiscordPlaybackState{
+		TrackTitle: "Get Lucky",
+		Artist:     "Daft Punk",
+		Artists:    []string{"Daft Punk", "Pharrell Williams", "Nile Rodgers"},
+		Album:      "Random Access Memories",
+		DurationMs: 369_000,
+		Playing:    true,
+	})
+
+	f2 := gw.waitForOp(t, discordOpPresenceUpdate, 3*time.Second)
+	var p2 struct {
+		Activities []struct {
+			Details string `json:"details"`
+			State   string `json:"state"`
+		} `json:"activities"`
+	}
+	if err := json.Unmarshal(f2.D, &p2); err != nil || len(p2.Activities) != 1 {
+		t.Fatalf("decode p2: err=%v raw=%s", err, f2.D)
+	}
+	if p2.Activities[0].State != "Daft Punk, Pharrell Williams & Nile Rodgers" {
+		t.Fatalf("p2 state = %q, want %q", p2.Activities[0].State, "Daft Punk, Pharrell Williams & Nile Rodgers")
+	}
+}
