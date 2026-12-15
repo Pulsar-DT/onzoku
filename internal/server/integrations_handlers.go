@@ -159,6 +159,10 @@ func (s *Server) mbArtistInfoStatus(ctx context.Context) *types.ArtistInfoStatus
 
 func (s *Server) musicBrainzArtistInfoHandler(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	if c := subsonic.UserFromContext(ctx); c == nil || !c.AdminRole {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrForbidden))
+		return
+	}
 	if !s.artistInfo.Enabled() {
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrUnauthorized))
 		return
@@ -198,6 +202,10 @@ func (s *Server) mbAlbumInfoStatus(ctx context.Context) *types.AlbumInfoStatus {
 
 func (s *Server) musicBrainzAlbumInfoHandler(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	if c := subsonic.UserFromContext(ctx); c == nil || !c.AdminRole {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrForbidden))
+		return
+	}
 	if !s.albumInfo.Enabled() {
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrUnauthorized))
 		return

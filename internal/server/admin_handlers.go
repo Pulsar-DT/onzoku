@@ -22,7 +22,12 @@ import (
 
 func (s *Server) onzokuAPIKeyHandler(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	action, err := admin.Action(r.Form.Get("action"), "create", "list", "revoke")
+	caller := subsonic.UserFromContext(ctx)
+	if caller == nil {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrForbidden))
+		return
+	}
+	action, err := admin.Action(r.Form.Get("action"), "create", "list", "revoke", "delete")
 	if err != nil {
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrMissingParameter))
 		return
@@ -31,6 +36,39 @@ func (s *Server) onzokuAPIKeyHandler(w http.ResponseWriter, r *http.Request) {
 	case "create":
 		s.onzokuAPIKeyCreate(w, r, ctx, r.Form)
 	case "list":
+		filterUser := strings.TrimSpace(r.Form.Get("user"))
+		if filterUser == "" {
+			filterUser = strings.TrimSpace(r.Form.Get("username"))
+		}
+		if !caller.AdminRole {
+			if filterUser != "" && filterUser != caller.Username {
+				s.respondError(w, r, subsonic.NewError(subsonic.ErrForbidden))
+				return
+			}
+			keys, err := s.store.Users.GetAPIKeysByUserID(ctx, caller.ID)
+			if err != nil {
+				s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+				return
+			}
+			items := make([]types.OnzokuAPIKey, 0, len(keys))
+			for _, k := range keys {
+				item := types.OnzokuAPIKey{
+					ID:        k.ID,
+					UserID:    k.UserID,
+					User:      caller.Username,
+					Name:      k.Name,
+					CreatedAt: k.CreatedAt.UTC().Format(time.RFC3339),
+				}
+				if k.ExpiresAt.Valid {
+					item.ExpiresAt = k.ExpiresAt.Time.UTC().Format(time.RFC3339)
+				}
+				items = append(items, item)
+			}
+			resp := subsonic.NewResponse(nil)
+			resp.OnzokuAPIKeys = &types.OnzokuAPIKeys{APIKey: items}
+			s.respond(w, r, resp)
+			return
+		}
 		keys, err := s.store.Users.ListAllAPIKeys(ctx)
 		if err != nil {
 			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
@@ -38,6 +76,9 @@ func (s *Server) onzokuAPIKeyHandler(w http.ResponseWriter, r *http.Request) {
 		}
 		items := make([]types.OnzokuAPIKey, 0, len(keys))
 		for _, k := range keys {
+			if filterUser != "" && k.UserName != filterUser {
+				continue
+			}
 			item := types.OnzokuAPIKey{
 				ID:        k.ID,
 				UserID:    k.UserID,
@@ -53,11 +94,26 @@ func (s *Server) onzokuAPIKeyHandler(w http.ResponseWriter, r *http.Request) {
 		resp := subsonic.NewResponse(nil)
 		resp.OnzokuAPIKeys = &types.OnzokuAPIKeys{APIKey: items}
 		s.respond(w, r, resp)
-	case "revoke":
+	case "revoke", "delete":
 		id := r.Form.Get("id")
 		if id == "" {
 			s.respondError(w, r, subsonic.NewError(subsonic.ErrMissingParameter))
 			return
+		}
+		if !caller.AdminRole {
+			key, err := s.store.Users.GetAPIKeyByID(ctx, id)
+			if err != nil {
+				s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+				return
+			}
+			if key == nil {
+				s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
+				return
+			}
+			if key.UserID != caller.ID {
+				s.respondError(w, r, subsonic.NewError(subsonic.ErrForbidden))
+				return
+			}
 		}
 		ok, err := s.store.Users.DeleteAPIKey(ctx, id)
 		if err != nil {
@@ -74,19 +130,29 @@ func (s *Server) onzokuAPIKeyHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) onzokuAPIKeyCreate(w http.ResponseWriter, r *http.Request, ctx context.Context, q url.Values) {
+	caller := subsonic.UserFromContext(ctx)
+	if caller == nil {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrForbidden))
+		return
+	}
 	name := q.Get("name")
 	if name == "" {
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrMissingParameter))
 		return
 	}
-	username := q.Get("user")
+	username := strings.TrimSpace(q.Get("user"))
 	if username == "" {
-		if u := subsonic.UserFromContext(ctx); u != nil {
-			username = u.Username
-		}
+		username = strings.TrimSpace(q.Get("username"))
+	}
+	if username == "" {
+		username = caller.Username
 	}
 	if username == "" {
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrMissingParameter))
+		return
+	}
+	if !caller.AdminRole && username != caller.Username {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrForbidden))
 		return
 	}
 	user, err := s.store.Users.GetUserByUsername(ctx, username)
@@ -568,19 +634,24 @@ func (s *Server) onzokuTranscodeProfileHandler(w http.ResponseWriter, r *http.Re
 }
 
 func (s *Server) onzokuResolveUser(ctx context.Context, username string) (*db.UserModel, int) {
+	caller := subsonic.UserFromContext(ctx)
+	username = strings.TrimSpace(username)
 	if username == "" {
-		if u := subsonic.UserFromContext(ctx); u != nil {
-			username = u.Username
+		if caller != nil {
+			username = caller.Username
 		}
 	}
 	if username == "" {
 		return nil, subsonic.ErrMissingParameter
 	}
+	if caller != nil && !caller.AdminRole && username != caller.Username {
+		return nil, subsonic.ErrForbidden
+	}
 	user, err := s.store.Users.GetUserByUsername(ctx, username)
 	if err != nil || user == nil {
 		return nil, subsonic.ErrDataNotFound
 	}
-	if c := subsonic.UserFromContext(ctx); c != nil && !c.AdminRole && c.ID != user.ID {
+	if caller != nil && !caller.AdminRole && caller.ID != user.ID {
 		return nil, subsonic.ErrForbidden
 	}
 	return user, 0
@@ -768,6 +839,10 @@ func (s *Server) onzokuLibraryHandler(w http.ResponseWriter, r *http.Request) {
 func (s *Server) lyricsTraceHandler(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	user := subsonic.UserFromContext(ctx)
+	if user == nil {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrForbidden))
+		return
+	}
 	id := r.Form.Get("id")
 	if id == "" {
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrMissingParameter))
@@ -776,6 +851,10 @@ func (s *Server) lyricsTraceHandler(w http.ResponseWriter, r *http.Request) {
 	track, err := s.store.Tracks.GetTrack(ctx, user.ID, id)
 	if err != nil || track == nil {
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
+		return
+	}
+	if !s.canUserAccessTrack(ctx, user, track) {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrForbidden))
 		return
 	}
 	enhanced := r.Form.Get("enhanced") == "true"

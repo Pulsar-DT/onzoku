@@ -347,6 +347,22 @@ func (r *UserRepo) GetAPIKeysByUserID(ctx context.Context, userID string) ([]*AP
 	return keys, rows.Err()
 }
 
+// GetAPIKeyByID fetches an API key row by its ID. Returns (nil, nil) if not found.
+func (r *UserRepo) GetAPIKeyByID(ctx context.Context, id string) (*APIKeyModel, error) {
+	k := &APIKeyModel{}
+	err := r.db.QueryRowContext(ctx,
+		`SELECT id, user_id, name, api_key_hash, created_at, expires_at FROM user_api_key WHERE id = ?`,
+		id,
+	).Scan(&k.ID, &k.UserID, &k.Name, &k.APIKeyHash, &k.CreatedAt, &k.ExpiresAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return k, nil
+}
+
 // DeleteAPIKey removes a key by id and reports whether a row was deleted.
 func (r *UserRepo) DeleteAPIKey(ctx context.Context, id string) (bool, error) {
 	stmt := ResolveStmt(r.db, r.stmtDeleteAPIKey)

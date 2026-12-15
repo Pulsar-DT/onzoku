@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -116,6 +117,7 @@ func callRestEndpoint(t *testing.T, srv *Server, path, query, apiKey string) *ht
 
 func TestSonicAdminPermissions(t *testing.T) {
 	srv := newTestServer(t)
+	_, _, adminLibID := seedLibraryUser(t, srv, "sonicadminperm", true)
 	_, regularKey, _ := seedLibraryUser(t, srv, "sonicreg", false)
 
 	cases := []struct {
@@ -123,12 +125,12 @@ func TestSonicAdminPermissions(t *testing.T) {
 		endpoint string
 		body     any
 	}{
-		{http.MethodGet, "status", nil},
 		{http.MethodPost, "install", nil},
 		{http.MethodPost, "uninstall", nil},
 		{http.MethodPost, "config", map[string]bool{"enabled": true, "autoAnalyze": true}},
-		{http.MethodPost, "analyze", map[string]bool{"force": false}},
 		{http.MethodPost, "stop", nil},
+		{http.MethodGet, "status?libraryId=" + strconv.Itoa(adminLibID), nil},
+		{http.MethodPost, "analyze?libraryId=" + strconv.Itoa(adminLibID), map[string]bool{"force": false}},
 	}
 
 	for _, tc := range cases {

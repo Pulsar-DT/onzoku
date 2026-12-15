@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"sort"
 	"strconv"
+	"strings"
 
 	"github.com/pulsar-dt/onzoku/internal/db"
 	"github.com/pulsar-dt/onzoku/internal/sonic"
@@ -299,6 +300,27 @@ func (s *Server) respondSonicStatus(w http.ResponseWriter, r *http.Request) {
 	s.respond(w, r, resp)
 }
 
+func (s *Server) respondSonicStatusForLibraries(w http.ResponseWriter, r *http.Request, libraryIDs []int) {
+	resp := subsonic.NewResponse(nil)
+	resp.SonicStatus = sonicStatusToAPI(s.sonic.StatusForLibraries(r.Context(), libraryIDs))
+	s.respond(w, r, resp)
+}
+
+func parseOptionalLibraryIDParam(r *http.Request) (int, error) {
+	raw := strings.TrimSpace(r.URL.Query().Get("libraryId"))
+	if raw == "" && r.Form != nil {
+		raw = strings.TrimSpace(r.Form.Get("libraryId"))
+	}
+	if raw == "" {
+		return 0, nil
+	}
+	id, err := strconv.Atoi(raw)
+	if err != nil || id <= 0 {
+		return 0, errors.New("invalid libraryId")
+	}
+	return id, nil
+}
+
 func (s *Server) ensureSonicReady(w http.ResponseWriter, r *http.Request) bool {
 	if s.sonic == nil {
 		s.respondError(w, r, &types.Error{
@@ -312,6 +334,31 @@ func (s *Server) ensureSonicReady(w http.ResponseWriter, r *http.Request) bool {
 
 func (s *Server) sonicStatusHandler(w http.ResponseWriter, r *http.Request) {
 	if !s.ensureSonicReady(w, r) {
+		return
+	}
+	user := subsonic.UserFromContext(r.Context())
+	if user == nil {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrForbidden))
+		return
+	}
+	libraryID, err := parseOptionalLibraryIDParam(r)
+	if err != nil {
+		s.respondError(w, r, &types.Error{
+			Code:    subsonic.ErrGeneric,
+			Message: err.Error(),
+		})
+		return
+	}
+	if libraryID > 0 {
+		if !canAccessLibrary(user, libraryID) {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrForbidden))
+			return
+		}
+		s.respondSonicStatusForLibraries(w, r, []int{libraryID})
+		return
+	}
+	if !user.AdminRole {
+		s.respondSonicStatusForLibraries(w, r, user.Folder)
 		return
 	}
 	s.respondSonicStatus(w, r)
@@ -385,17 +432,41 @@ func (s *Server) sonicAnalyzeHandler(w http.ResponseWriter, r *http.Request) {
 	if !s.ensureSonicReady(w, r) {
 		return
 	}
+	user := subsonic.UserFromContext(r.Context())
+	if user == nil {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrForbidden))
+		return
+	}
 	force := isTruthyParam(r.URL.Query().Get("force"))
 	if !force && r.Form != nil {
 		force = isTruthyParam(r.Form.Get("force"))
 	}
+	libraryID, err := parseOptionalLibraryIDParam(r)
+	if err != nil {
+		s.respondError(w, r, &types.Error{
+			Code:    subsonic.ErrGeneric,
+			Message: err.Error(),
+		})
+		return
+	}
 	if r.Body != nil {
 		var body struct {
-			Force bool `json:"force"`
+			Force     bool `json:"force"`
+			LibraryID int  `json:"libraryId"`
 		}
 		if err := decodeJSONBody(r, &body); err == nil {
 			if body.Force {
 				force = true
+			}
+			if body.LibraryID < 0 {
+				s.respondError(w, r, &types.Error{
+					Code:    subsonic.ErrGeneric,
+					Message: "invalid libraryId",
+				})
+				return
+			}
+			if body.LibraryID > 0 && libraryID == 0 {
+				libraryID = body.LibraryID
 			}
 		} else if !errors.Is(err, io.EOF) {
 			s.respondError(w, r, &types.Error{
@@ -405,6 +476,40 @@ func (s *Server) sonicAnalyzeHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+
+	if libraryID > 0 {
+		if !canAccessLibrary(user, libraryID) {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrForbidden))
+			return
+		}
+		libs := []int{libraryID}
+		if err := s.sonic.StartAnalysisForLibraries(s.bgCtx, libs, force); err != nil {
+			s.respondError(w, r, &types.Error{
+				Code:    subsonic.ErrGeneric,
+				Message: err.Error(),
+			})
+			return
+		}
+		s.respondSonicStatusForLibraries(w, r, libs)
+		return
+	}
+
+	if !user.AdminRole {
+		if len(user.Folder) == 0 {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrForbidden))
+			return
+		}
+		if err := s.sonic.StartAnalysisForLibraries(s.bgCtx, user.Folder, force); err != nil {
+			s.respondError(w, r, &types.Error{
+				Code:    subsonic.ErrGeneric,
+				Message: err.Error(),
+			})
+			return
+		}
+		s.respondSonicStatusForLibraries(w, r, user.Folder)
+		return
+	}
+
 	if err := s.sonic.StartAnalysis(s.bgCtx, force); err != nil {
 		s.respondError(w, r, &types.Error{
 			Code:    subsonic.ErrGeneric,

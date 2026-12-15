@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"time"
 )
 
@@ -270,6 +271,74 @@ func (r *SonicRepository) GetStats(ctx context.Context) (*SonicLibraryStats, err
 	return stats, nil
 }
 
+// GetStatsForLibraries computes aggregate acoustic statistics and mood distribution
+// restricted to tracks belonging to the given libraryIDs.
+func (r *SonicRepository) GetStatsForLibraries(ctx context.Context, libraryIDs []int) (*SonicLibraryStats, error) {
+	stats := &SonicLibraryStats{
+		MoodCounts: []SonicMoodCount{},
+	}
+	unique := dedupeLibraryIDs(libraryIDs)
+	if len(unique) == 0 {
+		return stats, nil
+	}
+	ph := strings.Repeat("?,", len(unique)-1) + "?"
+	args := make([]any, len(unique))
+	for i, id := range unique {
+		args[i] = id
+	}
+
+	aggQuery := `
+		SELECT
+			COUNT(*),
+			COALESCE(AVG(CASE WHEN se.bpm > 0 THEN se.bpm END), 0),
+			COALESCE(AVG(se.energy), 0),
+			COALESCE(AVG(se.brightness), 0),
+			COALESCE(MIN(CASE WHEN se.bpm > 0 THEN se.bpm END), 0),
+			COALESCE(MAX(CASE WHEN se.bpm > 0 THEN se.bpm END), 0)
+		FROM sonic_embedding se
+		JOIN media_file t ON t.id = se.media_file_id
+		WHERE t.library_id IN (` + ph + `)`
+	if err := r.db.QueryRowContext(ctx, aggQuery, args...).Scan(
+		&stats.AnalyzedCount,
+		&stats.AvgBPM,
+		&stats.AvgEnergy,
+		&stats.AvgBrightness,
+		&stats.MinBPM,
+		&stats.MaxBPM,
+	); err != nil {
+		return nil, fmt.Errorf("aggregate sonic stats for libraries: %w", err)
+	}
+
+	totalQuery := `SELECT COUNT(*) FROM media_file WHERE library_id IN (` + ph + `)`
+	if err := r.db.QueryRowContext(ctx, totalQuery, args...).Scan(&stats.TotalCount); err != nil {
+		return nil, fmt.Errorf("count total media files for libraries: %w", err)
+	}
+
+	moodQuery := `
+		SELECT se.mood, COUNT(*) AS cnt
+		FROM sonic_embedding se
+		JOIN media_file t ON t.id = se.media_file_id
+		WHERE se.mood != '' AND t.library_id IN (` + ph + `)
+		GROUP BY se.mood
+		ORDER BY cnt DESC, se.mood ASC`
+	rows, err := r.db.QueryContext(ctx, moodQuery, args...)
+	if err != nil {
+		return nil, fmt.Errorf("query sonic mood counts for libraries: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var mc SonicMoodCount
+		if err := rows.Scan(&mc.Mood, &mc.Count); err != nil {
+			return nil, fmt.Errorf("scan sonic mood count for libraries: %w", err)
+		}
+		stats.MoodCounts = append(stats.MoodCounts, mc)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return stats, nil
+}
+
 // ListUnanalyzed returns tracks that have not yet been analyzed, or all tracks when force is true.
 // If limit > 0, at most limit rows are returned.
 func (r *SonicRepository) ListUnanalyzed(ctx context.Context, force bool, limit int) ([]TrackPathRow, error) {
@@ -301,6 +370,78 @@ func (r *SonicRepository) ListUnanalyzed(ctx context.Context, force bool, limit 
 		return nil, err
 	}
 	return out, nil
+}
+
+// ListUnanalyzedForLibraries returns tracks in the given libraryIDs that have not yet been analyzed
+// (or all tracks in those libraries when force is true). If limit > 0, at most limit rows are returned.
+func (r *SonicRepository) ListUnanalyzedForLibraries(ctx context.Context, libraryIDs []int, force bool, limit int) ([]TrackPathRow, error) {
+	unique := dedupeLibraryIDs(libraryIDs)
+	if len(unique) == 0 {
+		return nil, nil
+	}
+	ph := strings.Repeat("?,", len(unique)-1) + "?"
+	args := make([]any, 0, len(unique)+1)
+	for _, id := range unique {
+		args = append(args, id)
+	}
+
+	var query string
+	if force {
+		query = `
+			SELECT t.id, t.path, t.title, t.artist, COALESCE(t.album_id, ''), t.duration, t.moods_json
+			FROM media_file t
+			WHERE t.library_id IN (` + ph + `)
+			ORDER BY t.id ASC`
+	} else {
+		query = `
+			SELECT t.id, t.path, t.title, t.artist, COALESCE(t.album_id, ''), t.duration, t.moods_json
+			FROM media_file t
+			LEFT JOIN sonic_embedding se ON se.media_file_id = t.id
+			WHERE se.media_file_id IS NULL AND t.library_id IN (` + ph + `)
+			ORDER BY t.id ASC`
+	}
+	if limit > 0 {
+		query += " LIMIT ?"
+		args = append(args, limit)
+	}
+
+	rows, err := r.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list unanalyzed tracks for libraries: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var out []TrackPathRow
+	for rows.Next() {
+		var tr TrackPathRow
+		if err := rows.Scan(&tr.ID, &tr.Path, &tr.Title, &tr.Artist, &tr.AlbumID, &tr.Duration, &tr.Moods); err != nil {
+			return nil, fmt.Errorf("scan unanalyzed track for libraries: %w", err)
+		}
+		out = append(out, tr)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func dedupeLibraryIDs(ids []int) []int {
+	if len(ids) == 0 {
+		return nil
+	}
+	seen := make(map[int]struct{}, len(ids))
+	out := make([]int, 0, len(ids))
+	for _, id := range ids {
+		if id <= 0 {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	return out
 }
 
 // DeleteAll removes all rows from sonic_embedding.

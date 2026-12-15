@@ -27,6 +27,10 @@ func hasLibraryAccess(user *types.User, libraryID int) bool {
 	return false
 }
 
+func canAccessLibrary(user *types.User, libraryID int) bool {
+	return user != nil && (user.AdminRole || hasLibraryAccess(user, libraryID))
+}
+
 func (s *Server) getMusicFoldersHandler(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	user := subsonic.UserFromContext(ctx)

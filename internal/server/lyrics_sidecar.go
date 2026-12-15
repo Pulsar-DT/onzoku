@@ -14,6 +14,7 @@ import (
 
 	"github.com/pulsar-dt/onzoku/internal/db"
 	"github.com/pulsar-dt/onzoku/internal/subsonic"
+	"github.com/pulsar-dt/onzoku/internal/types"
 )
 
 const (
@@ -615,6 +616,24 @@ func (s *Server) buildRawLyricsPayload(ctx context.Context, track *db.TrackModel
 	return resp
 }
 
+func (s *Server) canUserAccessTrack(ctx context.Context, user *types.User, track *db.TrackModel) bool {
+	if user == nil || track == nil {
+		return false
+	}
+	if user.AdminRole {
+		return true
+	}
+	if track.LibraryID.Valid {
+		return canAccessLibrary(user, int(track.LibraryID.Int64))
+	}
+	if s.store != nil && s.store.Core != nil {
+		if libs, libByID, err := s.loadLibrariesMap(ctx); err == nil {
+			return checkTrackLibraryAccess(user, track, libs, libByID)
+		}
+	}
+	return false
+}
+
 func (s *Server) onzokuLyricsRawHandler(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodPost {
 		writeLyricsEditorError(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -622,6 +641,10 @@ func (s *Server) onzokuLyricsRawHandler(w http.ResponseWriter, r *http.Request) 
 	}
 	ctx := r.Context()
 	user := subsonic.UserFromContext(ctx)
+	if user == nil {
+		writeLyricsEditorError(w, http.StatusForbidden, "forbidden")
+		return
+	}
 	id := strings.TrimSpace(r.Form.Get("id"))
 	if id == "" {
 		id = strings.TrimSpace(r.URL.Query().Get("id"))
@@ -634,6 +657,10 @@ func (s *Server) onzokuLyricsRawHandler(w http.ResponseWriter, r *http.Request) 
 	track, err := s.store.Tracks.GetTrack(ctx, user.ID, id)
 	if err != nil || track == nil {
 		writeLyricsEditorError(w, http.StatusNotFound, "track not found")
+		return
+	}
+	if !s.canUserAccessTrack(ctx, user, track) {
+		writeLyricsEditorError(w, http.StatusForbidden, "access to library is not permitted")
 		return
 	}
 
@@ -654,6 +681,10 @@ func (s *Server) onzokuLyricsSaveHandler(w http.ResponseWriter, r *http.Request)
 	}
 	ctx := r.Context()
 	user := subsonic.UserFromContext(ctx)
+	if user == nil {
+		writeLyricsEditorError(w, http.StatusForbidden, "forbidden")
+		return
+	}
 
 	var req lyricsSaveRequest
 	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
@@ -680,6 +711,10 @@ func (s *Server) onzokuLyricsSaveHandler(w http.ResponseWriter, r *http.Request)
 	track, err := s.store.Tracks.GetTrack(ctx, user.ID, req.ID)
 	if err != nil || track == nil {
 		writeLyricsEditorError(w, http.StatusNotFound, "track not found")
+		return
+	}
+	if !s.canUserAccessTrack(ctx, user, track) {
+		writeLyricsEditorError(w, http.StatusForbidden, "access to library is not permitted")
 		return
 	}
 	if track.Path == "" {
@@ -766,6 +801,10 @@ func (s *Server) onzokuLyricsRefetchHandler(w http.ResponseWriter, r *http.Reque
 	}
 	ctx := r.Context()
 	user := subsonic.UserFromContext(ctx)
+	if user == nil {
+		writeLyricsEditorError(w, http.StatusForbidden, "forbidden")
+		return
+	}
 
 	var id string
 	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
@@ -792,6 +831,10 @@ func (s *Server) onzokuLyricsRefetchHandler(w http.ResponseWriter, r *http.Reque
 	track, err := s.store.Tracks.GetTrack(ctx, user.ID, id)
 	if err != nil || track == nil {
 		writeLyricsEditorError(w, http.StatusNotFound, "track not found")
+		return
+	}
+	if !s.canUserAccessTrack(ctx, user, track) {
+		writeLyricsEditorError(w, http.StatusForbidden, "access to library is not permitted")
 		return
 	}
 

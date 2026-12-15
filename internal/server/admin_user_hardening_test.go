@@ -215,13 +215,13 @@ func TestAdminHandlerErrorCodesAndAuthCacheEviction(t *testing.T) {
 
 	// 3. Updating a user's roles must evict cached API-key auth entries immediately.
 	_, bobKey, _ := seedLibraryUser(t, srv, "cachebob", true)
-	if r := callREST(t, srv, http.MethodGet, "onzoku/apiKey?"+testQS+"&apiKey="+bobKey+"&action=list"); r.Status != "ok" {
+	if r := callREST(t, srv, http.MethodGet, "getUsers.view?"+testQS+"&apiKey="+bobKey); r.Status != "ok" {
 		t.Fatalf("bob admin call before demote = %+v", r)
 	}
 	if r := callREST(t, srv, http.MethodGet, "updateUser.view?"+testQS+"&apiKey="+adminKey+"&username=cachebob&adminRole=false"); r.Status != "ok" {
 		t.Fatalf("demote bob = %+v", r)
 	}
-	if r := callREST(t, srv, http.MethodGet, "onzoku/apiKey?"+testQS+"&apiKey="+bobKey+"&action=list"); r.Status != "failed" || r.Error == nil || r.Error.Code != subsonic.ErrForbidden {
+	if r := callREST(t, srv, http.MethodGet, "getUsers.view?"+testQS+"&apiKey="+bobKey); r.Status != "failed" || r.Error == nil || r.Error.Code != subsonic.ErrForbidden {
 		t.Fatalf("bob admin call after demote = %+v, want ErrForbidden (%d)", r, subsonic.ErrForbidden)
 	}
 }

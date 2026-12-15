@@ -1689,26 +1689,18 @@ func TestLyricsEditorEndpointsRawSaveRefetch(t *testing.T) {
 		return w
 	}
 
-	// Non-admin is rejected on raw, save, refetch.
+	// Non-admin without access to libID is rejected (404) on raw, save, refetch.
 	for _, tc := range []struct {
 		method string
 		path   string
 	}{
 		{http.MethodGet, "/rest/onzoku/lyrics/raw?id=" + trackID + "&" + authQ(normKey)},
-		{http.MethodPost, "/rest/onzoku/lyrics/save?" + authQ(normKey)},
-		{http.MethodPost, "/rest/onzoku/lyrics/refetch?" + authQ(normKey)},
+		{http.MethodPost, "/rest/onzoku/lyrics/save?id=" + trackID + "&" + authQ(normKey)},
+		{http.MethodPost, "/rest/onzoku/lyrics/refetch?id=" + trackID + "&" + authQ(normKey)},
 	} {
 		w := doReq(tc.method, tc.path, nil, "")
-		var sub struct {
-			SubsonicResponse struct {
-				Status string `json:"status"`
-				Error  *struct {
-					Code int `json:"code"`
-				} `json:"error"`
-			} `json:"subsonic-response"`
-		}
-		if err := json.Unmarshal(w.Body.Bytes(), &sub); err != nil || sub.SubsonicResponse.Status != "failed" || sub.SubsonicResponse.Error == nil || sub.SubsonicResponse.Error.Code != subsonic.ErrForbidden {
-			t.Fatalf("non-admin %s %s = status %d body %s; want ErrForbidden", tc.method, tc.path, w.Code, w.Body.String())
+		if w.Code != http.StatusNotFound && w.Code != http.StatusForbidden {
+			t.Fatalf("non-admin inaccessible library %s %s = status %d body %s; want 404 or 403", tc.method, tc.path, w.Code, w.Body.String())
 		}
 	}
 

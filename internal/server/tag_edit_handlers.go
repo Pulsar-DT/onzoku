@@ -16,6 +16,7 @@ import (
 	"github.com/pulsar-dt/onzoku/internal/db"
 	"github.com/pulsar-dt/onzoku/internal/subsonic"
 	"github.com/pulsar-dt/onzoku/internal/tagger"
+	"github.com/pulsar-dt/onzoku/internal/types"
 )
 
 type songTagsResponse struct {
@@ -167,6 +168,19 @@ func (s *Server) loadLibrariesMap(ctx context.Context) ([]*db.LibraryModel, map[
 	return libs, byID, nil
 }
 
+func checkTrackLibraryAccess(user *types.User, track *db.TrackModel, libs []*db.LibraryModel, libByID map[int]*db.LibraryModel) bool {
+	if track == nil {
+		return true
+	}
+	if track.LibraryID.Valid {
+		return canAccessLibrary(user, int(track.LibraryID.Int64))
+	}
+	if lib := findContainingLibrary(libs, track.Path); lib != nil {
+		return canAccessLibrary(user, lib.ID)
+	}
+	return false
+}
+
 func resolveTrackInLibraries(track *db.TrackModel, libs []*db.LibraryModel, libByID map[int]*db.LibraryModel) (*db.LibraryModel, string, error) {
 	if track == nil || strings.TrimSpace(track.Path) == "" {
 		return nil, "", errors.New("track has no file path")
@@ -221,9 +235,13 @@ func (s *Server) getSongTagsHandler(w http.ResponseWriter, r *http.Request) {
 		writeTaggerError(w, http.StatusInternalServerError, "failed to load libraries")
 		return
 	}
-	_, resolved, err := resolveTrackInLibraries(track, libs, libByID)
+	lib, resolved, err := resolveTrackInLibraries(track, libs, libByID)
 	if err != nil {
 		writeTaggerError(w, http.StatusForbidden, err.Error())
+		return
+	}
+	if !canAccessLibrary(user, lib.ID) {
+		writeTaggerError(w, http.StatusForbidden, "access to library is not permitted")
 		return
 	}
 
@@ -270,6 +288,10 @@ func (s *Server) updateSongTagsHandler(w http.ResponseWriter, r *http.Request) {
 	lib, resolved, err := resolveTrackInLibraries(track, libs, libByID)
 	if err != nil {
 		writeTaggerError(w, http.StatusForbidden, err.Error())
+		return
+	}
+	if !canAccessLibrary(user, lib.ID) {
+		writeTaggerError(w, http.StatusForbidden, "access to library is not permitted")
 		return
 	}
 
@@ -328,7 +350,17 @@ func (s *Server) getAlbumTagsHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	libs, libByID, _ := s.loadLibrariesMap(ctx)
+	libs, libByID, err := s.loadLibrariesMap(ctx)
+	if err != nil {
+		writeTaggerError(w, http.StatusInternalServerError, "failed to load libraries")
+		return
+	}
+	for _, t := range tracks {
+		if !checkTrackLibraryAccess(user, t, libs, libByID) {
+			writeTaggerError(w, http.StatusForbidden, "access to library is not permitted")
+			return
+		}
+	}
 
 	var (
 		albumArtistVals []string
@@ -342,7 +374,11 @@ func (s *Server) getAlbumTagsHandler(w http.ResponseWriter, r *http.Request) {
 	trackSummaries := make([]albumTagsTrackSummary, 0, len(tracks))
 	for _, t := range tracks {
 		var st songTagsResponse
-		if _, resolved, rerr := resolveTrackInLibraries(t, libs, libByID); rerr == nil {
+		if lib, resolved, rerr := resolveTrackInLibraries(t, libs, libByID); rerr == nil {
+			if !canAccessLibrary(user, lib.ID) {
+				writeTaggerError(w, http.StatusForbidden, "access to library is not permitted")
+				return
+			}
 			st = readSongTagsWithFallback(t, resolved)
 		} else {
 			st = songTagsFromTrackModel(t)
@@ -466,6 +502,12 @@ func (s *Server) updateAlbumTagsHandler(w http.ResponseWriter, r *http.Request) 
 		writeTaggerError(w, http.StatusInternalServerError, "failed to load libraries")
 		return
 	}
+	for _, t := range tracks {
+		if !checkTrackLibraryAccess(user, t, libs, libByID) {
+			writeTaggerError(w, http.StatusForbidden, "access to library is not permitted")
+			return
+		}
+	}
 
 	updated := 0
 	failed := 0
@@ -477,6 +519,10 @@ func (s *Server) updateAlbumTagsHandler(w http.ResponseWriter, r *http.Request) 
 			failed++
 			errs = append(errs, fmt.Sprintf("%s: %v", t.ID, rerr))
 			continue
+		}
+		if !canAccessLibrary(user, lib.ID) {
+			writeTaggerError(w, http.StatusForbidden, "access to library is not permitted")
+			return
 		}
 
 		existingTags, _ := taglib.ReadTags(resolved)
@@ -555,6 +601,18 @@ func (s *Server) getArtistTagsHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	tracks := filterTracksForArtist(rawTracks, id, artist.Name)
 
+	libs, libByID, err := s.loadLibrariesMap(ctx)
+	if err != nil {
+		writeTaggerError(w, http.StatusInternalServerError, "failed to load libraries")
+		return
+	}
+	for _, t := range tracks {
+		if !checkTrackLibraryAccess(user, t, libs, libByID) {
+			writeTaggerError(w, http.StatusForbidden, "access to library is not permitted")
+			return
+		}
+	}
+
 	albumSummaries := make([]artistTagsAlbumSummary, 0, len(albums))
 	for _, al := range albums {
 		albumSummaries = append(albumSummaries, artistTagsAlbumSummary{
@@ -620,15 +678,6 @@ func (s *Server) renameArtistTagsHandler(w http.ResponseWriter, r *http.Request)
 	}
 
 	oldName := artist.Name
-	if oldName == req.NewName || (!updateTrackArtists && !updateAlbumArtists) {
-		writeTaggerJSON(w, http.StatusOK, map[string]any{
-			"updated": 0,
-			"failed":  0,
-			"errors":  []string{},
-		})
-		return
-	}
-
 	rawTracks, err := s.store.Tracks.GetTracksAssociatedWithArtist(ctx, user.ID, req.ID, oldName)
 	if err != nil {
 		writeTaggerError(w, http.StatusInternalServerError, "failed to load artist tracks")
@@ -639,6 +688,21 @@ func (s *Server) renameArtistTagsHandler(w http.ResponseWriter, r *http.Request)
 	libs, libByID, err := s.loadLibrariesMap(ctx)
 	if err != nil {
 		writeTaggerError(w, http.StatusInternalServerError, "failed to load libraries")
+		return
+	}
+	for _, t := range tracks {
+		if !checkTrackLibraryAccess(user, t, libs, libByID) {
+			writeTaggerError(w, http.StatusForbidden, "access to library is not permitted")
+			return
+		}
+	}
+
+	if oldName == req.NewName || (!updateTrackArtists && !updateAlbumArtists) {
+		writeTaggerJSON(w, http.StatusOK, map[string]any{
+			"updated": 0,
+			"failed":  0,
+			"errors":  []string{},
+		})
 		return
 	}
 
@@ -652,6 +716,10 @@ func (s *Server) renameArtistTagsHandler(w http.ResponseWriter, r *http.Request)
 			failed++
 			errs = append(errs, fmt.Sprintf("%s: %v", t.ID, rerr))
 			continue
+		}
+		if !canAccessLibrary(user, lib.ID) {
+			writeTaggerError(w, http.StatusForbidden, "access to library is not permitted")
+			return
 		}
 
 		existingTags, terr := taglib.ReadTags(resolved)
@@ -775,6 +843,10 @@ func (s *Server) taggerEnqueueLibraryHandler(w http.ResponseWriter, r *http.Requ
 				writeTaggerError(w, http.StatusForbidden, rerr.Error())
 				return
 			}
+			if !canAccessLibrary(user, lib.ID) {
+				writeTaggerError(w, http.StatusForbidden, "access to library is not permitted")
+				return
+			}
 			if libID == 0 {
 				libID = lib.ID
 			}
@@ -821,6 +893,10 @@ func (s *Server) taggerEnqueueLibraryHandler(w http.ResponseWriter, r *http.Requ
 					writeTaggerError(w, http.StatusForbidden, rerr.Error())
 					return
 				}
+				if !canAccessLibrary(user, lib.ID) {
+					writeTaggerError(w, http.StatusForbidden, "access to library is not permitted")
+					return
+				}
 				seenTrack[t.ID] = true
 				if libID == 0 {
 					libID = lib.ID
@@ -851,6 +927,10 @@ func (s *Server) taggerEnqueueLibraryHandler(w http.ResponseWriter, r *http.Requ
 				lib, resolved, rerr := resolveTrackInLibraries(t, libs, libByID)
 				if rerr != nil {
 					continue
+				}
+				if !canAccessLibrary(user, lib.ID) {
+					writeTaggerError(w, http.StatusForbidden, "access to library is not permitted")
+					return
 				}
 				seenTrack[t.ID] = true
 				if extraLibID == 0 {
@@ -894,6 +974,10 @@ func (s *Server) taggerEnqueueLibraryHandler(w http.ResponseWriter, r *http.Requ
 			lib, resolved, rerr := resolveTrackInLibraries(t, libs, libByID)
 			if rerr != nil {
 				writeTaggerError(w, http.StatusForbidden, rerr.Error())
+				return
+			}
+			if !canAccessLibrary(user, lib.ID) {
+				writeTaggerError(w, http.StatusForbidden, "access to library is not permitted")
 				return
 			}
 			if seenPath[resolved] {

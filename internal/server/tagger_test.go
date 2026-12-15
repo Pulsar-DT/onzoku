@@ -63,20 +63,39 @@ func callTaggerJSON(t *testing.T, srv *Server, method, endpoint, apiKey string, 
 
 func TestTaggerPermissions(t *testing.T) {
 	srv := newTestServer(t)
-	_, regularKey, _ := seedLibraryUser(t, srv, "regular", false)
+	_, regularKey, libID := seedLibraryUser(t, srv, "regular", false)
 
+	// Non-admin can read tagger status (scoped to their accessible libraries).
 	wStatus := callTaggerJSON(t, srv, http.MethodGet, "status", regularKey, nil)
-	envStatus := decodeSubsonic(t, wStatus.Body.Bytes())
-	if envStatus.Status != "failed" || envStatus.Error == nil || envStatus.Error.Code != subsonic.ErrForbidden {
-		t.Fatalf("non-admin GET /tagger/status = %+v, want Subsonic ErrForbidden (%d)", envStatus, subsonic.ErrForbidden)
+	if wStatus.Code != http.StatusOK {
+		t.Fatalf("non-admin GET /tagger/status code = %d, body = %s", wStatus.Code, wStatus.Body.String())
+	}
+	var statusResp struct {
+		Libraries []taggerLibraryInfo `json:"libraries"`
+	}
+	if err := json.Unmarshal(wStatus.Body.Bytes(), &statusResp); err != nil {
+		t.Fatalf("decode status: %v", err)
+	}
+	if len(statusResp.Libraries) != 1 || statusResp.Libraries[0].ID != libID {
+		t.Fatalf("non-admin status libraries = %+v, want only lib %d", statusResp.Libraries, libID)
 	}
 
-	wCfg := callTaggerJSON(t, srv, http.MethodPost, "config", regularKey, tagger.Config{
-		Enabled: true,
-	})
-	envCfg := decodeSubsonic(t, wCfg.Body.Bytes())
-	if envCfg.Status != "failed" || envCfg.Error == nil || envCfg.Error.Code != subsonic.ErrForbidden {
-		t.Fatalf("non-admin POST /tagger/config = %+v, want Subsonic ErrForbidden (%d)", envCfg, subsonic.ErrForbidden)
+	// Server-wide install/uninstall/config/previewPath remain admin-only.
+	adminOnly := []struct {
+		endpoint string
+		body     any
+	}{
+		{"config", tagger.Config{Enabled: true}},
+		{"install", nil},
+		{"uninstall", nil},
+		{"previewPath", map[string]string{"template": "$artist/$title"}},
+	}
+	for _, tc := range adminOnly {
+		w := callTaggerJSON(t, srv, http.MethodPost, tc.endpoint, regularKey, tc.body)
+		env := decodeSubsonic(t, w.Body.Bytes())
+		if env.Status != "failed" || env.Error == nil || env.Error.Code != subsonic.ErrForbidden {
+			t.Fatalf("non-admin POST /tagger/%s = %+v, want Subsonic ErrForbidden (%d)", tc.endpoint, env, subsonic.ErrForbidden)
+		}
 	}
 }
 

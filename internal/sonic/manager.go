@@ -191,8 +191,18 @@ func (m *Manager) UpdateConfig(cfg Config) (Config, error) {
 	return m.config, nil
 }
 
-// Status reports prerequisites, venv installation state, config, and analysis progress.
+// Status reports prerequisites, venv installation state, config, and global analysis progress.
 func (m *Manager) Status(ctx context.Context) Status {
+	return m.status(ctx, nil, false)
+}
+
+// StatusForLibraries reports prerequisites, venv installation state, config, and analysis
+// progress/statistics scoped to the provided libraryIDs.
+func (m *Manager) StatusForLibraries(ctx context.Context, libraryIDs []int) Status {
+	return m.status(ctx, libraryIDs, true)
+}
+
+func (m *Manager) status(ctx context.Context, libraryIDs []int, scoped bool) Status {
 	m.mu.RLock()
 	lookPath := m.lookPath
 	runner := m.runner
@@ -235,7 +245,16 @@ func (m *Manager) Status(ctx context.Context) Status {
 		stats           *db.SonicLibraryStats
 	)
 	if m.store != nil && m.store.Sonic != nil {
-		if st, err := m.store.Sonic.GetStats(ctx); err == nil && st != nil {
+		var (
+			st  *db.SonicLibraryStats
+			err error
+		)
+		if scoped {
+			st, err = m.store.Sonic.GetStatsForLibraries(ctx, libraryIDs)
+		} else {
+			st, err = m.store.Sonic.GetStats(ctx)
+		}
+		if err == nil && st != nil {
 			stats = st
 			analyzed = st.AnalyzedCount
 			total = st.TotalCount
@@ -435,8 +454,23 @@ func (m *Manager) Uninstall() error {
 }
 
 // StartAnalysis launches a throttled background loop that analyzes unanalyzed tracks
-// (or all tracks when force is true) and stores their embeddings and derived moods.
+// (or all tracks when force is true) across all libraries and stores their embeddings and derived moods.
 func (m *Manager) StartAnalysis(ctx context.Context, force bool) error {
+	return m.startAnalysis(ctx, nil, false, force)
+}
+
+// StartAnalysisForLibraries launches a throttled background loop that analyzes unanalyzed tracks
+// (or all tracks when force is true) restricted to the specified libraryIDs.
+func (m *Manager) StartAnalysisForLibraries(ctx context.Context, libraryIDs []int, force bool) error {
+	if len(libraryIDs) == 0 {
+		return errors.New("no libraries specified for sonic analysis")
+	}
+	libs := make([]int, len(libraryIDs))
+	copy(libs, libraryIDs)
+	return m.startAnalysis(ctx, libs, true, force)
+}
+
+func (m *Manager) startAnalysis(ctx context.Context, libraryIDs []int, scoped bool, force bool) error {
 	if m.store == nil || m.store.Sonic == nil {
 		return errors.New("database store is not configured")
 	}
@@ -505,7 +539,15 @@ func (m *Manager) StartAnalysis(ctx context.Context, force bool) error {
 			m.mu.Unlock()
 		}()
 
-		tracks, err := m.store.Sonic.ListUnanalyzed(bgCtx, force, 0)
+		var (
+			tracks []db.TrackPathRow
+			err    error
+		)
+		if scoped {
+			tracks, err = m.store.Sonic.ListUnanalyzedForLibraries(bgCtx, libraryIDs, force, 0)
+		} else {
+			tracks, err = m.store.Sonic.ListUnanalyzed(bgCtx, force, 0)
+		}
 		if err != nil {
 			m.setLastError(fmt.Sprintf("list tracks for analysis: %v", err))
 			m.logger.Error("sonic analysis failed to list tracks", "err", err)

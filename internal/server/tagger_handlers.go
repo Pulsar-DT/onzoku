@@ -83,6 +83,7 @@ func (s *Server) taggerStatusHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx := r.Context()
+	user := subsonic.UserFromContext(ctx)
 	libs, err := s.store.Core.GetAllLibraries(ctx)
 	if err != nil {
 		writeTaggerError(w, http.StatusInternalServerError, "failed to load libraries")
@@ -90,6 +91,9 @@ func (s *Server) taggerStatusHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	libInfos := make([]taggerLibraryInfo, 0, len(libs))
 	for _, l := range libs {
+		if !canAccessLibrary(user, l.ID) {
+			continue
+		}
 		libInfos = append(libInfos, taggerLibraryInfo{
 			ID:   l.ID,
 			Name: l.Name,
@@ -215,9 +219,13 @@ func (s *Server) taggerQueueHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	items := s.tagger.Queue()
-	if items == nil {
-		items = make([]tagger.QueueItem, 0)
+	user := subsonic.UserFromContext(r.Context())
+	allItems := s.tagger.Queue()
+	items := make([]tagger.QueueItem, 0, len(allItems))
+	for _, item := range allItems {
+		if canAccessLibrary(user, item.LibraryID) {
+			items = append(items, item)
+		}
 	}
 	writeTaggerJSON(w, http.StatusOK, map[string]any{
 		"items": items,
@@ -246,6 +254,11 @@ func (s *Server) taggerIdentifyHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx := r.Context()
+	user := subsonic.UserFromContext(ctx)
+	if user == nil {
+		writeTaggerError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
 	libs, err := s.store.Core.GetAllLibraries(ctx)
 	if err != nil {
 		writeTaggerError(w, http.StatusInternalServerError, "failed to load libraries")
@@ -265,17 +278,16 @@ func (s *Server) taggerIdentifyHandler(w http.ResponseWriter, r *http.Request) {
 	)
 
 	if len(req.TrackIDs) > 0 {
-		user := subsonic.UserFromContext(ctx)
-		if user == nil {
-			writeTaggerError(w, http.StatusUnauthorized, "unauthorized")
-			return
-		}
 		var targetLib *db.LibraryModel
 		if req.LibraryID > 0 {
 			var ok bool
 			targetLib, ok = libByID[req.LibraryID]
 			if !ok {
 				writeTaggerError(w, http.StatusNotFound, fmt.Sprintf("library %d not found", req.LibraryID))
+				return
+			}
+			if !canAccessLibrary(user, targetLib.ID) {
+				writeTaggerError(w, http.StatusForbidden, "access to library is not permitted")
 				return
 			}
 		}
@@ -304,6 +316,10 @@ func (s *Server) taggerIdentifyHandler(w http.ResponseWriter, r *http.Request) {
 			}
 			if lib == nil {
 				writeTaggerError(w, http.StatusForbidden, "track path is outside configured libraries")
+				return
+			}
+			if !canAccessLibrary(user, lib.ID) {
+				writeTaggerError(w, http.StatusForbidden, "access to library is not permitted")
 				return
 			}
 			resolved, rerr := resolvePathWithinLibrary(lib.Path, track.Path)
@@ -350,6 +366,10 @@ func (s *Server) taggerIdentifyHandler(w http.ResponseWriter, r *http.Request) {
 			}
 		} else {
 			writeTaggerError(w, http.StatusBadRequest, "libraryId is required")
+			return
+		}
+		if !canAccessLibrary(user, lib.ID) {
+			writeTaggerError(w, http.StatusForbidden, "access to library is not permitted")
 			return
 		}
 
@@ -434,6 +454,12 @@ func (s *Server) taggerApplyHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	user := subsonic.UserFromContext(r.Context())
+	if qItem, ok := s.tagger.GetQueueItem(req.QueueID); ok && !canAccessLibrary(user, qItem.LibraryID) {
+		writeTaggerError(w, http.StatusForbidden, "access to library is not permitted")
+		return
+	}
+
 	item, err := s.tagger.Apply(r.Context(), req)
 	if err != nil {
 		writeTaggerError(w, http.StatusBadRequest, err.Error())
@@ -459,6 +485,12 @@ func (s *Server) taggerSkipHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	user := subsonic.UserFromContext(r.Context())
+	if qItem, exists := s.tagger.GetQueueItem(id); exists && !canAccessLibrary(user, qItem.LibraryID) {
+		writeTaggerError(w, http.StatusForbidden, "access to library is not permitted")
+		return
+	}
+
 	if _, err := s.tagger.Skip(id); err != nil {
 		writeTaggerError(w, http.StatusNotFound, err.Error())
 		return
@@ -480,6 +512,12 @@ func (s *Server) taggerDeleteHandler(w http.ResponseWriter, r *http.Request) {
 
 	id, ok := decodeIDParam(w, r)
 	if !ok {
+		return
+	}
+
+	user := subsonic.UserFromContext(r.Context())
+	if qItem, exists := s.tagger.GetQueueItem(id); exists && !canAccessLibrary(user, qItem.LibraryID) {
+		writeTaggerError(w, http.StatusForbidden, "access to library is not permitted")
 		return
 	}
 
