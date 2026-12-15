@@ -165,6 +165,7 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	view(mux, "/rest/onzoku/invite/info", http.HandlerFunc(s.onzokuInviteInfoHandler))
 	view(mux, "/rest/onzoku/invite/accept", http.HandlerFunc(s.onzokuInviteAcceptHandler))
 	mux.Handle("/invite/", http.HandlerFunc(s.invitePageHandler))
+	mux.Handle("/session/", http.HandlerFunc(s.sessionPageHandler))
 	view(mux, "/rest/onzoku/getQuickPicks", s.authenticated(subsonic.PermNone, s.onzokuGetQuickPicksHandler))
 	view(mux, "/rest/onzoku/stats", s.authenticated(subsonic.PermNone, s.onzokuStatsHandler))
 	view(mux, "/rest/onzoku/smartPlaylist", s.authenticated(subsonic.PermPlaylist, s.onzokuSmartPlaylistHandler))

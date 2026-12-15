@@ -56,3 +56,16 @@ func TestHandlerFallbackStatusWhenUnbundled(t *testing.T) {
 		t.Fatalf("fallback status=%d body=%q", rec.Code, rec.Body.String())
 	}
 }
+
+func TestHasWebUI(t *testing.T) {
+	emptyDir := t.TempDir()
+	if HasWebUI(emptyDir) {
+		t.Fatalf("HasWebUI(emptyDir) = true, want false")
+	}
+	if err := os.WriteFile(filepath.Join(emptyDir, "index.html"), []byte("<html>ok</html>"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !HasWebUI(emptyDir) {
+		t.Fatalf("HasWebUI(dirWithIndex) = false, want true")
+	}
+}

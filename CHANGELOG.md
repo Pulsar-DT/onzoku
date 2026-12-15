@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.0.37] - 2026-12-15
+
+### Added
+- **Privacy-Preserving `/session/<CODE>` URI Handoff Page:** Added a dedicated `GET /session/<CODE>` HTML landing page for Discord "Join Listen-Along" links that never queries private session state or the database, immediately hands off to `kikite://session/<CODE>?server=<url>` via `<meta http-equiv="refresh">`, provides an **Open in Kikite** button and conditional **Open in Web App** fallback (`?web=1`), and enforces strict privacy/security headers (`no-referrer`, `no-store`, `noindex`, `SAMEORIGIN`, strict CSP).
+
 ## [0.0.36] - 2026-12-14
 
 ### Fixed

@@ -88,6 +88,12 @@ func serveSettingsJS(w http.ResponseWriter, r *http.Request, serverName string) 
 	_, _ = io.WriteString(w, body)
 }
 
+// HasWebUI reports whether a Kikite Web UI bundle is available
+// (via webDir or embedded assets).
+func HasWebUI(webDir string) bool {
+	return resolveAssetFS(webDir) != nil
+}
+
 // ServeShareSPA writes the Kikite Web index.html for public /share/<id> URLs
 // when a Web UI bundle is available (via webDir or embedded assets).
 func ServeShareSPA(w http.ResponseWriter, r *http.Request, webDir string) bool {
