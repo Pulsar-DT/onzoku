@@ -26,8 +26,8 @@ func TestResolveMusicBrainzCoverURLDoesNotCacheTransientErrors(t *testing.T) {
 	caaStatus.Store(http.StatusServiceUnavailable)
 
 	mockSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.URL.Path == "/release-group/":
+		switch r.URL.Path {
+		case "/release-group/":
 			mbzCalls.Add(1)
 			st := int(mbzStatus.Load())
 			if st != http.StatusOK {
@@ -40,7 +40,7 @@ func TestResolveMusicBrainzCoverURLDoesNotCacheTransientErrors(t *testing.T) {
 					{"id": "rg-transient-1"},
 				},
 			})
-		case r.URL.Path == "/release-group/rg-transient-1":
+		case "/release-group/rg-transient-1":
 			caaCalls.Add(1)
 			st := int(caaStatus.Load())
 			if st != http.StatusOK {
