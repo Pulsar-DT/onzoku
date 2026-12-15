@@ -50,7 +50,7 @@ docker compose up -d
 Once running:
 - **Kikite Web Player & Server Admin:** `http://localhost:4100/` (default login: `admin` / `password` — change it in **Settings → Server admin → Users**)
 - **OpenSubsonic API:** `http://localhost:4100/rest/`
-- **Pre-built static Linux binaries:** available on [GitHub Releases](https://github.com/Pulsar-DT/onzoku/releases)
+- **Pre-built static Linux binary:** [`onzoku-linux-amd64` (Direct Download)](https://github.com/Pulsar-DT/onzoku/releases/latest/download/onzoku-linux-amd64) · [All Releases](https://github.com/Pulsar-DT/onzoku/releases)
 
 > **Volume note:** The container runs as non-root `onzoku` (`1000:1000`). If bind-mounting `/data`, run `mkdir -p ./onzoku_data && sudo chown -R 1000:1000 ./onzoku_data` (or set `user: "${UID}:${GID}"`). See **[Getting Started](docs/getting-started.md)** for reverse proxy & TLS setup.
 

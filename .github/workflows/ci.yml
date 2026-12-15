@@ -322,10 +322,9 @@ jobs:
       - name: Extract Release Binary
         run: |
           mkdir -p release-assets
-          VERSION="${{ needs.resolve.outputs.version }}"
-          mv ./release-out/onzoku "./release-assets/onzoku-${VERSION}-linux-amd64"
-          chmod +x "./release-assets/onzoku-${VERSION}-linux-amd64"
-          file "./release-assets/onzoku-${VERSION}-linux-amd64"
+          mv ./release-out/onzoku "./release-assets/onzoku-linux-amd64"
+          chmod +x "./release-assets/onzoku-linux-amd64"
+          file "./release-assets/onzoku-linux-amd64"
       - name: Create Release and Upload Assets
         uses: softprops/action-gh-release@v2
         with:
