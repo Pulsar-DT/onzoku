@@ -23,10 +23,12 @@ import (
 )
 
 const (
-	lyricsProviderTimeout = 12 * time.Second
-	lyricsProviderMinGap  = time.Second
-	lyricsCacheHitTTL     = 30 * 24 * time.Hour
-	lyricsCacheMissTTL    = 6 * time.Hour
+	lyricsProviderTimeout     = 12 * time.Second
+	lyricsProviderAcquireWait = 12 * time.Second
+	lyricsProviderConcurrency = 4
+	lyricsProviderMinGap      = 250 * time.Millisecond
+	lyricsCacheHitTTL         = 30 * 24 * time.Hour
+	lyricsCacheMissTTL        = 6 * time.Hour
 )
 
 const defaultLRCLibURL = "https://lrclib.net/api/get"
@@ -70,7 +72,7 @@ func newLyricsProvider(log *slog.Logger, dataDir string) *lyricsProvider {
 		lrared:   strings.TrimRight(lrared, "/"),
 		netease:  strings.TrimRight(netease, "/"),
 		client:   &http.Client{Timeout: lyricsProviderTimeout},
-		sem:      make(chan struct{}, 1),
+		sem:      make(chan struct{}, lyricsProviderConcurrency),
 	}
 }
 
@@ -99,8 +101,19 @@ func (p *lyricsProvider) acquirePaced(ctx context.Context, maxWait time.Duration
 	case <-waitCtx.Done():
 		return false
 	}
+	// Only apply gentle pacing when all concurrent slots are saturated so
+	// overlapping UI + preloader fetches don't serialize behind a sleep.
+	var rem time.Duration
 	p.mu.Lock()
-	rem := lyricsProviderMinGap - time.Since(p.lastAt)
+	now := time.Now()
+	if len(p.sem) >= cap(p.sem) {
+		if gap := lyricsProviderMinGap - now.Sub(p.lastAt); gap > 0 {
+			rem = gap
+		}
+	}
+	if rem == 0 {
+		p.lastAt = now
+	}
 	p.mu.Unlock()
 	if rem > 0 {
 		timer := time.NewTimer(rem)
@@ -111,10 +124,10 @@ func (p *lyricsProvider) acquirePaced(ctx context.Context, maxWait time.Duration
 			<-p.sem
 			return false
 		}
+		p.mu.Lock()
+		p.lastAt = time.Now()
+		p.mu.Unlock()
 	}
-	p.mu.Lock()
-	p.lastAt = time.Now()
-	p.mu.Unlock()
 	return true
 }
 
@@ -282,7 +295,7 @@ func (p *lyricsProvider) fetchWithStored(ctx context.Context, artist, title, alb
 				cachedTier := rankOf(env.LyricFile, env.Synced, env.Text)
 				cacheOrd, cacheEnabled := findTierOrder(env.Source, cachedTier)
 				hasWordBefore := false
-				if wantWords && !env.Words {
+				if wantWords && !env.Words && !env.EnhancedChecked {
 					if !tiered {
 						hasWordBefore = true
 					} else {
@@ -333,7 +346,7 @@ func (p *lyricsProvider) fetchWithStored(ctx context.Context, artist, title, alb
 	if traceOpts.SkipCache || traceOpts.AllProviders {
 		acquired = p.acquireForTrace(ctx)
 	} else {
-		acquired = p.acquirePaced(ctx, 4*time.Second)
+		acquired = p.acquirePaced(ctx, lyricsProviderAcquireWait)
 	}
 	if !acquired {
 		p.log.Debug("provider busy or rate-limited; skipping", "artist", artist, "title", title)
@@ -384,6 +397,7 @@ func (p *lyricsProvider) fetchWithStored(ctx context.Context, artist, title, alb
 	var fbText, fbFile, fbTtml string
 	var fbSynced, fbInstr bool
 	var fbLink, fbSrc string
+	wordProviderTransientErr := false
 	recordHit := func(stepProv, winnerName, t, f, tt string, s2, i2 bool, l, det string, enabled bool) bool {
 		rank := rankOf(f, s2, t)
 		if !enabled {
@@ -456,6 +470,9 @@ func (p *lyricsProvider) fetchWithStored(ctx context.Context, artist, title, alb
 		}
 
 		res := fetchBase(row.Provider)
+		if text == "" && wantWords && row.Enabled && (!tiered || row.Quality == "word") && isTransientFetchDetail(res.Detail) {
+			wordProviderTransientErr = true
+		}
 		if res.Text == "" && res.PlainText == "" {
 			add(providerStep{Provider: stepName, Consulted: true, Outcome: "miss", Detail: missDetail(res.Detail)})
 			continue
@@ -502,8 +519,19 @@ func (p *lyricsProvider) fetchWithStored(ctx context.Context, artist, title, alb
 	text = strings.TrimSpace(text)
 	if text != "" {
 		words := file != "" && lyricFileHasWords(file)
+		enhancedChecked := words || (wantWords && ctx.Err() == nil && !wordProviderTransientErr)
 		if !traceOpts.SkipCache && !strings.HasPrefix(src, "stored:") {
-			out, _ := json.Marshal(cacheEnvelope{Text: text, LyricFile: file, TTML: ttml, Source: src, Synced: synced, Words: words, Link: link, Instrumental: instr})
+			out, _ := json.Marshal(cacheEnvelope{
+				Text:            text,
+				LyricFile:       file,
+				TTML:            ttml,
+				Source:          src,
+				Synced:          synced,
+				Words:           words,
+				EnhancedChecked: enhancedChecked,
+				Link:            link,
+				Instrumental:    instr,
+			})
 			if werr := writeLyricsCacheAtomic(path, out); werr != nil {
 				p.log.Warn("write lyrics cache", "path", path, "err", werr)
 			}
@@ -514,7 +542,7 @@ func (p *lyricsProvider) fetchWithStored(ctx context.Context, artist, title, alb
 		t, f, tt, sr := cacheServe(cached)
 		return t, f, tt, withSteps(sr, steps)
 	}
-	if !traceOpts.SkipCache {
+	if !traceOpts.SkipCache && ctx.Err() == nil {
 		if werr := writeLyricsCacheAtomic(path, nil); werr != nil {
 			p.log.Warn("write lyrics cache", "path", path, "err", werr)
 		}
@@ -661,14 +689,27 @@ func timingRank(lyricFile string, synced bool, text string) int {
 }
 
 type cacheEnvelope struct {
-	Text         string `json:"text"`
-	LyricFile    string `json:"lyricsfile,omitempty"`
-	TTML         string `json:"ttml,omitempty"`
-	Source       string `json:"source,omitempty"`
-	Synced       bool   `json:"synced,omitempty"`
-	Words        bool   `json:"words,omitempty"`
-	Link         string `json:"link,omitempty"`
-	Instrumental bool   `json:"instrumental,omitempty"`
+	Text            string `json:"text"`
+	LyricFile       string `json:"lyricsfile,omitempty"`
+	TTML            string `json:"ttml,omitempty"`
+	Source          string `json:"source,omitempty"`
+	Synced          bool   `json:"synced,omitempty"`
+	Words           bool   `json:"words,omitempty"`
+	EnhancedChecked bool   `json:"enhancedChecked,omitempty"`
+	Link            string `json:"link,omitempty"`
+	Instrumental    bool   `json:"instrumental,omitempty"`
+}
+
+func isTransientFetchDetail(det string) bool {
+	if det == "" {
+		return false
+	}
+	if strings.Contains(det, "provider status Not Found") {
+		return false
+	}
+	return strings.Contains(det, "request failed") ||
+		strings.Contains(det, "search failed") ||
+		strings.Contains(det, "fetch failed")
 }
 
 func decodeCache(b []byte) (env cacheEnvelope, ok bool) {

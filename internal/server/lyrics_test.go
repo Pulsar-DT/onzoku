@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"github.com/pulsar-dt/onzoku/internal/db"
 	"github.com/pulsar-dt/onzoku/internal/subsonic"
 	"github.com/pulsar-dt/onzoku/internal/types"
@@ -560,7 +561,7 @@ func newTestLyricsProvider(base, cacheDir string) *lyricsProvider {
 		lrared:   base,
 		netease:  base,
 		client:   &http.Client{Timeout: lyricsProviderTimeout},
-		sem:      make(chan struct{}, 1),
+		sem:      make(chan struct{}, lyricsProviderConcurrency),
 	}
 }
 
@@ -2045,5 +2046,182 @@ func TestParseLyricsAndNeteaseMultiTimestampChronological(t *testing.T) {
 		if np.Lines[i].Start != wantStarts[i] || np.Lines[i].Value != wantVals[i] {
 			t.Fatalf("neteaseToLRC line %d = (%d, %q), want (%d, %q)", i, np.Lines[i].Start, np.Lines[i].Value, wantStarts[i], wantVals[i])
 		}
+	}
+}
+
+func TestLyricsConcurrentEnhancedFetchesRunInParallel(t *testing.T) {
+	// Simulate slow external providers (~250ms per request). With 4 concurrent
+	// semaphore slots and no serialized 1s pacing while slots are available,
+	// 4 overlapping enhanced=true fetches should all return word-synced lyrics
+	// in parallel well under 1.5s instead of starving or timing out.
+	wordYAML := "version: '1.0'\nlines:\n  - text: \"hello world\"\n    start_ms: 1000\n    words:\n      - text: \"hello\"\n        start_ms: 1000\n      - text: \"world\"\n        start_ms: 1500\n"
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/get", func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(250 * time.Millisecond)
+		w.WriteHeader(http.StatusNotFound)
+	})
+	mux.HandleFunc("/api/search", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`[]`))
+	})
+	mux.HandleFunc("/search.json", func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(250 * time.Millisecond)
+		_, _ = w.Write([]byte(`{"hits":[{"isrc":"TESTCONC0001","title":"Parallel Track","artist":"Test Artist","duration":2}]}`))
+	})
+	mux.HandleFunc("/s/TESTCONC0001.json", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"title":"Parallel Track","artist":"Test Artist","duration":2,"sync":"word","page":"/s/TESTCONC0001","files":{"lrc":"/s/TESTCONC0001.lrc","lyricsfile":"/s/TESTCONC0001.lyricsfile.yaml"}}`))
+	})
+	mux.HandleFunc("/s/TESTCONC0001.song.json", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"byModel":false}`))
+	})
+	mux.HandleFunc("/s/TESTCONC0001.lrc", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("[00:01.00] hello world"))
+	})
+	mux.HandleFunc("/s/TESTCONC0001.lyricsfile.yaml", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(wordYAML))
+	})
+	mux.HandleFunc("/eapi/", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	})
+	ts := httptest.NewServer(mux)
+	t.Cleanup(ts.Close)
+
+	p := newLyricsProvider(slog.New(slog.NewTextHandler(io.Discard, nil)), t.TempDir())
+	p.SetBases(ts.URL+"/api/get", ts.URL, ts.URL)
+	if cap(p.sem) != lyricsProviderConcurrency {
+		t.Fatalf("sem capacity = %d, want %d", cap(p.sem), lyricsProviderConcurrency)
+	}
+
+	ctx := ctxWithLyricPref(context.Background(), defaultLyricPrefs())
+	start := time.Now()
+	errs := make(chan string, 4)
+	for i := 0; i < 4; i++ {
+		album := fmt.Sprintf("Album %d", i)
+		go func() {
+			text, file, _, src := p.fetchWithStored(ctx, "Test Artist", "Parallel Track", album, nil, 2, true, storedLyricsContext{
+				Text:   "[00:01.00] embedded line fallback",
+				Source: "embedded",
+				Path:   "/music/parallel.flac",
+			})
+			if !src.WordSync || file == "" || text == "" || src.Source != "lrc.red" {
+				errs <- fmt.Sprintf("album=%s got wordSync=%v source=%q fileLen=%d steps=%+v", album, src.WordSync, src.Source, len(file), src.Steps)
+				return
+			}
+			errs <- ""
+		}()
+	}
+	for i := 0; i < 4; i++ {
+		if msg := <-errs; msg != "" {
+			t.Fatal(msg)
+		}
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("4 concurrent enhanced fetches took %v; expected parallel execution under 2s", elapsed)
+	}
+}
+
+func TestLyricsAcquireTimeoutDoesNotPoisonNegativeCache(t *testing.T) {
+	base, _, _ := startProviderMock(t)
+	cacheDir := t.TempDir()
+	p := newTestLyricsProvider(base, cacheDir)
+	ctx := ctxWithLyricPref(context.Background(), defaultLyricPrefs())
+
+	// Saturate all semaphore slots so acquirePaced times out.
+	for i := 0; i < cap(p.sem); i++ {
+		p.sem <- struct{}{}
+	}
+	shortCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	text, _, _, src := p.fetch(shortCtx, "Test Artist", "Track E", "Album Timeout", nil, 2, true)
+	if text != "" || src.Cached {
+		t.Fatalf("expected busy miss without cache hit, got text=%q src=%+v", text, src)
+	}
+
+	// Verify no negative-cache miss marker was written on disk.
+	cacheFile := p.cachePath("Test Artist", "Track E", "Album Timeout", defaultLyricPrefs(), false)
+	if _, err := os.Stat(cacheFile); err == nil {
+		t.Fatalf("acquirePaced timeout must not write negative-cache marker at %s", cacheFile)
+	}
+
+	// Release all slots and verify the next enhanced=true request fetches word-synced lyrics cleanly.
+	for i := 0; i < cap(p.sem); i++ {
+		<-p.sem
+	}
+	text, file, _, src := p.fetch(ctx, "Test Artist", "Track E", "Album Timeout", nil, 2, true)
+	if text == "" || file == "" || !src.WordSync || src.Source != "lrc.red" {
+		t.Fatalf("post-timeout enhanced fetch = text=%q fileLen=%d src=%+v; want lrc.red word sync", text, len(file), src)
+	}
+}
+
+func TestLyricsEnhancedCheckedCacheAndTransientRetry(t *testing.T) {
+	var redDown atomic.Bool
+	var redHits atomic.Int32
+	wordYAML := "version: '1.0'\nlines:\n  - text: \"word line\"\n    start_ms: 1000\n    words:\n      - text: \"word\"\n        start_ms: 1000\n      - text: \"line\"\n        start_ms: 1400\n"
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/get", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"id":1,"trackName":"Upgrade Track","artistName":"Test Artist","duration":2,"syncedLyrics":"[00:01.00] line only"}`))
+	})
+	mux.HandleFunc("/search.json", func(w http.ResponseWriter, r *http.Request) {
+		redHits.Add(1)
+		if redDown.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		_, _ = w.Write([]byte(`{"hits":[{"isrc":"TESTUPGR0001","title":"Upgrade Track","artist":"Test Artist","duration":2}]}`))
+	})
+	mux.HandleFunc("/s/TESTUPGR0001.json", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"title":"Upgrade Track","artist":"Test Artist","duration":2,"sync":"word","page":"/s/TESTUPGR0001","files":{"lrc":"/s/TESTUPGR0001.lrc","lyricsfile":"/s/TESTUPGR0001.lyricsfile.yaml"}}`))
+	})
+	mux.HandleFunc("/s/TESTUPGR0001.song.json", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"byModel":false}`))
+	})
+	mux.HandleFunc("/s/TESTUPGR0001.lrc", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("[00:01.00] word line"))
+	})
+	mux.HandleFunc("/s/TESTUPGR0001.lyricsfile.yaml", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(wordYAML))
+	})
+	mux.HandleFunc("/eapi/", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	})
+	ts := httptest.NewServer(mux)
+	t.Cleanup(ts.Close)
+
+	p := newTestLyricsProvider(ts.URL, t.TempDir())
+	ctx := ctxWithLyricPref(context.Background(), defaultLyricPrefs())
+
+	// 1. Enhanced request while lrc.red returns 503 falls back to lrclib line-only,
+	//    but must NOT mark EnhancedChecked=true so a later enhanced request retries.
+	redDown.Store(true)
+	text, _, _, src := p.fetch(ctx, "Test Artist", "Upgrade Track", "Album Retry", nil, 2, true)
+	if text == "" || src.WordSync || src.Source != "lrclib" {
+		t.Fatalf("transient 503 fallback = text=%q src=%+v; want lrclib line-only", text, src)
+	}
+	env, ok := p.readCached(ctx, "Test Artist", "Upgrade Track", "Album Retry")
+	if !ok || env.EnhancedChecked {
+		t.Fatalf("transient word provider error should not set EnhancedChecked=true, got ok=%v env=%+v", ok, env)
+	}
+
+	// 2. Once lrc.red recovers, a subsequent enhanced=true request upgrades the cached line entry to word sync.
+	redDown.Store(false)
+	text, file, _, src := p.fetch(ctx, "Test Artist", "Upgrade Track", "Album Retry", nil, 2, true)
+	if text == "" || file == "" || !src.WordSync || src.Source != "lrc.red" {
+		t.Fatalf("recovery upgrade = text=%q fileLen=%d src=%+v; want lrc.red word sync", text, len(file), src)
+	}
+
+	// 3. For a track where enhanced word providers cleanly return no match (404 / empty),
+	//    EnhancedChecked=true is persisted so subsequent enhanced=true requests serve from cache.
+	base, _, mockRedHits := startProviderMock(t)
+	p2 := newTestLyricsProvider(base, t.TempDir())
+	text, _, _, src = p2.fetch(ctx, "Test Artist", "Track T", "Album Clean", nil, 2, true)
+	if text == "" || src.WordSync || src.Source != "lrclib" {
+		t.Fatalf("clean enhanced line-only = text=%q src=%+v", text, src)
+	}
+	redBefore := mockRedHits.Load()
+	text, _, _, src = p2.fetch(ctx, "Test Artist", "Track T", "Album Clean", nil, 2, true)
+	if text == "" || !src.Cached || src.WordSync || src.Source != "lrclib" {
+		t.Fatalf("repeat enhanced after clean check = text=%q src=%+v; want cached lrclib", text, src)
+	}
+	if mockRedHits.Load() != redBefore {
+		t.Fatalf("repeat enhanced after clean check should not re-hit lrc.red (%d -> %d)", redBefore, mockRedHits.Load())
 	}
 }
