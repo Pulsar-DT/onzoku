@@ -195,7 +195,8 @@ func bpmCompatibility(bpmA, bpmB float64) (float64, bool) {
 	rHalf := math.Abs(math.Log2(bpmA / (2.0 * bpmB)))
 	rDouble := math.Abs(math.Log2((2.0 * bpmA) / bpmB))
 	ratio := math.Min(r0, math.Min(rHalf, rDouble))
-	return math.Exp(-math.Pow(ratio/0.22, 2)), true
+	scaled := ratio / 0.22
+	return math.Exp(-(scaled * scaled)), true
 }
 
 func descriptorBlend(embSim float64, anchor, cand db.SonicEmbedding, useDescriptors bool) float64 {
