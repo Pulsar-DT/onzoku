@@ -545,7 +545,7 @@ func (s *Server) buildSonicQuickPicks(
 			continue
 		}
 
-		sampled := buildSeededSonicMix(cands, tracksPerPick-1, rng)
+		sampled := buildSeededSonicMix(cands, sonicArtistKey(anchor), tracksPerPick-1, rng)
 		tracks := make([]*db.TrackModel, 0, 1+len(sampled))
 		tracks = append(tracks, anchor)
 		for _, c := range sampled {
@@ -571,47 +571,8 @@ func (s *Server) buildSonicQuickPicks(
 	return out
 }
 
-func buildSeededSonicMix(cands []sonicCandidate, count int, rng *mathRand.Rand) []sonicCandidate {
-	if count <= 0 || len(cands) == 0 {
-		return nil
-	}
-	if len(cands) <= count {
-		out := make([]sonicCandidate, len(cands))
-		copy(out, cands)
-		sort.Slice(out, func(i, j int) bool {
-			if out[i].distance != out[j].distance {
-				return out[i].distance < out[j].distance
-			}
-			return out[i].t.ID < out[j].t.ID
-		})
-		return out
-	}
-	quartile := len(cands) / 4
-	if quartile < 1 {
-		quartile = 1
-	}
-	if quartile >= count {
-		out := make([]sonicCandidate, count)
-		copy(out, cands[:count])
-		return out
-	}
-	always := append([]sonicCandidate(nil), cands[:quartile]...)
-	rest := cands[quartile:]
-	want := count - len(always)
-	if want > len(rest) {
-		want = len(rest)
-	}
-	perm := rng.Perm(len(rest))
-	for _, idx := range perm[:want] {
-		always = append(always, rest[idx])
-	}
-	sort.Slice(always, func(i, j int) bool {
-		if always[i].distance != always[j].distance {
-			return always[i].distance < always[j].distance
-		}
-		return always[i].t.ID < always[j].t.ID
-	})
-	return always
+func buildSeededSonicMix(cands []sonicCandidate, anchorArtistKey string, count int, rng *mathRand.Rand) []sonicCandidate {
+	return selectDiverseSonicMix(cands, anchorArtistKey, count, rng)
 }
 
 func sampleTopQuartilePlusRandom(ordered []*db.TrackModel, limit int, rng *mathRand.Rand) []*db.TrackModel {

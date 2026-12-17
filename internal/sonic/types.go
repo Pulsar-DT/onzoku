@@ -86,10 +86,11 @@ type AnalysisResult struct {
 
 // SimilarityHit represents a ranked candidate returned by FindSimilar or FindPath.
 type SimilarityHit struct {
-	MediaFileID string  `json:"mediaFileId"`
-	Score       float64 `json:"score"`
-	Mood        string  `json:"mood,omitempty"`
-	Energy      float64 `json:"energy,omitempty"`
-	Brightness  float64 `json:"brightness,omitempty"`
-	BPM         float64 `json:"bpm,omitempty"`
+	MediaFileID  string    `json:"mediaFileId"`
+	Score        float64   `json:"score"`
+	Mood         string    `json:"mood,omitempty"`
+	Energy       float64   `json:"energy,omitempty"`
+	Brightness   float64   `json:"brightness,omitempty"`
+	BPM          float64   `json:"bpm,omitempty"`
+	StdEmbedding []float32 `json:"-"`
 }

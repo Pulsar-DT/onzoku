@@ -1,9 +1,30 @@
 #!/usr/bin/env python3
-"""Onzoku Sonic Analyzer.
+"""Onzoku Sonic Analyzer (v2).
 
-Decodes a 60-second audio slice centered on the track via ffmpeg and extracts
-a 64-dimensional L2-normalized acoustic embedding along with mood, energy,
-brightness, and BPM estimates using only numpy and scipy.
+Decodes up to a 90-second audio slice centered on the track via ffmpeg and
+extracts a 96-dimensional block-normalized acoustic embedding along with mood,
+energy, brightness, and BPM estimates using only numpy and scipy.
+
+Embedding layout (96 dims, 5 block-normalized perceptual families):
+  - Timbre (40 dims, weight 0.40):
+      MFCC c1..c13 mean (13), std (13), delta-MFCC std (13), delta2-MFCC energy (1)
+      computed on loudness-normalized, active-frame-masked log-mel spectrograms
+      (c0 is dropped to remove loudness offset and decorrelate timbral axes).
+  - Spectral Texture & Contrast (18 dims, weight 0.22):
+      7-band octave spectral contrast mean (7) + std (7),
+      centroid mean/std (2), bandwidth mean (1), log-flatness mean (1).
+  - Key-Invariant Harmony & Tonality (16 dims, weight 0.16):
+      6-lag circular chroma autocorrelation (transposition-invariant),
+      Tonnetz 3-circle mean magnitudes (3) + temporal stds (3),
+      chroma entropy (1), chroma flux (1), harmonic-to-percussive ratio (1),
+      low-to-high spectral energy ratio (1).
+  - Rhythm, Tempo & Groove (14 dims, weight 0.14):
+      3-band onset strength mean+std (6),
+      6-band tempogram periodicity profile (6),
+      beat regularity (1), onset peakiness / pulse clarity (1).
+  - Dynamics & Energy Envelope (8 dims, weight 0.08):
+      raw log-RMS mean/std (2), crest factor (1), ZCR mean/std (2),
+      rolloff mean/std (2), sub-bass ratio (1).
 
 Usage:
     analyzer.py <audio_file_path> [duration_seconds]
@@ -20,16 +41,19 @@ import sys
 from typing import Any
 
 import numpy as np
-from scipy.fft import rfft, rfftfreq
+from scipy.fft import dct, rfft, rfftfreq
+from scipy.ndimage import median_filter
 from scipy.signal import get_window
 
 SAMPLE_RATE = 22050
-SLICE_SECONDS = 60.0
+SLICE_SECONDS = 90.0
 FRAME_SIZE = 2048
 HOP_SIZE = 512
-N_MELS = 20
+N_MELS = 40
+N_MFCC = 13  # c1..c13 (c0 dropped)
 N_CHROMA = 12
-EMBEDDING_DIMS = 64  # 40 (20 mel mean+std) + 12 (chroma) + 10 (spectral/rms/zcr) + 2 (bpm + onset_reg)
+N_CONTRAST_BANDS = 7
+EMBEDDING_DIMS = 96
 
 
 def probe_duration(path: str) -> float:
@@ -102,7 +126,6 @@ def decode_audio(path: str, duration: float = 0.0) -> np.ndarray:
     if samples.size == 0:
         raise RuntimeError("decoded audio is empty")
 
-    # Sanitize any non-finite samples.
     if not np.all(np.isfinite(samples)):
         samples = np.nan_to_num(samples, nan=0.0, posinf=0.0, neginf=0.0)
 
@@ -117,8 +140,14 @@ def mel_to_hz(mel: np.ndarray | float) -> np.ndarray | float:
     return 700.0 * (10.0 ** (np.asarray(mel, dtype=np.float64) / 2595.0) - 1.0)
 
 
-def build_mel_filterbank(sr: int, n_fft: int, n_mels: int, fmin: float = 30.0, fmax: float | None = None) -> np.ndarray:
-    """Build a triangular mel filterbank of shape (n_mels, n_fft // 2 + 1)."""
+def build_mel_filterbank(
+    sr: int,
+    n_fft: int,
+    n_mels: int,
+    fmin: float = 30.0,
+    fmax: float | None = None,
+) -> np.ndarray:
+    """Build a Slaney-normalized triangular mel filterbank of shape (n_mels, n_fft // 2 + 1)."""
     if fmax is None:
         fmax = sr / 2.0
     freqs = rfftfreq(n_fft, d=1.0 / sr)
@@ -134,72 +163,173 @@ def build_mel_filterbank(sr: int, n_fft: int, n_mels: int, fmin: float = 30.0, f
         if f_right > f_center:
             down = (f_right - freqs) / (f_right - f_center)
             fb[m] = np.where((freqs > f_center) & (freqs <= f_right), down, fb[m])
-    # Slaney-style area normalization
     enorm = 2.0 / np.maximum(hz_points[2 : n_mels + 2] - hz_points[:n_mels], 1e-9)
     fb *= enorm[:, np.newaxis]
     return fb
 
 
 def build_chroma_filterbank(sr: int, n_fft: int, n_chroma: int = 12) -> np.ndarray:
-    """Map FFT bins (50 Hz .. 5000 Hz) onto 12 pitch classes."""
+    """Map FFT bins (65 Hz .. 4200 Hz) onto 12 pitch classes with Gaussian bin weighting."""
     freqs = rfftfreq(n_fft, d=1.0 / sr)
     cb = np.zeros((n_chroma, freqs.size), dtype=np.float64)
-    valid = (freqs >= 50.0) & (freqs <= 5000.0)
-    midi = 69.0 + 12.0 * np.log2(np.maximum(freqs[valid], 1e-9) / 440.0)
-    pitch_class = np.mod(np.round(midi).astype(int), n_chroma)
+    valid = (freqs >= 65.0) & (freqs <= 4200.0)
+    valid_freqs = freqs[valid]
     valid_indices = np.nonzero(valid)[0]
-    for idx, pc in zip(valid_indices, pitch_class):
-        cb[pc, idx] = 1.0
+    midi = 69.0 + 12.0 * np.log2(np.maximum(valid_freqs, 1e-9) / 440.0)
+    # Emphasize musical mid-range octaves (centered around ~440 Hz / MIDI 69)
+    oct_weight = np.exp(-0.5 * ((midi - 69.0) / 24.0) ** 2)
+    pitch_class = np.mod(np.round(midi).astype(int), n_chroma)
+    for idx, pc, w in zip(valid_indices, pitch_class, oct_weight):
+        cb[pc, idx] += w
     row_sums = cb.sum(axis=1, keepdims=True)
-    cb = np.divide(cb, np.maximum(row_sums, 1.0))
+    cb = np.divide(cb, np.maximum(row_sums, 1e-9))
     return cb
+
+
+def build_contrast_bands(sr: int, n_fft: int) -> list[np.ndarray]:
+    """Precompute FFT bin index arrays for 7 octave spectral contrast bands."""
+    freqs = rfftfreq(n_fft, d=1.0 / sr)
+    edges = [30.0, 200.0, 400.0, 800.0, 1600.0, 3200.0, 6400.0, sr / 2.0]
+    bands: list[np.ndarray] = []
+    for i in range(N_CONTRAST_BANDS):
+        lo, hi = edges[i], edges[i + 1]
+        if i == N_CONTRAST_BANDS - 1:
+            idx = np.nonzero((freqs >= lo) & (freqs <= hi))[0]
+        else:
+            idx = np.nonzero((freqs >= lo) & (freqs < hi))[0]
+        bands.append(idx)
+    return bands
+
+
+def build_tonnetz_basis() -> np.ndarray:
+    """Build Harte et al. (2006) 6x12 Tonnetz projection matrix (fifths, minor 3rds, major 3rds)."""
+    k = np.arange(N_CHROMA, dtype=np.float64)
+    basis = np.zeros((6, N_CHROMA), dtype=np.float64)
+    basis[0] = np.sin(k * (7.0 * math.pi / 6.0))
+    basis[1] = np.cos(k * (7.0 * math.pi / 6.0))
+    basis[2] = np.sin(k * (3.0 * math.pi / 2.0))
+    basis[3] = np.cos(k * (3.0 * math.pi / 2.0))
+    basis[4] = 0.5 * np.sin(k * (2.0 * math.pi / 3.0))
+    basis[5] = 0.5 * np.cos(k * (2.0 * math.pi / 3.0))
+    return basis
 
 
 _MEL_FB = build_mel_filterbank(SAMPLE_RATE, FRAME_SIZE, N_MELS)
 _CHROMA_FB = build_chroma_filterbank(SAMPLE_RATE, FRAME_SIZE, N_CHROMA)
+_CONTRAST_BANDS = build_contrast_bands(SAMPLE_RATE, FRAME_SIZE)
+_TONNETZ_BASIS = build_tonnetz_basis()
 _WINDOW = get_window("hann", FRAME_SIZE, fftbins=True).astype(np.float64)
 _FREQS = rfftfreq(FRAME_SIZE, d=1.0 / SAMPLE_RATE)
 
+# Precomputed frequency masks for multi-band energy/onset ratios
+_MASK_SUBBASS = (_FREQS >= 20.0) & (_FREQS < 100.0)
+_MASK_LOW = (_FREQS >= 30.0) & (_FREQS < 250.0)
+_MASK_MID = (_FREQS >= 250.0) & (_FREQS < 2000.0)
+_MASK_HIGH = _FREQS >= 2000.0
 
-def estimate_tempo_and_regularity(log_mel: np.ndarray) -> tuple[float, float]:
-    """Estimate BPM (60..190) and onset regularity (0..1) via onset-envelope autocorrelation."""
-    if log_mel.shape[0] < 8:
-        return 100.0, 0.0
 
-    # Spectral flux onset envelope
-    diff = np.diff(log_mel, axis=0)
-    onset = np.maximum(diff, 0.0).mean(axis=1)
-    onset = onset - onset.mean()
-    std = float(onset.std())
+def _block_normalize(vec: np.ndarray, weight: float) -> np.ndarray:
+    """Sanitize, L2-normalize a feature block, and scale by sqrt(weight)."""
+    v = np.nan_to_num(vec.astype(np.float64, copy=False), nan=0.0, posinf=0.0, neginf=0.0)
+    norm = float(np.linalg.norm(v))
+    if norm > 1e-12:
+        v = v / norm
+    return v * math.sqrt(weight)
+
+
+def compute_spectral_contrast(spec: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Compute 7-band octave spectral contrast (peak - valley in log-magnitude)."""
+    n_frames = spec.shape[0]
+    contrast = np.zeros((n_frames, N_CONTRAST_BANDS), dtype=np.float64)
+    for b, idx in enumerate(_CONTRAST_BANDS):
+        if idx.size == 0:
+            continue
+        sub = np.sort(spec[:, idx], axis=1)
+        q = max(1, int(round(0.2 * idx.size)))
+        valley = np.mean(sub[:, :q], axis=1) + 1e-8
+        peak = np.mean(sub[:, -q:], axis=1) + 1e-8
+        contrast[:, b] = np.log10(peak / valley)
+    return np.mean(contrast, axis=0), np.std(contrast, axis=0)
+
+
+def compute_rhythm_features(log_mel: np.ndarray) -> tuple[float, float, float, np.ndarray, np.ndarray]:
+    """Estimate BPM, beat regularity, onset peakiness, 3-band onset stats (6), and 6-band tempogram."""
+    n_frames = log_mel.shape[0]
+    empty_bands = np.zeros(6, dtype=np.float64)
+    empty_tempo = np.zeros(6, dtype=np.float64)
+    if n_frames < 12:
+        return 100.0, 0.0, 0.0, empty_bands, empty_tempo
+
+    # Positive half-wave rectified spectral flux per mel band
+    flux = np.maximum(np.diff(log_mel, axis=0), 0.0)
+
+    # Split 40 mel bands into low (0..10), mid (10..26), high (26..40)
+    low_onset = np.mean(flux[:, :10], axis=1)
+    mid_onset = np.mean(flux[:, 10:26], axis=1)
+    high_onset = np.mean(flux[:, 26:], axis=1)
+    band_stats = np.array(
+        [
+            float(np.mean(low_onset)),
+            float(np.std(low_onset)),
+            float(np.mean(mid_onset)),
+            float(np.std(mid_onset)),
+            float(np.mean(high_onset)),
+            float(np.std(high_onset)),
+        ],
+        dtype=np.float64,
+    )
+
+    onset = np.mean(flux, axis=1)
+    med = float(np.median(onset)) + 1e-6
+    p95 = float(np.percentile(onset, 95))
+    peakiness = float(np.clip((p95 / med - 1.0) / 8.0, 0.0, 1.0))
+
+    onset_centered = onset - float(np.mean(onset))
+    std = float(np.std(onset_centered))
     if std < 1e-9:
-        return 90.0, 0.0
-    onset = onset / std
+        return 90.0, 0.0, peakiness, band_stats, empty_tempo
+    onset_norm = onset_centered / std
 
-    n = onset.size
-    ac = np.correlate(onset, onset, mode="full")[n - 1 :]
+    n = onset_norm.size
+    ac = np.correlate(onset_norm, onset_norm, mode="full")[n - 1 :]
     if ac[0] <= 1e-9:
-        return 90.0, 0.0
+        return 90.0, 0.0, peakiness, band_stats, empty_tempo
     ac = ac / ac[0]
 
     frames_per_sec = SAMPLE_RATE / HOP_SIZE
-    min_bpm, max_bpm = 60.0, 190.0
+    min_bpm, max_bpm = 60.0, 195.0
     min_lag = max(1, int(round(frames_per_sec * 60.0 / max_bpm)))
     max_lag = min(ac.size - 1, int(round(frames_per_sec * 60.0 / min_bpm)))
     if max_lag <= min_lag:
-        return 100.0, 0.0
+        return 100.0, 0.0, peakiness, band_stats, empty_tempo
 
-    region = ac[min_lag : max_lag + 1]
-    # Mild perceptual prior favoring ~115 BPM
-    lags = np.arange(min_lag, max_lag + 1, dtype=np.float64)
-    bpms = 60.0 * frames_per_sec / lags
-    prior = np.exp(-0.5 * ((np.log2(bpms / 115.0)) / 0.85) ** 2)
-    weighted = region * prior
+    # 6-band tempogram profile (max positive autocorrelation in each BPM band)
+    tempo_edges = [(60.0, 75.0), (75.0, 95.0), (95.0, 115.0), (115.0, 135.0), (135.0, 160.0), (160.0, 195.0)]
+    tempogram = np.zeros(6, dtype=np.float64)
+    for i, (b_lo, b_hi) in enumerate(tempo_edges):
+        l_lo = max(1, int(round(frames_per_sec * 60.0 / b_hi)))
+        l_hi = min(ac.size - 1, int(round(frames_per_sec * 60.0 / b_lo)))
+        if l_hi >= l_lo:
+            tempogram[i] = float(np.clip(np.max(ac[l_lo : l_hi + 1]), 0.0, 1.0))
+
+    # Harmonic-comb weighted BPM estimation (reduces octave errors)
+    lags = np.arange(min_lag, max_lag + 1, dtype=np.int64)
+    bpms = 60.0 * frames_per_sec / lags.astype(np.float64)
+    region = np.maximum(ac[lags], 0.0)
+    comb = region.copy()
+    for mult, w in ((2, 0.35), (3, 0.15)):
+        hlags = lags * mult
+        valid_h = hlags < ac.size
+        comb[valid_h] += w * np.maximum(ac[hlags[valid_h]], 0.0)
+
+    prior = np.exp(-0.5 * ((np.log2(bpms / 118.0)) / 0.80) ** 2)
+    weighted = comb * prior
 
     best_idx = int(np.argmax(weighted))
-    best_lag = min_lag + best_idx
+    best_lag = int(lags[best_idx])
     bpm = float(60.0 * frames_per_sec / best_lag)
     regularity = float(np.clip(region[best_idx], 0.0, 1.0))
-    return bpm, regularity
+    return bpm, regularity, peakiness, band_stats, tempogram
 
 
 def classify_mood(
@@ -229,90 +359,213 @@ def classify_mood(
 
 
 def analyze_samples(samples: np.ndarray) -> dict[str, Any]:
-    """Compute the 64-dim embedding and scalar audio descriptors."""
+    """Compute the 96-dim acoustic embedding and scalar audio descriptors."""
     if samples.size < FRAME_SIZE:
         samples = np.pad(samples, (0, FRAME_SIZE - samples.size))
 
-    # Frame the signal with stride tricks
+    # Measure raw loudness/dynamics BEFORE RMS normalization
     n_frames = 1 + (samples.size - FRAME_SIZE) // HOP_SIZE
     stride = samples.strides[0]
-    frames = np.lib.stride_tricks.as_strided(
+    raw_frames = np.lib.stride_tricks.as_strided(
         samples,
         shape=(n_frames, FRAME_SIZE),
         strides=(HOP_SIZE * stride, stride),
     ).astype(np.float64, copy=False)
 
-    # Time-domain features: RMS & ZCR
-    rms = np.sqrt(np.mean(frames * frames, axis=1) + 1e-12)
+    raw_rms = np.sqrt(np.mean(raw_frames * raw_frames, axis=1) + 1e-12)
+    raw_peak = np.max(np.abs(raw_frames), axis=1) + 1e-12
+    rms_mean = float(np.mean(raw_rms))
+    rms_std = float(np.std(raw_rms))
+    crest_factor = float(np.median(raw_peak / (raw_rms + 1e-6)))
+
+    # Loudness-normalize waveform to target RMS = 0.1 so timbre isn't skewed by mastering volume
+    global_rms = float(np.sqrt(np.mean(samples.astype(np.float64) ** 2) + 1e-12))
+    if global_rms > 1e-5:
+        norm_samples = (samples.astype(np.float64) * (0.1 / global_rms)).astype(np.float64)
+    else:
+        norm_samples = samples.astype(np.float64)
+
+    n_stride = norm_samples.strides[0]
+    frames = np.lib.stride_tricks.as_strided(
+        norm_samples,
+        shape=(n_frames, FRAME_SIZE),
+        strides=(HOP_SIZE * n_stride, n_stride),
+    )
+
+    # Active-frame mask (ignore near-silent intros/outros/pauses when computing timbre & harmony)
+    frame_rms = np.sqrt(np.mean(frames * frames, axis=1) + 1e-12)
+    rms_thresh = max(1e-4, float(np.median(frame_rms)) * 0.12)
+    active = frame_rms >= rms_thresh
+    if int(np.sum(active)) < max(8, n_frames // 10):
+        active = np.ones(n_frames, dtype=bool)
+
     signs = np.signbit(frames)
     zcr = np.mean(signs[:, 1:] != signs[:, :-1], axis=1)
 
-    # STFT power spectrum
+    # STFT magnitude and power spectra
     windowed = frames * _WINDOW[np.newaxis, :]
     spec = np.abs(rfft(windowed, axis=1))
     power = spec * spec
     mag_sum = np.sum(spec, axis=1) + 1e-12
 
-    # 1) 20 log-mel bands (mean + std = 40 dims)
+    # 1) Block 1: Timbre via MFCC c1..c13 + delta-MFCC (40 dims, weight 0.40)
     mel_spec = power @ _MEL_FB.T
-    log_mel = np.log1p(mel_spec)
-    mel_mean = np.mean(log_mel, axis=0)
-    mel_std = np.std(log_mel, axis=0)
+    log_mel = np.log(mel_spec + 1e-6)
+    mfcc_all = dct(log_mel, type=2, axis=1, norm="ortho")[:, 1 : N_MFCC + 1]  # drop c0
 
-    # Scale log-mel features to roughly unit variance range
-    mel_mean_s = mel_mean / 5.0
-    mel_std_s = mel_std / 2.5
+    mfcc_active = mfcc_all[active]
+    mfcc_mean = np.mean(mfcc_active, axis=0)
+    mfcc_std = np.std(mfcc_active, axis=0)
 
-    # 2) 12-bin chroma (12 dims)
-    chroma = power @ _CHROMA_FB.T
-    chroma_norm = chroma / (np.sum(chroma, axis=1, keepdims=True) + 1e-12)
-    chroma_mean = np.mean(chroma_norm, axis=0)
+    if mfcc_all.shape[0] >= 5:
+        delta1 = (mfcc_all[2:] - mfcc_all[:-2]) * 0.5
+        delta1_active = delta1[active[1:-1]] if np.any(active[1:-1]) else delta1
+        delta_std = np.std(delta1_active, axis=0)
+        delta2 = (delta1[2:] - delta1[:-2]) * 0.5
+        delta2_energy = float(np.mean(np.abs(delta2)))
+    else:
+        delta_std = np.zeros(N_MFCC, dtype=np.float64)
+        delta2_energy = 0.0
 
-    # 3) Spectral + ZCR + RMS features (10 dims)
+    # Balance scales inside timbre block (mfcc_mean has larger variance than std/delta)
+    timbre_raw = np.concatenate([
+        mfcc_mean / 15.0,
+        mfcc_std / 8.0,
+        delta_std / 3.0,
+        np.array([delta2_energy / 2.0], dtype=np.float64),
+    ])
+    timbre_block = _block_normalize(timbre_raw, 0.40)
+
+    # 2) Block 2: Spectral Texture & Contrast (18 dims, weight 0.22)
+    spec_active = spec[active]
+    power_active = power[active]
+    mag_sum_active = mag_sum[active]
+
+    contrast_mean, contrast_std = compute_spectral_contrast(spec_active)
+
     nyquist = SAMPLE_RATE / 2.0
-    centroid = (spec @ _FREQS) / mag_sum
+    centroid = (spec_active @ _FREQS) / mag_sum_active
     centroid_norm = centroid / nyquist
 
     diff_sq = (_FREQS[np.newaxis, :] - centroid[:, np.newaxis]) ** 2
-    bandwidth = np.sqrt(np.sum(spec * diff_sq, axis=1) / mag_sum + 1e-12)
+    bandwidth = np.sqrt(np.sum(spec_active * diff_sq, axis=1) / mag_sum_active + 1e-12)
     bandwidth_norm = bandwidth / nyquist
 
-    cum_power = np.cumsum(power, axis=1)
-    total_power = cum_power[:, -1:] + 1e-12
-    rolloff_idx = np.argmax(cum_power >= 0.85 * total_power, axis=1)
+    geo_mean = np.exp(np.mean(np.log(power_active + 1e-12), axis=1))
+    arith_mean = np.mean(power_active, axis=1) + 1e-12
+    flatness = np.clip(geo_mean / arith_mean, 0.0, 1.0)
+    log_flatness = float(np.mean(np.log10(flatness + 1e-4))) / 4.0  # approx [-1, 0]
+
+    texture_raw = np.concatenate([
+        contrast_mean / 2.5,
+        contrast_std / 1.0,
+        np.array(
+            [
+                float(np.mean(centroid_norm)) * 2.0,
+                float(np.std(centroid_norm)) * 4.0,
+                float(np.mean(bandwidth_norm)) * 2.0,
+                log_flatness,
+            ],
+            dtype=np.float64,
+        ),
+    ])
+    texture_block = _block_normalize(texture_raw, 0.22)
+
+    # 3) Block 3: Key-Invariant Harmony & Tonality (16 dims, weight 0.16)
+    chroma = power_active @ _CHROMA_FB.T
+    chroma_norm = chroma / (np.sum(chroma, axis=1, keepdims=True) + 1e-12)
+    chroma_mean = np.mean(chroma_norm, axis=0)
+    # Circular autocorrelation lags 1..6 (completely transposition-invariant!)
+    chroma_centered = chroma_mean - np.mean(chroma_mean)
+    chroma_var = float(np.sum(chroma_centered * chroma_centered)) + 1e-12
+    chroma_ac = np.array(
+        [float(np.sum(chroma_centered * np.roll(chroma_centered, lag)) / chroma_var) for lag in range(1, 7)],
+        dtype=np.float64,
+    )
+
+    # Tonnetz projection (6D -> 3 circle magnitudes + 3 circle temporal stds, all key-invariant)
+    tonnetz = chroma_norm @ _TONNETZ_BASIS.T  # (n_active, 6)
+    tonnetz_mags = np.array(
+        [
+            float(np.mean(np.hypot(tonnetz[:, 0], tonnetz[:, 1]))),
+            float(np.mean(np.hypot(tonnetz[:, 2], tonnetz[:, 3]))),
+            float(np.mean(np.hypot(tonnetz[:, 4], tonnetz[:, 5]))),
+        ],
+        dtype=np.float64,
+    )
+    tonnetz_stds = np.array(
+        [
+            float(np.std(tonnetz[:, 0]) + np.std(tonnetz[:, 1])),
+            float(np.std(tonnetz[:, 2]) + np.std(tonnetz[:, 3])),
+            float(np.std(tonnetz[:, 4]) + np.std(tonnetz[:, 5])),
+        ],
+        dtype=np.float64,
+    )
+
+    # Chroma entropy (low = pure tonal chords, high = noisy/atonal)
+    chroma_ent = float(-np.sum(chroma_mean * np.log(chroma_mean + 1e-12)) / math.log(N_CHROMA))
+    # Chroma temporal flux (chord progression rate)
+    chroma_flux = float(np.mean(np.linalg.norm(np.diff(chroma_norm, axis=0), axis=1))) if chroma_norm.shape[0] > 1 else 0.0
+
+    # Harmonic-to-percussive ratio via fast median filtering on 40-band mel magnitude
+    mel_mag = np.sqrt(np.maximum(mel_spec, 0.0))
+    if mel_mag.shape[0] >= 17:
+        harm_mel = median_filter(mel_mag, size=(17, 1))
+        perc_mel = median_filter(mel_mag, size=(1, 9))
+        h_energy = float(np.sum(harm_mel * harm_mel))
+        p_energy = float(np.sum(perc_mel * perc_mel))
+        hpr = h_energy / (h_energy + p_energy + 1e-12)
+    else:
+        hpr = 0.5
+
+    # Low-to-high energy ratio (bass warmth vs treble brightness)
+    total_pow = float(np.sum(power_active)) + 1e-12
+    low_pow = float(np.sum(power_active[:, _MASK_LOW]))
+    high_pow = float(np.sum(power_active[:, _MASK_HIGH]))
+    low_high_ratio = math.log10((low_pow + 1e-9) / (high_pow + 1e-9)) / 3.0
+
+    harmony_raw = np.concatenate([
+        chroma_ac,
+        tonnetz_mags * 2.0,
+        tonnetz_stds * 2.0,
+        np.array([chroma_ent, chroma_flux * 3.0, hpr * 2.0 - 1.0, low_high_ratio], dtype=np.float64),
+    ])
+    harmony_block = _block_normalize(harmony_raw, 0.16)
+
+    # 4) Block 4: Rhythm, Tempo & Groove (14 dims, weight 0.14)
+    bpm, onset_reg, peakiness, band_onset_stats, tempogram = compute_rhythm_features(log_mel)
+    rhythm_raw = np.concatenate([
+        band_onset_stats / 1.5,
+        tempogram * 1.5,
+        np.array([onset_reg, peakiness], dtype=np.float64),
+    ])
+    rhythm_block = _block_normalize(rhythm_raw, 0.14)
+
+    # 5) Block 5: Dynamics & Energy Envelope (8 dims, weight 0.08)
+    cum_power = np.cumsum(power_active, axis=1)
+    total_frame_power = cum_power[:, -1:] + 1e-12
+    rolloff_idx = np.argmax(cum_power >= 0.85 * total_frame_power, axis=1)
     rolloff_norm = _FREQS[rolloff_idx] / nyquist
 
-    geo_mean = np.exp(np.mean(np.log(power + 1e-12), axis=1))
-    arith_mean = np.mean(power, axis=1) + 1e-12
-    flatness = np.clip(geo_mean / arith_mean, 0.0, 1.0)
+    sub_bass_ratio = float(np.sum(power_active[:, _MASK_SUBBASS]) / total_pow)
+    zcr_active = zcr[active]
 
-    spectral_vec = np.array(
+    dynamics_raw = np.array(
         [
-            float(np.mean(centroid_norm)),
-            float(np.std(centroid_norm)),
-            float(np.mean(bandwidth_norm)),
-            float(np.std(bandwidth_norm)),
-            float(np.mean(rolloff_norm)),
-            float(np.mean(flatness)),
-            float(np.mean(zcr)),
-            float(np.std(zcr)),
-            float(np.mean(rms)),
-            float(np.std(rms)),
+            math.log10(rms_mean + 1e-4) / 4.0,
+            math.log10(rms_std + 1e-4) / 4.0,
+            min(crest_factor, 15.0) / 10.0,
+            float(np.mean(zcr_active)) * 3.0,
+            float(np.std(zcr_active)) * 5.0,
+            float(np.mean(rolloff_norm)) * 1.5,
+            float(np.std(rolloff_norm)) * 3.0,
+            sub_bass_ratio * 3.0,
         ],
         dtype=np.float64,
     )
+    dynamics_block = _block_normalize(dynamics_raw, 0.08)
 
-    # 4) Tempo / BPM + onset regularity (2 dims)
-    bpm, onset_reg = estimate_tempo_and_regularity(log_mel)
-    rhythm_vec = np.array(
-        [
-            float(np.clip(bpm / 200.0, 0.0, 1.0)),
-            float(np.clip(onset_reg, 0.0, 1.0)),
-        ],
-        dtype=np.float64,
-    )
-
-    vec = np.concatenate([mel_mean_s, mel_std_s, chroma_mean, spectral_vec, rhythm_vec])
+    vec = np.concatenate([timbre_block, texture_block, harmony_block, rhythm_block, dynamics_block])
     assert vec.size == EMBEDDING_DIMS, f"expected {EMBEDDING_DIMS} dims, got {vec.size}"
 
     vec = np.nan_to_num(vec, nan=0.0, posinf=0.0, neginf=0.0)
@@ -320,9 +573,7 @@ def analyze_samples(samples: np.ndarray) -> dict[str, Any]:
     if norm > 1e-12:
         vec = vec / norm
 
-    # Summary descriptors
-    rms_mean = float(np.mean(rms))
-    rms_std = float(np.std(rms))
+    # Summary descriptors (preserving calibrated [0..1] ranges and 8 canonical moods)
     energy = float(np.clip((rms_mean / 0.25) * 0.75 + onset_reg * 0.25, 0.0, 1.0))
     brightness = float(np.clip(float(np.mean(centroid_norm)) * 2.2, 0.0, 1.0))
     mean_flatness = float(np.mean(flatness))

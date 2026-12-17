@@ -629,3 +629,31 @@ func TestSonicStatusLibraryStats(t *testing.T) {
 		}
 	}
 }
+
+func TestSelectDiverseSonicMixEnforcesAlbumAndArtistVariety(t *testing.T) {
+	// 5 tracks from the same album/artist slightly closer, plus 5 diverse tracks nearly as close.
+	cands := []sonicCandidate{
+		{t: &db.TrackModel{ID: "same-1", Artist: "Same Artist", Album: "Same Album"}, distance: 0.05, vec: []float32{0.99, 0.14, 0, 0}},
+		{t: &db.TrackModel{ID: "same-2", Artist: "Same Artist", Album: "Same Album"}, distance: 0.06, vec: []float32{0.99, 0.13, 0, 0}},
+		{t: &db.TrackModel{ID: "same-3", Artist: "Same Artist", Album: "Same Album"}, distance: 0.07, vec: []float32{0.98, 0.15, 0, 0}},
+		{t: &db.TrackModel{ID: "same-4", Artist: "Same Artist", Album: "Same Album"}, distance: 0.08, vec: []float32{0.98, 0.16, 0, 0}},
+		{t: &db.TrackModel{ID: "div-1", Artist: "Artist B", Album: "Album B"}, distance: 0.10, vec: []float32{0.90, 0.43, 0, 0}},
+		{t: &db.TrackModel{ID: "div-2", Artist: "Artist C", Album: "Album C"}, distance: 0.11, vec: []float32{0.85, 0.0, 0.52, 0}},
+		{t: &db.TrackModel{ID: "div-3", Artist: "Artist D", Album: "Album D"}, distance: 0.12, vec: []float32{0.82, 0.0, 0.0, 0.57}},
+		{t: &db.TrackModel{ID: "div-4", Artist: "Artist E", Album: "Album E"}, distance: 0.13, vec: []float32{0.80, 0.35, 0.35, 0.33}},
+	}
+
+	got := selectDiverseSonicMix(cands, "name:same artist", 5, nil)
+	if len(got) != 5 {
+		t.Fatalf("len(got) = %d, want 5", len(got))
+	}
+	sameCount := 0
+	for _, c := range got {
+		if c.t.Artist == "Same Artist" {
+			sameCount++
+		}
+	}
+	if sameCount > 1 {
+		t.Fatalf("expected at most 1 track from anchor's own artist/album in top 5, got %d (%+v)", sameCount, got)
+	}
+}
