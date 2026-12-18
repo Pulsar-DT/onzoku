@@ -121,10 +121,6 @@ func (s *Server) authClientIP(r *http.Request) string {
 	return clientIPFromRequest(r, s.trustedProxyPrefixes())
 }
 
-func authClientIP(r *http.Request) string {
-	return clientIPFromRequest(r, nil)
-}
-
 func clientIPFromRequest(r *http.Request, trusted []netip.Prefix) string {
 	if r == nil || r.RemoteAddr == "" {
 		return ""

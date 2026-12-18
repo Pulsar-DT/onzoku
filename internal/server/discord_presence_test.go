@@ -713,7 +713,9 @@ func TestSharedSessionSoloHostDiscordRPCJoinButton(t *testing.T) {
 	}
 
 	// 2. Non-HTTPS / LAN PublicURL -> buttons and metadata omitted.
+	srv.settingsMu.Lock()
 	srv.config.PublicURL = "http://192.168.1.50:4533"
+	srv.settingsMu.Unlock()
 	srv.syncDiscordPresenceForSession(ctx, sess)
 	actLAN := readOP3()
 	if actLAN.Party != nil || len(actLAN.Buttons) != 0 || actLAN.Metadata != nil {

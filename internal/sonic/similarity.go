@@ -140,12 +140,8 @@ func standardizeUnit(v []float32, stats corpusStats) []float32 {
 	return out
 }
 
-// meanTopKSimilarity computes the mean of the top-k dot products between target
-// and refVectors (excluding selfIdx if >= 0). Used for CSLS hubness reduction.
-func meanTopKSimilarity(target []float32, refVectors [][]float32, selfIdx, k int) float64 {
-	return meanTopKSimilarityExcluding(target, refVectors, selfIdx, -1, k)
-}
-
+// meanTopKSimilarityExcluding computes the mean of the top-k dot products
+// between target and refVectors (excluding skipA/skipB if >= 0). Used for CSLS hubness reduction.
 func meanTopKSimilarityExcluding(target []float32, refVectors [][]float32, skipA, skipB, k int) float64 {
 	if k <= 0 || len(refVectors) == 0 {
 		return 0
