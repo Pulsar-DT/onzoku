@@ -2,7 +2,6 @@ package db
 
 import (
 	"context"
-	"database/sql"
 	"sort"
 	"strings"
 	"unicode"
@@ -247,6 +246,8 @@ func (r *SearchRepo) fuzzySearch(
 	ctx context.Context,
 	tokens []string,
 	itemType string,
+	accessSQL string,
+	accessArgs []any,
 	seen map[string]struct{},
 	need int,
 	skipOffset int,
@@ -268,15 +269,26 @@ func (r *SearchRepo) fuzzySearch(
 		return nil, nil
 	}
 
-	var (
-		rows *sql.Rows
-		err  error
-	)
+	var b strings.Builder
+	args := make([]any, 0, 1+len(accessArgs))
+	b.WriteString(`SELECT item_id, item_type, text_content FROM search_index`)
+	hasWhere := false
 	if itemType != "" {
-		rows, err = r.db.QueryContext(ctx, `SELECT item_id, item_type, text_content FROM search_index WHERE item_type = ?`, itemType)
-	} else {
-		rows, err = r.db.QueryContext(ctx, `SELECT item_id, item_type, text_content FROM search_index`)
+		b.WriteString(` WHERE item_type = ?`)
+		args = append(args, itemType)
+		hasWhere = true
 	}
+	if accessSQL != "" {
+		if hasWhere {
+			b.WriteString(` AND (`)
+		} else {
+			b.WriteString(` WHERE (`)
+		}
+		b.WriteString(accessSQL)
+		b.WriteByte(')')
+		args = append(args, accessArgs...)
+	}
+	rows, err := r.db.QueryContext(ctx, b.String(), args...)
 	if err != nil {
 		return nil, err
 	}

@@ -169,6 +169,9 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	view(mux, "/rest/onzoku/getQuickPicks", s.authenticated(subsonic.PermNone, s.onzokuGetQuickPicksHandler))
 	view(mux, "/rest/onzoku/stats", s.authenticated(subsonic.PermNone, s.onzokuStatsHandler))
 	view(mux, "/rest/onzoku/smartPlaylist", s.authenticated(subsonic.PermPlaylist, s.onzokuSmartPlaylistHandler))
+	view(mux, "/rest/onzoku/smartPlaylist/preview", s.authenticated(subsonic.PermPlaylist, s.onzokuSmartPlaylistPreviewHandler))
+	view(mux, "/rest/onzoku/playlist/export.m3u8", s.authenticated(subsonic.PermPlaylist, s.onzokuPlaylistExportM3U8Handler))
+	view(mux, "/rest/onzoku/playlist/import.m3u8", s.authenticated(subsonic.PermPlaylist, s.onzokuPlaylistImportM3U8Handler))
 
 	view(mux, "/rest/onzoku/sessions", s.authenticated(subsonic.PermNone, s.onzokuSessionsListHandler))
 	view(mux, "/rest/onzoku/sessions/create", s.authenticated(subsonic.PermNone, s.onzokuSessionsCreateHandler))
@@ -214,6 +217,10 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	view(mux, "/rest/onzoku/sonic/config", s.authenticated(subsonic.PermAdmin, s.sonicConfigHandler))
 	view(mux, "/rest/onzoku/sonic/analyze", s.authenticated(subsonic.PermNone, s.sonicAnalyzeHandler))
 	view(mux, "/rest/onzoku/sonic/stop", s.authenticated(subsonic.PermAdmin, s.sonicStopHandler))
+
+	mux.HandleFunc("/healthz", s.healthzHandler)
+	mux.HandleFunc("/readyz", s.readyzHandler)
+	mux.HandleFunc("/metrics", s.metricsHandler)
 
 	mux.Handle("/", webclient.Handler(s.config.WebDir, "Onzoku"))
 }

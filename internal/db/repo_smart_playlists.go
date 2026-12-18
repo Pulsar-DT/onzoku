@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -45,11 +46,14 @@ type SmartPlaylistCondition struct {
 	Value RuleValue `json:"value"`
 }
 
-// SmartPlaylistRules defines the match mode and condition list for a smart playlist.
+// SmartPlaylistRules defines the match mode, conditions, and optional nested rule groups.
 type SmartPlaylistRules struct {
 	Match      string                   `json:"match"` // "all" | "any"
 	Conditions []SmartPlaylistCondition `json:"conditions"`
+	Groups     []SmartPlaylistRules     `json:"groups,omitempty"`
 }
+
+const maxSmartRuleDepth = 16
 
 // SmartPlaylistModel represents a row in the smart_playlists table.
 type SmartPlaylistModel struct {
@@ -76,23 +80,43 @@ var validSmartSortModes = map[string]string{
 	"artist":          "LOWER(t.artist) ASC, LOWER(t.album) ASC, t.disc_number ASC, t.track_number ASC, t.id ASC",
 	"year_desc":       "t.year DESC, LOWER(t.album) ASC, t.disc_number ASC, t.track_number ASC, t.id ASC",
 	"year_asc":        "t.year ASC, LOWER(t.album) ASC, t.disc_number ASC, t.track_number ASC, t.id ASC",
+	"bpm_asc":         "COALESCE(NULLIF(se.bpm, 0), t.bpm) ASC, t.id ASC",
+	"bpm_desc":        "COALESCE(NULLIF(se.bpm, 0), t.bpm) DESC, t.id ASC",
+	"energy_desc":     "COALESCE(se.energy, 0) DESC, t.id ASC",
+	"duration_asc":    "t.duration ASC, t.id ASC",
+	"duration_desc":   "t.duration DESC, t.id ASC",
 }
 
-// ValidateSmartPlaylist validates and normalizes rules, sortBy, and maxItems.
-func ValidateSmartPlaylist(rules *SmartPlaylistRules, sortBy string, maxItems int) (string, int, error) {
+func validateSmartRuleGroup(rules *SmartPlaylistRules, depth int) error {
+	if depth > maxSmartRuleDepth {
+		return fmt.Errorf("rule nesting depth exceeds %d", maxSmartRuleDepth)
+	}
 	if rules.Match == "" {
 		rules.Match = "all"
 	}
 	if rules.Match != "all" && rules.Match != "any" {
-		return "", 0, fmt.Errorf("invalid match mode %q (want all or any)", rules.Match)
+		return fmt.Errorf("invalid match mode %q (want all or any)", rules.Match)
 	}
 	if rules.Conditions == nil {
 		rules.Conditions = []SmartPlaylistCondition{}
 	}
 	for i, c := range rules.Conditions {
-		if _, _, err := buildSmartConditionSQL(c, time.Now()); err != nil {
-			return "", 0, fmt.Errorf("condition[%d]: %w", i, err)
+		if _, _, err := buildSmartConditionSQL("", c, time.Now()); err != nil {
+			return fmt.Errorf("condition[%d]: %w", i, err)
 		}
+	}
+	for i := range rules.Groups {
+		if err := validateSmartRuleGroup(&rules.Groups[i], depth+1); err != nil {
+			return fmt.Errorf("group[%d]: %w", i, err)
+		}
+	}
+	return nil
+}
+
+// ValidateSmartPlaylist validates and normalizes rules, sortBy, and maxItems.
+func ValidateSmartPlaylist(rules *SmartPlaylistRules, sortBy string, maxItems int) (string, int, error) {
+	if err := validateSmartRuleGroup(rules, 0); err != nil {
+		return "", 0, err
 	}
 	if sortBy == "" {
 		sortBy = "recently_added"
@@ -278,6 +302,49 @@ type SmartPlaylistSummary struct {
 	FirstTrackID  string
 }
 
+func buildSmartRuleGroupSQL(userID string, group SmartPlaylistRules, now time.Time, depth int) (string, []any, error) {
+	if depth > maxSmartRuleDepth {
+		return "", nil, fmt.Errorf("rule nesting depth exceeds %d", maxSmartRuleDepth)
+	}
+	match := group.Match
+	if match == "" {
+		match = "all"
+	}
+	if match != "all" && match != "any" {
+		return "", nil, fmt.Errorf("invalid match mode %q", match)
+	}
+
+	clauses := make([]string, 0, len(group.Conditions)+len(group.Groups))
+	var args []any
+
+	for _, c := range group.Conditions {
+		clause, cArgs, err := buildSmartConditionSQL(userID, c, now)
+		if err != nil {
+			return "", nil, err
+		}
+		clauses = append(clauses, "("+clause+")")
+		args = append(args, cArgs...)
+	}
+	for _, sub := range group.Groups {
+		subClause, subArgs, err := buildSmartRuleGroupSQL(userID, sub, now, depth+1)
+		if err != nil {
+			return "", nil, err
+		}
+		if subClause != "" {
+			clauses = append(clauses, "("+subClause+")")
+			args = append(args, subArgs...)
+		}
+	}
+	if len(clauses) == 0 {
+		return "", nil, nil
+	}
+	joiner := " AND "
+	if match == "any" {
+		joiner = " OR "
+	}
+	return strings.Join(clauses, joiner), args, nil
+}
+
 func buildSmartPlaylistQueryParts(userID string, sp *SmartPlaylistModel, now time.Time) (whereSQL, orderBy string, args []any, err error) {
 	if now.IsZero() {
 		now = time.Now().UTC()
@@ -285,21 +352,13 @@ func buildSmartPlaylistQueryParts(userID string, sp *SmartPlaylistModel, now tim
 	args = []any{userID, userID}
 	where := []string{"t.library_id" + userLibAccess}
 
-	if len(sp.Rules.Conditions) > 0 {
-		condClauses := make([]string, 0, len(sp.Rules.Conditions))
-		for _, c := range sp.Rules.Conditions {
-			clause, cArgs, cErr := buildSmartConditionSQL(c, now)
-			if cErr != nil {
-				return "", "", nil, fmt.Errorf("smart playlist %s rule error: %w", sp.ID, cErr)
-			}
-			condClauses = append(condClauses, "("+clause+")")
-			args = append(args, cArgs...)
-		}
-		joiner := " AND "
-		if sp.Rules.Match == "any" {
-			joiner = " OR "
-		}
-		where = append(where, "("+strings.Join(condClauses, joiner)+")")
+	groupSQL, groupArgs, gErr := buildSmartRuleGroupSQL(userID, sp.Rules, now, 0)
+	if gErr != nil {
+		return "", "", nil, fmt.Errorf("smart playlist %s rule error: %w", sp.ID, gErr)
+	}
+	if groupSQL != "" {
+		where = append(where, "("+groupSQL+")")
+		args = append(args, groupArgs...)
 	}
 
 	orderBy, ok := validSmartSortModes[sp.SortBy]
@@ -328,6 +387,7 @@ func (r *SmartPlaylistRepo) EvaluateSummary(ctx context.Context, userID string, 
 
 	query := `SELECT t.id, t.duration FROM media_file t` +
 		` LEFT JOIN track_stats s ON s.media_file_id = t.id AND s.user_id = ?` +
+		` LEFT JOIN sonic_embedding se ON se.media_file_id = t.id` +
 		` WHERE ` + whereSQL +
 		` ORDER BY ` + orderBy +
 		` LIMIT ?`
@@ -354,6 +414,57 @@ func (r *SmartPlaylistRepo) EvaluateSummary(ctx context.Context, userID string, 
 	return summary, rows.Err()
 }
 
+// EvaluatePreview counts all tracks matching sp.Rules and returns up to sampleLimit sample tracks.
+func (r *SmartPlaylistRepo) EvaluatePreview(ctx context.Context, userID string, sp *SmartPlaylistModel, sampleLimit int, now time.Time) (int, []*TrackModel, error) {
+	whereSQL, orderBy, args, err := buildSmartPlaylistQueryParts(userID, sp, now)
+	if err != nil {
+		return 0, nil, err
+	}
+	if sampleLimit <= 0 {
+		sampleLimit = 20
+	}
+	if sampleLimit > 100 {
+		sampleLimit = 100
+	}
+	filterArgs := args[:len(args)-1]
+
+	countQuery := `SELECT COUNT(*) FROM media_file t` +
+		` LEFT JOIN track_stats s ON s.media_file_id = t.id AND s.user_id = ?` +
+		` LEFT JOIN sonic_embedding se ON se.media_file_id = t.id` +
+		` WHERE ` + whereSQL
+
+	var totalCount int
+	if err := r.db.QueryRowContext(ctx, countQuery, filterArgs...).Scan(&totalCount); err != nil {
+		return 0, nil, fmt.Errorf("evaluate smart playlist preview count: %w", err)
+	}
+
+	sampleQuery := queryGetTrackBase +
+		` LEFT JOIN sonic_embedding se ON se.media_file_id = t.id` +
+		` WHERE ` + whereSQL +
+		` ORDER BY ` + orderBy +
+		` LIMIT ?`
+	sampleArgs := make([]any, 0, len(filterArgs)+1)
+	sampleArgs = append(sampleArgs, filterArgs...)
+	sampleArgs = append(sampleArgs, sampleLimit)
+
+	rows, err := r.db.QueryContext(ctx, sampleQuery, sampleArgs...)
+	if err != nil {
+		return 0, nil, fmt.Errorf("evaluate smart playlist preview tracks: %w", err)
+	}
+	defer func(rows *sql.Rows) { _ = rows.Close() }(rows)
+
+	tr := &TrackRepo{db: r.db}
+	var tracks []*TrackModel
+	for rows.Next() {
+		t, scanErr := tr.scanTrack(rows)
+		if scanErr != nil {
+			return 0, nil, fmt.Errorf("scan smart playlist preview track: %w", scanErr)
+		}
+		tracks = append(tracks, t)
+	}
+	return totalCount, tracks, rows.Err()
+}
+
 // Evaluate executes a smart playlist's rules for userID and returns matching tracks.
 func (r *SmartPlaylistRepo) Evaluate(ctx context.Context, userID string, sp *SmartPlaylistModel, now time.Time) ([]*TrackModel, error) {
 	whereSQL, orderBy, args, err := buildSmartPlaylistQueryParts(userID, sp, now)
@@ -362,6 +473,7 @@ func (r *SmartPlaylistRepo) Evaluate(ctx context.Context, userID string, sp *Sma
 	}
 
 	query := queryGetTrackBase +
+		" LEFT JOIN sonic_embedding se ON se.media_file_id = t.id" +
 		" WHERE " + whereSQL +
 		" ORDER BY " + orderBy +
 		" LIMIT ?"
@@ -384,7 +496,7 @@ func (r *SmartPlaylistRepo) Evaluate(ctx context.Context, userID string, sp *Sma
 	return tracks, rows.Err()
 }
 
-func buildSmartConditionSQL(c SmartPlaylistCondition, now time.Time) (string, []any, error) {
+func buildSmartConditionSQL(userID string, c SmartPlaylistCondition, now time.Time) (string, []any, error) {
 	val := strings.TrimSpace(string(c.Value))
 	op := c.Op
 
@@ -397,6 +509,12 @@ func buildSmartConditionSQL(c SmartPlaylistCondition, now time.Time) (string, []
 		return buildStringCondition("t.album", op, val)
 	case "title":
 		return buildStringCondition("t.title", op, val)
+	case "label":
+		return buildStringCondition("t.label", op, val)
+	case "explicitStatus":
+		return buildStringCondition("t.explicit_status", op, val)
+	case "mood":
+		return buildStringCondition("COALESCE(se.mood, '')", op, val)
 	case "format":
 		return buildStringCondition("t.suffix", op, strings.TrimPrefix(val, "."))
 	case "year":
@@ -407,6 +525,82 @@ func buildSmartConditionSQL(c SmartPlaylistCondition, now time.Time) (string, []
 		return buildIntCondition("COALESCE(s.rating, 0)", op, val)
 	case "bitrate":
 		return buildIntCondition("t.bit_rate", op, val)
+	case "sampleRate":
+		return buildIntCondition("t.sample_rate", op, val)
+	case "bitDepth":
+		return buildIntCondition("t.bit_depth", op, val)
+	case "libraryId":
+		return buildIntCondition("COALESCE(t.library_id, 0)", op, val)
+	case "duration":
+		return buildFloatCondition("t.duration", op, val)
+	case "bpm":
+		return buildFloatCondition("COALESCE(NULLIF(se.bpm, 0), t.bpm)", op, val)
+	case "energy":
+		return buildFloatCondition("se.energy", op, val)
+	case "brightness":
+		return buildFloatCondition("se.brightness", op, val)
+	case "lossless":
+		b, err := parseRuleBool(val)
+		if err != nil {
+			return "", nil, fmt.Errorf("lossless: %w", err)
+		}
+		if op == "" {
+			op = "is"
+		}
+		if op != "is" && op != "isNot" {
+			return "", nil, fmt.Errorf("lossless: unsupported op %q", op)
+		}
+		wantTrue := b
+		if op == "isNot" {
+			wantTrue = !wantTrue
+		}
+		pred := `(LOWER(t.suffix) IN ('flac', 'wav', 'aiff', 'alac', 'ape', 'wv', 'dsf') OR (LOWER(t.suffix) IN ('m4a', 'mp4') AND t.bit_depth > 0))`
+		if wantTrue {
+			return pred, nil, nil
+		}
+		return "NOT " + pred, nil, nil
+	case "hasLyrics":
+		b, err := parseRuleBool(val)
+		if err != nil {
+			return "", nil, fmt.Errorf("hasLyrics: %w", err)
+		}
+		if op == "" {
+			op = "is"
+		}
+		if op != "is" && op != "isNot" {
+			return "", nil, fmt.Errorf("hasLyrics: unsupported op %q", op)
+		}
+		wantTrue := b
+		if op == "isNot" {
+			wantTrue = !wantTrue
+		}
+		pred := `(t.lyrics IS NOT NULL AND TRIM(CAST(t.lyrics AS TEXT)) NOT IN ('', '[]', 'null'))`
+		if wantTrue {
+			return pred, nil, nil
+		}
+		return "NOT " + pred, nil, nil
+	case "inPlaylist", "notInPlaylist":
+		if val == "" {
+			return "", nil, fmt.Errorf("%s: playlist id is required", c.Field)
+		}
+		if strings.HasPrefix(val, SmartPlaylistIDPrefix) {
+			return "", nil, fmt.Errorf("%s: smart playlists cannot be referenced", c.Field)
+		}
+		if op == "" {
+			op = "is"
+		}
+		if op != "is" && op != "isNot" {
+			return "", nil, fmt.Errorf("%s: unsupported op %q", c.Field, op)
+		}
+		wantIn := c.Field == "inPlaylist"
+		if op == "isNot" {
+			wantIn = !wantIn
+		}
+		sub := `EXISTS (SELECT 1 FROM playlist_tracks pt JOIN playlist p ON p.id = pt.playlist_id WHERE pt.media_file_id = t.id AND pt.playlist_id = ? AND (p.public = TRUE OR p.owner_id = ?))`
+		if wantIn {
+			return sub, []any{val, userID}, nil
+		}
+		return "NOT " + sub, []any{val, userID}, nil
 	case "starred":
 		b, err := parseRuleBool(val)
 		if err != nil {
@@ -497,9 +691,26 @@ func buildStringCondition(col, op, val string) (string, []any, error) {
 	case "contains":
 		escaped := escapeLike(val)
 		return fmt.Sprintf(`LOWER(%s) LIKE LOWER(?) ESCAPE '\'`, col), []any{"%" + escaped + "%"}, nil
+	case "notContains":
+		escaped := escapeLike(val)
+		return fmt.Sprintf(`LOWER(%s) NOT LIKE LOWER(?) ESCAPE '\'`, col), []any{"%" + escaped + "%"}, nil
+	case "startsWith":
+		escaped := escapeLike(val)
+		return fmt.Sprintf(`LOWER(%s) LIKE LOWER(?) ESCAPE '\'`, col), []any{escaped + "%"}, nil
+	case "endsWith":
+		escaped := escapeLike(val)
+		return fmt.Sprintf(`LOWER(%s) LIKE LOWER(?) ESCAPE '\'`, col), []any{"%" + escaped}, nil
 	default:
 		return "", nil, fmt.Errorf("unsupported string op %q for %s", op, col)
 	}
+}
+
+func buildFloatCondition(col, op, val string) (string, []any, error) {
+	f, err := strconv.ParseFloat(val, 64)
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+		return "", nil, fmt.Errorf("invalid number %q for %s", val, col)
+	}
+	return buildNumericOpSQL(col, op, f)
 }
 
 func buildIntCondition(col, op, val string) (string, []any, error) {
@@ -507,19 +718,23 @@ func buildIntCondition(col, op, val string) (string, []any, error) {
 	if err != nil {
 		return "", nil, fmt.Errorf("invalid integer %q for %s", val, col)
 	}
+	return buildNumericOpSQL(col, op, n)
+}
+
+func buildNumericOpSQL(col, op string, v any) (string, []any, error) {
 	switch op {
 	case "is":
-		return fmt.Sprintf("%s = ?", col), []any{n}, nil
+		return fmt.Sprintf("%s = ?", col), []any{v}, nil
 	case "isNot":
-		return fmt.Sprintf("%s != ?", col), []any{n}, nil
+		return fmt.Sprintf("%s != ?", col), []any{v}, nil
 	case "gt":
-		return fmt.Sprintf("%s > ?", col), []any{n}, nil
+		return fmt.Sprintf("%s > ?", col), []any{v}, nil
 	case "gte":
-		return fmt.Sprintf("%s >= ?", col), []any{n}, nil
+		return fmt.Sprintf("%s >= ?", col), []any{v}, nil
 	case "lt":
-		return fmt.Sprintf("%s < ?", col), []any{n}, nil
+		return fmt.Sprintf("%s < ?", col), []any{v}, nil
 	case "lte":
-		return fmt.Sprintf("%s <= ?", col), []any{n}, nil
+		return fmt.Sprintf("%s <= ?", col), []any{v}, nil
 	default:
 		return "", nil, fmt.Errorf("unsupported numeric op %q for %s", op, col)
 	}

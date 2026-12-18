@@ -36,6 +36,11 @@ type transcoder struct {
 
 	evictMu     sync.Mutex
 	approxBytes atomic.Int64
+	cacheHits   atomic.Int64
+	cacheMisses atomic.Int64
+
+	bgCtx context.Context
+	bgWG  *sync.WaitGroup
 
 	mu           sync.Mutex
 	inFlight     map[string]chan struct{}
@@ -188,25 +193,47 @@ func (t *transcoder) InvalidateTracks(trackIDs []string) {
 	}
 }
 
+func (t *transcoder) stats() (hits, misses, approxBytes int64) {
+	if t == nil {
+		return 0, 0, 0
+	}
+	return t.cacheHits.Load(), t.cacheMisses.Load(), t.approxBytes.Load()
+}
+
 func (t *transcoder) evictAsync() {
 	if t.dir == "" || t.approxBytes.Load() <= t.budget {
 		return
 	}
+	if t.bgCtx != nil && t.bgCtx.Err() != nil {
+		return
+	}
 	t.mu.Lock()
+	if t.bgCtx != nil && t.bgCtx.Err() != nil {
+		t.mu.Unlock()
+		return
+	}
 	if t.evicting {
 		t.evictAgain = true
 		t.mu.Unlock()
 		return
 	}
 	t.evicting = true
+	bgWG := t.bgWG
+	if bgWG != nil {
+		bgWG.Add(1)
+	}
 	t.mu.Unlock()
 
 	go func() {
+		if bgWG != nil {
+			defer bgWG.Done()
+		}
 		for {
 			t.evict()
 			t.mu.Lock()
-			if !t.evictAgain {
+			if !t.evictAgain || (t.bgCtx != nil && t.bgCtx.Err() != nil) {
 				t.evicting = false
+				t.evictAgain = false
 				t.mu.Unlock()
 				return
 			}

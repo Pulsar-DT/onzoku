@@ -72,7 +72,8 @@ type Manager struct {
 	cancelInstall  context.CancelFunc
 	closed         bool
 
-	wg sync.WaitGroup
+	wg     sync.WaitGroup
+	corpus *CorpusCache
 }
 
 // NewManager creates a Manager backed by dataDir and store, loading any persisted config.
@@ -88,9 +89,37 @@ func NewManager(dataDir string, store *db.Store, logger *slog.Logger) *Manager {
 		lookPath: exec.LookPath,
 		throttle: defaultThrottle,
 		config:   DefaultConfig(),
+		corpus:   NewCorpusCache(),
 	}
 	m.loadConfig()
 	return m
+}
+
+// SetCorpusCache configures a shared in-memory sonic corpus cache on Manager.
+func (m *Manager) SetCorpusCache(c *CorpusCache) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.corpus = c
+	m.mu.Unlock()
+}
+
+// CorpusCache returns Manager's in-memory sonic corpus cache.
+func (m *Manager) CorpusCache() *CorpusCache {
+	if m == nil {
+		return nil
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.corpus
+}
+
+// InvalidateCorpusCache drops any cached standardized sonic corpus matrices.
+func (m *Manager) InvalidateCorpusCache() {
+	if c := m.CorpusCache(); c != nil {
+		c.InvalidateAll()
+	}
 }
 
 // SetRunner overrides the command runner (primarily for testing).
@@ -704,6 +733,9 @@ func (m *Manager) runAnalysisWorker(
 			}
 		}
 		dbMu.Unlock()
+		if saveErr == nil {
+			m.InvalidateCorpusCache()
+		}
 
 		if saveErr != nil {
 			if ctx.Err() != nil {

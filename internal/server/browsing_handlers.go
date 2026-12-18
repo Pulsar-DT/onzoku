@@ -59,29 +59,64 @@ func (s *Server) getIndexesHandler(w http.ResponseWriter, r *http.Request) {
 	user := subsonic.UserFromContext(ctx)
 	libID, _ := strconv.Atoi(r.Form.Get("musicFolderId"))
 
-	var models []*db.FolderModel
-	var err error
-	if libID > 0 && hasLibraryAccess(user, libID) {
-		models, err = s.store.Core.GetRootFolders(ctx, libID)
-	} else if libID == 0 {
-		for _, fid := range user.Folder {
-			folders, ferr := s.store.Core.GetRootFolders(ctx, fid)
-			if ferr != nil {
-				err = ferr
-				break
-			}
-			models = append(models, folders...)
-		}
-	}
-	if err != nil {
-		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+	if libID > 0 && !hasLibraryAccess(user, libID) {
+		resp := subsonic.NewResponse(nil)
+		resp.Indexes = &types.Indexes{IgnoredArticles: "The"}
+		s.respond(w, r, resp)
 		return
 	}
 
+	var libIDs []int
+	if libID > 0 {
+		libIDs = []int{libID}
+	} else {
+		libIDs = user.Folder
+	}
+
+	libPaths := make(map[int]string, len(libIDs))
+	if libs, lerr := s.store.Core.GetAllLibraries(ctx); lerr == nil {
+		for _, l := range libs {
+			libPaths[l.ID] = l.Path
+		}
+	}
+
+	var artistFolders []*db.FolderModel
+	var rootTrackModels []*db.TrackModel
 	var lastModified int64
-	for _, m := range models {
-		if ms := m.ModifiedAt.UnixMilli(); ms > lastModified {
+	bumpModified := func(f *db.FolderModel) {
+		if ms := f.ModifiedAt.UnixMilli(); ms > lastModified {
 			lastModified = ms
+		}
+	}
+
+	for _, fid := range libIDs {
+		roots, err := s.store.Core.GetRootFolders(ctx, fid)
+		if err != nil {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+			return
+		}
+		libRootPath := libPaths[fid]
+		for _, rf := range roots {
+			bumpModified(rf)
+			if libRootPath != "" && rf.ID == libRootPath {
+				subFolders, ferr := s.store.Core.GetFoldersByParent(ctx, user.ID, rf.ID)
+				if ferr != nil {
+					s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+					return
+				}
+				for _, sf := range subFolders {
+					bumpModified(sf)
+					artistFolders = append(artistFolders, sf)
+				}
+				rootTracks, terr := s.store.Tracks.GetTracksByFolder(ctx, user.ID, rf.ID)
+				if terr != nil {
+					s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+					return
+				}
+				rootTrackModels = append(rootTrackModels, rootTracks...)
+			} else {
+				artistFolders = append(artistFolders, rf)
+			}
 		}
 	}
 
@@ -95,15 +130,50 @@ func (s *Server) getIndexesHandler(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	buckets := make(map[string][]types.Artist)
+	for _, f := range artistFolders {
+		letter := indexLetter(f.Name)
+		a := types.Artist{
+			ID:            f.ID,
+			Name:          f.Name,
+			UserRating:    f.UserRating,
+			AverageRating: f.AverageRating,
+		}
+		if f.StarredAt.Valid {
+			a.Starred = f.StarredAt.Time.UTC().Format("2006-01-02T15:04:05Z")
+		}
+		buckets[letter] = append(buckets[letter], a)
+	}
+
+	keys := make([]string, 0, len(buckets))
+	for k := range buckets {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	indices := make([]types.Index, 0, len(keys))
+	for _, k := range keys {
+		list := buckets[k]
+		sort.Slice(list, func(i, j int) bool {
+			li, lj := strings.ToLower(list[i].Name), strings.ToLower(list[j].Name)
+			if li != lj {
+				return li < lj
+			}
+			return list[i].ID < list[j].ID
+		})
+		indices = append(indices, types.Index{Name: k, Artist: list})
+	}
+
 	var children []types.Child
-	for _, m := range models {
-		children = append(children, m.ToAPI())
+	for _, t := range rootTrackModels {
+		children = append(children, t.ToAPI())
 	}
 
 	resp := subsonic.NewResponse(nil)
 	resp.Indexes = &types.Indexes{
 		LastModified:    lastModified,
 		IgnoredArticles: "The",
+		Index:           indices,
 		Child:           children,
 	}
 	s.respond(w, r, resp)
@@ -149,9 +219,10 @@ func (s *Server) getMusicDirectoryHandler(w http.ResponseWriter, r *http.Request
 
 	resp := subsonic.NewResponse(nil)
 	resp.Directory = &types.Directory{
-		ID:    dir.ID,
-		Name:  dir.Name,
-		Child: children,
+		ID:     dir.ID,
+		Parent: dir.ParentID,
+		Name:   dir.Name,
+		Child:  children,
 	}
 	s.respond(w, r, resp)
 }

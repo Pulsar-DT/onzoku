@@ -266,3 +266,16 @@ func (r *StatsRepo) GetListeningStats(ctx context.Context, userID, rangeLabel st
 
 	return out, nil
 }
+
+const queryLibraryCounts = `SELECT
+	(SELECT COUNT(*) FROM media_file),
+	(SELECT COUNT(*) FROM album),
+	(SELECT COUNT(*) FROM artist)`
+
+// GetLibraryCounts returns total indexed track, album, and artist counts.
+func (r *StatsRepo) GetLibraryCounts(ctx context.Context) (tracks, albums, artists int64, err error) {
+	if err = r.db.QueryRowContext(ctx, queryLibraryCounts).Scan(&tracks, &albums, &artists); err != nil {
+		return 0, 0, 0, fmt.Errorf("library counts: %w", err)
+	}
+	return tracks, albums, artists, nil
+}

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -21,9 +22,10 @@ const (
 
 // Config is the fully resolved, immutable-after-load server configuration.
 type Config struct {
-	Host          string
-	Port          int
-	DataDir       string
+	Host           string
+	Port           int
+	TrustedProxies []string
+	DataDir        string
 	Libraries     []string
 	LogLevel      string
 	DBEngine      string
@@ -129,9 +131,10 @@ func defaults() *Config {
 
 type fileConfig struct {
 	Server struct {
-		Host       *string `json:"host"`
-		Port       *int    `json:"port"`
-		FFmpegPath *string `json:"ffmpegPath"`
+		Host           *string   `json:"host"`
+		Port           *int      `json:"port"`
+		FFmpegPath     *string   `json:"ffmpegPath"`
+		TrustedProxies *[]string `json:"trustedProxies"`
 	} `json:"server"`
 	Paths struct {
 		Data      *string `json:"data"`
@@ -210,6 +213,9 @@ func (f *fileConfig) apply(cfg *Config) {
 	}
 	if f.Server.FFmpegPath != nil {
 		cfg.FFmpegPath = *f.Server.FFmpegPath
+	}
+	if f.Server.TrustedProxies != nil {
+		cfg.TrustedProxies = append([]string(nil), (*f.Server.TrustedProxies)...)
 	}
 	if f.Paths.Data != nil {
 		cfg.DataDir = *f.Paths.Data
@@ -368,6 +374,9 @@ func loadFile(path string, cfg *Config) error {
 func applyEnv(cfg *Config) error {
 	if v := os.Getenv("ONZOKU_HOST"); v != "" {
 		cfg.Host = v
+	}
+	if v, ok := os.LookupEnv("ONZOKU_TRUSTED_PROXIES"); ok {
+		cfg.TrustedProxies = splitCSV(v)
 	}
 	if v := os.Getenv("ONZOKU_PORT"); v != "" {
 		port, err := strconv.Atoi(v)
@@ -659,6 +668,54 @@ func parseBoolEnv(v string) (bool, error) {
 	}
 }
 
+func splitCSV(v string) []string {
+	var out []string
+	for _, part := range strings.Split(v, ",") {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
+// ParseTrustedProxies parses TrustedProxies entries (IPs or CIDRs) into normalized prefixes.
+func (c *Config) ParseTrustedProxies() ([]netip.Prefix, error) {
+	if c == nil || len(c.TrustedProxies) == 0 {
+		return nil, nil
+	}
+	out := make([]netip.Prefix, 0, len(c.TrustedProxies))
+	for _, raw := range c.TrustedProxies {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			continue
+		}
+		if strings.Contains(s, "/") {
+			p, err := netip.ParsePrefix(s)
+			if err != nil {
+				return nil, fmt.Errorf("trusted proxy CIDR %q: %w", raw, err)
+			}
+			if addr := p.Addr(); addr.Is4In6() {
+				bits := p.Bits() - 96
+				if bits < 0 {
+					bits = 0
+				}
+				p = netip.PrefixFrom(addr.Unmap(), bits)
+			} else {
+				p = p.Masked()
+			}
+			out = append(out, p)
+			continue
+		}
+		addr, err := netip.ParseAddr(s)
+		if err != nil {
+			return nil, fmt.Errorf("trusted proxy IP %q: %w", raw, err)
+		}
+		addr = addr.Unmap()
+		out = append(out, netip.PrefixFrom(addr, addr.BitLen()))
+	}
+	return out, nil
+}
+
 func validate(cfg *Config) error {
 	if cfg.Port < 1 || cfg.Port > 65535 {
 		return fmt.Errorf("listen port %d out of range 1-65535", cfg.Port)
@@ -698,6 +755,9 @@ func validate(cfg *Config) error {
 	}
 	if cfg.FederationCacheMB < 1 {
 		return fmt.Errorf("federation cache size %d MB below minimum 1", cfg.FederationCacheMB)
+	}
+	if _, err := cfg.ParseTrustedProxies(); err != nil {
+		return err
 	}
 	return nil
 }

@@ -64,18 +64,19 @@ func (s *Server) getTranscodeDecisionHandler(w http.ResponseWriter, r *http.Requ
 }
 
 func sourceContainer(suffix string) string {
-	switch suffix {
-	case "ogg", "opus":
+	s := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(suffix), "."))
+	switch s {
+	case "ogg", "oga", "opus":
 		return "ogg"
-	case "m4a", "aac":
+	case "m4a", "mp4", "aac", "alac":
 		return "mp4"
 	default:
-		return suffix
+		return s
 	}
 }
 
 func (s *Server) decideTranscode(r *http.Request, track *db.TrackModel, info *types.ClientInfo) *types.TranscodeDecision {
-	codec := transcode.CodecForSuffix(track.Suffix)
+	codec := transcode.CodecForTrack(track.Suffix, track.BitDepth)
 	container := sourceContainer(track.Suffix)
 	bitrateBps := track.BitRate * 1000
 	src := &types.StreamDetails{
@@ -128,7 +129,7 @@ func (s *Server) decideTranscode(r *http.Request, track *db.TrackModel, info *ty
 		userMaxBitRate = user.MaxBitRate
 	}
 
-	d.CanDirectPlay = s.clientCanDirectPlay(info, container, codec, bitrateBps)
+	d.CanDirectPlay = s.clientCanDirectPlay(info, track, container, codec, bitrateBps)
 	if d.CanDirectPlay && userMaxBitRate > 0 && (track.BitRate > userMaxBitRate || (track.BitRate == 0 && transcode.IsLosslessCodec(codec))) {
 		d.CanDirectPlay = false
 	}
@@ -186,7 +187,7 @@ func matchesClientTranscodingProfiles(clientProfiles []types.TranscodingProfile,
 	return false
 }
 
-func (s *Server) clientCanDirectPlay(info *types.ClientInfo, container, codec string, bitrateBps int) bool {
+func (s *Server) clientCanDirectPlay(info *types.ClientInfo, track *db.TrackModel, container, codec string, bitrateBps int) bool {
 	matched := false
 	for _, p := range info.DirectPlayProfiles {
 		if !hasProtocol(p.Protocols, "http") {
@@ -196,6 +197,9 @@ func (s *Server) clientCanDirectPlay(info *types.ClientInfo, container, codec st
 			continue
 		}
 		if len(p.AudioCodecs) > 0 && !containsStr(p.AudioCodecs, codec) {
+			continue
+		}
+		if p.MaxAudioChannels > 0 && track != nil && track.Channels > p.MaxAudioChannels {
 			continue
 		}
 		matched = true
@@ -208,33 +212,86 @@ func (s *Server) clientCanDirectPlay(info *types.ClientInfo, container, codec st
 		return false
 	}
 	for _, cp := range info.CodecProfiles {
-		if !strings.EqualFold(cp.Name, codec) {
+		if cp.Type != "" && !strings.EqualFold(cp.Type, "AudioCodec") {
+			continue
+		}
+		if !strings.EqualFold(cp.Name, codec) && cp.Name != "*" {
 			continue
 		}
 		for _, l := range cp.Limitations {
-			if !strings.EqualFold(l.Name, "audioBitrate") {
+			actual, ok := trackLimitationMetric(l.Name, track, bitrateBps)
+			if !ok || actual <= 0 || len(l.Values) == 0 {
 				continue
 			}
-			if len(l.Values) == 0 {
-				continue
-			}
-			v, err := strconv.Atoi(strings.TrimSpace(l.Values[0]))
-			if err != nil {
-				continue
-			}
-			switch strings.ToLower(l.Comparison) {
-			case "lessthan":
-				if bitrateBps >= v {
-					return false
-				}
-			case "lessthanequal", "lessthanorequal":
-				if bitrateBps > v {
-					return false
-				}
+			if !limitationSatisfied(actual, l.Comparison, l.Values) {
+				return false
 			}
 		}
 	}
 	return true
+}
+
+func trackLimitationMetric(name string, track *db.TrackModel, bitrateBps int) (int, bool) {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "audiobitrate":
+		return bitrateBps, true
+	case "audiochannels":
+		if track == nil {
+			return 0, false
+		}
+		return track.Channels, true
+	case "audiosamplerate":
+		if track == nil {
+			return 0, false
+		}
+		return track.SampleRate, true
+	case "audiobitdepth":
+		if track == nil {
+			return 0, false
+		}
+		return track.BitDepth, true
+	default:
+		return 0, false
+	}
+}
+
+func limitationSatisfied(actual int, comparison string, values []string) bool {
+	var parsed []int
+	for _, raw := range values {
+		v, err := strconv.Atoi(strings.TrimSpace(raw))
+		if err == nil {
+			parsed = append(parsed, v)
+		}
+	}
+	if len(parsed) == 0 {
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(comparison)) {
+	case "equals":
+		for _, v := range parsed {
+			if actual == v {
+				return true
+			}
+		}
+		return false
+	case "notequals":
+		for _, v := range parsed {
+			if actual == v {
+				return false
+			}
+		}
+		return true
+	case "lessthan":
+		return actual < parsed[0]
+	case "lessthanequal", "lessthanorequal":
+		return actual <= parsed[0]
+	case "greaterthan":
+		return actual > parsed[0]
+	case "greaterthanequal", "greaterthanorequal":
+		return actual >= parsed[0]
+	default:
+		return true
+	}
 }
 
 func streamDetailsForProfile(p *transcode.Profile) *types.StreamDetails {

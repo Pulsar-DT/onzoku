@@ -39,7 +39,7 @@ func TestP0ClientCanDirectPlayEmptyLimitationValues(t *testing.T) {
 		},
 	}
 
-	if !s.clientCanDirectPlay(info, "flac", "flac", 900000) {
+	if !s.clientCanDirectPlay(info, &db.TrackModel{Channels: 2, SampleRate: 44100, BitDepth: 16}, "flac", "flac", 900000) {
 		t.Fatal("expected clientCanDirectPlay to return true when limitation Values is empty")
 	}
 }

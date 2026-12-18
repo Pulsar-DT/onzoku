@@ -45,6 +45,73 @@ type smartPlaylistDeleteReq struct {
 	ID string `json:"id"`
 }
 
+type smartPlaylistPreviewReq struct {
+	Rules       db.SmartPlaylistRules `json:"rules"`
+	SortBy      string                `json:"sortBy"`
+	MaxItems    int                   `json:"maxItems"`
+	SampleLimit int                   `json:"sampleLimit"`
+	Limit       int                   `json:"limit"`
+}
+
+func (s *Server) onzokuSmartPlaylistPreviewHandler(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	user := subsonic.UserFromContext(ctx)
+	if user == nil {
+		writeOnzokuError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	if r.Method != http.MethodPost && r.Method != http.MethodPut {
+		writeOnzokuError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+
+	var req smartPlaylistPreviewReq
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeOnzokuError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+
+	sortBy, maxItems, err := db.ValidateSmartPlaylist(&req.Rules, req.SortBy, req.MaxItems)
+	if err != nil {
+		writeOnzokuError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	sampleLimit := req.SampleLimit
+	if sampleLimit <= 0 {
+		sampleLimit = req.Limit
+	}
+	if sampleLimit <= 0 {
+		sampleLimit = 20
+	}
+	if sampleLimit > 100 {
+		sampleLimit = 100
+	}
+	if req.MaxItems > 0 && sampleLimit > req.MaxItems {
+		sampleLimit = req.MaxItems
+	}
+
+	totalCount, tracks, err := s.store.SmartPlaylists.EvaluatePreview(ctx, user.ID, &db.SmartPlaylistModel{
+		Rules:    req.Rules,
+		SortBy:   sortBy,
+		MaxItems: maxItems,
+	}, sampleLimit, time.Now().UTC())
+	if err != nil {
+		writeOnzokuError(w, http.StatusInternalServerError, "failed to evaluate smart playlist preview")
+		return
+	}
+
+	sampleTracks := make([]types.Child, len(tracks))
+	for i, t := range tracks {
+		sampleTracks[i] = t.ToAPI()
+	}
+
+	writeOnzokuJSON(w, http.StatusOK, map[string]any{
+		"totalCount":   totalCount,
+		"sampleTracks": sampleTracks,
+	})
+}
+
 func (s *Server) onzokuSmartPlaylistHandler(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	user := subsonic.UserFromContext(ctx)

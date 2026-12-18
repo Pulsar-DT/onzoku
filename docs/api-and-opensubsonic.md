@@ -32,7 +32,7 @@ Onzoku reports the following extensions via `/rest/getOpenSubsonicExtensions.vie
 
 - **`getTopSongs.view` up to 5,000 tracks:** Supports full artist discographies up to **5,000 tracks**, ordering played tracks first and backfilling unplayed tracks in album order.
 - **Absolute `artistImageUrl`:** Always resolves to a full `http(s)://...` URL across `getArtists`, `getArtist`, `getArtistInfo`, `getArtistInfo2` (including `similarArtist`), `search`/`search2`/`search3`, and `getStarred`/`getStarred2`.
-- **Smart Playlists via standard endpoints:** Dynamic rule-based playlists created via `/rest/onzoku/smartPlaylist` are seamlessly exposed through standard `getPlaylists.view` and `getPlaylist.view`.
+- **Smart Playlists, Live Preview & M3U8:** Dynamic rule-based playlists (including nested AND/OR rule groups) created via `/rest/onzoku/smartPlaylist` (and previewed via `/rest/onzoku/smartPlaylist/preview`) are seamlessly exposed through standard `getPlaylists.view` and `getPlaylist.view`, and playlists can be exported/imported via `.m3u8`.
 - **Public Share & Cover endpoints:** `/share/<id>`, `/rest/getShare.view`, `/rest/shareStream.view`, `/rest/shareLyrics.view`, and `/rest/publicCover.view`.
 
 ---
@@ -48,6 +48,8 @@ Onzoku reports the following extensions via `/rest/getOpenSubsonicExtensions.vie
 - `/rest/onzoku/stats` — Personal listening statistics (`7d`, `30d`, `90d`, `365d`, `all`).
 - `/rest/onzoku/getQuickPicks` — Personalized quick picks.
 - `/rest/onzoku/smartPlaylist` — Create, edit, and evaluate dynamic rule-based playlists (`PermPlaylist`).
+- `/rest/onzoku/smartPlaylist/preview` — Evaluate draft smart playlist rules (including nested groups) and return `totalCount` + `sampleTracks` (`PermPlaylist`).
+- `/rest/onzoku/playlist/export.m3u8` & `/rest/onzoku/playlist/import.m3u8` — Export standard or `smart:<id>` playlists as `.m3u8` and import M3U/M3U8 playlists in `replace` or `append` mode (`PermPlaylist`).
 
 ### Listen-Along, Guest & Federation Sessions
 
@@ -71,9 +73,10 @@ Onzoku reports the following extensions via `/rest/getOpenSubsonicExtensions.vie
 - **Sonic Analyzer (per-library):** `/rest/onzoku/sonic/{status,analyze}`.
 - **Sonic admin (`PermAdmin`):** `/rest/onzoku/sonic/{install,uninstall,config,stop}`.
 
-### Server Administration (`PermAdmin`)
+### Operational & Server Administration Endpoints
 
-- `/rest/onzoku/server` — Server health, version, and runtime info.
+- `GET /healthz`, `GET /readyz`, `GET /metrics` — Unauthenticated liveness, DB read/write readiness, and Prometheus metrics endpoints.
+- `/rest/onzoku/server` (`PermAdmin`) — Server health, version, and runtime info.
 - `/rest/onzoku/settings` — Read/update live runtime settings (`server_settings.json`).
 - `/rest/onzoku/library` — Manage music library roots.
 - `/rest/onzoku/scan` — Trigger library scans (scoped to accessible libraries for non-admins).

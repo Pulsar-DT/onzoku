@@ -68,9 +68,11 @@ const (
 			t.mbz_recording_id, t.mbz_track_id, t.explicit_status,
 			t.display_artist, t.display_album_artist, t.display_composer,
 			t.created_at, t.updated_at, t.played_at,
+			IFNULL(lib.path, ''),
 			IFNULL(s.rating, 0), s.starred_at
 		FROM media_file t
 		JOIN playlist_tracks pt ON pt.media_file_id = t.id
+		LEFT JOIN library lib ON lib.id = t.library_id
 		LEFT JOIN track_stats s ON s.media_file_id = t.id AND s.user_id = ?
 		WHERE pt.playlist_id = ? AND t.library_id` + userLibAccess + `
 		ORDER BY pt.id`
@@ -327,6 +329,7 @@ func (r *PlaylistRepo) GetPlaylistTracks(ctx context.Context, userID, playlistID
 			&t.MusicBrainzRecordingID, &t.MusicBrainzTrackID, &t.ExplicitStatus,
 			&t.DisplayArtist, &t.DisplayAlbumArtist, &t.DisplayComposer,
 			&t.CreatedAt, &t.UpdatedAt, &t.PlayedAt,
+			&t.LibraryPath,
 			&t.UserRating, &t.StarredAt,
 		)
 		if err != nil {

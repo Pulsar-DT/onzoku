@@ -31,7 +31,7 @@ func (s *Server) guestLimiter() *sharePassRateLimiter {
 }
 
 func (s *Server) checkGuestRateLimit(w http.ResponseWriter, r *http.Request) (string, bool) {
-	ip := authClientIP(r)
+	ip := s.authClientIP(r)
 	if !s.guestLimiter().allow(ip, time.Now()) {
 		w.Header().Set("Retry-After", strconv.Itoa(int(guestAuthWindow.Seconds())))
 		writeOnzokuJSON(w, http.StatusTooManyRequests, map[string]any{

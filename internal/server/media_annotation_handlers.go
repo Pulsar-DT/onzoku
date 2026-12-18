@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -13,181 +12,127 @@ import (
 	"github.com/pulsar-dt/onzoku/internal/types"
 )
 
+func (s *Server) setStarredForIDs(ctx context.Context, userID string, q map[string][]string, starred bool) int {
+	for _, id := range q["id"] {
+		code := s.setEntityStarred(ctx, userID, id, starred)
+		if code != 0 {
+			return code
+		}
+	}
+	for _, albumID := range q["albumId"] {
+		album, err := s.store.Albums.GetAlbum(ctx, userID, albumID)
+		if err != nil {
+			return subsonic.ErrGeneric
+		}
+		if album == nil {
+			return subsonic.ErrDataNotFound
+		}
+		if code := s.applyAlbumStarred(ctx, userID, albumID, starred); code != 0 {
+			return code
+		}
+	}
+	for _, artistID := range q["artistId"] {
+		artist, err := s.store.Artists.GetArtist(ctx, userID, artistID)
+		if err != nil {
+			return subsonic.ErrGeneric
+		}
+		if artist == nil {
+			return subsonic.ErrDataNotFound
+		}
+		if code := s.applyArtistStarred(ctx, userID, artistID, starred); code != 0 {
+			return code
+		}
+	}
+	return 0
+}
+
+func (s *Server) setEntityStarred(ctx context.Context, userID, id string, starred bool) int {
+	track, err := s.store.Tracks.GetTrack(ctx, userID, id)
+	if err != nil {
+		return subsonic.ErrGeneric
+	}
+	if track != nil {
+		if starred {
+			if err := s.store.Interactions.SetTrackStarred(ctx, userID, id, true); err != nil {
+				return subsonic.ErrGeneric
+			}
+			s.cache.Metadata.Delete(fmt.Sprintf("track:%s:%s", userID, id))
+			s.enqueueTrackLove(ctx, userID, id, db.OutboxKindLove)
+			return 0
+		}
+		updated, err := s.store.Interactions.UnstarTrack(ctx, userID, id)
+		if err != nil {
+			return subsonic.ErrGeneric
+		}
+		if updated {
+			s.cache.Metadata.Delete(fmt.Sprintf("track:%s:%s", userID, id))
+			s.enqueueTrackLove(ctx, userID, id, db.OutboxKindUnlove)
+		}
+		return 0
+	}
+
+	album, err := s.store.Albums.GetAlbum(ctx, userID, id)
+	if err != nil {
+		return subsonic.ErrGeneric
+	}
+	if album != nil {
+		return s.applyAlbumStarred(ctx, userID, id, starred)
+	}
+
+	artist, err := s.store.Artists.GetArtist(ctx, userID, id)
+	if err != nil {
+		return subsonic.ErrGeneric
+	}
+	if artist != nil {
+		return s.applyArtistStarred(ctx, userID, id, starred)
+	}
+	return subsonic.ErrDataNotFound
+}
+
+func (s *Server) applyAlbumStarred(ctx context.Context, userID, albumID string, starred bool) int {
+	if starred {
+		if err := s.store.Interactions.SetAlbumStarred(ctx, userID, albumID, true); err != nil {
+			return subsonic.ErrGeneric
+		}
+		s.cache.Metadata.Delete(fmt.Sprintf("album:%s:%s", userID, albumID))
+		return 0
+	}
+	updated, err := s.store.Interactions.UnstarAlbum(ctx, userID, albumID)
+	if err != nil {
+		return subsonic.ErrGeneric
+	}
+	if updated {
+		s.cache.Metadata.Delete(fmt.Sprintf("album:%s:%s", userID, albumID))
+	}
+	return 0
+}
+
+func (s *Server) applyArtistStarred(ctx context.Context, userID, artistID string, starred bool) int {
+	if starred {
+		if err := s.store.Interactions.SetArtistStarred(ctx, userID, artistID, true); err != nil {
+			return subsonic.ErrGeneric
+		}
+		s.cache.Metadata.Delete(fmt.Sprintf("artist:%s:%s", userID, artistID))
+		return 0
+	}
+	updated, err := s.store.Interactions.UnstarArtist(ctx, userID, artistID)
+	if err != nil {
+		return subsonic.ErrGeneric
+	}
+	if updated {
+		s.cache.Metadata.Delete(fmt.Sprintf("artist:%s:%s", userID, artistID))
+	}
+	return 0
+}
+
 func (s *Server) starHandler(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	user := subsonic.UserFromContext(ctx)
 
-	q := r.Form
-
-	ids := q["id"]
-	for _, id := range ids {
-		track, err := s.store.Tracks.GetTrack(ctx, user.ID, id)
-		if err != nil {
-			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
-			return
-		}
-		if track != nil {
-			var stats *db.TrackStatsModel
-			stats, err = s.store.Interactions.GetTrackStats(ctx, user.ID, id)
-			if err != nil {
-				s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
-				return
-			}
-
-			if stats == nil {
-				stats = &db.TrackStatsModel{
-					PlayCount: 0,
-					Rating:    0,
-					Starred:   true,
-					StarredAt: db.NullTimePtr(time.Now()),
-				}
-			} else {
-				stats.Starred = true
-				stats.StarredAt = db.NullTimePtr(time.Now())
-			}
-
-			if err = s.store.Interactions.SetTrackStats(ctx, user.ID, id, stats); err != nil {
-				s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
-				return
-			}
-			s.cache.Metadata.Delete(fmt.Sprintf("track:%s:%s", user.ID, id))
-			s.enqueueTrackLove(ctx, user.ID, id, db.OutboxKindLove)
-		} else {
-			album, err := s.store.Albums.GetAlbum(ctx, user.ID, id)
-			if err != nil {
-				s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
-				return
-			}
-			if album != nil {
-				var stats *db.AlbumStatsModel
-				stats, err = s.store.Interactions.GetAlbumStats(ctx, user.ID, id)
-				if err != nil {
-					s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
-					return
-				}
-
-				if stats == nil {
-					stats = &db.AlbumStatsModel{
-						Starred:   true,
-						StarredAt: db.NullTimePtr(time.Now()),
-					}
-				} else {
-					stats.Starred = true
-					stats.StarredAt = db.NullTimePtr(time.Now())
-				}
-
-				if err = s.store.Interactions.SetAlbumStats(ctx, user.ID, id, stats); err != nil {
-					s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
-					return
-				}
-				s.cache.Metadata.Delete(fmt.Sprintf("album:%s:%s", user.ID, id))
-			} else {
-				artist, err := s.store.Artists.GetArtist(ctx, user.ID, id)
-				if err != nil {
-					s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
-					return
-				}
-				if artist != nil {
-					var stats *db.ArtistStatsModel
-					stats, err = s.store.Interactions.GetArtistStats(ctx, user.ID, id)
-					if err != nil {
-						s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
-						return
-					}
-
-					if stats == nil {
-						stats = &db.ArtistStatsModel{
-							Starred:   true,
-							StarredAt: db.NullTimePtr(time.Now()),
-						}
-					} else {
-						stats.Starred = true
-						stats.StarredAt = db.NullTimePtr(time.Now())
-					}
-
-					if err = s.store.Interactions.SetArtistStats(ctx, user.ID, id, stats); err != nil {
-						s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
-						return
-					}
-					s.cache.Metadata.Delete(fmt.Sprintf("artist:%s:%s", user.ID, id))
-				} else {
-					s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
-					return
-				}
-			}
-		}
+	if code := s.setStarredForIDs(ctx, user.ID, r.Form, true); code != 0 {
+		s.respondError(w, r, subsonic.NewError(code))
+		return
 	}
-
-	albumIds := q["albumId"]
-	for _, albumId := range albumIds {
-		album, err := s.store.Albums.GetAlbum(ctx, user.ID, albumId)
-		if err != nil {
-			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
-			return
-		}
-		if album == nil {
-			s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
-			return
-		}
-		stats, err := s.store.Interactions.GetAlbumStats(ctx, user.ID, albumId)
-		if err != nil {
-			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
-			return
-		}
-
-		if stats == nil {
-			stats = &db.AlbumStatsModel{
-				Rating:    0,
-				Starred:   true,
-				StarredAt: db.NullTimePtr(time.Now()),
-			}
-		} else {
-			stats.Starred = true
-			stats.StarredAt = db.NullTimePtr(time.Now())
-		}
-
-		if err = s.store.Interactions.SetAlbumStats(ctx, user.ID, albumId, stats); err != nil {
-			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
-			return
-		}
-		s.cache.Metadata.Delete(fmt.Sprintf("album:%s:%s", user.ID, albumId))
-	}
-
-	artistIds := q["artistId"]
-	for _, artistId := range artistIds {
-		artist, err := s.store.Artists.GetArtist(ctx, user.ID, artistId)
-		if err != nil {
-			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
-			return
-		}
-		if artist == nil {
-			s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
-			return
-		}
-		stats, err := s.store.Interactions.GetArtistStats(ctx, user.ID, artistId)
-		if err != nil {
-			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
-			return
-		}
-
-		if stats == nil {
-			stats = &db.ArtistStatsModel{
-				Rating:    0,
-				Starred:   true,
-				StarredAt: db.NullTimePtr(time.Now()),
-			}
-		} else {
-			stats.Starred = true
-			stats.StarredAt = db.NullTimePtr(time.Now())
-		}
-
-		if err = s.store.Interactions.SetArtistStats(ctx, user.ID, artistId, stats); err != nil {
-			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
-			return
-		}
-		s.cache.Metadata.Delete(fmt.Sprintf("artist:%s:%s", user.ID, artistId))
-	}
-
 	s.respondOK(w, r)
 }
 
@@ -195,147 +140,10 @@ func (s *Server) unstarHandler(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	user := subsonic.UserFromContext(ctx)
 
-	q := r.Form
-
-	ids := q["id"]
-	for _, id := range ids {
-		track, err := s.store.Tracks.GetTrack(ctx, user.ID, id)
-		if err != nil {
-			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
-			return
-		}
-		if track != nil {
-			var stats *db.TrackStatsModel
-			stats, err = s.store.Interactions.GetTrackStats(ctx, user.ID, id)
-			if err != nil {
-				s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
-				return
-			}
-
-			if stats != nil {
-				stats.Starred = false
-				stats.StarredAt = sql.NullTime{}
-
-				if err = s.store.Interactions.SetTrackStats(ctx, user.ID, id, stats); err != nil {
-					s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
-					return
-				}
-				s.cache.Metadata.Delete(fmt.Sprintf("track:%s:%s", user.ID, id))
-				s.enqueueTrackLove(ctx, user.ID, id, db.OutboxKindUnlove)
-			}
-		} else {
-			album, err := s.store.Albums.GetAlbum(ctx, user.ID, id)
-			if err != nil {
-				s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
-				return
-			}
-			if album != nil {
-				var stats *db.AlbumStatsModel
-				stats, err = s.store.Interactions.GetAlbumStats(ctx, user.ID, id)
-				if err != nil {
-					s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
-					return
-				}
-
-				if stats != nil {
-					stats.Starred = false
-					stats.StarredAt = sql.NullTime{}
-
-					if err = s.store.Interactions.SetAlbumStats(ctx, user.ID, id, stats); err != nil {
-						s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
-						return
-					}
-					s.cache.Metadata.Delete(fmt.Sprintf("album:%s:%s", user.ID, id))
-				}
-			} else {
-				artist, err := s.store.Artists.GetArtist(ctx, user.ID, id)
-				if err != nil {
-					s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
-					return
-				}
-				if artist != nil {
-					var stats *db.ArtistStatsModel
-					stats, err = s.store.Interactions.GetArtistStats(ctx, user.ID, id)
-					if err != nil {
-						s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
-						return
-					}
-
-					if stats != nil {
-						stats.Starred = false
-						stats.StarredAt = sql.NullTime{}
-						if err = s.store.Interactions.SetArtistStats(ctx, user.ID, id, stats); err != nil {
-							s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
-							return
-						}
-						s.cache.Metadata.Delete(fmt.Sprintf("artist:%s:%s", user.ID, id))
-					}
-				} else {
-					s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
-					return
-				}
-			}
-		}
+	if code := s.setStarredForIDs(ctx, user.ID, r.Form, false); code != 0 {
+		s.respondError(w, r, subsonic.NewError(code))
+		return
 	}
-
-	albumIds := q["albumId"]
-	for _, albumId := range albumIds {
-		album, err := s.store.Albums.GetAlbum(ctx, user.ID, albumId)
-		if err != nil {
-			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
-			return
-		}
-		if album == nil {
-			s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
-			return
-		}
-		stats, err := s.store.Interactions.GetAlbumStats(ctx, user.ID, albumId)
-		if err != nil {
-			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
-			return
-		}
-
-		if stats != nil {
-			stats.Starred = false
-			stats.StarredAt = sql.NullTime{}
-
-			if err := s.store.Interactions.SetAlbumStats(ctx, user.ID, albumId, stats); err != nil {
-				s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
-				return
-			}
-			s.cache.Metadata.Delete(fmt.Sprintf("album:%s:%s", user.ID, albumId))
-		}
-	}
-
-	artistIds := q["artistId"]
-	for _, artistId := range artistIds {
-		artist, err := s.store.Artists.GetArtist(ctx, user.ID, artistId)
-		if err != nil {
-			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
-			return
-		}
-		if artist == nil {
-			s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
-			return
-		}
-		stats, err := s.store.Interactions.GetArtistStats(ctx, user.ID, artistId)
-		if err != nil {
-			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
-			return
-		}
-
-		if stats != nil {
-			stats.Starred = false
-			stats.StarredAt = sql.NullTime{}
-
-			if err := s.store.Interactions.SetArtistStats(ctx, user.ID, artistId, stats); err != nil {
-				s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
-				return
-			}
-			s.cache.Metadata.Delete(fmt.Sprintf("artist:%s:%s", user.ID, artistId))
-		}
-	}
-
 	s.respondOK(w, r)
 }
 
@@ -366,94 +174,46 @@ func (s *Server) setRatingHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if track != nil {
-		var stats *db.TrackStatsModel
-		stats, err = s.store.Interactions.GetTrackStats(ctx, user.ID, id)
-		if err != nil {
-			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
-			return
-		}
-
-		if stats == nil {
-			stats = &db.TrackStatsModel{
-				PlayCount: 0,
-				Rating:    rating,
-				Starred:   false,
-			}
-		} else {
-			stats.Rating = rating
-		}
-
-		if err = s.store.Interactions.SetTrackStats(ctx, user.ID, id, stats); err != nil {
+		if err = s.store.Interactions.SetTrackRating(ctx, user.ID, id, rating); err != nil {
 			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 			return
 		}
 		s.cache.Metadata.Delete(fmt.Sprintf("track:%s:%s", user.ID, id))
-	} else {
-		album, err := s.store.Albums.GetAlbum(ctx, user.ID, id)
-		if err != nil {
+		s.respondOK(w, r)
+		return
+	}
+
+	album, err := s.store.Albums.GetAlbum(ctx, user.ID, id)
+	if err != nil {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+		return
+	}
+	if album != nil {
+		if err = s.store.Interactions.SetAlbumRating(ctx, user.ID, id, rating); err != nil {
 			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 			return
 		}
-
-		if album != nil {
-			var stats *db.AlbumStatsModel
-			stats, err = s.store.Interactions.GetAlbumStats(ctx, user.ID, id)
-			if err != nil {
-				s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
-				return
-			}
-
-			if stats == nil {
-				stats = &db.AlbumStatsModel{
-					Rating:  rating,
-					Starred: false,
-				}
-			} else {
-				stats.Rating = rating
-			}
-
-			if err = s.store.Interactions.SetAlbumStats(ctx, user.ID, id, stats); err != nil {
-				s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
-				return
-			}
-			s.cache.Metadata.Delete(fmt.Sprintf("album:%s:%s", user.ID, id))
-		} else {
-			artist, err := s.store.Artists.GetArtist(ctx, user.ID, id)
-			if err != nil {
-				s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
-				return
-			}
-
-			if artist != nil {
-				var stats *db.ArtistStatsModel
-				stats, err = s.store.Interactions.GetArtistStats(ctx, user.ID, id)
-				if err != nil {
-					s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
-					return
-				}
-
-				if stats == nil {
-					stats = &db.ArtistStatsModel{
-						Rating:  rating,
-						Starred: false,
-					}
-				} else {
-					stats.Rating = rating
-				}
-
-				if err = s.store.Interactions.SetArtistStats(ctx, user.ID, id, stats); err != nil {
-					s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
-					return
-				}
-				s.cache.Metadata.Delete(fmt.Sprintf("artist:%s:%s", user.ID, id))
-			} else {
-				s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
-				return
-			}
-		}
+		s.cache.Metadata.Delete(fmt.Sprintf("album:%s:%s", user.ID, id))
+		s.respondOK(w, r)
+		return
 	}
 
-	s.respondOK(w, r)
+	artist, err := s.store.Artists.GetArtist(ctx, user.ID, id)
+	if err != nil {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+		return
+	}
+	if artist != nil {
+		if err = s.store.Interactions.SetArtistRating(ctx, user.ID, id, rating); err != nil {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+			return
+		}
+		s.cache.Metadata.Delete(fmt.Sprintf("artist:%s:%s", user.ID, id))
+		s.respondOK(w, r)
+		return
+	}
+
+	s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
 }
 
 func (s *Server) scrobbleHandler(w http.ResponseWriter, r *http.Request) {
@@ -499,6 +259,11 @@ func (s *Server) scrobbleHandler(w http.ResponseWriter, r *http.Request) {
 				notFound = true
 				continue
 			}
+			var durationMS int64
+			if track.Duration > 0 {
+				durationMS = int64(track.Duration * 1000)
+			}
+			s.playback.Report(user.ID, id, "song", playbackStatePlaying, 0, 1.0, false, false, durationMS)
 			s.enqueueOutboxForUser(ctx, user.ID, []db.OutboxRow{{
 				UserID:    user.ID,
 				TrackID:   id,
@@ -562,22 +327,7 @@ func (s *Server) scrobbleTrack(ctx context.Context, user *types.User, id string,
 		return true, err
 	}
 
-	stats, err := s.store.Interactions.GetTrackStats(ctx, user.ID, id)
-	if err != nil {
-		return true, err
-	}
-	if stats == nil {
-		stats = &db.TrackStatsModel{
-			PlayCount: 1,
-			PlayDate:  db.NullTimePtr(when),
-			Rating:    0,
-			Starred:   false,
-		}
-	} else {
-		stats.PlayCount++
-		stats.PlayDate = db.NullTimePtr(when)
-	}
-	if err = s.store.Interactions.SetTrackStats(ctx, user.ID, id, stats); err != nil {
+	if err = s.store.Interactions.IncrementTrackPlayCount(ctx, user.ID, id, when); err != nil {
 		return true, err
 	}
 	s.cache.Metadata.Delete(fmt.Sprintf("track:%s:%s", user.ID, id))

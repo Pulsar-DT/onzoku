@@ -10,8 +10,16 @@ Listen-Along uses long-lived **Server-Sent Events (SSE)** on `/rest/onzoku/sessi
 - In **Caddy**, streaming works out of the box with `reverse_proxy`.
 - If you use **Cloudflare** or another CDN proxy in front of Onzoku, ensure long-lived HTTP streams and large upload bodies aren't terminated at 100s / 100 MB limits.
 
-### Share links, `artistImageUrl`, or Discord buttons show `http://127.0.0.1:4100`
-Set `ONZOKU_PUBLIC_URL=https://music.example.com` (or configure **Public URL** live in **Kikite → Settings → Server admin → Settings**). Also ensure your reverse proxy forwards both `X-Forwarded-Proto` and `X-Forwarded-Host` so Onzoku can observe your public base URL automatically.
+### Share links, `artistImageUrl`, or rate-limit IPs behind a reverse proxy
+Set `ONZOKU_PUBLIC_URL=https://music.example.com` (or configure **Public URL** live in **Kikite → Settings → Server & Account → Server admin → Settings**). Also ensure your reverse proxy forwards both `X-Forwarded-Proto` and `X-Forwarded-Host` so Onzoku can observe your public base URL automatically.
+
+If you run Onzoku behind a reverse proxy and want per-client rate limiting to read `X-Forwarded-For` / `X-Real-IP` safely instead of seeing only the proxy IP, set `ONZOKU_TRUSTED_PROXIES` (comma-separated IPs or CIDRs, e.g. `127.0.0.1,10.0.0.0/8`).
+
+### Health checks and Prometheus monitoring
+Onzoku exposes unauthenticated operational endpoints for orchestrators and monitoring stacks:
+- `GET /healthz` — Liveness probe (`200 OK`)
+- `GET /readyz` — Readiness probe (pings both write and read DB pools; returns `503` during shutdown or DB errors)
+- `GET /metrics` — Prometheus text metrics (`text/plain; version=0.0.4`) covering active streams, transcode cache, library counts, scanner, Sonic analyzer, and `CorpusCache` stats
 
 ### Large file or archive uploads fail with HTTP 413
 Check both:
@@ -26,10 +34,10 @@ Check both:
 Onzoku requires `ffmpeg` on `PATH` (or configured via `ONZOKU_FFMPEG_PATH`). The official Docker image includes `ffmpeg`; for native binaries, install FFmpeg via your OS package manager and verify `ffmpeg -version`.
 
 ### MP4 / AAC transcodes stutter or fail on certain players
-Ensure you are running a current Onzoku release (`v0.0.38`+). Onzoku passes `-movflags frag_keyframe+empty_moov+default_base_moof -frag_duration 1000000` for audio-only MP4/AAC streams so FFmpeg emits ~1-second fragments for smooth linear playback. If you upgraded from an older version, clear stale cached files in **Server Admin → Transcoding** (`/rest/onzoku/transcodeClear`).
+Ensure you are running a current Onzoku release (`v0.0.38`+). Onzoku passes `-movflags frag_keyframe+empty_moov+default_base_moof -frag_duration 1000000` for audio-only MP4/AAC streams so FFmpeg emits ~1-second fragments for smooth linear playback. If you upgraded from an older version, open **Kikite → Settings → Server & Account → Server admin → Transcoding** and click **Clear Cache** (backed by `/rest/onzoku/transcodeClear`).
 
 ### Disk usage grows in `<data>/transcode`
-Transcode cache size is capped by `ONZOKU_TRANS_CACHE_SIZE` (default `1024` MB) and automatically evicted via LRU. Lower the value if you are disk-constrained, or clear it on demand via `/rest/onzoku/transcodeClear`.
+Transcode cache size is capped by `ONZOKU_TRANS_CACHE_SIZE` (default `1024` MB) and automatically evicted via LRU. Lower the value if you are disk-constrained, or inspect file count/size and clear the cache on demand directly in **Kikite → Server admin → Transcoding** (`/rest/onzoku/transcodeStats` & `/rest/onzoku/transcodeClear`).
 
 ---
 

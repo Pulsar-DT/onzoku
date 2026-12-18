@@ -371,16 +371,71 @@ type TrackModel struct {
 	UpdatedAt              sql.NullTime
 	PlayedAt               sql.NullTime
 
-	StarredAt  sql.NullTime
-	UserRating int
-	PlayCount  int64
-	PlayDate   sql.NullTime
+	StarredAt   sql.NullTime
+	UserRating  int
+	PlayCount   int64
+	PlayDate    sql.NullTime
+	LibraryPath string
+}
+
+// RelativeTrackPath converts a stored track path into a forward-slash path
+// relative to its library root without leaking host absolute directory paths.
+func RelativeTrackPath(libPath, trackPath string) string {
+	if trackPath == "" {
+		return ""
+	}
+	cleanTrack := filepath.Clean(trackPath)
+	if libPath != "" {
+		cleanLib := filepath.Clean(libPath)
+		if rel, err := filepath.Rel(cleanLib, cleanTrack); err == nil &&
+			rel != "." && rel != ".." &&
+			!strings.HasPrefix(rel, ".."+string(filepath.Separator)) &&
+			!filepath.IsAbs(rel) {
+			return filepath.ToSlash(rel)
+		}
+	}
+	slash := filepath.ToSlash(cleanTrack)
+	if !filepath.IsAbs(cleanTrack) && !strings.HasPrefix(slash, "/") && !strings.HasPrefix(slash, "../") && slash != ".." {
+		return slash
+	}
+	return filepath.Base(cleanTrack)
+}
+
+func contentTypeForSuffix(suffix string) string {
+	switch strings.ToLower(strings.TrimPrefix(strings.TrimSpace(suffix), ".")) {
+	case "mp3":
+		return "audio/mpeg"
+	case "m4a", "m4b", "m4p", "mp4", "alac":
+		return "audio/mp4"
+	case "aac":
+		return "audio/aac"
+	case "flac":
+		return "audio/flac"
+	case "ogg", "oga", "opus":
+		return "audio/ogg"
+	case "wav":
+		return "audio/wav"
+	case "aiff", "aif":
+		return "audio/aiff"
+	case "ape":
+		return "audio/x-ape"
+	case "wv":
+		return "audio/x-wavpack"
+	case "dsf":
+		return "audio/x-dsf"
+	case "wma":
+		return "audio/x-ms-wma"
+	case "":
+		return "application/octet-stream"
+	default:
+		return "audio/" + strings.ToLower(strings.TrimPrefix(strings.TrimSpace(suffix), "."))
+	}
 }
 
 func (m *TrackModel) ToAPI() types.Child {
-	parent := m.AlbumID.String
-	if m.Path != "" {
-		parent = filepath.Dir(m.Path)
+	parent := m.FolderID
+	if parent == "" {
+		parent = m.AlbumID.String
 	}
 	c := types.Child{
 		ID:                 m.ID,
@@ -394,14 +449,14 @@ func (m *TrackModel) ToAPI() types.Child {
 		Genre:              m.Genre,
 		CoverArt:           "mf-" + m.ID,
 		Size:               m.Size,
-		ContentType:        "audio/" + m.Suffix,
+		ContentType:        contentTypeForSuffix(m.Suffix),
 		Suffix:             m.Suffix,
 		Duration:           int(m.Duration),
 		BitRate:            m.BitRate,
 		BitDepth:           m.BitDepth,
 		SamplingRate:       m.SampleRate,
 		ChannelCount:       m.Channels,
-		Path:               m.Path,
+		Path:               RelativeTrackPath(m.LibraryPath, m.Path),
 		IsVideo:            false,
 		UserRating:         m.UserRating,
 		PlayCount:          m.PlayCount,

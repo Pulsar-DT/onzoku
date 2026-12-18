@@ -8,10 +8,12 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -31,23 +33,25 @@ import (
 
 const shutdownGrace = 5 * time.Second
 
-func (s *Server) openDB() (*sql.DB, error) {
+func (s *Server) openDB() (writeDB, readDB *sql.DB, err error) {
 	switch s.config.DBEngine {
 	case config.DBPostgres:
 		s.log.Info("opening database", "engine", config.DBPostgres)
-		return dbpostgres.Open(s.config.DBDSN)
+		db, err := dbpostgres.Open(s.config.DBDSN)
+		return db, db, err
 	case config.DBSQLite:
 		s.log.Info("opening database", "engine", config.DBSQLite, "path", s.config.DBPath())
-		return dbsqlite.Open(s.config.DBPath())
+		return dbsqlite.OpenPools(s.config.DBPath())
 	default:
-		return nil, fmt.Errorf("unknown DB engine %q", s.config.DBEngine)
+		return nil, nil, fmt.Errorf("unknown DB engine %q", s.config.DBEngine)
 	}
 }
 
 type Server struct {
-	store     *db.Store
-	cache     *cache.Manager
-	config    *config.Config
+	store          *db.Store
+	cache          *cache.Manager
+	config         *config.Config
+	trustedProxies []netip.Prefix
 	queue             *QueueManager
 	playback          *PlaybackManager
 	sharedSessions    *SharedSessionHub
@@ -87,6 +91,8 @@ type Server struct {
 	podcastWorker *podcast.Worker
 	tagger        *tagger.Manager
 	sonic         *sonic.Manager
+	sonicCacheMu  sync.Mutex
+	sonicCache    *sonic.CorpusCache
 
 	uploadBatchMu sync.Mutex
 	uploadBatches map[string]*uploadBatch
@@ -97,7 +103,8 @@ type Server struct {
 	inviteAuthLimiter *sharePassRateLimiter
 	inviteRedeemMu    sync.Mutex
 
-	startedAt time.Time
+	startedAt     time.Time
+	activeStreams atomic.Int64
 
 	bgCtx        context.Context
 	bgCancel     context.CancelFunc
@@ -110,10 +117,17 @@ func NewServer(conf *config.Config, logger *logging.Logger) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	var trustedProxies []netip.Prefix
+	if conf != nil {
+		if parsed, perr := conf.ParseTrustedProxies(); perr == nil {
+			trustedProxies = parsed
+		}
+	}
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	s := &Server{
-		cache:     cach,
-		config:    conf,
+		cache:          cach,
+		config:         conf,
+		trustedProxies: trustedProxies,
 		queue:          NewQueueManager(),
 		playback:       NewPlaybackManager(),
 		sharedSessions: NewSharedSessionHub(),
@@ -129,7 +143,10 @@ func NewServer(conf *config.Config, logger *logging.Logger) (*Server, error) {
 		lyricProv:     newLyricsProvider(logger.With("lyrics"), conf.DataDir),
 		transcoder: newTranscoder(conf.FFmpegPath, conf.TranscodeDir, conf.Cache.TranscodeMB,
 			conf.TranscodeWork, logger.With("transcode")),
+		sonicCache: sonic.NewCorpusCache(),
 	}
+	s.transcoder.bgCtx = bgCtx
+	s.transcoder.bgWG = &s.bgWG
 	s.lyricProv.SetBases(conf.LRCLibBase, conf.LRAredBase, conf.NeteaseBase)
 	s.federatedSessions = NewFederatedSessionManager(
 		s.sharedSessions,
@@ -166,27 +183,67 @@ func (s *Server) addWatchTarget(libID int, absPath string) {
 	}
 }
 
+func (s *Server) ensureSonicCache() *sonic.CorpusCache {
+	if s == nil {
+		return nil
+	}
+	s.sonicCacheMu.Lock()
+	defer s.sonicCacheMu.Unlock()
+	if s.sonicCache != nil {
+		return s.sonicCache
+	}
+	if s.sonic != nil {
+		if c := s.sonic.CorpusCache(); c != nil {
+			s.sonicCache = c
+			return c
+		}
+	}
+	s.sonicCache = sonic.NewCorpusCache()
+	return s.sonicCache
+}
+
+func (s *Server) invalidateSonicCache() {
+	if s == nil {
+		return
+	}
+	if s.store != nil && s.store.Sonic != nil {
+		s.store.Sonic.BumpGen()
+	}
+	if c := s.ensureSonicCache(); c != nil {
+		c.InvalidateAll()
+	}
+}
+
 func (s *Server) invalidateScanCache() {
 	if s.cache != nil {
 		s.cache.ClearMetadata()
 	}
+	s.invalidateSonicCache()
 }
 
 func (s *Server) Init() (err error) {
 	s.loadRuntimeSettings()
 
-	conn, err := s.openDB()
+	conn, readConn, err := s.openDB()
 	if err != nil {
 		return err
 	}
 	defer func() {
 		if err != nil {
+			if readConn != nil && readConn != conn {
+				_ = readConn.Close()
+			}
 			_ = conn.Close()
 		}
 	}()
 
 	if err = conn.Ping(); err != nil {
 		return fmt.Errorf("connecting to %s database: %w", s.config.DBEngine, err)
+	}
+	if readConn != nil && readConn != conn {
+		if err = readConn.Ping(); err != nil {
+			return fmt.Errorf("connecting to %s read database: %w", s.config.DBEngine, err)
+		}
 	}
 
 	s.log.Info("checking database schema")
@@ -200,7 +257,7 @@ func (s *Server) Init() (err error) {
 		return err
 	}
 	s.log.Info("database schema up to date")
-	s.store, err = db.NewStore(conn)
+	s.store, err = db.NewStoreWithReadPool(conn, readConn)
 	if err != nil {
 		return err
 	}
@@ -268,6 +325,7 @@ func (s *Server) Init() (err error) {
 	s.scanner.SetCAABase(s.config.CAABase)
 	s.scanner.SetReplayGain(s.config.ComputeReplayGain, s.config.FFmpegPath)
 	s.sonic = sonic.NewManager(s.config.DataDir, s.store, s.log.With("scope", "sonic"))
+	s.sonic.SetCorpusCache(s.ensureSonicCache())
 	s.scanner.OnTracksCommitted = s.transcoder.InvalidateTracks
 	s.scanner.OnIngest = s.invalidateIngested
 	s.scanner.OnScanComplete = func() {
@@ -359,9 +417,18 @@ func (s *Server) startIntegrations() {
 		defer s.outboxWait.Done()
 		ctx, cancel := context.WithCancel(s.bgCtx)
 		defer cancel()
-		go func() {
-			<-s.outboxStop
+		done := make(chan struct{})
+		defer func() {
 			cancel()
+			<-done
+		}()
+		go func() {
+			defer close(done)
+			select {
+			case <-s.outboxStop:
+				cancel()
+			case <-ctx.Done():
+			}
 		}()
 		s.outbox.Run(ctx)
 	}()
@@ -674,6 +741,10 @@ func (s *Server) Shutdown() {
 		}
 
 		s.bgWG.Wait()
+
+		if s.cache != nil {
+			s.cache.Close()
+		}
 
 		if s.store != nil {
 			if err := s.store.Close(); err != nil {

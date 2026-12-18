@@ -182,6 +182,9 @@ func getRadioCoverHTTPClient() *http.Client {
 }
 
 func (s *Server) streamHandler(w http.ResponseWriter, r *http.Request) {
+	s.activeStreams.Add(1)
+	defer s.activeStreams.Add(-1)
+
 	ctx := r.Context()
 	user := subsonic.UserFromContext(ctx)
 	id := r.Form.Get("id")

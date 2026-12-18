@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -79,17 +80,33 @@ func UnpackEmbedding(data []byte, dims int) ([]float32, error) {
 
 // SonicRepository manages sonic_embedding rows.
 type SonicRepository struct {
-	db DBExecutor
+	db     DBExecutor
+	embGen *atomic.Uint64
 }
 
 // NewSonicRepository creates a SonicRepository backed by db.
 func NewSonicRepository(db DBExecutor) (*SonicRepository, error) {
-	return &SonicRepository{db: db}, nil
+	return &SonicRepository{db: db, embGen: &atomic.Uint64{}}, nil
 }
 
 // Copy returns a transaction-scoped copy of SonicRepository.
 func (r *SonicRepository) Copy(db DBExecutor) *SonicRepository {
-	return &SonicRepository{db: db}
+	return &SonicRepository{db: db, embGen: r.embGen}
+}
+
+// EmbGen returns a monotonically increasing counter bumped whenever embeddings change.
+func (r *SonicRepository) EmbGen() uint64 {
+	if r == nil || r.embGen == nil {
+		return 0
+	}
+	return r.embGen.Load()
+}
+
+// BumpGen increments the embedding generation counter to invalidate cached views.
+func (r *SonicRepository) BumpGen() {
+	if r != nil && r.embGen != nil {
+		r.embGen.Add(1)
+	}
 }
 
 const (
@@ -184,6 +201,7 @@ func (r *SonicRepository) Upsert(ctx context.Context, emb *SonicEmbedding) error
 	if err != nil {
 		return fmt.Errorf("upsert sonic embedding %s: %w", emb.MediaFileID, err)
 	}
+	r.BumpGen()
 	return nil
 }
 
@@ -449,6 +467,7 @@ func (r *SonicRepository) DeleteAll(ctx context.Context) error {
 	if _, err := r.db.ExecContext(ctx, querySonicDeleteAll); err != nil {
 		return fmt.Errorf("delete all sonic embeddings: %w", err)
 	}
+	r.BumpGen()
 	return nil
 }
 

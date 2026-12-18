@@ -13,7 +13,6 @@ import (
 const (
 	defaultSearchCount = 20
 	maxSearchCount     = 500
-	maxSearchOffset    = 10000
 )
 
 func parseSearchCount(raw string) int {
@@ -34,9 +33,6 @@ func parseSearchOffset(raw string) int {
 	n, err := strconv.Atoi(raw)
 	if err != nil || n < 0 {
 		return 0
-	}
-	if n > maxSearchOffset {
-		return maxSearchOffset
 	}
 	return n
 }
@@ -94,7 +90,7 @@ func (s *Server) hydrateSearchArtists(ctx context.Context, r *http.Request, user
 	if count <= 0 {
 		return artists, nil
 	}
-	aIds, err := s.store.Search.SearchByType(ctx, query, "artist", count, offset)
+	aIds, err := s.store.Search.SearchByTypeForUser(ctx, query, "artist", user.ID, libID, count, offset)
 	if err != nil {
 		return artists, err
 	}
@@ -149,7 +145,7 @@ func (s *Server) hydrateSearchAlbums(ctx context.Context, user *types.User, quer
 	if count <= 0 {
 		return albums, nil
 	}
-	alIds, err := s.store.Search.SearchByType(ctx, query, "album", count, offset)
+	alIds, err := s.store.Search.SearchByTypeForUser(ctx, query, "album", user.ID, libID, count, offset)
 	if err != nil {
 		return albums, err
 	}
@@ -257,7 +253,7 @@ func (s *Server) hydrateSearchSongs(ctx context.Context, user *types.User, query
 	if count <= 0 {
 		return make([]types.Child, 0), nil
 	}
-	sIds, err := s.store.Search.SearchByType(ctx, query, "track", count, offset)
+	sIds, err := s.store.Search.SearchByTypeForUser(ctx, query, "track", user.ID, libID, count, offset)
 	if err != nil {
 		return make([]types.Child, 0), err
 	}
@@ -275,6 +271,9 @@ func (s *Server) search2Handler(w http.ResponseWriter, r *http.Request) {
 	query := q.Get("query")
 	if query == "" {
 		query = q.Get("q")
+	}
+	if query == `""` {
+		query = ""
 	}
 
 	aCount := parseSearchCount(q.Get("artistCount"))
@@ -333,6 +332,9 @@ func (s *Server) search3Handler(w http.ResponseWriter, r *http.Request) {
 	query := q.Get("query")
 	if query == "" {
 		query = q.Get("q")
+	}
+	if query == `""` {
+		query = ""
 	}
 	libID, _ := strconv.Atoi(q.Get("musicFolderId"))
 	if libID > 0 && !hasLibraryAccess(user, libID) {
@@ -394,7 +396,7 @@ func (s *Server) search3Handler(w http.ResponseWriter, r *http.Request) {
 		}
 	} else {
 		if aCount > 0 {
-			aIds, err := s.store.Search.SearchByType(ctx, query, "artist", aCount, aOffset)
+			aIds, err := s.store.Search.SearchByTypeForUser(ctx, query, "artist", user.ID, libID, aCount, aOffset)
 			if err != nil {
 				s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 				return
@@ -434,7 +436,7 @@ func (s *Server) search3Handler(w http.ResponseWriter, r *http.Request) {
 		}
 
 		if alCount > 0 {
-			alIds, err := s.store.Search.SearchByType(ctx, query, "album", alCount, alOffset)
+			alIds, err := s.store.Search.SearchByTypeForUser(ctx, query, "album", user.ID, libID, alCount, alOffset)
 			if err != nil {
 				s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 				return
@@ -472,7 +474,7 @@ func (s *Server) search3Handler(w http.ResponseWriter, r *http.Request) {
 		}
 
 		if sCount > 0 {
-			sIds, err := s.store.Search.SearchByType(ctx, query, "track", sCount, sOffset)
+			sIds, err := s.store.Search.SearchByTypeForUser(ctx, query, "track", user.ID, libID, sCount, sOffset)
 			if err != nil {
 				s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 				return

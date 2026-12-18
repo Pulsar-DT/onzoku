@@ -55,8 +55,8 @@ type JukeboxPlaylist struct {
 
 // JukeboxStatus represents the jukebox status.
 type JukeboxStatus struct {
-	CurrentIndex int  `json:"currentIndex" xml:"currentIndex,attr"`
-	Playing      bool `json:"playing" xml:"playing,attr"`
-	Volume       int  `json:"volume" xml:"volume,attr"`
-	Position     int  `json:"position,omitempty" xml:"position,attr,omitempty"`
+	CurrentIndex int     `json:"currentIndex" xml:"currentIndex,attr"`
+	Playing      bool    `json:"playing" xml:"playing,attr"`
+	Gain         float64 `json:"gain" xml:"gain,attr"`
+	Position     int     `json:"position,omitempty" xml:"position,attr,omitempty"`
 }

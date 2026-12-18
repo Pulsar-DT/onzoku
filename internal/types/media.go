@@ -37,21 +37,21 @@ type Child struct {
 	BookmarkPosition      int64         `json:"bookmarkPosition,omitempty" xml:"bookmarkPosition,attr,omitempty"`
 	OriginalWidth         int           `json:"originalWidth,omitempty" xml:"originalWidth,attr,omitempty"`
 	OriginalHeight        int           `json:"originalHeight,omitempty" xml:"originalHeight,attr,omitempty"`
-	Played                string        `json:"played" xml:"played,attr"`
+	Played                string        `json:"played,omitempty" xml:"played,attr,omitempty"`
 	BPM                   int           `json:"bpm" xml:"bpm,attr"`
 	Comment               string        `json:"comment" xml:"comment,attr"`
 	SortName              string        `json:"sortName" xml:"sortName,attr"`
 	MusicBrainzID         string        `json:"musicBrainzId" xml:"musicBrainzId,attr"`
-	ISRC                  []string      `json:"isrc" xml:"isrc>isrc"`
-	Genres                []ItemGenre   `json:"genres" xml:"genres>itemGenre"`
-	Artists               []ArtistID3   `json:"artists" xml:"artists>artist"`
+	ISRC                  []string      `json:"isrc" xml:"isrc,omitempty"`
+	Genres                []ItemGenre   `json:"genres" xml:"genres,omitempty"`
+	Artists               []ArtistID3   `json:"artists" xml:"artists,omitempty"`
 	DisplayArtist         string        `json:"displayArtist" xml:"displayArtist,attr"`
-	AlbumArtists          []ArtistID3   `json:"albumArtists" xml:"albumArtists>artist"`
+	AlbumArtists          []ArtistID3   `json:"albumArtists" xml:"albumArtists,omitempty"`
 	DisplayAlbumArtist    string        `json:"displayAlbumArtist" xml:"displayAlbumArtist,attr"`
 	Contributors          []Contributor `json:"contributors" xml:"contributors>contributor"`
 	DisplayComposer       string        `json:"displayComposer" xml:"displayComposer,attr"`
-	Moods                 []string      `json:"moods" xml:"moods>mood"`
-	ReplayGain            *ReplayGain   `json:"replayGain" xml:"replayGain"`
+	Moods                 []string      `json:"moods" xml:"moods,omitempty"`
+	ReplayGain            *ReplayGain   `json:"replayGain,omitempty" xml:"replayGain,omitempty"`
 	ExplicitStatus        string        `json:"explicitStatus" xml:"explicitStatus,attr"`
 	Works                 []Work        `json:"works,omitempty" xml:"works>work,omitempty"`
 	Movements             []Movement    `json:"movements,omitempty" xml:"movements>movement,omitempty"`

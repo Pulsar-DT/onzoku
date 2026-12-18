@@ -74,12 +74,12 @@ CGO_ENABLED=1 go build -tags "sqlite_fts5 embed_web" -o onzoku ./cmd/main
 
 ## Highlights
 
-- **OpenSubsonic 1.16.1 + Onzoku Extensions** — Works with [Kikite](https://github.com/Pulsar-DT/kikite), Symfonium, Feishin, Tempo, and Amperfy, plus smart playlists, listening stats, sonic similarity, full discography `getTopSongs` (up to 5,000 tracks), and absolute `artistImageUrl` URLs. ([API Guide →](docs/api-and-opensubsonic.md))
+- **OpenSubsonic 1.16.1 + Onzoku Extensions** — Works with [Kikite](https://github.com/Pulsar-DT/kikite), Symfonium, Feishin, Tempo, and Amperfy, plus smart playlists with nested groups & live preview, `.m3u8` import/export, listening stats, 96-dim MIR sonic similarity (Z-score, CSLS, MMR, `CorpusCache`), full discography `getTopSongs` (up to 5,000 tracks), and absolute `artistImageUrl` URLs. ([API Guide →](docs/api-and-opensubsonic.md))
 - **Shared, Federated & Guest Listen-Along** — Real-time SSE multi-device and cross-server listening sessions with Temporary Guest access (`/rest/onzoku/sessions/guest/*`), privacy-preserving `GET /session/<CODE>` URI handoff, federated peer-track routing (`/rest/onzoku/sessions/peer/*`), and monotonic `SeekRevision` sync. ([Guide →](docs/listen-along-and-federation.md))
 - **Server-Side Discord Gateway Presence** — Per-user Discord Rich Presence (token or QR login, AES-GCM encrypted) with multi-artist formatting, **Join Listen-Along** Gateway buttons, and federated `publicCover.view` thumbnails. ([Guide →](docs/discord-rpc-and-integrations.md))
 - **Per-User & Per-Library Scoping** — Multi-library isolation with per-user API keys, synced preferences, ListenBrainz, per-library MusicBrainz enrichment, lyrics provider rankings, sonic analysis, and tag editing cleanly separated from `PermAdmin`. ([Guide →](docs/libraries-permissions-and-users.md))
 - **Multi-Source Lyrics, Tagging & Beets** — Embedded tags, `.lrc`/`.ttml` sidecars, LRCLib, lrc.red, and NetEase with provenance-preserving `.lrc` auto-save, direct library tag editing (`/rest/onzoku/tags/*`), Visual Beets + Chromaprint tagger, and multi-worker Sonic Analyzer. ([Guide →](docs/lyrics-tagging-and-beets.md))
-- **Built for Large Libraries & Smooth Streaming** — PostgreSQL or SQLite (WAL + FTS5 + 256 MiB mmap), multilingual fuzzy search, `fsnotify` watcher, EBU R128 ReplayGain, custom FFmpeg transcode profiles (`-frag_duration 1000000` fragmented MP4/AAC), and `mpv` Jukebox. ([Config Guide →](docs/configuration-and-environment.md))
+- **Built for Large Libraries & Observability** — PostgreSQL or SQLite (WAL read/write pool split + FTS5 + 256 MiB mmap), `/healthz` + `/readyz` + `/metrics`, `ONZOKU_TRUSTED_PROXIES` rate-limit support, `fsnotify` watcher, EBU R128 ReplayGain, custom FFmpeg transcode profiles (`-frag_duration 1000000`), and `mpv` Jukebox. ([Config Guide →](docs/configuration-and-environment.md))
 
 ---
 

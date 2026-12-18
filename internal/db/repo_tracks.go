@@ -29,8 +29,9 @@ const (
 		t.created_at, t.updated_at, t.played_at`
 
 	queryGetTrackBase = `
-		SELECT ` + trackCols + `, IFNULL(s.rating, 0), IFNULL(s.play_count, 0), s.starred_at, s.play_date
+		SELECT ` + trackCols + `, IFNULL(lib.path, ''), IFNULL(s.rating, 0), IFNULL(s.play_count, 0), s.starred_at, s.play_date
 		FROM media_file t
+		LEFT JOIN library lib ON lib.id = t.library_id
 		LEFT JOIN track_stats s ON s.media_file_id = t.id AND s.user_id = ?`
 	queryGetGenreStats = `
 		SELECT genre, COUNT(*) as song_count, COUNT(DISTINCT album_id) as album_count
@@ -54,10 +55,7 @@ const (
 		  AND t.library_id` + userLibAccess + `
 		ORDER BY s.play_count DESC, s.play_date DESC`
 
-	queryTracksByArtistTitleBase = `
-		SELECT ` + trackCols + `, IFNULL(s.rating, 0), IFNULL(s.play_count, 0), s.starred_at, s.play_date
-		FROM media_file t
-		LEFT JOIN track_stats s ON s.media_file_id = t.id AND s.user_id = ?
+	queryTracksByArtistTitleBase = queryGetTrackBase + `
 		WHERE t.artist = ?
 		  AND t.library_id` + userLibAccess + `
 `
@@ -224,6 +222,7 @@ func (r *TrackRepo) scanTrack(row Scannable) (*TrackModel, error) {
 		&t.GroupingsJSON, &t.Work, &t.MBZWorkID, &t.MovementName, &t.MovementNumber, &t.MovementCount,
 		&t.DiscSubtitle, &t.DiscArtPath, &t.Disambiguation,
 		&t.CreatedAt, &t.UpdatedAt, &t.PlayedAt,
+		&t.LibraryPath,
 		&t.UserRating, &t.PlayCount, &t.StarredAt, &t.PlayDate,
 	)
 	return t, err
@@ -590,4 +589,44 @@ func (r *TrackRepo) IsTrackID(ctx context.Context, id string) (bool, error) {
 		return false, nil
 	}
 	return err == nil, err
+}
+
+// PlaylistTrackCandidate holds lightweight fields used to match external playlist entries.
+type PlaylistTrackCandidate struct {
+	ID          string
+	Path        string
+	LibraryPath string
+	Artist      string
+	Title       string
+}
+
+// ListPlaylistTrackCandidates lists tracks accessible to userID ordered deterministically by path and id.
+func (r *TrackRepo) ListPlaylistTrackCandidates(ctx context.Context, userID string) ([]PlaylistTrackCandidate, error) {
+	const query = `
+		SELECT t.id, t.path, COALESCE(lib.path, ''), t.artist, t.title
+		FROM media_file t
+		LEFT JOIN library lib ON lib.id = t.library_id
+		WHERE t.library_id` + userLibAccess + `
+		ORDER BY t.path ASC, t.id ASC`
+
+	rows, err := r.db.QueryContext(ctx, query, userID)
+	if err != nil {
+		return nil, fmt.Errorf("list playlist track candidates: %w", err)
+	}
+	defer func() {
+		_ = rows.Close()
+	}()
+
+	var out []PlaylistTrackCandidate
+	for rows.Next() {
+		var c PlaylistTrackCandidate
+		if err := rows.Scan(&c.ID, &c.Path, &c.LibraryPath, &c.Artist, &c.Title); err != nil {
+			return nil, fmt.Errorf("scan playlist track candidate: %w", err)
+		}
+		out = append(out, c)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -242,6 +243,7 @@ func (s *Server) getNowPlayingHandler(w http.ResponseWriter, r *http.Request) {
 	sessions := s.playback.Snapshot()
 	now := time.Now()
 	var entries []types.NowPlayingEntry
+	seen := make(map[string]bool)
 
 	for uid, q := range allQueues {
 		if len(q.Entry) == 0 || q.Current == "" {
@@ -262,13 +264,14 @@ func (s *Server) getNowPlayingHandler(w http.ResponseWriter, r *http.Request) {
 				if t, err := s.store.Tracks.GetTrack(ctx, user.ID, entry.ID); err != nil || t == nil {
 					break
 				}
+				seen[playbackKey(uid, entry.ID)] = true
 				e := types.NowPlayingEntry{
 					Child:      entry,
 					Username:   q.Username,
 					MinutesAgo: minutesAgo,
 					PlayerID:   playerID,
 				}
-				if sess, ok := sessions[uid+"\x00"+entry.ID]; ok {
+				if sess, ok := sessions[playbackKey(uid, entry.ID)]; ok {
 					pos := sess.positionAt(now)
 					e.State = sess.state
 					e.PositionMs = &pos
@@ -277,6 +280,56 @@ func (s *Server) getNowPlayingHandler(w http.ResponseWriter, r *http.Request) {
 				entries = append(entries, e)
 				break
 			}
+		}
+	}
+
+	if len(sessions) > 0 {
+		keys := make([]string, 0, len(sessions))
+		for k := range sessions {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		usernames := make(map[string]string)
+		for _, k := range keys {
+			if seen[k] {
+				continue
+			}
+			sess := sessions[k]
+			if sess == nil || sess.state == playbackStateStopped {
+				continue
+			}
+			if sess.mediaType != "" && sess.mediaType != "song" {
+				continue
+			}
+			t, err := s.store.Tracks.GetTrack(ctx, user.ID, sess.mediaID)
+			if err != nil || t == nil {
+				continue
+			}
+			uname, ok := usernames[sess.userID]
+			if !ok {
+				if u, uerr := s.store.Users.GetUser(ctx, sess.userID); uerr == nil && u != nil {
+					uname = u.UserName
+				} else {
+					uname = sess.userID
+				}
+				usernames[sess.userID] = uname
+			}
+			minutesAgo := 0
+			if !sess.lastAt.IsZero() {
+				if d := now.Sub(sess.lastAt); d > 0 {
+					minutesAgo = int(d.Minutes())
+				}
+			}
+			pos := sess.positionAt(now)
+			entries = append(entries, types.NowPlayingEntry{
+				Child:        t.ToAPI(),
+				Username:     uname,
+				MinutesAgo:   minutesAgo,
+				PlayerID:     stablePlayerID(sess.userID),
+				State:        sess.state,
+				PositionMs:   &pos,
+				PlaybackRate: sess.rate,
+			})
 		}
 	}
 

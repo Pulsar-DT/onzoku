@@ -125,6 +125,7 @@ func (s *Server) onzokuAPIKeyHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.clearAuthCache()
+		s.invalidateSonicCache()
 		s.respondOK(w, r)
 	}
 }
@@ -793,6 +794,7 @@ func (s *Server) onzokuLibraryHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.clearAuthCache()
+		s.invalidateSonicCache()
 		s.respondOK(w, r)
 
 	case "share", "unshare":
@@ -815,6 +817,7 @@ func (s *Server) onzokuLibraryHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.clearAuthCache()
+		s.invalidateSonicCache()
 		s.respondOK(w, r)
 
 	case "forceRescan":

@@ -15,21 +15,21 @@ type AlbumID3 struct {
 	Starred                   string        `json:"starred,omitempty" xml:"starred,attr,omitempty"`
 	Year                      int           `json:"year" xml:"year,attr"`
 	Genre                     string        `json:"genre" xml:"genre,attr"`
-	Played                    string        `json:"played" xml:"played,attr"`
+	Played                    string        `json:"played,omitempty" xml:"played,attr,omitempty"`
 	UserRating                int           `json:"userRating" xml:"userRating,attr"`
-	RecordLabels              []RecordLabel `json:"recordLabels" xml:"recordLabels>recordLabel"`
+	RecordLabels              []RecordLabel `json:"recordLabels" xml:"recordLabels,omitempty"`
 	MusicBrainzID             string        `json:"musicBrainzId" xml:"musicBrainzId,attr"`
-	Genres                    []ItemGenre   `json:"genres" xml:"genres>itemGenre"`
-	Artists                   []ArtistID3   `json:"artists" xml:"artists>artist"`
+	Genres                    []ItemGenre   `json:"genres" xml:"genres,omitempty"`
+	Artists                   []ArtistID3   `json:"artists" xml:"artists,omitempty"`
 	DisplayArtist             string        `json:"displayArtist" xml:"displayArtist,attr"`
-	ReleaseTypes              []string      `json:"releaseTypes" xml:"releaseTypes>releaseType"`
-	Moods                     []string      `json:"moods" xml:"moods>mood"`
+	ReleaseTypes              []string      `json:"releaseTypes" xml:"releaseTypes,omitempty"`
+	Moods                     []string      `json:"moods" xml:"moods,omitempty"`
 	SortName                  string        `json:"sortName" xml:"sortName,attr"`
 	OriginalReleaseDate       *ItemDate     `json:"originalReleaseDate" xml:"originalReleaseDate"`
 	ReleaseDate               *ItemDate     `json:"releaseDate" xml:"releaseDate"`
 	IsCompilation             bool          `json:"isCompilation" xml:"isCompilation,attr"`
 	ExplicitStatus            string        `json:"explicitStatus" xml:"explicitStatus,attr"`
-	DiscTitles                []DiscTitle   `json:"discTitles" xml:"discTitles>discTitle"`
+	DiscTitles                []DiscTitle   `json:"discTitles" xml:"discTitles,omitempty"`
 	LibraryID                 int           `json:"musicFolderId,omitempty" xml:"musicFolderId,attr,omitempty"`
 	EnrichedReleaseType       string        `json:"enrichedReleaseType,omitempty" xml:"enrichedReleaseType,attr,omitempty"`
 	EnrichedReleaseTypeSource string        `json:"enrichedReleaseTypeSource,omitempty" xml:"enrichedReleaseTypeSource,attr,omitempty"`

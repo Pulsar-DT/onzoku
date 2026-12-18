@@ -142,17 +142,54 @@ func tokenCaseVariants(tok string) []string {
 	return out
 }
 
+func searchAccessFilter(itemType, userID string, libraryID int) (string, []any) {
+	if userID == "" {
+		return "", nil
+	}
+	switch itemType {
+	case "track":
+		if libraryID > 0 {
+			return `EXISTS (SELECT 1 FROM media_file mf JOIN user_library_access ula ON ula.library_id = mf.library_id WHERE mf.id = search_index.item_id AND ula.user_id = ? AND mf.library_id = ?)`, []any{userID, libraryID}
+		}
+		return `EXISTS (SELECT 1 FROM media_file mf WHERE mf.id = search_index.item_id AND mf.library_id` + userLibAccess + `)`, []any{userID}
+	case "album":
+		if libraryID > 0 {
+			return `EXISTS (SELECT 1 FROM album al JOIN user_library_access ula ON ula.library_id = al.library_id WHERE al.id = search_index.item_id AND ula.user_id = ? AND al.library_id = ?)`, []any{userID, libraryID}
+		}
+		return `EXISTS (SELECT 1 FROM album al WHERE al.id = search_index.item_id AND al.library_id` + userLibAccess + `)`, []any{userID}
+	case "artist":
+		if libraryID > 0 {
+			return `(EXISTS (SELECT 1 FROM user_library_access ula WHERE ula.user_id = ? AND ula.library_id = ?) AND (EXISTS (SELECT 1 FROM library_artist la WHERE la.artist_id = search_index.item_id AND la.library_id = ?) OR EXISTS (SELECT 1 FROM album al WHERE al.album_artist_id = search_index.item_id AND al.library_id = ?) OR EXISTS (SELECT 1 FROM media_file_artists mfa JOIN media_file mf ON mf.id = mfa.media_file_id WHERE mfa.artist_id = search_index.item_id AND mf.library_id = ?)))`,
+				[]any{userID, libraryID, libraryID, libraryID, libraryID}
+		}
+		return `(EXISTS (SELECT 1 FROM library_artist la WHERE la.artist_id = search_index.item_id AND la.library_id` + userLibAccess + `) OR EXISTS (SELECT 1 FROM album al WHERE al.album_artist_id = search_index.item_id AND al.library_id` + userLibAccess + `) OR EXISTS (SELECT 1 FROM media_file_artists mfa JOIN media_file mf ON mf.id = mfa.media_file_id WHERE mfa.artist_id = search_index.item_id AND mf.library_id` + userLibAccess + `))`,
+			[]any{userID, userID, userID}
+	default:
+		return "", nil
+	}
+}
+
 // buildSubstringSearchQuery builds a parameterized LIKE fallback query over
 // search_index so CJK (Japanese/Chinese/Korean) substrings and non-English
 // scripts match cleanly in SQLite without requiring whitespace word boundaries.
-func buildSubstringSearchQuery(tokens []string, itemType string, limit, offset int) (string, []any) {
+func buildSubstringSearchQuery(tokens []string, itemType, accessSQL string, accessArgs []any, limit, offset int) (string, []any) {
 	var b strings.Builder
-	args := make([]any, 0, len(tokens)*2+3)
+	args := make([]any, 0, len(tokens)*2+len(accessArgs)+3)
 	b.WriteString("SELECT item_id, item_type FROM search_index WHERE ")
 	first := true
 	if itemType != "" {
 		b.WriteString("item_type = ?")
 		args = append(args, itemType)
+		first = false
+	}
+	if accessSQL != "" {
+		if !first {
+			b.WriteString(" AND ")
+		}
+		b.WriteByte('(')
+		b.WriteString(accessSQL)
+		b.WriteByte(')')
+		args = append(args, accessArgs...)
 		first = false
 	}
 	for _, tok := range tokens {
@@ -268,7 +305,7 @@ func (r *SearchRepo) Search(ctx context.Context, query string, limit, offset int
 
 	if len(all) < target {
 		fetchLimit := target + len(all)
-		subSQL, subArgs := buildSubstringSearchQuery(tokens, "", fetchLimit, 0)
+		subSQL, subArgs := buildSubstringSearchQuery(tokens, "", "", nil, fetchLimit, 0)
 		subRows, subErr := r.db.QueryContext(ctx, subSQL, subArgs...)
 		if subErr == nil {
 			for subRows.Next() && len(all) < target {
@@ -289,7 +326,7 @@ func (r *SearchRepo) Search(ctx context.Context, query string, limit, offset int
 	}
 
 	if len(all) < target {
-		if fuzzyHits, fErr := r.fuzzySearch(ctx, tokens, "", seen, target-len(all), 0); fErr == nil {
+		if fuzzyHits, fErr := r.fuzzySearch(ctx, tokens, "", "", nil, seen, target-len(all), 0); fErr == nil {
 			for _, h := range fuzzyHits {
 				key := h.ItemType + ":" + h.ItemID
 				if _, exists := seen[key]; exists {
@@ -313,6 +350,29 @@ func (r *SearchRepo) Search(ctx context.Context, query string, limit, offset int
 
 // SearchByType allows the caller to restrict results to a specific category (artist/album/track).
 func (r *SearchRepo) SearchByType(ctx context.Context, query string, itemType string, limit, offset int) ([]string, error) {
+	return r.searchByType(ctx, query, itemType, "", 0, limit, offset)
+}
+
+// SearchByTypeForUser restricts results to a specific category and filters by
+// user library access (and optional libraryID) in SQL prior to LIMIT/OFFSET pagination.
+func (r *SearchRepo) SearchByTypeForUser(ctx context.Context, query string, itemType string, userID string, libraryID int, limit, offset int) ([]string, error) {
+	return r.searchByType(ctx, query, itemType, userID, libraryID, limit, offset)
+}
+
+func (r *SearchRepo) queryFTSByType(ctx context.Context, formattedQuery, itemType, accessSQL string, accessArgs []any, limit, offset int) (*sql.Rows, error) {
+	if accessSQL == "" {
+		stmt := ResolveStmt(r.db, r.stmtSearchByType)
+		return stmt.QueryContext(ctx, formattedQuery, itemType, limit, offset)
+	}
+	q := `SELECT item_id, item_type FROM search_index WHERE text_content MATCH ? AND item_type = ? AND (` + accessSQL + `) ORDER BY rank LIMIT ? OFFSET ?`
+	args := make([]any, 0, len(accessArgs)+4)
+	args = append(args, formattedQuery, itemType)
+	args = append(args, accessArgs...)
+	args = append(args, limit, offset)
+	return r.db.QueryContext(ctx, q, args...)
+}
+
+func (r *SearchRepo) searchByType(ctx context.Context, query string, itemType string, userID string, libraryID int, limit, offset int) ([]string, error) {
 	if limit <= 0 {
 		return nil, nil
 	}
@@ -335,9 +395,8 @@ func (r *SearchRepo) SearchByType(ctx context.Context, query string, itemType st
 		return nil, fmt.Errorf("invalid search type: %s", itemType)
 	}
 
-	stmt := ResolveStmt(r.db, r.stmtSearchByType)
-
-	rows, err := stmt.QueryContext(ctx, formattedQuery, itemType, limit, offset)
+	accessSQL, accessArgs := searchAccessFilter(itemType, userID, libraryID)
+	rows, err := r.queryFTSByType(ctx, formattedQuery, itemType, accessSQL, accessArgs, limit, offset)
 	if err != nil {
 		return nil, fmt.Errorf("fts5 search by type (%s): %w", itemType, err)
 	}
@@ -378,7 +437,7 @@ func (r *SearchRepo) SearchByType(ctx context.Context, query string, itemType st
 	if offset > 0 {
 		all = make([]string, 0, initCap)
 		seen = make(map[string]struct{}, initCap)
-		ftsRows, ftsErr := stmt.QueryContext(ctx, formattedQuery, itemType, target, 0)
+		ftsRows, ftsErr := r.queryFTSByType(ctx, formattedQuery, itemType, accessSQL, accessArgs, target, 0)
 		if ftsErr != nil {
 			return nil, fmt.Errorf("fts5 search by type prefix (%s): %w", itemType, ftsErr)
 		}
@@ -406,7 +465,7 @@ func (r *SearchRepo) SearchByType(ctx context.Context, query string, itemType st
 
 	if len(all) < target {
 		fetchLimit := target + len(all)
-		subSQL, subArgs := buildSubstringSearchQuery(tokens, itemType, fetchLimit, 0)
+		subSQL, subArgs := buildSubstringSearchQuery(tokens, itemType, accessSQL, accessArgs, fetchLimit, 0)
 		subRows, subErr := r.db.QueryContext(ctx, subSQL, subArgs...)
 		if subErr == nil {
 			for subRows.Next() && len(all) < target {
@@ -427,7 +486,7 @@ func (r *SearchRepo) SearchByType(ctx context.Context, query string, itemType st
 	}
 
 	if len(all) < target {
-		if fuzzyHits, fErr := r.fuzzySearch(ctx, tokens, itemType, seen, target-len(all), 0); fErr == nil {
+		if fuzzyHits, fErr := r.fuzzySearch(ctx, tokens, itemType, accessSQL, accessArgs, seen, target-len(all), 0); fErr == nil {
 			for _, h := range fuzzyHits {
 				if _, exists := seen[h.ItemID]; exists {
 					continue

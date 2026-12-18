@@ -175,16 +175,17 @@ func TestFederatedRemoteOwnerNotTreatedAsLocalOwner(t *testing.T) {
 	}
 }
 
-// O5: parseSearchOffset clamps huge offsets to maxSearchOffset.
-func TestParseSearchOffsetClamped(t *testing.T) {
+// parseSearchOffset allows offsets past 10k so full-library sync never stalls,
+// while clamping negative or unparseable offsets to 0.
+func TestParseSearchOffsetUnclamped(t *testing.T) {
 	if got := parseSearchOffset("50"); got != 50 {
 		t.Fatalf("parseSearchOffset(50) = %d, want 50", got)
 	}
 	if got := parseSearchOffset("-10"); got != 0 {
 		t.Fatalf("parseSearchOffset(-10) = %d, want 0", got)
 	}
-	if got := parseSearchOffset("999999999"); got != maxSearchOffset {
-		t.Fatalf("parseSearchOffset(999999999) = %d, want %d", got, maxSearchOffset)
+	if got := parseSearchOffset("25000"); got != 25000 {
+		t.Fatalf("parseSearchOffset(25000) = %d, want 25000", got)
 	}
 }
 

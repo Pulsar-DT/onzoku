@@ -146,14 +146,21 @@ func must(t *testing.T, client Params, pref Pref, src Source, profiles ...[]Prof
 
 func TestCodecForSuffix(t *testing.T) {
 	cases := map[string]string{
-		"flac": "flac", "ogg": "ogg", "opus": "opus", "m4a": "aac",
+		"flac": "flac", "ogg": "vorbis", ".ogg": "vorbis", "oga": "vorbis",
+		"opus": "opus", "m4a": "aac", "mp4": "aac",
 		"aac": "aac", "mp3": "mp3", "wav": "pcm", "aiff": "pcm",
-		"ape": "ape", "wv": "wv", "dsf": "dsf", "xyz": "",
+		"ape": "ape", "wv": "wv", "dsf": "dsf", "alac": "alac", "xyz": "",
 	}
 	for suffix, want := range cases {
 		if got := CodecForSuffix(suffix); got != want {
 			t.Errorf("CodecForSuffix(%q) = %q, want %q", suffix, got, want)
 		}
+	}
+	if got := CodecForTrack("m4a", 16); got != "alac" {
+		t.Errorf("CodecForTrack(m4a, 16) = %q, want alac", got)
+	}
+	if got := CodecForTrack("m4a", 0); got != "aac" {
+		t.Errorf("CodecForTrack(m4a, 0) = %q, want aac", got)
 	}
 }
 

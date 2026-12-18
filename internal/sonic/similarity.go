@@ -143,6 +143,10 @@ func standardizeUnit(v []float32, stats corpusStats) []float32 {
 // meanTopKSimilarity computes the mean of the top-k dot products between target
 // and refVectors (excluding selfIdx if >= 0). Used for CSLS hubness reduction.
 func meanTopKSimilarity(target []float32, refVectors [][]float32, selfIdx, k int) float64 {
+	return meanTopKSimilarityExcluding(target, refVectors, selfIdx, -1, k)
+}
+
+func meanTopKSimilarityExcluding(target []float32, refVectors [][]float32, skipA, skipB, k int) float64 {
 	if k <= 0 || len(refVectors) == 0 {
 		return 0
 	}
@@ -151,7 +155,7 @@ func meanTopKSimilarity(target []float32, refVectors [][]float32, selfIdx, k int
 	minVal := math.Inf(1)
 
 	for i, rv := range refVectors {
-		if i == selfIdx {
+		if i == skipA || i == skipB {
 			continue
 		}
 		sim := dotFloat32(target, rv)
@@ -250,74 +254,95 @@ func FindSimilarForTrack(anchor db.SonicEmbedding, candidates []db.SonicEmbeddin
 	return findSimilarInternal(anchor, candidates, count, true)
 }
 
-func findSimilarInternal(anchor db.SonicEmbedding, candidates []db.SonicEmbedding, count int, useDescriptors bool) []SimilarityHit {
-	if count <= 0 || len(anchor.Embedding) == 0 || len(candidates) == 0 {
-		return nil
-	}
-
-	dims := len(anchor.Embedding)
-	valid := make([]db.SonicEmbedding, 0, len(candidates))
-	for _, c := range candidates {
-		if len(c.Embedding) == dims {
-			valid = append(valid, c)
+func findSimilarSmallCorpus(anchor db.SonicEmbedding, valid []db.SonicEmbedding, skipIdx int, count int, useDescriptors bool) []SimilarityHit {
+	hits := make([]SimilarityHit, 0, len(valid))
+	for i, c := range valid {
+		if i == skipIdx {
+			continue
 		}
-	}
-	if len(valid) == 0 {
-		return nil
-	}
-
-	// Small corpus fast-path (preserves exact raw cosine similarity for tiny libraries & unit tests).
-	if len(valid) < minCorpusForStandardization {
-		hits := make([]SimilarityHit, 0, len(valid))
-		for _, c := range valid {
-			sim := CosineSimilarity(anchor.Embedding, c.Embedding)
-			if useDescriptors {
-				sim = descriptorBlend(sim, anchor, c, true)
-			}
-			hits = append(hits, SimilarityHit{
-				MediaFileID:  c.MediaFileID,
-				Score:        sim,
-				Mood:         c.Mood,
-				Energy:       c.Energy,
-				Brightness:   c.Brightness,
-				BPM:          c.BPM,
-				StdEmbedding: c.Embedding,
-			})
+		sim := CosineSimilarity(anchor.Embedding, c.Embedding)
+		if useDescriptors {
+			sim = descriptorBlend(sim, anchor, c, true)
 		}
-		sort.Slice(hits, func(i, j int) bool {
-			if hits[i].Score != hits[j].Score {
-				return hits[i].Score > hits[j].Score
-			}
-			return hits[i].MediaFileID < hits[j].MediaFileID
+		hits = append(hits, SimilarityHit{
+			MediaFileID:  c.MediaFileID,
+			Score:        sim,
+			Mood:         c.Mood,
+			Energy:       c.Energy,
+			Brightness:   c.Brightness,
+			BPM:          c.BPM,
+			StdEmbedding: c.Embedding,
 		})
-		if len(hits) > count {
-			hits = hits[:count]
-		}
-		return hits
 	}
+	sort.Slice(hits, func(i, j int) bool {
+		if hits[i].Score != hits[j].Score {
+			return hits[i].Score > hits[j].Score
+		}
+		return hits[i].MediaFileID < hits[j].MediaFileID
+	})
+	if len(hits) > count {
+		hits = hits[:count]
+	}
+	return hits
+}
 
-	// 1) Corpus Z-score standardization + outlier clipping + L2 normalization.
-	stats := computeCorpusStats([][]float32{anchor.Embedding}, valid, dims)
-	zAnchor := standardizeUnit(anchor.Embedding, stats)
-	zValid := make([][]float32, len(valid))
+func buildCSLSRefSet(n int, zRow func(i int) []float32) ([][]float32, map[int]int) {
+	refCount := n
+	if refCount > cslsRefCap {
+		refCount = cslsRefCap
+	}
+	refVecs := make([][]float32, 0, refCount)
+	refIdxByValid := make(map[int]int, refCount)
+	if n <= cslsRefCap {
+		for i := 0; i < n; i++ {
+			refIdxByValid[i] = len(refVecs)
+			refVecs = append(refVecs, zRow(i))
+		}
+		return refVecs, refIdxByValid
+	}
+	step := float64(n) / float64(cslsRefCap)
+	for s := 0; s < cslsRefCap; s++ {
+		vi := int(float64(s) * step)
+		if vi >= n {
+			vi = n - 1
+		}
+		refIdxByValid[vi] = len(refVecs)
+		refVecs = append(refVecs, zRow(vi))
+	}
+	return refVecs, refIdxByValid
+}
 
+func cslsShortlistAndRank(
+	anchor db.SonicEmbedding,
+	zAnchor []float32,
+	items []db.SonicEmbedding,
+	skipIdx int,
+	zRow func(i int) []float32,
+	refVecs [][]float32,
+	refIdxByItem map[int]int,
+	count int,
+	useDescriptors bool,
+) []SimilarityHit {
 	type scoredCand struct {
 		idx  int
 		cosZ float64
 	}
-	scored := make([]scoredCand, len(valid))
-	for i := range valid {
-		zv := standardizeUnit(valid[i].Embedding, stats)
-		zValid[i] = zv
-		scored[i] = scoredCand{idx: i, cosZ: dotFloat32(zAnchor, zv)}
+	scored := make([]scoredCand, 0, len(items))
+	for i := range items {
+		if i == skipIdx {
+			continue
+		}
+		scored = append(scored, scoredCand{idx: i, cosZ: dotFloat32(zAnchor, zRow(i))})
+	}
+	if len(scored) == 0 {
+		return nil
 	}
 
-	// 2) Shortlist top-M candidates by standardized cosine similarity.
 	sort.Slice(scored, func(i, j int) bool {
 		if scored[i].cosZ != scored[j].cosZ {
 			return scored[i].cosZ > scored[j].cosZ
 		}
-		return valid[scored[i].idx].MediaFileID < valid[scored[j].idx].MediaFileID
+		return items[scored[i].idx].MediaFileID < items[scored[j].idx].MediaFileID
 	})
 
 	shortlist := count * 6
@@ -329,49 +354,32 @@ func findSimilarInternal(anchor db.SonicEmbedding, candidates []db.SonicEmbeddin
 	}
 	short := scored[:shortlist]
 
-	// 3) Build a deterministic reference set for CSLS hubness estimation.
-	refCount := len(zValid)
-	if refCount > cslsRefCap {
-		refCount = cslsRefCap
-	}
-	refVecs := make([][]float32, 0, refCount)
-	refIdxByValid := make(map[int]int, refCount)
-	if len(zValid) <= cslsRefCap {
-		for i, zv := range zValid {
-			refIdxByValid[i] = len(refVecs)
-			refVecs = append(refVecs, zv)
-		}
-	} else {
-		step := float64(len(zValid)) / float64(cslsRefCap)
-		for s := 0; s < cslsRefCap; s++ {
-			vi := int(float64(s) * step)
-			if vi >= len(zValid) {
-				vi = len(zValid) - 1
-			}
-			refIdxByValid[vi] = len(refVecs)
-			refVecs = append(refVecs, zValid[vi])
+	anchorRef := -1
+	if skipIdx >= 0 {
+		if ri, ok := refIdxByItem[skipIdx]; ok {
+			anchorRef = ri
 		}
 	}
-
+	effRefCount := len(refVecs)
+	if anchorRef >= 0 {
+		effRefCount--
+	}
 	k := cslsNeighbors
-	if k >= len(refVecs) {
-		k = len(refVecs) - 1
+	if k >= effRefCount {
+		k = effRefCount - 1
 	}
-	rAnchor := meanTopKSimilarity(zAnchor, refVecs, -1, k)
+	rAnchor := meanTopKSimilarityExcluding(zAnchor, refVecs, anchorRef, -1, k)
 
-	// 4) Re-rank shortlisted candidates using CSLS + acoustic descriptor compatibility.
 	hits := make([]SimilarityHit, 0, len(short))
 	for _, sc := range short {
-		c := valid[sc.idx]
-		zv := zValid[sc.idx]
+		c := items[sc.idx]
+		zv := zRow(sc.idx)
 		selfRef := -1
-		if ri, ok := refIdxByValid[sc.idx]; ok {
+		if ri, ok := refIdxByItem[sc.idx]; ok {
 			selfRef = ri
 		}
-		rCand := meanTopKSimilarity(zv, refVecs, selfRef, k)
+		rCand := meanTopKSimilarityExcluding(zv, refVecs, selfRef, anchorRef, k)
 
-		// CSLS-adjusted cosine similarity: preserves exact ranking of 2*cos - rAnchor - rCand
-		// while staying on the intuitive cosine scale (exact match => 1.0, hubs penalized).
 		effCos := sc.cosZ + 0.5*(rAnchor-rCand)
 		if effCos < 0 {
 			effCos = 0
@@ -402,6 +410,41 @@ func findSimilarInternal(anchor db.SonicEmbedding, candidates []db.SonicEmbeddin
 		hits = hits[:count]
 	}
 	return hits
+}
+
+func findSimilarInternal(anchor db.SonicEmbedding, candidates []db.SonicEmbedding, count int, useDescriptors bool) []SimilarityHit {
+	if count <= 0 || len(anchor.Embedding) == 0 || len(candidates) == 0 {
+		return nil
+	}
+
+	dims := len(anchor.Embedding)
+	valid := make([]db.SonicEmbedding, 0, len(candidates))
+	for _, c := range candidates {
+		if len(c.Embedding) == dims {
+			valid = append(valid, c)
+		}
+	}
+	if len(valid) == 0 {
+		return nil
+	}
+
+	// Small corpus fast-path (preserves exact raw cosine similarity for tiny libraries & unit tests).
+	if len(valid) < minCorpusForStandardization {
+		return findSimilarSmallCorpus(anchor, valid, -1, count, useDescriptors)
+	}
+
+	// 1) Corpus Z-score standardization + outlier clipping + L2 normalization.
+	stats := computeCorpusStats([][]float32{anchor.Embedding}, valid, dims)
+	zAnchor := standardizeUnit(anchor.Embedding, stats)
+	zValid := make([][]float32, len(valid))
+	for i := range valid {
+		zValid[i] = standardizeUnit(valid[i].Embedding, stats)
+	}
+	zRow := func(i int) []float32 { return zValid[i] }
+
+	// 2-4) Deterministic CSLS reference set + shortlist + re-ranking.
+	refVecs, refIdxByValid := buildCSLSRefSet(len(zValid), zRow)
+	return cslsShortlistAndRank(anchor, zAnchor, valid, -1, zRow, refVecs, refIdxByValid, count, useDescriptors)
 }
 
 // slerpUnit performs spherical linear interpolation between two unit vectors a and b at t in [0, 1].
@@ -438,49 +481,17 @@ func slerpUnit(a, b []float32, t float64, out []float32) {
 	}
 }
 
-// FindPath builds a smooth sonic transition of up to count unique tracks by
-// interpolating between start and end in (standardized, when corpus >= 8) embedding
-// space using spherical linear interpolation and selecting the closest unused candidate
-// at each step.
-func FindPath(start, end []float32, candidates []db.SonicEmbedding, count int) []SimilarityHit {
-	if count <= 0 || len(start) == 0 || len(start) != len(end) || len(candidates) == 0 {
-		return nil
-	}
-
-	dims := len(start)
-	valid := make([]db.SonicEmbedding, 0, len(candidates))
-	for _, c := range candidates {
-		if len(c.Embedding) == dims {
-			valid = append(valid, c)
-		}
-	}
-	if len(valid) == 0 {
-		return nil
-	}
+func buildPathGreedy(
+	dims int,
+	useStd bool,
+	zStart, zEnd []float32,
+	valid []db.SonicEmbedding,
+	vecAt func(i int) []float32,
+	count int,
+) []SimilarityHit {
 	if count > len(valid) {
 		count = len(valid)
 	}
-
-	useStd := len(valid) >= minCorpusForStandardization
-	var zStart, zEnd []float32
-	var zCands [][]float32
-	if useStd {
-		stats := computeCorpusStats([][]float32{start, end}, valid, dims)
-		zStart = standardizeUnit(start, stats)
-		zEnd = standardizeUnit(end, stats)
-		zCands = make([][]float32, len(valid))
-		for i := range valid {
-			zCands[i] = standardizeUnit(valid[i].Embedding, stats)
-		}
-	} else {
-		zStart = start
-		zEnd = end
-		zCands = make([][]float32, len(valid))
-		for i := range valid {
-			zCands[i] = valid[i].Embedding
-		}
-	}
-
 	used := make([]bool, len(valid))
 	target := make([]float32, dims)
 	path := make([]SimilarityHit, 0, count)
@@ -508,10 +519,11 @@ func FindPath(start, end []float32, candidates []db.SonicEmbedding, count int) [
 				continue
 			}
 			var score float64
+			v := vecAt(i)
 			if useStd {
-				score = dotFloat32(target, zCands[i])
+				score = dotFloat32(target, v)
 			} else {
-				score = CosineSimilarity(target, zCands[i])
+				score = CosineSimilarity(target, v)
 			}
 			if score > bestScore || (score == bestScore && bestIdx >= 0 && valid[i].MediaFileID < valid[bestIdx].MediaFileID) {
 				bestScore = score
@@ -536,9 +548,50 @@ func FindPath(start, end []float32, candidates []db.SonicEmbedding, count int) [
 			Energy:       chosen.Energy,
 			Brightness:   chosen.Brightness,
 			BPM:          chosen.BPM,
-			StdEmbedding: zCands[bestIdx],
+			StdEmbedding: vecAt(bestIdx),
 		})
 	}
 
 	return path
+}
+
+// FindPath builds a smooth sonic transition of up to count unique tracks by
+// interpolating between start and end in (standardized, when corpus >= 8) embedding
+// space using spherical linear interpolation and selecting the closest unused candidate
+// at each step.
+func FindPath(start, end []float32, candidates []db.SonicEmbedding, count int) []SimilarityHit {
+	if count <= 0 || len(start) == 0 || len(start) != len(end) || len(candidates) == 0 {
+		return nil
+	}
+
+	dims := len(start)
+	valid := make([]db.SonicEmbedding, 0, len(candidates))
+	for _, c := range candidates {
+		if len(c.Embedding) == dims {
+			valid = append(valid, c)
+		}
+	}
+	if len(valid) == 0 {
+		return nil
+	}
+
+	useStd := len(valid) >= minCorpusForStandardization
+	var zStart, zEnd []float32
+	var vecAt func(int) []float32
+	if useStd {
+		stats := computeCorpusStats([][]float32{start, end}, valid, dims)
+		zStart = standardizeUnit(start, stats)
+		zEnd = standardizeUnit(end, stats)
+		zCands := make([][]float32, len(valid))
+		for i := range valid {
+			zCands[i] = standardizeUnit(valid[i].Embedding, stats)
+		}
+		vecAt = func(i int) []float32 { return zCands[i] }
+	} else {
+		zStart = start
+		zEnd = end
+		vecAt = func(i int) []float32 { return valid[i].Embedding }
+	}
+
+	return buildPathGreedy(dims, useStd, zStart, zEnd, valid, vecAt, count)
 }

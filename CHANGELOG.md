@@ -6,6 +6,48 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.0.44] - 2026-12-18
+
+### Added
+- **Ops & Health Endpoints:** Added unauthenticated `/healthz` (liveness), `/readyz` (read/write DB ping + shutdown check), and `/metrics` (Prometheus-formatted gauges/counters for active streams, transcode cache, library counts, scanner, Sonic analyzer, and `CorpusCache` hits/misses).
+- **In-Memory Sonic `CorpusCache`:** Added `CorpusCache` in `internal/sonic` to cache standardized corpus matrices and CSLS reference sets per user scope across similarity and path queries.
+- **Trusted Proxy IP Resolution (`ONZOKU_TRUSTED_PROXIES`):** Added `ONZOKU_TRUSTED_PROXIES` (and `server.trustedProxies` in `config.json`) so rate-limiting and client IP extraction honor `X-Forwarded-For` / `X-Real-IP` only when requests arrive from trusted proxy IPs or CIDRs.
+- **Richer Smart Playlists & Live Preview:** Added expanded Smart Playlist rule fields, operators, nested AND/OR rule groups, and `POST /rest/onzoku/smartPlaylist/preview` returning `totalCount` and `sampleTracks`.
+- **M3U8 Playlist Import & Export:** Added `/rest/onzoku/playlist/export.m3u8` (supporting standard and `smart:<id>` playlists) and `/rest/onzoku/playlist/import.m3u8` (`replace` or `append` modes).
+
+### Changed
+- **SQLite WAL Read/Write Pool Split:** Separated SQLite read and write connection pools (`ReadDB()` / `DB()`) under WAL mode so concurrent reads do not contend behind write transactions.
+- **Atomic Star, Rating & Scrobble Updates:** Hardened star, rating, and scrobble persistence with atomic database updates.
+- **Shutdown Lifecycle Cleanup:** Improved graceful shutdown ordering across background workers, SSE streams, and database connections.
+
+### Fixed
+- **OpenSubsonic 3rd-Party Client Compatibility:** Fixed compatibility edge cases across `search3`, XML responses, MIME content types, relative/track paths, Jukebox mode, `getIndexes`, transcode decisions/streams, and `getNowPlaying`.
+
+## [0.0.43] - 2026-12-17
+
+### Fixed
+- Expanded squared difference calculation in `internal/sonic/similarity.go` to satisfy `staticcheck` (`QF1005`).
+
+## [0.0.42] - 2026-12-17
+
+### Changed
+- **Sonic Analyzer v2 (96-dim MIR) & Similarity Overhaul:** Upgraded `internal/sonic/analyzer.py` from 64-dim to **96-dimensional** block-normalized MIR embeddings across 5 perceptual families (Timbre, Spectral Texture & Contrast, Key-Invariant Harmony & Tonality, Rhythm/Tempo/Groove, Dynamics & Energy Envelope), and upgraded `internal/sonic/similarity.go` with corpus-level **Z-score standardization**, **CSLS** hubness reduction, and **MMR** diversity re-ranking.
+
+## [0.0.41] - 2026-12-15
+
+### Fixed
+- **Lyrics Provider Concurrency & Cache Poisoning Prevention:** Raised external lyrics provider concurrency to **4 slots** (12s acquire wait, gentle 250ms pacing when saturated) and prevented line-only results or transient timeouts from poisoning word-sync cache upgrades.
+
+## [0.0.40] - 2026-12-15
+
+### Changed
+- Switched GitHub Release binary asset name to a stable unversioned `onzoku-linux-amd64` filename for direct latest-release download links.
+
+## [0.0.39] - 2026-12-15
+
+### Fixed
+- Used a tagged switch on `r.URL.Path` in `discord_cover_test.go` to satisfy `staticcheck` (`QF1002`), alongside updated in-repo docs, Quick Start README, and GitHub Wiki links.
+
 ## [0.0.38] - 2026-12-15
 
 ### Added

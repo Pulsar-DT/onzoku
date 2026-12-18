@@ -23,7 +23,7 @@ type ArtistID3 struct {
 	MusicBrainzID  string   `json:"musicBrainzId" xml:"musicBrainzId,attr"`
 	SortName       string   `json:"sortName" xml:"sortName,attr"`
 	Disambiguation string   `json:"disambiguation,omitempty" xml:"disambiguation,attr,omitempty"`
-	Roles          []string `json:"roles" xml:"roles>role"`
+	Roles          []string `json:"roles" xml:"roles,omitempty"`
 }
 
 // ArtistWithAlbumsID3 extends ArtistID3 with AlbumID3 entries.

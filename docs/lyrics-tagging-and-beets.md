@@ -71,7 +71,12 @@ Edits are written to the underlying audio files via `taglib` and re-indexed in t
 
 ## Multi-Worker Sonic Analyzer
 
-Onzoku's built-in **Sonic Analyzer** (`internal/sonic`) extracts **L2-normalized 64-dimensional acoustic embeddings** and **8 mood scores** from your audio files and stores them directly in SQLite or PostgreSQL keyed by `media_file_id` (surviving file moves).
+Onzoku's built-in **Sonic Analyzer** (`internal/sonic`) extracts **96-dimensional block-normalized MIR acoustic embeddings** (across 5 perceptual families: **Timbre**, **Spectral Texture & Contrast**, **Key-Invariant Harmony & Tonality**, **Rhythm/Tempo/Groove**, and **Dynamics & Energy Envelope**) along with mood, energy, brightness, and BPM estimates, storing them directly in SQLite or PostgreSQL keyed by `media_file_id` (surviving file moves).
+
+Similarity and path queries operate over an **in-memory `CorpusCache`** (invalidated automatically when analysis completes) and apply:
+- **Corpus-level Z-score standardization** across the user's accessible library corpus (activating for libraries with `>= 8` analyzed tracks).
+- **CSLS (Cross-Domain Similarity Local Scaling)** hubness reduction so prolific "hub" tracks don't dominate recommendations.
+- **MMR (Maximal Marginal Relevance)** diversity re-ranking to balance relevance with track/artist variety.
 
 ### Setup & Permissions
 

@@ -185,25 +185,6 @@ func (s *Server) localSonicSimilar(ctx context.Context, userID, anchorID string,
 	if s.store == nil || s.store.Sonic == nil {
 		return nil, false
 	}
-	anchor, err := s.store.Sonic.Get(ctx, anchorID)
-	if err != nil || anchor == nil || len(anchor.Embedding) == 0 {
-		return nil, false
-	}
-	all, err := s.store.Sonic.ListForUser(ctx, userID)
-	if err != nil || len(all) == 0 {
-		return nil, false
-	}
-	others := make([]db.SonicEmbedding, 0, len(all))
-	for _, emb := range all {
-		if emb.MediaFileID == anchorID {
-			continue
-		}
-		others = append(others, emb)
-	}
-	if len(others) == 0 {
-		return nil, false
-	}
-
 	overscan := count * 5
 	if overscan < sonicOverscanMin {
 		overscan = sonicOverscanMin
@@ -211,8 +192,8 @@ func (s *Server) localSonicSimilar(ctx context.Context, userID, anchorID string,
 	if overscan > maxSonicOverscan {
 		overscan = maxSonicOverscan
 	}
-	hits := sonic.FindSimilarForTrack(*anchor, others, overscan)
-	if len(hits) == 0 {
+	hits, ok, err := s.ensureSonicCache().SimilarForTrack(ctx, s.store.Sonic, userID, anchorID, overscan, true)
+	if err != nil || !ok || len(hits) == 0 {
 		return nil, false
 	}
 
@@ -330,22 +311,8 @@ func (s *Server) findSonicPathHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	startEmb, sErr := s.store.Sonic.Get(ctx, start.ID)
-	endEmb, eErr := s.store.Sonic.Get(ctx, end.ID)
-	if sErr != nil || eErr != nil || startEmb == nil || endEmb == nil ||
-		len(startEmb.Embedding) == 0 || len(startEmb.Embedding) != len(endEmb.Embedding) {
-		s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
-		return
-	}
-
-	all, lErr := s.store.Sonic.ListForUser(ctx, user.ID)
-	if lErr != nil || len(all) == 0 {
-		s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
-		return
-	}
-
-	hits := sonic.FindPath(startEmb.Embedding, endEmb.Embedding, all, count)
-	if len(hits) == 0 {
+	hits, ok, hErr := s.ensureSonicCache().PathBetweenTracks(ctx, s.store.Sonic, user.ID, start.ID, end.ID, count)
+	if hErr != nil || !ok || len(hits) == 0 {
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
 		return
 	}

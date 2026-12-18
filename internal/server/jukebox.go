@@ -29,7 +29,7 @@ func (j *jukeboxState) status() types.JukeboxStatus {
 	return types.JukeboxStatus{
 		CurrentIndex: j.current,
 		Playing:      j.playing,
-		Volume:       int(j.gain * 100),
+		Gain:         j.gain,
 		Position:     j.position,
 	}
 }
@@ -43,7 +43,7 @@ func (j *jukeboxState) playlist() types.JukeboxPlaylist {
 		JukeboxStatus: types.JukeboxStatus{
 			CurrentIndex: j.current,
 			Playing:      j.playing,
-			Volume:       int(j.gain * 100),
+			Gain:         j.gain,
 			Position:     j.position,
 		},
 		Entry: entries,

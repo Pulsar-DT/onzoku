@@ -74,7 +74,7 @@ func (s *Server) inviteLimiter() *sharePassRateLimiter {
 }
 
 func (s *Server) checkInviteRateLimit(w http.ResponseWriter, r *http.Request) (string, bool) {
-	ip := authClientIP(r)
+	ip := s.authClientIP(r)
 	if !s.inviteLimiter().allow(ip, time.Now()) {
 		w.Header().Set("Retry-After", strconv.Itoa(int(inviteAuthWindow.Seconds())))
 		writeOnzokuError(w, http.StatusTooManyRequests, "too many invalid invite attempts")

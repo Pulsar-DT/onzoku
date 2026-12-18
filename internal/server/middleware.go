@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"sort"
 	"strconv"
@@ -101,14 +102,94 @@ var authLimiter = &authRateLimiter{
 	entries: make(map[authFailKey]authFailEntry),
 }
 
+func (s *Server) trustedProxyPrefixes() []netip.Prefix {
+	if s == nil {
+		return nil
+	}
+	if len(s.trustedProxies) > 0 {
+		return s.trustedProxies
+	}
+	if s.config != nil && len(s.config.TrustedProxies) > 0 {
+		if parsed, err := s.config.ParseTrustedProxies(); err == nil {
+			return parsed
+		}
+	}
+	return nil
+}
+
+func (s *Server) authClientIP(r *http.Request) string {
+	return clientIPFromRequest(r, s.trustedProxyPrefixes())
+}
+
 func authClientIP(r *http.Request) string {
+	return clientIPFromRequest(r, nil)
+}
+
+func clientIPFromRequest(r *http.Request, trusted []netip.Prefix) string {
 	if r == nil || r.RemoteAddr == "" {
 		return ""
 	}
+	remoteHost := r.RemoteAddr
 	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
-		return host
+		remoteHost = host
 	}
-	return r.RemoteAddr
+	remoteAddr, err := netip.ParseAddr(strings.TrimSpace(remoteHost))
+	if err != nil {
+		return remoteHost
+	}
+	remoteAddr = remoteAddr.Unmap()
+	if len(trusted) == 0 || !isTrustedProxyAddr(remoteAddr, trusted) {
+		return remoteAddr.String()
+	}
+
+	if xffVals := r.Header.Values("X-Forwarded-For"); len(xffVals) > 0 {
+		var hops []string
+		for _, val := range xffVals {
+			for _, part := range strings.Split(val, ",") {
+				if trimmed := strings.TrimSpace(part); trimmed != "" {
+					hops = append(hops, trimmed)
+				}
+			}
+		}
+		var fallbackTrusted netip.Addr
+		validWalk := len(hops) > 0
+		for i := len(hops) - 1; i >= 0; i-- {
+			hopAddr, err := netip.ParseAddr(hops[i])
+			if err != nil {
+				validWalk = false
+				break
+			}
+			hopAddr = hopAddr.Unmap()
+			if !isTrustedProxyAddr(hopAddr, trusted) {
+				return hopAddr.String()
+			}
+			fallbackTrusted = hopAddr
+		}
+		if validWalk && fallbackTrusted.IsValid() {
+			return fallbackTrusted.String()
+		}
+	}
+
+	if realIP := strings.TrimSpace(r.Header.Get("X-Real-IP")); realIP != "" {
+		if realAddr, err := netip.ParseAddr(realIP); err == nil {
+			return realAddr.Unmap().String()
+		}
+	}
+
+	return remoteAddr.String()
+}
+
+func isTrustedProxyAddr(addr netip.Addr, trusted []netip.Prefix) bool {
+	if !addr.IsValid() {
+		return false
+	}
+	addr = addr.Unmap()
+	for _, p := range trusted {
+		if p.Contains(addr) {
+			return true
+		}
+	}
+	return false
 }
 
 func (l *authRateLimiter) allow(key authFailKey, now time.Time) bool {
@@ -246,7 +327,7 @@ func (s *Server) authenticated(requiredRole subsonic.Permission, next http.Handl
 	return func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
 
-		failKey := authFailKey{srv: s, ip: authClientIP(r)}
+		failKey := authFailKey{srv: s, ip: s.authClientIP(r)}
 		if !authLimiter.allow(failKey, time.Now()) {
 			s.respondTooManyRequests(w, r)
 			return

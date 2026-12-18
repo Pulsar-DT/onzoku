@@ -12,14 +12,47 @@ import (
 )
 
 const (
-	queryUpsertTrackStats = `INSERT OR REPLACE INTO track_stats (user_id, media_file_id, play_count, play_date, rating, starred, starred_at) 
-		VALUES (?, ?, (SELECT play_count FROM track_stats WHERE user_id = ? AND media_file_id = ?), (SELECT play_date FROM track_stats WHERE user_id = ? AND media_file_id = ?), ?, ?, ?)`
+	queryUpsertTrackStar = `INSERT INTO track_stats (user_id, media_file_id, play_count, rating, starred, starred_at)
+		VALUES (?, ?, 0, 0, ?, ?)
+		ON CONFLICT (user_id, media_file_id) DO UPDATE SET
+			starred = excluded.starred,
+			starred_at = excluded.starred_at`
+	queryUnstarTrack = `UPDATE track_stats SET starred = ?, starred_at = ? WHERE user_id = ? AND media_file_id = ?`
 
-	queryUpsertAlbumStats = `INSERT OR REPLACE INTO album_stats (user_id, album_id, rating, starred, starred_at) 
-		VALUES (?, ?, (SELECT rating FROM album_stats WHERE user_id = ? AND album_id = ?), ?, ?)`
+	queryUpsertAlbumStar = `INSERT INTO album_stats (user_id, album_id, rating, starred, starred_at)
+		VALUES (?, ?, 0, ?, ?)
+		ON CONFLICT (user_id, album_id) DO UPDATE SET
+			starred = excluded.starred,
+			starred_at = excluded.starred_at`
+	queryUnstarAlbum = `UPDATE album_stats SET starred = ?, starred_at = ? WHERE user_id = ? AND album_id = ?`
 
-	queryUpsertArtistStats = `INSERT OR REPLACE INTO artist_stats (user_id, artist_id, rating, starred, starred_at) 
-		VALUES (?, ?, (SELECT rating FROM artist_stats WHERE user_id = ? AND artist_id = ?), ?, ?)`
+	queryUpsertArtistStar = `INSERT INTO artist_stats (user_id, artist_id, rating, starred, starred_at)
+		VALUES (?, ?, 0, ?, ?)
+		ON CONFLICT (user_id, artist_id) DO UPDATE SET
+			starred = excluded.starred,
+			starred_at = excluded.starred_at`
+	queryUnstarArtist = `UPDATE artist_stats SET starred = ?, starred_at = ? WHERE user_id = ? AND artist_id = ?`
+
+	querySetTrackRating = `INSERT INTO track_stats (user_id, media_file_id, play_count, rating, starred)
+		VALUES (?, ?, 0, ?, ?)
+		ON CONFLICT (user_id, media_file_id) DO UPDATE SET
+			rating = excluded.rating`
+
+	querySetAlbumRating = `INSERT INTO album_stats (user_id, album_id, rating, starred)
+		VALUES (?, ?, ?, ?)
+		ON CONFLICT (user_id, album_id) DO UPDATE SET
+			rating = excluded.rating`
+
+	querySetArtistRating = `INSERT INTO artist_stats (user_id, artist_id, rating, starred)
+		VALUES (?, ?, ?, ?)
+		ON CONFLICT (user_id, artist_id) DO UPDATE SET
+			rating = excluded.rating`
+
+	queryIncrementTrackPlayCount = `INSERT INTO track_stats (user_id, media_file_id, play_count, play_date, rating, starred)
+		VALUES (?, ?, 1, ?, 0, ?)
+		ON CONFLICT (user_id, media_file_id) DO UPDATE SET
+			play_count = COALESCE(track_stats.play_count, 0) + 1,
+			play_date = excluded.play_date`
 
 	queryGetStarredTracks  = `SELECT media_file_id FROM track_stats WHERE user_id = ? AND starred = 1 ORDER BY starred_at DESC`
 	queryGetStarredAlbums  = `SELECT album_id FROM album_stats WHERE user_id = ? AND starred = 1 ORDER BY starred_at DESC`
@@ -61,9 +94,16 @@ type InteractionRepo struct {
 
 	scrobbleGen *atomic.Uint64
 
-	stmtUpsertTrackStats  *sql.Stmt
-	stmtUpsertAlbumStats  *sql.Stmt
-	stmtUpsertArtistStats *sql.Stmt
+	stmtUpsertTrackStar         *sql.Stmt
+	stmtUnstarTrack             *sql.Stmt
+	stmtUpsertAlbumStar         *sql.Stmt
+	stmtUnstarAlbum             *sql.Stmt
+	stmtUpsertArtistStar        *sql.Stmt
+	stmtUnstarArtist            *sql.Stmt
+	stmtSetTrackRating          *sql.Stmt
+	stmtSetAlbumRating          *sql.Stmt
+	stmtSetArtistRating         *sql.Stmt
+	stmtIncrementTrackPlayCount *sql.Stmt
 
 	stmtGetStarredTracks  *sql.Stmt
 	stmtGetStarredAlbums  *sql.Stmt
@@ -102,9 +142,16 @@ func NewInteractionRepo(db DBExecutor) (*InteractionRepo, error) {
 		ptr **sql.Stmt
 		sql string
 	}{
-		{&r.stmtUpsertTrackStats, queryUpsertTrackStats},
-		{&r.stmtUpsertAlbumStats, queryUpsertAlbumStats},
-		{&r.stmtUpsertArtistStats, queryUpsertArtistStats},
+		{&r.stmtUpsertTrackStar, queryUpsertTrackStar},
+		{&r.stmtUnstarTrack, queryUnstarTrack},
+		{&r.stmtUpsertAlbumStar, queryUpsertAlbumStar},
+		{&r.stmtUnstarAlbum, queryUnstarAlbum},
+		{&r.stmtUpsertArtistStar, queryUpsertArtistStar},
+		{&r.stmtUnstarArtist, queryUnstarArtist},
+		{&r.stmtSetTrackRating, querySetTrackRating},
+		{&r.stmtSetAlbumRating, querySetAlbumRating},
+		{&r.stmtSetArtistRating, querySetArtistRating},
+		{&r.stmtIncrementTrackPlayCount, queryIncrementTrackPlayCount},
 		{&r.stmtGetStarredTracks, queryGetStarredTracks},
 		{&r.stmtGetStarredAlbums, queryGetStarredAlbums},
 		{&r.stmtGetStarredArtists, queryGetStarredArtists},
@@ -142,9 +189,13 @@ func NewInteractionRepo(db DBExecutor) (*InteractionRepo, error) {
 
 func (r *InteractionRepo) Copy(db DBExecutor) *InteractionRepo {
 	return &InteractionRepo{
-		db:                   db,
-		scrobbleGen:          r.scrobbleGen,
-		stmtUpsertTrackStats: r.stmtUpsertTrackStats, stmtUpsertAlbumStats: r.stmtUpsertAlbumStats, stmtUpsertArtistStats: r.stmtUpsertArtistStats,
+		db:          db,
+		scrobbleGen: r.scrobbleGen,
+		stmtUpsertTrackStar: r.stmtUpsertTrackStar, stmtUnstarTrack: r.stmtUnstarTrack,
+		stmtUpsertAlbumStar: r.stmtUpsertAlbumStar, stmtUnstarAlbum: r.stmtUnstarAlbum,
+		stmtUpsertArtistStar: r.stmtUpsertArtistStar, stmtUnstarArtist: r.stmtUnstarArtist,
+		stmtSetTrackRating: r.stmtSetTrackRating, stmtSetAlbumRating: r.stmtSetAlbumRating,
+		stmtSetArtistRating: r.stmtSetArtistRating, stmtIncrementTrackPlayCount: r.stmtIncrementTrackPlayCount,
 		stmtGetStarredTracks: r.stmtGetStarredTracks, stmtGetStarredAlbums: r.stmtGetStarredAlbums, stmtGetStarredArtists: r.stmtGetStarredArtists,
 		stmtAddScrobble: r.stmtAddScrobble, stmtGetBookmarks: r.stmtGetBookmarks, stmtUpsertBookmark: r.stmtUpsertBookmark,
 		stmtDeleteBookmark: r.stmtDeleteBookmark, stmtGetChatMessages: r.stmtGetChatMessages, stmtAddChatMessage: r.stmtAddChatMessage,
@@ -218,32 +269,86 @@ func (r *InteractionRepo) GetStarredArtistIDs(ctx context.Context, userID string
 }
 
 func (r *InteractionRepo) SetTrackStarred(ctx context.Context, userID, trackID string, starred bool) error {
-	stmt := ResolveStmt(r.db, r.stmtUpsertTrackStats)
-	var starredAt sql.NullTime
-	if starred {
-		starredAt = NullTimePtr(time.Now())
+	if !starred {
+		_, err := r.UnstarTrack(ctx, userID, trackID)
+		return err
 	}
-	_, err := stmt.ExecContext(ctx, userID, trackID, userID, trackID, userID, trackID, 0, starred, starredAt)
+	stmt := ResolveStmt(r.db, r.stmtUpsertTrackStar)
+	_, err := stmt.ExecContext(ctx, userID, trackID, true, NullTimePtr(time.Now()))
 	return err
+}
+
+func (r *InteractionRepo) UnstarTrack(ctx context.Context, userID, trackID string) (bool, error) {
+	stmt := ResolveStmt(r.db, r.stmtUnstarTrack)
+	res, err := stmt.ExecContext(ctx, false, sql.NullTime{}, userID, trackID)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
 }
 
 func (r *InteractionRepo) SetAlbumStarred(ctx context.Context, userID, albumID string, starred bool) error {
-	stmt := ResolveStmt(r.db, r.stmtUpsertAlbumStats)
-	var starredAt sql.NullTime
-	if starred {
-		starredAt = NullTimePtr(time.Now())
+	if !starred {
+		_, err := r.UnstarAlbum(ctx, userID, albumID)
+		return err
 	}
-	_, err := stmt.ExecContext(ctx, userID, albumID, userID, albumID, starred, starredAt)
+	stmt := ResolveStmt(r.db, r.stmtUpsertAlbumStar)
+	_, err := stmt.ExecContext(ctx, userID, albumID, true, NullTimePtr(time.Now()))
 	return err
 }
 
-func (r *InteractionRepo) SetArtistStarred(ctx context.Context, userID, artistID string, starred bool) error {
-	stmt := ResolveStmt(r.db, r.stmtUpsertArtistStats)
-	var starredAt sql.NullTime
-	if starred {
-		starredAt = NullTimePtr(time.Now())
+func (r *InteractionRepo) UnstarAlbum(ctx context.Context, userID, albumID string) (bool, error) {
+	stmt := ResolveStmt(r.db, r.stmtUnstarAlbum)
+	res, err := stmt.ExecContext(ctx, false, sql.NullTime{}, userID, albumID)
+	if err != nil {
+		return false, err
 	}
-	_, err := stmt.ExecContext(ctx, userID, artistID, userID, artistID, starred, starredAt)
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+func (r *InteractionRepo) SetArtistStarred(ctx context.Context, userID, artistID string, starred bool) error {
+	if !starred {
+		_, err := r.UnstarArtist(ctx, userID, artistID)
+		return err
+	}
+	stmt := ResolveStmt(r.db, r.stmtUpsertArtistStar)
+	_, err := stmt.ExecContext(ctx, userID, artistID, true, NullTimePtr(time.Now()))
+	return err
+}
+
+func (r *InteractionRepo) UnstarArtist(ctx context.Context, userID, artistID string) (bool, error) {
+	stmt := ResolveStmt(r.db, r.stmtUnstarArtist)
+	res, err := stmt.ExecContext(ctx, false, sql.NullTime{}, userID, artistID)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+func (r *InteractionRepo) SetTrackRating(ctx context.Context, userID, trackID string, rating int) error {
+	stmt := ResolveStmt(r.db, r.stmtSetTrackRating)
+	_, err := stmt.ExecContext(ctx, userID, trackID, rating, false)
+	return err
+}
+
+func (r *InteractionRepo) SetAlbumRating(ctx context.Context, userID, albumID string, rating int) error {
+	stmt := ResolveStmt(r.db, r.stmtSetAlbumRating)
+	_, err := stmt.ExecContext(ctx, userID, albumID, rating, false)
+	return err
+}
+
+func (r *InteractionRepo) SetArtistRating(ctx context.Context, userID, artistID string, rating int) error {
+	stmt := ResolveStmt(r.db, r.stmtSetArtistRating)
+	_, err := stmt.ExecContext(ctx, userID, artistID, rating, false)
+	return err
+}
+
+func (r *InteractionRepo) IncrementTrackPlayCount(ctx context.Context, userID, trackID string, playedAt time.Time) error {
+	stmt := ResolveStmt(r.db, r.stmtIncrementTrackPlayCount)
+	_, err := stmt.ExecContext(ctx, userID, trackID, NullTimePtr(playedAt), false)
 	return err
 }
 

@@ -15,6 +15,7 @@ type Manager struct {
 	Images otter.Cache[string, []byte]
 
 	clearAuthMu sync.Mutex
+	closeOnce   sync.Once
 }
 
 func New(cfg *config.Config) (*Manager, error) {
@@ -75,4 +76,17 @@ func (m *Manager) ClearAuth() {
 // ClearMetadata removes all entries from the metadata cache.
 func (m *Manager) ClearMetadata() {
 	m.Metadata.Clear()
+}
+
+// Close clears and stops all underlying otter cache instances.
+// It is safe to call multiple times after all cache callers have stopped.
+func (m *Manager) Close() {
+	if m == nil {
+		return
+	}
+	m.closeOnce.Do(func() {
+		m.Auth.Close()
+		m.Metadata.Close()
+		m.Images.Close()
+	})
 }

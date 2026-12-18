@@ -53,11 +53,12 @@ var DefaultTier = map[string]int{
 
 // NativePlayable are the codecs most clients play directly.
 var NativePlayable = map[string]bool{
-	"opus": true,
-	"ogg":  true,
-	"mp3":  true,
-	"flac": true,
-	"aac":  true,
+	"opus":   true,
+	"vorbis": true,
+	"ogg":    true,
+	"mp3":    true,
+	"flac":   true,
+	"aac":    true,
 }
 
 // CodecForSuffix maps the file suffix to the native codec.
@@ -65,11 +66,11 @@ func CodecForSuffix(suffix string) string {
 	switch strings.ToLower(strings.TrimPrefix(strings.TrimSpace(suffix), ".")) {
 	case "flac":
 		return "flac"
-	case "ogg":
-		return "ogg"
+	case "ogg", "oga":
+		return "vorbis"
 	case "opus":
 		return "opus"
-	case "m4a", "aac":
+	case "m4a", "mp4", "aac":
 		return "aac"
 	case "mp3":
 		return "mp3"
@@ -86,6 +87,16 @@ func CodecForSuffix(suffix string) string {
 	default:
 		return ""
 	}
+}
+
+// CodecForTrack infers the native audio codec from suffix and stream metadata.
+// For MP4 containers (.m4a/.mp4), a non-zero bit depth indicates ALAC while 0 indicates AAC.
+func CodecForTrack(suffix string, bitDepth int) string {
+	s := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(suffix), "."))
+	if (s == "m4a" || s == "mp4") && bitDepth > 0 {
+		return "alac"
+	}
+	return CodecForSuffix(s)
 }
 
 // IsLosslessCodec reports whether codec is a lossless audio codec.
@@ -148,7 +159,7 @@ func Resolve(client Params, pref Pref, src Source, profiles []Profile) (*Decisio
 			return &Decision{Profile: p,
 				Reason: fmt.Sprintf("%s source, format=%s", src.Codec, p.ID)}, nil
 		}
-		if format == src.Codec {
+		if format == src.Codec || (format == "ogg" && src.Codec == "vorbis") {
 			if maxBitRate > 0 && src.BitRate > 0 && src.BitRate > maxBitRate {
 				p := exactProfile(profiles, format, maxBitRate)
 				return &Decision{Profile: p,

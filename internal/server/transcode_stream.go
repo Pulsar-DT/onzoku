@@ -138,6 +138,7 @@ func (s *Server) serveTranscoded(w http.ResponseWriter, r *http.Request, track *
 	claimedKey := false
 	if cachePath != "" {
 		if st, err := os.Stat(cachePath); err == nil && st.Size() > 0 {
+			s.transcoder.cacheHits.Add(1)
 			s.transcoder.touchIfStale(cachePath, st.ModTime())
 			s.log.Debug("stream: cache hit", "id", track.ID, "profile", profile.ID)
 			w.Header().Set("Content-Type", contentType)
@@ -169,6 +170,7 @@ func (s *Server) serveTranscoded(w http.ResponseWriter, r *http.Request, track *
 			case <-done:
 				timer.Stop()
 				if st, err := os.Stat(cachePath); err == nil && st.Size() > 0 {
+					s.transcoder.cacheHits.Add(1)
 					s.transcoder.touchIfStale(cachePath, st.ModTime())
 					s.log.Debug("stream: cache hit (waited)", "id", track.ID, "profile", profile.ID)
 					w.Header().Set("Content-Type", contentType)
@@ -218,9 +220,16 @@ func (s *Server) serveTranscoded(w http.ResponseWriter, r *http.Request, track *
 		if parentCtx == nil {
 			parentCtx = context.Background()
 		}
+		if err := parentCtx.Err(); err != nil {
+			<-s.transcoder.sem
+			return err
+		}
+		s.transcoder.cacheMisses.Add(1)
+		s.bgWG.Add(1)
 		encDone := make(chan error, 1)
 		handedOff = true
 		go func(key string) {
+			defer s.bgWG.Done()
 			encCtx, encCancel := context.WithTimeout(parentCtx, transcodeProbeTimeout)
 			defer encCancel()
 			defer s.transcoder.finishKey(key)
@@ -245,6 +254,9 @@ func (s *Server) serveTranscoded(w http.ResponseWriter, r *http.Request, track *
 		}
 	}
 
+	if cachePath != "" {
+		s.transcoder.cacheMisses.Add(1)
+	}
 	writeHeaders := func() {
 		w.Header().Set("Content-Type", contentType)
 		w.Header().Set("Accept-Ranges", "none")

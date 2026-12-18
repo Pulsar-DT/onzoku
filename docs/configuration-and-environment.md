@@ -35,6 +35,7 @@ Boolean environment variables accept `true`/`false`, `on`/`off`, `1`/`0`, or `ye
 | `ONZOKU_CONFIG` | `config.json` | Path to JSON configuration file. |
 | `ONZOKU_HOST` | `0.0.0.0` | HTTP bind address. |
 | `ONZOKU_PORT` | `4100` | HTTP listen port. |
+| `ONZOKU_TRUSTED_PROXIES` | — | Comma-separated trusted proxy IPs or CIDRs (e.g. `127.0.0.1,10.0.0.0/8`) allowed to supply `X-Forwarded-For` / `X-Real-IP` for rate-limiting and client IP extraction. |
 | `ONZOKU_DATA` | `./data` | Persistent data directory. |
 | `ONZOKU_LIBRARIES` | — | Comma-separated music library root paths (e.g. `/music,/podcasts`). |
 | `ONZOKU_DB` | `postgres` | Database engine: `postgres` or `sqlite`. |
@@ -146,7 +147,7 @@ Everything Onzoku persists (outside your music libraries and external PostgreSQL
 Onzoku maintains strict **dual-DB parity** between PostgreSQL and SQLite:
 
 - **PostgreSQL (`ONZOKU_DB=postgres`, default):** Recommended for large libraries, concurrent multi-user streaming, and production Docker stacks. Uses PostgreSQL full-text search (`tsvector` + `ts_rank` with `ILIKE` fallback) and the schema in `internal/db/postgres/ddl.sql`.
-- **SQLite (`ONZOKU_DB=sqlite`):** Zero-dependency single-file database at `<data>/onzoku.db`, configured with **WAL mode**, **FTS5** full-text search, and **256 MiB mmap**. Requires building with `-tags sqlite_fts5` and `CGO_ENABLED=1`.
+- **SQLite (`ONZOKU_DB=sqlite`):** Zero-dependency single-file database at `<data>/onzoku.db`, configured with **WAL mode**, separate **read and write connection pools** (`ReadDB()` / `DB()`), **FTS5** full-text search, and **256 MiB mmap**. Requires building with `-tags sqlite_fts5` and `CGO_ENABLED=1`.
 
 ---
 
