@@ -2469,3 +2469,60 @@ func TestSharedSessionSeekRevisionTracking(t *testing.T) {
 		t.Fatalf("UpdateFederatedState SeekRevision = %d, want 3", fedUpd.SeekRevision)
 	}
 }
+
+func TestSharedSessionCreateInPlaceSetsLastCommandDeviceID(t *testing.T) {
+	hub := NewSharedSessionHub()
+	defer hub.Close()
+
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	hub.now = func() time.Time { return now }
+
+	sess, _, err := hub.Create("alice", CreateSessionRequest{
+		DeviceID:    "dev-a",
+		AllowOthers: boolPtr(true),
+		Queue:       []string{"t1", "t2"},
+		Playing:     boolPtr(true),
+		PositionMs:  int64Ptr(10_000),
+	})
+	if err != nil {
+		t.Fatalf("Create initial: %v", err)
+	}
+
+	if _, _, err := hub.Join("alice", JoinSessionRequest{
+		SessionID: sess.ID,
+		DeviceID:  "dev-b",
+	}); err != nil {
+		t.Fatalf("Join dev-b: %v", err)
+	}
+
+	// Device B issues a command so LastCommandDeviceID becomes "dev-b".
+	snap, _, err := hub.ExecuteCommand("alice", SessionCommandRequest{
+		SessionID: sess.ID,
+		DeviceID:  "dev-b",
+		Command:   "pause",
+	})
+	if err != nil {
+		t.Fatalf("pause from dev-b: %v", err)
+	}
+	if snap.LastCommandDeviceID != "dev-b" {
+		t.Fatalf("after pause LastCommandDeviceID = %q, want %q", snap.LastCommandDeviceID, "dev-b")
+	}
+
+	// Device A updates the session in place via Create. LastCommandDeviceID must
+	// switch to "dev-a" so Device B does not skip the update as its own echo.
+	updated, _, err := hub.Create("alice", CreateSessionRequest{
+		DeviceID:   "dev-a",
+		Queue:      []string{"t3", "t4"},
+		Playing:    boolPtr(true),
+		PositionMs: int64Ptr(0),
+	})
+	if err != nil {
+		t.Fatalf("Create in-place update: %v", err)
+	}
+	if updated.ID != sess.ID {
+		t.Fatalf("expected in-place update of %q, got %q", sess.ID, updated.ID)
+	}
+	if updated.LastCommandDeviceID != "dev-a" {
+		t.Fatalf("after in-place Create LastCommandDeviceID = %q, want %q", updated.LastCommandDeviceID, "dev-a")
+	}
+}

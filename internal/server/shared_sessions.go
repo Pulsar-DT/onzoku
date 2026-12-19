@@ -956,6 +956,7 @@ func (h *SharedSessionHub) Create(username string, req CreateSessionRequest) (Sh
 		if req.PositionMs == nil && req.Playing == nil {
 			sess.snapshotPosition(nowMs)
 		}
+		sess.LastCommandDeviceID = deviceID
 		sess.Revision++
 		sess.UpdatedAtMs = nowMs
 		h.broadcastLocked(entry)
