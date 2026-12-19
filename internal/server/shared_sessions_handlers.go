@@ -325,7 +325,8 @@ func (s *Server) streamSessionSSE(w http.ResponseWriter, r *http.Request, sessio
 
 	h := w.Header()
 	h.Set("Content-Type", "text/event-stream")
-	h.Set("Cache-Control", "no-cache")
+	h.Set("Cache-Control", "no-cache, no-transform")
+	h.Set("Content-Encoding", "identity")
 	h.Set("Connection", "keep-alive")
 	h.Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
