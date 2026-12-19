@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.0.46] - 2026-12-19
+
+### Added
+- **TV / Device QR Pairing API (`/rest/onzoku/devicePair/*` & `/pair/{code}`):** Added unauthenticated `POST /rest/onzoku/devicePair/start` (6-char unambiguous code formatted as `XXX-XXX`, `10m` TTL, 32-byte `pollToken`, per-IP rate limiting, max 512 active entries) and `GET /rest/onzoku/devicePair/poll` (one-time API key delivery on approval), authenticated `POST /rest/onzoku/devicePair/approve` (mints a per-user `db.APIKeyModel` with sanitized device label and concurrency/conflict guards), and privacy-preserving `GET / HEAD /pair/{code}` HTML handoff page (`kikite://pair/<CODE>?server=...` deep link with `no-store`, `no-referrer`, `noindex`, `SAMEORIGIN`, and strict CSP).
+- **Pairing Secret Redaction:** Redacted `/pair/***` path segments and `pollToken` query parameters in HTTP access logs.
+
 ## [0.0.44] - 2026-12-18
 
 ### Added

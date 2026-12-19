@@ -56,6 +56,7 @@ type Server struct {
 	playback          *PlaybackManager
 	sharedSessions    *SharedSessionHub
 	federatedSessions *FederatedSessionManager
+	devicePair        *devicePairManager
 	jukebox           *jukeboxState
 	scanner   *scanner.Engine
 	log       *slog.Logger
@@ -131,6 +132,7 @@ func NewServer(conf *config.Config, logger *logging.Logger) (*Server, error) {
 		queue:          NewQueueManager(),
 		playback:       NewPlaybackManager(),
 		sharedSessions: NewSharedSessionHub(),
+		devicePair:     newDevicePairManager(),
 		jukebox:        newJukeboxState(),
 		log:       logger.With("server"),
 		logger:    logger,

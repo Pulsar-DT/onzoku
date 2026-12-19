@@ -39,9 +39,14 @@ Onzoku reports the following extensions via `/rest/getOpenSubsonicExtensions.vie
 
 ## Custom `/rest/onzoku/*` Extension Overview
 
-### Account, Preferences & API Keys (Per-User)
+### Account, Preferences, Pairing & API Keys (Per-User)
 
 - `/rest/onzoku/apiKey` — `action=create|list|revoke|delete` personal API keys (admins can view/manage all users).
+- **TV / Device QR Pairing:**
+  - `POST /rest/onzoku/devicePair/start` (unauthenticated, rate-limited `20/min`) — Starts a `10m` pairing session for `deviceName` (default `"Kikite TV"`) and returns `code` (`XXX-XXX`), `pollToken`, `expiresAt` (Unix ms), and `approveUrl` (`/pair/<CODE>`).
+  - `GET /rest/onzoku/devicePair/poll` (unauthenticated, rate-limited `120/min`) — Polls `?pollToken=...`, returning `status: "pending" | "expired" | "approved"` (delivering `username`, `apiKey`, `label`, and `serverName` once before deleting the session).
+  - `POST /rest/onzoku/devicePair/approve` (authenticated `PermNone`) — Approves a `code` (with optional `deviceName` label override) and mints a personal API key for the signed-in user.
+  - `GET / HEAD /pair/{code}` — Privacy-preserving HTML landing page rendering `kikite://pair/<CODE>?server=...` and manual **Settings → Server & Account → Pair a TV / Device** instructions.
 - `/rest/onzoku/user/account` — Self-service username rename (`newUsername`), password, and email updates.
 - `/rest/onzoku/user/preferences` — Synced per-user client preferences.
 - `/rest/onzoku/uploadLibrary` — `status|share|unshare` owned upload library visibility.

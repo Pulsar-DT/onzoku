@@ -166,6 +166,11 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	view(mux, "/rest/onzoku/invite/accept", http.HandlerFunc(s.onzokuInviteAcceptHandler))
 	mux.Handle("/invite/", http.HandlerFunc(s.invitePageHandler))
 	mux.Handle("/session/", http.HandlerFunc(s.sessionPageHandler))
+	mux.Handle("/pair/", http.HandlerFunc(s.pairPageHandler))
+
+	view(mux, "/rest/onzoku/devicePair/start", http.HandlerFunc(s.onzokuDevicePairStartHandler))
+	view(mux, "/rest/onzoku/devicePair/poll", http.HandlerFunc(s.onzokuDevicePairPollHandler))
+	view(mux, "/rest/onzoku/devicePair/approve", s.authenticated(subsonic.PermNone, s.onzokuDevicePairApproveHandler))
 	view(mux, "/rest/onzoku/getQuickPicks", s.authenticated(subsonic.PermNone, s.onzokuGetQuickPicksHandler))
 	view(mux, "/rest/onzoku/stats", s.authenticated(subsonic.PermNone, s.onzokuStatsHandler))
 	view(mux, "/rest/onzoku/smartPlaylist", s.authenticated(subsonic.PermPlaylist, s.onzokuSmartPlaylistHandler))

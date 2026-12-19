@@ -531,12 +531,15 @@ func accessLogPath(path string) string {
 	if strings.HasPrefix(path, "/invite/") && len(path) > len("/invite/") {
 		return "/invite/***"
 	}
+	if strings.HasPrefix(path, "/pair/") && len(path) > len("/pair/") {
+		return "/pair/***"
+	}
 	return path
 }
 
 func isRedactedQueryParam(k string) bool {
 	switch strings.ToLower(k) {
-	case "p", "t", "s", "apikey", "apitoken", "password", "pass", "token", "secret", "auth", "key", "guesttoken", "code", "transcodeparams":
+	case "p", "t", "s", "apikey", "apitoken", "password", "pass", "token", "secret", "auth", "key", "guesttoken", "polltoken", "code", "transcodeparams":
 		return true
 	}
 	return false

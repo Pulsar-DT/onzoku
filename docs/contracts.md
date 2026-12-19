@@ -126,3 +126,26 @@ Source: `internal/server/ops_handlers.go`, `internal/server/middleware.go`, `int
 - **M3U8 Playlist Import & Export (`PermPlaylist`)**:
   - `GET /rest/onzoku/playlist/export.m3u8` exports standard or `smart:<id>` playlists as `#EXTM3U` (`application/vnd.apple.mpegurl`) with `#PLAYLIST:`, `#EXTINF:`, and library-relative paths.
   - `POST /rest/onzoku/playlist/import.m3u8` imports M3U/M3U8 payloads (JSON or multipart form fields `file`/`playlist`/`m3u`/`m3u8`) into a new or existing standard playlist in `replace` or `append` mode (rejecting `smart:` target IDs).
+
+---
+
+## 8. TV / Device QR Pairing Contract
+
+Source: `internal/server/device_pair_handlers.go`, `internal/server/routes.go`, `internal/server/middleware.go`.
+
+- **Session creation (`POST /rest/onzoku/devicePair/start`)**:
+  - Unauthenticated endpoint (`Cache-Control: no-store`, `4 KiB` max body) rate-limited per client IP (`20` requests / `1m`) and capped at `512` concurrent active pairing entries (pruning expired sessions before checking capacity).
+  - Generates a 6-character code from the unambiguous alphabet `ABCDEFGHJKLMNPQRSTUVWXYZ23456789` (formatted as `XXX-XXX`, `10m` TTL) and a random 32-byte hex `pollToken`.
+  - Sanitizes `deviceName` (JSON, form, or query param; strips control characters, max `128` runes, defaults to `"Kikite TV"`).
+  - Returns `code`, `pollToken`, `expiresAt` (Unix ms), and `approveUrl` (`<publicBase>/pair/<CODE>`).
+- **Polling & one-time secret delivery (`GET /rest/onzoku/devicePair/poll`)**:
+  - Unauthenticated endpoint (`Cache-Control: no-store`) rate-limited per client IP (`120` requests / `1m`).
+  - Returns `{"status": "pending", "expiresAt": ...}` while awaiting approval, or `{"status": "expired"}` when missing, empty, or past `expiresAt`.
+  - On first poll after approval, returns `{"status": "approved", "username", "apiKey", "label", "serverName": "Onzoku"}` and **immediately clears `apiKey` and deletes the pairing entry** so secrets are delivered once only.
+- **Authenticated approval (`POST /rest/onzoku/devicePair/approve`, `PermNone`)**:
+  - Normalizes `code` (strips hyphens and whitespace, uppercases) and accepts optional `deviceName` override for the API key label.
+  - Uses an `approving` guard (`beginApprove` / `completeApprove` / `abortApprove`) so concurrent approvals return `409 Conflict` (`404 Not Found` if missing/expired), generates a personal `db.APIKeyModel` for the signed-in user, and rolls back the DB key if completion races with expiration.
+- **Privacy-preserving `GET / HEAD /pair/{code}` handoff & log redaction**:
+  - Never queries `devicePair` state or the database, avoiding code-existence probing; rejects malformed codes with `400 Bad Request`.
+  - Enforces `Referrer-Policy: no-referrer`, `Cache-Control: no-store`, `X-Frame-Options: SAMEORIGIN`, `X-Robots-Tag: noindex, nofollow`, and strict `Content-Security-Policy`, rendering a `kikite://pair/<CODE>?server=...` deep link and manual **Settings → Server & Account → Pair a TV / Device** instructions.
+  - Access logs redact `/pair/<CODE>` to `/pair/***` and redact `pollToken` query parameters.
