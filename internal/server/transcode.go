@@ -191,6 +191,50 @@ func (t *transcoder) InvalidateTracks(trackIDs []string) {
 			t.approxBytes.Add(-size)
 		}
 	}
+	t.invalidateHLSTracks(ids)
+}
+
+func (t *transcoder) invalidateHLSTracks(ids map[string]struct{}) {
+	hlsRoot := filepath.Join(t.dir, "hls")
+	entries, err := os.ReadDir(hlsRoot)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		tag, _, ok := strings.Cut(name, "-")
+		if !ok {
+			continue
+		}
+		if _, match := ids[tag]; !match {
+			continue
+		}
+		dirPath := filepath.Join(hlsRoot, name)
+		sz := dirTotalBytes(dirPath)
+		if err := os.RemoveAll(dirPath); err == nil && sz > 0 {
+			t.approxBytes.Add(-sz)
+		}
+	}
+}
+
+func dirTotalBytes(dir string) int64 {
+	var total int64
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0
+	}
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		if info, err := e.Info(); err == nil {
+			total += info.Size()
+		}
+	}
+	return total
 }
 
 func (t *transcoder) stats() (hits, misses, approxBytes int64) {
@@ -255,21 +299,43 @@ func (t *transcoder) evict() {
 		return
 	}
 	type ent struct {
-		name string
-		at   time.Time
-		size int64
+		path  string
+		at    time.Time
+		size  int64
+		isDir bool
 	}
 	var list []ent
 	var total int64
 	for _, e := range entries {
-		if e.IsDir() || strings.HasSuffix(e.Name(), ".tmp") {
+		if e.IsDir() {
+			if e.Name() == "hls" {
+				hlsRoot := filepath.Join(t.dir, "hls")
+				if hlsEntries, herr := os.ReadDir(hlsRoot); herr == nil {
+					for _, he := range hlsEntries {
+						if !he.IsDir() || strings.HasPrefix(he.Name(), ".tmp-") {
+							continue
+						}
+						info, ierr := he.Info()
+						if ierr != nil {
+							continue
+						}
+						p := filepath.Join(hlsRoot, he.Name())
+						sz := dirTotalBytes(p)
+						list = append(list, ent{path: p, at: info.ModTime(), size: sz, isDir: true})
+						total += sz
+					}
+				}
+			}
+			continue
+		}
+		if strings.HasSuffix(e.Name(), ".tmp") {
 			continue
 		}
 		info, err := e.Info()
 		if err != nil {
 			continue
 		}
-		list = append(list, ent{name: e.Name(), at: info.ModTime(), size: info.Size()})
+		list = append(list, ent{path: filepath.Join(t.dir, e.Name()), at: info.ModTime(), size: info.Size()})
 		total += info.Size()
 	}
 	sort.Slice(list, func(i, j int) bool { return list[i].at.Before(list[j].at) })
@@ -277,10 +343,16 @@ func (t *transcoder) evict() {
 		if total <= t.budget {
 			break
 		}
-		if err := os.Remove(filepath.Join(t.dir, e.name)); err == nil {
+		var rmErr error
+		if e.isDir {
+			rmErr = os.RemoveAll(e.path)
+		} else {
+			rmErr = os.Remove(e.path)
+		}
+		if rmErr == nil {
 			total -= e.size
 			if t.log != nil {
-				t.log.Debug("transcode cache: evicted", "name", e.name, "bytes", e.size)
+				t.log.Debug("transcode cache: evicted", "path", e.path, "bytes", e.size)
 			}
 		}
 	}
@@ -299,11 +371,18 @@ func (t *transcoder) touchIfStale(path string, modTime time.Time) {
 }
 
 func ffmpegArgs(src string, profileID, format string, bitrateKbps int, srcCodec string, seekSec float64) []string {
+	return ffmpegArgsWithFilter(src, profileID, format, bitrateKbps, srcCodec, seekSec, "")
+}
+
+func ffmpegArgsWithFilter(src string, profileID, format string, bitrateKbps int, srcCodec string, seekSec float64, audioFilter string) []string {
 	args := []string{"-hide_banner", "-nostdin", "-loglevel", "error", "-vn"}
 	if seekSec > 0 {
 		args = append(args, "-ss", strconv.FormatFloat(seekSec, 'f', 3, 64))
 	}
 	args = append(args, "-i", src, "-map_metadata", "0")
+	if audioFilter != "" {
+		args = append(args, "-af", audioFilter)
+	}
 	switch format {
 	case "opus":
 		args = append(args, "-c:a", "libopus", "-b:a", fmt.Sprintf("%dk", bitrateKbps))
@@ -314,7 +393,7 @@ func ffmpegArgs(src string, profileID, format string, bitrateKbps int, srcCodec 
 	case "ogg":
 		args = append(args, "-c:a", "libvorbis", "-b:a", fmt.Sprintf("%dk", bitrateKbps))
 	case "flac":
-		if srcCodec == "flac" {
+		if srcCodec == "flac" && audioFilter == "" {
 			args = append(args, "-c:a", "copy")
 		} else {
 			args = append(args, "-c:a", "flac")
@@ -336,7 +415,11 @@ func ffmpegArgs(src string, profileID, format string, bitrateKbps int, srcCodec 
 }
 
 func (t *transcoder) encode(ctx context.Context, src string, profile *transcode.Profile, seekSec float64, cachePath string, w io.Writer) error {
-	args := ffmpegArgs(src, profile.ID, profile.Format, profile.BitRate, srcCodecFor(src), seekSec)
+	return t.encodeWithFilter(ctx, src, profile, seekSec, "", cachePath, w)
+}
+
+func (t *transcoder) encodeWithFilter(ctx context.Context, src string, profile *transcode.Profile, seekSec float64, audioFilter string, cachePath string, w io.Writer) error {
+	args := ffmpegArgsWithFilter(src, profile.ID, profile.Format, profile.BitRate, srcCodecFor(src), seekSec, audioFilter)
 	cmd := exec.CommandContext(ctx, t.ffmpeg, args...)
 	cmd.WaitDelay = 2 * time.Second
 	stderr := &errBuf{}

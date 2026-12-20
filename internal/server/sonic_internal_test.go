@@ -431,8 +431,8 @@ func TestLocalSonicSimilarityPathAndQuickPicks(t *testing.T) {
 		}
 	}
 
-	// 3. getSimilarSongs2 does NOT short-circuit to local sonic similarity;
-	// seed an Ambient track with an orthogonal embedding so genre similarity ranks it #1.
+	// 3. getSimilarSongs2 prioritizes local sonic neighbors when embeddings exist,
+	// while still falling back to same-genre tracks once positive sonic neighbors are exhausted.
 	if err := srv.store.Scanner.UpsertArtist(ctx, "loc-ar-5", "Local Artist 5", "Local Artist 5"); err != nil {
 		t.Fatal(err)
 	}
@@ -467,18 +467,8 @@ func TestLocalSonicSimilarityPathAndQuickPicks(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := srv.store.Sonic.Upsert(ctx, &db.SonicEmbedding{
-		MediaFileID: "loc-t5",
-		Embedding:   []float32{0.0, 0.0, 1.0, 0.0},
-		Mood:        "chill",
-		Energy:      0.5,
-		Brightness:  0.5,
-		BPM:         100,
-		AnalyzedAt:  now,
-	}); err != nil {
-		t.Fatal(err)
-	}
-
+	// Leave loc-t5 unanalyzed (no sonic embedding) so it exercises same-genre fallback
+	// blending after positive sonic neighbors are exhausted.
 	w = callRestEndpoint(t, srv, "/rest/getSimilarSongs2.view", "id=loc-t0&count=3", apiKey)
 	if w.Code != http.StatusOK {
 		t.Fatalf("getSimilarSongs2 code = %d, body = %s", w.Code, w.Body.String())
@@ -490,8 +480,30 @@ func TestLocalSonicSimilarityPathAndQuickPicks(t *testing.T) {
 	if len(env.SimilarSongs2.Song) != 3 {
 		t.Fatalf("getSimilarSongs2 len = %d, want 3", len(env.SimilarSongs2.Song))
 	}
-	if env.SimilarSongs2.Song[0].ID != "loc-t5" {
-		t.Fatalf("getSimilarSongs2[0] = %s, want loc-t5 (same genre, orthogonal sonic vector)", env.SimilarSongs2.Song[0].ID)
+	if env.SimilarSongs2.Song[0].ID != "loc-t1" {
+		t.Fatalf("getSimilarSongs2[0] = %s, want loc-t1 (strongest sonic neighbor)", env.SimilarSongs2.Song[0].ID)
+	}
+	// With count=5, same-genre fallback loc-t5 must be blended after the sonic neighbors.
+	w = callRestEndpoint(t, srv, "/rest/getSimilarSongs2.view", "id=loc-t0&count=5", apiKey)
+	if w.Code != http.StatusOK {
+		t.Fatalf("getSimilarSongs2(5) code = %d, body = %s", w.Code, w.Body.String())
+	}
+	env = decodeSubsonic(t, w.Body.Bytes())
+	if env.Status != "ok" || env.SimilarSongs2 == nil || len(env.SimilarSongs2.Song) != 5 {
+		t.Fatalf("getSimilarSongs2(5) failed: %+v", env)
+	}
+	if env.SimilarSongs2.Song[0].ID != "loc-t1" {
+		t.Fatalf("getSimilarSongs2(5)[0] = %s, want loc-t1", env.SimilarSongs2.Song[0].ID)
+	}
+	foundFallback := false
+	for _, sng := range env.SimilarSongs2.Song {
+		if sng.ID == "loc-t5" {
+			foundFallback = true
+			break
+		}
+	}
+	if !foundFallback {
+		t.Fatalf("getSimilarSongs2(5) did not include same-genre fallback loc-t5: %+v", env.SimilarSongs2.Song)
 	}
 
 	// 4. getQuickPicks (generates sonic mix from Sonic Analyzer embeddings)

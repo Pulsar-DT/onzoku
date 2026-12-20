@@ -69,6 +69,18 @@ func (r *IntegrationsRepo) Copy(tx DBExecutor) *IntegrationsRepo {
 	return &IntegrationsRepo{db: tx}
 }
 
+// CountPendingOutbox returns the number of scrobble_outbox rows eligible for delivery.
+func (r *IntegrationsRepo) CountPendingOutbox(ctx context.Context) (int64, error) {
+	var n int64
+	if err := r.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM scrobble_outbox WHERE attempts < ?`,
+		OutboxMaxAttempts,
+	).Scan(&n); err != nil {
+		return 0, fmt.Errorf("count pending outbox: %w", err)
+	}
+	return n, nil
+}
+
 func withinScrobbleWindow(last, now time.Time) bool {
 	return now.Sub(last) < ScrobbleDedupeWindow
 }

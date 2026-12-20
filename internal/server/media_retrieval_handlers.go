@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"golang.org/x/image/draw"
+	_ "golang.org/x/image/webp"
 	"golang.org/x/sync/singleflight"
 
 	"github.com/pulsar-dt/onzoku/internal/db"
@@ -46,7 +47,9 @@ var allowPrivateURLs = false
 
 var (
 	discCoverID       = regexp.MustCompile(`^(al-.+)-d([0-9]+)$`)
-	playlistCoverExts = []string{".jpg", ".jpeg", ".png"}
+	playlistCoverExts = []string{".jpg", ".jpeg", ".png", ".webp"}
+	customCoverExts   = []string{".jpg", ".jpeg", ".png", ".webp"}
+	avatarExts        = []string{".png", ".jpg", ".jpeg", ".webp"}
 
 	ssrfBlockedPrefixes = []netip.Prefix{
 		netip.MustParsePrefix("0.0.0.0/8"),
@@ -651,7 +654,11 @@ func (s *Server) resolveCoverPath(ctx context.Context, userID, id, size string) 
 		}
 		album, _ := s.store.Albums.GetAlbum(ctx, userID, aid)
 		if album != nil {
-			path = pickAlbumCover(album, size)
+			if custom := s.customEntityCoverPath("albums", "al-", aid); custom != "" {
+				path = custom
+			} else {
+				path = pickAlbumCover(album, size)
+			}
 		}
 	} else if strings.HasPrefix(id, "ar-") {
 		arid := strings.TrimPrefix(id, "ar-")
@@ -660,7 +667,11 @@ func (s *Server) resolveCoverPath(ctx context.Context, userID, id, size string) 
 		}
 		artist, _ := s.store.Artists.GetArtist(ctx, userID, arid)
 		if artist != nil {
-			path = artist.LargeImageURL
+			if custom := s.customEntityCoverPath("artists", "ar-", arid); custom != "" {
+				path = custom
+			} else {
+				path = artist.LargeImageURL
+			}
 		}
 	} else if strings.HasPrefix(id, "ir-") {
 		rid := strings.TrimPrefix(id, "ir-")
@@ -694,13 +705,13 @@ func isValidPlaylistCoverID(plID string) bool {
 	return true
 }
 
-func (s *Server) customPlaylistCoverPath(plID string) string {
-	if !isValidPlaylistCoverID(plID) {
+func (s *Server) customEntityCoverPath(subdir, prefix, entityID string) string {
+	if !isValidPlaylistCoverID(entityID) || s.config == nil || s.config.DataDir == "" {
 		return ""
 	}
-	dir := filepath.Clean(filepath.Join(s.config.DataDir, "covers", "playlists"))
-	for _, ext := range playlistCoverExts {
-		p := filepath.Clean(filepath.Join(dir, "pl-"+plID+ext))
+	dir := filepath.Clean(filepath.Join(s.config.DataDir, "covers", subdir))
+	for _, ext := range customCoverExts {
+		p := filepath.Clean(filepath.Join(dir, prefix+entityID+ext))
 		rel, err := filepath.Rel(dir, p)
 		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
 			continue
@@ -712,16 +723,48 @@ func (s *Server) customPlaylistCoverPath(plID string) string {
 	return ""
 }
 
-func (s *Server) invalidatePlaylistCoverCache(playlistID string) {
-	prefix := "art:pl-" + playlistID + ":"
+func (s *Server) customPlaylistCoverPath(plID string) string {
+	return s.customEntityCoverPath("playlists", "pl-", plID)
+}
+
+func (s *Server) customAvatarPath(username string) string {
+	if !isValidAvatarUsername(username) || s.config == nil || s.config.DataDir == "" {
+		return ""
+	}
+	avatarsDir := filepath.Clean(filepath.Join(s.config.DataDir, "avatars"))
+	for _, ext := range avatarExts {
+		p := filepath.Clean(filepath.Join(avatarsDir, username+ext))
+		rel, err := filepath.Rel(avatarsDir, p)
+		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+			continue
+		}
+		if s.fileExists(p) {
+			return p
+		}
+	}
+	return ""
+}
+
+func (s *Server) invalidateCoverCachePrefix(coverID string) {
+	if s.cache == nil || coverID == "" {
+		return
+	}
+	prefix := "art:" + coverID + ":"
 	s.cache.Images.DeleteByFunc(func(key string, _ []byte) bool {
 		return strings.HasPrefix(key, prefix)
 	})
 }
 
+func (s *Server) invalidatePlaylistCoverCache(playlistID string) {
+	s.invalidateCoverCachePrefix("pl-" + playlistID)
+}
+
 func (s *Server) existingAlbumCoverPath(a *db.AlbumModel, size string) string {
 	if a == nil {
 		return ""
+	}
+	if custom := s.customEntityCoverPath("albums", "al-", a.ID); custom != "" {
+		return custom
 	}
 	if p := pickAlbumCover(a, size); p != "" && s.fileExists(p) {
 		return p
@@ -1025,41 +1068,15 @@ func (s *Server) getAvatarHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	avatarsDir := filepath.Clean(filepath.Join(s.config.DataDir, "avatars"))
-	avatarPath := filepath.Clean(filepath.Join(avatarsDir, username+".png"))
-	rel, err := filepath.Rel(avatarsDir, avatarPath)
-	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	if !s.fileExists(avatarPath) {
+	avatarPath := s.customAvatarPath(username)
+	if avatarPath == "" {
 		w.WriteHeader(http.StatusNotFound)
 		return
 	}
 
+	w.Header().Set("Content-Security-Policy", "sandbox")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	s.serveFile(w, r, avatarPath, "")
-}
-
-func (s *Server) hlsHandler(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	id := r.Form.Get("id")
-	if id == "" {
-		s.respondError(w, r, subsonic.NewError(subsonic.ErrMissingParameter))
-		return
-	}
-	isTrack, err := s.store.Tracks.IsTrackID(ctx, id)
-	if err != nil {
-		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
-		return
-	}
-	if !isTrack {
-		s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
-		return
-	}
-	e := subsonic.NewError(subsonic.ErrDataNotFound)
-	e.Message = "HLS is not supported for this media yet"
-	s.respondError(w, r, e)
 }
 
 func (s *Server) getCaptionsHandler(w http.ResponseWriter, r *http.Request) {

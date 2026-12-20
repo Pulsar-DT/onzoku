@@ -140,6 +140,19 @@ const (
 		WHERE t.library_id` + userLibAccess + `
 		ORDER BY se.media_file_id ASC`
 
+	querySonicTrackArtistAll = `
+		SELECT t.id, t.artist_id
+		FROM media_file t
+		JOIN sonic_embedding se ON se.media_file_id = t.id
+		WHERE t.artist_id IS NOT NULL AND t.artist_id != ''`
+
+	querySonicTrackArtistForUser = `
+		SELECT t.id, t.artist_id
+		FROM media_file t
+		JOIN sonic_embedding se ON se.media_file_id = t.id
+		WHERE t.artist_id IS NOT NULL AND t.artist_id != ''
+		  AND t.library_id` + userLibAccess
+
 	querySonicCountAnalyzed = `SELECT COUNT(*) FROM sonic_embedding`
 	querySonicCountTotal    = `SELECT COUNT(*) FROM media_file`
 
@@ -175,8 +188,18 @@ const (
 	querySonicDeleteAll = `DELETE FROM sonic_embedding`
 )
 
-// Upsert inserts or replaces a track's sonic embedding.
+// Upsert inserts or replaces a track's sonic embedding and bumps the embedding generation counter.
 func (r *SonicRepository) Upsert(ctx context.Context, emb *SonicEmbedding) error {
+	if err := r.UpsertNoBump(ctx, emb); err != nil {
+		return err
+	}
+	r.BumpGen()
+	return nil
+}
+
+// UpsertNoBump inserts or replaces a track's sonic embedding without immediately bumping
+// the generation counter. Callers batching multiple upserts must call BumpGen when flushing.
+func (r *SonicRepository) UpsertNoBump(ctx context.Context, emb *SonicEmbedding) error {
 	if emb == nil {
 		return errors.New("sonic embedding is nil")
 	}
@@ -201,7 +224,6 @@ func (r *SonicRepository) Upsert(ctx context.Context, emb *SonicEmbedding) error
 	if err != nil {
 		return fmt.Errorf("upsert sonic embedding %s: %w", emb.MediaFileID, err)
 	}
-	r.BumpGen()
 	return nil
 }
 
@@ -240,6 +262,38 @@ func (r *SonicRepository) ListForUser(ctx context.Context, userID string) ([]Son
 	}
 	defer func() { _ = rows.Close() }()
 	return scanSonicEmbeddings(rows)
+}
+
+// ListTrackArtistIDsForUser returns a map from media_file_id to artist_id for all
+// sonically-analyzed tracks visible to userID.
+func (r *SonicRepository) ListTrackArtistIDsForUser(ctx context.Context, userID string) (map[string]string, error) {
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if userID == "" {
+		rows, err = r.db.QueryContext(ctx, querySonicTrackArtistAll)
+	} else {
+		rows, err = r.db.QueryContext(ctx, querySonicTrackArtistForUser, userID)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("list sonic track artist ids for user %s: %w", userID, err)
+	}
+	defer func() { _ = rows.Close() }()
+	out := make(map[string]string)
+	for rows.Next() {
+		var trackID, artistID string
+		if err := rows.Scan(&trackID, &artistID); err != nil {
+			return nil, fmt.Errorf("scan sonic track artist id: %w", err)
+		}
+		if trackID != "" && artistID != "" {
+			out[trackID] = artistID
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // CountStats returns the count of analyzed tracks and total tracks in media_file.

@@ -120,6 +120,7 @@ func TestSessionPageHandlerDerivesServerURLFromRequest(t *testing.T) {
 	srv := newTestServer(t)
 	defer srv.Shutdown()
 	srv.config.PublicURL = ""
+	srv.config.TrustedProxies = []string{"192.0.2.1"}
 	router := srv.Router()
 
 	req := httptest.NewRequest(http.MethodGet, "http://audio.local:4533/session/ABCD12", nil)

@@ -2,10 +2,13 @@ package sonic
 
 import (
 	"context"
+	"math"
+	"sort"
 	"sync"
 	"sync/atomic"
 
 	"github.com/pulsar-dt/onzoku/internal/db"
+	"golang.org/x/sync/singleflight"
 )
 
 type dimCorpus struct {
@@ -48,12 +51,13 @@ func buildDimCorpus(dims int, items []db.SonicEmbedding) *dimCorpus {
 
 type cachedScope struct {
 	gen    uint64
+	libGen uint64
 	raw    []db.SonicEmbedding
 	byID   map[string]int
 	byDims map[int]*dimCorpus
 }
 
-func buildCachedScope(gen uint64, all []db.SonicEmbedding) *cachedScope {
+func buildCachedScope(gen, libGen uint64, all []db.SonicEmbedding) *cachedScope {
 	byID := make(map[string]int, len(all))
 	grouped := make(map[int][]db.SonicEmbedding)
 	for i := range all {
@@ -69,6 +73,7 @@ func buildCachedScope(gen uint64, all []db.SonicEmbedding) *cachedScope {
 	}
 	return &cachedScope{
 		gen:    gen,
+		libGen: libGen,
 		raw:    all,
 		byID:   byID,
 		byDims: byDims,
@@ -79,8 +84,10 @@ func buildCachedScope(gen uint64, all []db.SonicEmbedding) *cachedScope {
 // statistics in memory per user/global scope to avoid SQLite rescans and
 // repeated Z-score recomputation across similarity and path requests.
 type CorpusCache struct {
-	mu     sync.RWMutex
-	scopes map[string]*cachedScope
+	mu           sync.RWMutex
+	scopes       map[string]*cachedScope
+	libAccessGen func() uint64
+	sf           singleflight.Group
 
 	hits   atomic.Int64
 	misses atomic.Int64
@@ -91,6 +98,27 @@ func NewCorpusCache() *CorpusCache {
 	return &CorpusCache{
 		scopes: make(map[string]*cachedScope),
 	}
+}
+
+// SetLibAccessGen configures a generation counter reader used to detect user
+// library-access permission changes and invalidate stale cached scopes.
+func (c *CorpusCache) SetLibAccessGen(fn func() uint64) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.libAccessGen = fn
+	c.mu.Unlock()
+}
+
+func (c *CorpusCache) currentLibAccessGen() uint64 {
+	c.mu.RLock()
+	fn := c.libAccessGen
+	c.mu.RUnlock()
+	if fn == nil {
+		return 0
+	}
+	return fn()
 }
 
 // InvalidateAll drops all cached scopes.
@@ -126,37 +154,60 @@ func (c *CorpusCache) Stats() (hits, misses int64, scopes int) {
 
 func (c *CorpusCache) getOrLoad(ctx context.Context, repo *db.SonicRepository, userID string) (*cachedScope, error) {
 	gen := repo.EmbGen()
+	libGen := c.currentLibAccessGen()
 
 	c.mu.RLock()
 	entry := c.scopes[userID]
 	c.mu.RUnlock()
-	if entry != nil && entry.gen == gen {
+	if entry != nil && entry.gen == gen && entry.libGen == libGen {
 		c.hits.Add(1)
 		return entry, nil
 	}
 
-	c.misses.Add(1)
-	genBefore := repo.EmbGen()
-	all, err := repo.ListForUser(ctx, userID)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	// Deduplicate concurrent misses for the same user scope to prevent DB stampedes.
+	v, err, _ := c.sf.Do(userID, func() (any, error) {
+		genBefore := repo.EmbGen()
+		libGenBefore := c.currentLibAccessGen()
+
+		c.mu.RLock()
+		cur := c.scopes[userID]
+		c.mu.RUnlock()
+		if cur != nil && cur.gen == genBefore && cur.libGen == libGenBefore {
+			c.hits.Add(1)
+			return cur, nil
+		}
+
+		c.misses.Add(1)
+		loadCtx := context.WithoutCancel(ctx)
+		all, err := repo.ListForUser(loadCtx, userID)
+		if err != nil {
+			return nil, err
+		}
+		built := buildCachedScope(genBefore, libGenBefore, all)
+
+		// Only persist if no concurrent mutation invalidated embeddings or library access while scanning.
+		if repo.EmbGen() == genBefore && c.currentLibAccessGen() == libGenBefore {
+			c.mu.Lock()
+			if c.scopes == nil {
+				c.scopes = make(map[string]*cachedScope)
+			}
+			if existing := c.scopes[userID]; existing == nil || existing.gen != genBefore || existing.libGen != libGenBefore {
+				c.scopes[userID] = built
+			} else {
+				built = existing
+			}
+			c.mu.Unlock()
+		}
+		return built, nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	built := buildCachedScope(genBefore, all)
-
-	// Only persist if no concurrent mutation invalidated embeddings while scanning.
-	if repo.EmbGen() == genBefore {
-		c.mu.Lock()
-		if c.scopes == nil {
-			c.scopes = make(map[string]*cachedScope)
-		}
-		if cur := c.scopes[userID]; cur == nil || cur.gen != genBefore {
-			c.scopes[userID] = built
-		} else {
-			built = cur
-		}
-		c.mu.Unlock()
-	}
-	return built, nil
+	return v.(*cachedScope), nil
 }
 
 // SimilarForTrack returns up to count similar tracks for anchorID using the cached
@@ -294,4 +345,214 @@ func (c *CorpusCache) PathBetweenTracks(
 
 	hits := buildPathGreedy(dims, useStd, zStart, zEnd, dc.items, vecAt, count)
 	return hits, len(hits) > 0, nil
+}
+
+// ArtistSimilarityHit holds an artist ID and its sonic centroid similarity score.
+type ArtistSimilarityHit struct {
+	ArtistID string
+	Score    float64
+}
+
+func unitNormalizeFloat32(v []float32) []float32 {
+	var sq float64
+	for _, x := range v {
+		f := float64(x)
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			continue
+		}
+		sq += f * f
+	}
+	out := make([]float32, len(v))
+	if sq <= 1e-12 {
+		return out
+	}
+	inv := float32(1.0 / math.Sqrt(sq))
+	for i, x := range v {
+		f := float64(x)
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			continue
+		}
+		out[i] = x * inv
+	}
+	return out
+}
+
+func selectArtistDimCorpus(scope *cachedScope, anchorArtistID string, trackArtist map[string]string) (*dimCorpus, func(int) []float32) {
+	var bestDC *dimCorpus
+	bestCount := 0
+	for _, dc := range scope.byDims {
+		if dc == nil || len(dc.items) == 0 {
+			continue
+		}
+		n := 0
+		for i := range dc.items {
+			if trackArtist[dc.items[i].MediaFileID] == anchorArtistID {
+				n++
+			}
+		}
+		if n > bestCount || (n == bestCount && n > 0 && (bestDC == nil || dc.dims > bestDC.dims)) {
+			bestCount = n
+			bestDC = dc
+		}
+	}
+	if bestDC == nil || bestCount == 0 {
+		return nil, nil
+	}
+	if len(bestDC.items) >= minCorpusForStandardization && len(bestDC.zMatrix) > 0 {
+		return bestDC, bestDC.zRow
+	}
+	return bestDC, func(i int) []float32 {
+		return unitNormalizeFloat32(bestDC.items[i].Embedding)
+	}
+}
+
+func computeArtistCentroids(dc *dimCorpus, vecAt func(int) []float32, trackArtist map[string]string) map[string][]float32 {
+	sums := make(map[string][]float64)
+	counts := make(map[string]int)
+	for i := range dc.items {
+		aid := trackArtist[dc.items[i].MediaFileID]
+		if aid == "" {
+			continue
+		}
+		v := vecAt(i)
+		if len(v) != dc.dims {
+			continue
+		}
+		acc := sums[aid]
+		if acc == nil {
+			acc = make([]float64, dc.dims)
+			sums[aid] = acc
+		}
+		for d := 0; d < dc.dims; d++ {
+			acc[d] += float64(v[d])
+		}
+		counts[aid]++
+	}
+	centroids := make(map[string][]float32, len(sums))
+	for aid, acc := range sums {
+		n := float64(counts[aid])
+		if n <= 0 {
+			continue
+		}
+		var normSq float64
+		for d := 0; d < dc.dims; d++ {
+			acc[d] /= n
+			normSq += acc[d] * acc[d]
+		}
+		if normSq <= 1e-12 {
+			continue
+		}
+		inv := 1.0 / math.Sqrt(normSq)
+		c := make([]float32, dc.dims)
+		for d := 0; d < dc.dims; d++ {
+			c[d] = float32(acc[d] * inv)
+		}
+		centroids[aid] = c
+	}
+	return centroids
+}
+
+// SimilarArtists computes artist-level sonic similarity using the mean (centroid)
+// embeddings of each artist's visible tracks within userID's library scope.
+func (c *CorpusCache) SimilarArtists(
+	ctx context.Context,
+	repo *db.SonicRepository,
+	userID, anchorArtistID string,
+	trackArtist map[string]string,
+	count int,
+) ([]ArtistSimilarityHit, bool, error) {
+	if c == nil || repo == nil || anchorArtistID == "" || len(trackArtist) == 0 {
+		return nil, false, nil
+	}
+	scope, err := c.getOrLoad(ctx, repo, userID)
+	if err != nil {
+		return nil, false, err
+	}
+	dc, vecAt := selectArtistDimCorpus(scope, anchorArtistID, trackArtist)
+	if dc == nil {
+		return nil, false, nil
+	}
+	centroids := computeArtistCentroids(dc, vecAt, trackArtist)
+	anchorVec, ok := centroids[anchorArtistID]
+	if !ok || len(anchorVec) == 0 {
+		return nil, false, nil
+	}
+
+	hits := make([]ArtistSimilarityHit, 0, len(centroids))
+	for aid, vec := range centroids {
+		if aid == anchorArtistID {
+			continue
+		}
+		sim := CosineSimilarity(anchorVec, vec)
+		hits = append(hits, ArtistSimilarityHit{ArtistID: aid, Score: sim})
+	}
+	if len(hits) == 0 {
+		return nil, false, nil
+	}
+	sort.Slice(hits, func(i, j int) bool {
+		if hits[i].Score != hits[j].Score {
+			return hits[i].Score > hits[j].Score
+		}
+		return hits[i].ArtistID < hits[j].ArtistID
+	})
+	if count > 0 && len(hits) > count {
+		hits = hits[:count]
+	}
+	return hits, true, nil
+}
+
+// SimilarTracksForArtist finds visible tracks closest to anchorArtistID's centroid embedding.
+// When excludeOwnArtist is true, tracks belonging to anchorArtistID are omitted.
+func (c *CorpusCache) SimilarTracksForArtist(
+	ctx context.Context,
+	repo *db.SonicRepository,
+	userID, anchorArtistID string,
+	trackArtist map[string]string,
+	count int,
+	excludeOwnArtist bool,
+) ([]SimilarityHit, bool, error) {
+	if c == nil || repo == nil || count <= 0 || anchorArtistID == "" || len(trackArtist) == 0 {
+		return nil, false, nil
+	}
+	scope, err := c.getOrLoad(ctx, repo, userID)
+	if err != nil {
+		return nil, false, err
+	}
+	dc, vecAt := selectArtistDimCorpus(scope, anchorArtistID, trackArtist)
+	if dc == nil {
+		return nil, false, nil
+	}
+	centroids := computeArtistCentroids(dc, vecAt, trackArtist)
+	anchorVec, ok := centroids[anchorArtistID]
+	if !ok || len(anchorVec) == 0 {
+		return nil, false, nil
+	}
+
+	hits := make([]SimilarityHit, 0, len(dc.items))
+	for i := range dc.items {
+		item := dc.items[i]
+		if excludeOwnArtist && trackArtist[item.MediaFileID] == anchorArtistID {
+			continue
+		}
+		v := vecAt(i)
+		sim := CosineSimilarity(anchorVec, v)
+		hits = append(hits, SimilarityHit{
+			MediaFileID:  item.MediaFileID,
+			Score:        sim,
+			StdEmbedding: v,
+		})
+	}
+	if len(hits) == 0 {
+		return nil, false, nil
+	}
+	sort.Slice(hits, func(i, j int) bool {
+		if hits[i].Score != hits[j].Score {
+			return hits[i].Score > hits[j].Score
+		}
+		return hits[i].MediaFileID < hits[j].MediaFileID
+	})
+	if len(hits) > count {
+		hits = hits[:count]
+	}
+	return hits, true, nil
 }

@@ -26,7 +26,6 @@ type taggerLibraryInfo struct {
 
 func writeTaggerJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Header().Set("Access-Control-Allow-Origin", "*")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
 }
@@ -528,6 +527,196 @@ func (s *Server) taggerDeleteHandler(w http.ResponseWriter, r *http.Request) {
 
 	writeTaggerJSON(w, http.StatusOK, map[string]any{
 		"ok": true,
+	})
+}
+
+type taggerReidentifyRequest struct {
+	ID           string `json:"id"`
+	QueueID      string `json:"queueId"`
+	SplitSingles bool   `json:"splitSingles"`
+}
+
+func (s *Server) taggerReidentifyHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeTaggerError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if !s.ensureTaggerReady(w) {
+		return
+	}
+
+	var req taggerReidentifyRequest
+	id := strings.TrimSpace(r.URL.Query().Get("id"))
+	if id == "" {
+		id = strings.TrimSpace(r.URL.Query().Get("queueId"))
+	}
+	splitParam := strings.TrimSpace(r.URL.Query().Get("splitSingles"))
+	splitSingles := strings.EqualFold(splitParam, "true") || splitParam == "1"
+
+	if err := decodeJSONBody(r, &req); err == nil {
+		if strings.TrimSpace(req.QueueID) != "" {
+			id = strings.TrimSpace(req.QueueID)
+		} else if strings.TrimSpace(req.ID) != "" {
+			id = strings.TrimSpace(req.ID)
+		}
+		if req.SplitSingles {
+			splitSingles = true
+		}
+	} else if !errors.Is(err, io.EOF) && id == "" {
+		writeTaggerError(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
+		return
+	}
+
+	if id == "" {
+		writeTaggerError(w, http.StatusBadRequest, "queueId is required")
+		return
+	}
+
+	user := subsonic.UserFromContext(r.Context())
+	qItem, exists := s.tagger.GetQueueItem(id)
+	if !exists {
+		writeTaggerError(w, http.StatusNotFound, fmt.Sprintf("queue item %q not found", id))
+		return
+	}
+	if !canAccessLibrary(user, qItem.LibraryID) {
+		writeTaggerError(w, http.StatusForbidden, "access to library is not permitted")
+		return
+	}
+
+	items, err := s.tagger.Reidentify(r.Context(), id, splitSingles)
+	if err != nil {
+		writeTaggerError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	resp := map[string]any{
+		"ok":    true,
+		"items": items,
+	}
+	if len(items) == 1 {
+		resp["item"] = items[0]
+	}
+	writeTaggerJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) taggerSearchHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeTaggerError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if !s.ensureTaggerReady(w) {
+		return
+	}
+
+	var body struct {
+		tagger.SearchRequest
+		ID string `json:"id"`
+	}
+	if err := decodeJSONBody(r, &body); err != nil {
+		writeTaggerError(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
+		return
+	}
+
+	req := body.SearchRequest
+	req.QueueID = strings.TrimSpace(req.QueueID)
+	if req.QueueID == "" {
+		req.QueueID = strings.TrimSpace(body.ID)
+	}
+	if req.QueueID == "" {
+		writeTaggerError(w, http.StatusBadRequest, "queueId is required")
+		return
+	}
+	if strings.TrimSpace(req.Artist) == "" &&
+		strings.TrimSpace(req.Album) == "" &&
+		strings.TrimSpace(req.Title) == "" &&
+		strings.TrimSpace(req.Query) == "" &&
+		strings.TrimSpace(req.ReleaseID) == "" &&
+		strings.TrimSpace(req.RecordingID) == "" {
+		writeTaggerError(w, http.StatusBadRequest, "search query or MBID is required")
+		return
+	}
+
+	user := subsonic.UserFromContext(r.Context())
+	qItem, exists := s.tagger.GetQueueItem(req.QueueID)
+	if !exists {
+		writeTaggerError(w, http.StatusNotFound, fmt.Sprintf("queue item %q not found", req.QueueID))
+		return
+	}
+	if !canAccessLibrary(user, qItem.LibraryID) {
+		writeTaggerError(w, http.StatusForbidden, "access to library is not permitted")
+		return
+	}
+
+	candidates, err := s.tagger.SearchCandidates(r.Context(), req)
+	if err != nil {
+		writeTaggerError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if candidates == nil {
+		candidates = []tagger.Candidate{}
+	}
+
+	writeTaggerJSON(w, http.StatusOK, map[string]any{
+		"ok":         true,
+		"candidates": candidates,
+	})
+}
+
+func (s *Server) taggerAttachHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeTaggerError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if !s.ensureTaggerReady(w) {
+		return
+	}
+
+	var body struct {
+		tagger.AttachCandidateRequest
+		ID string `json:"id"`
+	}
+	if err := decodeJSONBody(r, &body); err != nil {
+		writeTaggerError(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
+		return
+	}
+
+	req := body.AttachCandidateRequest
+	req.QueueID = strings.TrimSpace(req.QueueID)
+	if req.QueueID == "" {
+		req.QueueID = strings.TrimSpace(body.ID)
+	}
+	if req.QueueID == "" {
+		writeTaggerError(w, http.StatusBadRequest, "queueId is required")
+		return
+	}
+	if strings.TrimSpace(req.ReleaseID) == "" &&
+		strings.TrimSpace(req.RecordingID) == "" &&
+		req.Candidate == nil {
+		writeTaggerError(w, http.StatusBadRequest, "releaseId, recordingId, or candidate is required")
+		return
+	}
+
+	user := subsonic.UserFromContext(r.Context())
+	qItem, exists := s.tagger.GetQueueItem(req.QueueID)
+	if !exists {
+		writeTaggerError(w, http.StatusNotFound, fmt.Sprintf("queue item %q not found", req.QueueID))
+		return
+	}
+	if !canAccessLibrary(user, qItem.LibraryID) {
+		writeTaggerError(w, http.StatusForbidden, "access to library is not permitted")
+		return
+	}
+
+	item, candidate, err := s.tagger.AttachCandidate(r.Context(), req)
+	if err != nil {
+		writeTaggerError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	writeTaggerJSON(w, http.StatusOK, map[string]any{
+		"ok":        true,
+		"item":      item,
+		"candidate": candidate,
 	})
 }
 

@@ -78,8 +78,15 @@ func TestP2SharePasswordBcryptAndLegacy(t *testing.T) {
 	srv := newTestServer(t)
 	ctx := context.Background()
 
-	// Seed a library + track so createShare.view satisfies share_files FK.
+	// Seed a library + track so createShare.view satisfies share_files FK, and grant alice access.
 	_, _, libID := seedLibraryUser(t, srv, "p2share", false)
+	aliceUser, err := srv.store.Users.GetUserByUsername(ctx, "alice")
+	if err != nil || aliceUser == nil {
+		t.Fatalf("GetUserByUsername(alice): %v", err)
+	}
+	if err := srv.store.Users.GrantLibraryAccess(ctx, aliceUser.ID, libID); err != nil {
+		t.Fatalf("GrantLibraryAccess(alice): %v", err)
+	}
 	artistID := subsonic.GenerateID()
 	if err := srv.store.Scanner.UpsertArtist(ctx, artistID, "P2 Artist", "P2 Artist"); err != nil {
 		t.Fatalf("UpsertArtist: %v", err)

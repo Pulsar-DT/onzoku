@@ -1523,6 +1523,16 @@ func (r *ScannerRepo) ListTrackPaths(ctx context.Context) (map[string]string, er
 	return paths, nil
 }
 
+// GetTrackPath returns the filesystem path for a single media_file row, or "" if not found.
+func (r *ScannerRepo) GetTrackPath(ctx context.Context, id string) (string, error) {
+	var path string
+	err := r.db.QueryRowContext(ctx, `SELECT path FROM media_file WHERE id = ?`, id).Scan(&path)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return path, err
+}
+
 func (r *ScannerRepo) DeleteTrack(ctx context.Context, id string) error {
 	stmt := ResolveStmt(r.db, r.stmtTrackDelete)
 	_, err := stmt.ExecContext(ctx, id)

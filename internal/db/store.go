@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 )
 
 // Store is the container for all Repositories.
@@ -14,6 +15,9 @@ type Store struct {
 	readDB   *sql.DB
 	executor DBExecutor
 	write    *Store // write-pool-prepared repos used by ExecTx when readDB != db
+
+	maintMu   sync.Mutex
+	maintStop func()
 
 	Core         *CoreRepo
 	Artists      *ArtistRepo
@@ -30,6 +34,7 @@ type Store struct {
 	Stats          *StatsRepo
 	SmartPlaylists *SmartPlaylistRepo
 	Sonic          *SonicRepository
+	Webhooks       *WebhooksRepo
 }
 
 // rwExecutor routes read-only SELECT statements to the read pool and all mutations
@@ -121,6 +126,7 @@ func NewStoreWithReadPool(writeDB, readDB *sql.DB) (*Store, error) {
 		// Keep atomic generation counters shared across read/write and tx scopes.
 		writeStore.Interactions.scrobbleGen = s.Interactions.scrobbleGen
 		writeStore.Sonic.embGen = s.Sonic.embGen
+		writeStore.Users.libAccessGen = s.Users.libAccessGen
 		s.write = writeStore
 	}
 	return s, nil
@@ -179,6 +185,9 @@ func newStoreWithExecutor(writeDB, readDB *sql.DB, exec DBExecutor) (*Store, err
 	if s.Sonic, err = NewSonicRepository(exec); err != nil {
 		return nil, fmt.Errorf("failed to init SonicRepository: %w", err)
 	}
+	if s.Webhooks, err = NewWebhooksRepo(exec); err != nil {
+		return nil, fmt.Errorf("failed to init WebhooksRepo: %w", err)
+	}
 
 	return s, nil
 }
@@ -234,6 +243,7 @@ func (s *Store) ExecTx(ctx context.Context, fn func(*Store) error) error {
 		Stats:          base.Stats.Copy(tx),
 		SmartPlaylists: base.SmartPlaylists.Copy(tx),
 		Sonic:          base.Sonic.Copy(tx),
+		Webhooks:       base.Webhooks.Copy(tx),
 	}
 
 	if err = fn(txStore); err != nil {
@@ -251,8 +261,30 @@ func (s *Store) ExecTx(ctx context.Context, fn func(*Store) error) error {
 	return nil
 }
 
+// SetMaintenanceStop registers a cleanup function (e.g. SQLite periodic maintenance ticker)
+// invoked automatically when Store.Close is called.
+func (s *Store) SetMaintenanceStop(stop func()) {
+	if s == nil {
+		return
+	}
+	s.maintMu.Lock()
+	prev := s.maintStop
+	s.maintStop = stop
+	s.maintMu.Unlock()
+	if prev != nil {
+		prev()
+	}
+}
+
 // Close closes both the read and write database connection pools.
 func (s *Store) Close() error {
+	s.maintMu.Lock()
+	stop := s.maintStop
+	s.maintStop = nil
+	s.maintMu.Unlock()
+	if stop != nil {
+		stop()
+	}
 	var readErr error
 	if s.readDB != nil && s.readDB != s.db {
 		readErr = s.readDB.Close()

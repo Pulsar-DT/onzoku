@@ -31,6 +31,7 @@ func (e *Engine) IngestOneWithID(ctx context.Context, absPath string, libID int,
 		pf.SidecarText = text
 	}
 	e.maybeComputeReplayGain(ctx, pf)
+	e.maybeExtractChapters(ctx, pf)
 
 	if len(pf.ArtBytes) > 0 {
 		artPath, err := extractArt(e.dataDir, pf.Track.ID, pf.ArtExt, pf.ArtBytes)
@@ -96,6 +97,11 @@ func (e *Engine) IngestOneWithID(ctx context.Context, absPath string, libID int,
 		}
 		if err := ts.Scanner.UpsertTrack(ctx, pf.Track); err != nil {
 			return err
+		}
+		if len(pf.Chapters) > 0 {
+			if err := ts.Tracks.SetTrackChapters(ctx, pf.Track.ID, pf.Chapters); err != nil {
+				return err
+			}
 		}
 		roles := make([]db.ArtistRole, 0, len(pf.Artists))
 		for _, a := range pf.Artists {

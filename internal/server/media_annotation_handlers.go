@@ -10,6 +10,7 @@ import (
 	"github.com/pulsar-dt/onzoku/internal/db"
 	"github.com/pulsar-dt/onzoku/internal/subsonic"
 	"github.com/pulsar-dt/onzoku/internal/types"
+	"github.com/pulsar-dt/onzoku/internal/webhooks"
 )
 
 func (s *Server) setStarredForIDs(ctx context.Context, userID string, q map[string][]string, starred bool) int {
@@ -27,7 +28,7 @@ func (s *Server) setStarredForIDs(ctx context.Context, userID string, q map[stri
 		if album == nil {
 			return subsonic.ErrDataNotFound
 		}
-		if code := s.applyAlbumStarred(ctx, userID, albumID, starred); code != 0 {
+		if code := s.applyAlbumStarred(ctx, userID, album, starred); code != 0 {
 			return code
 		}
 	}
@@ -56,7 +57,7 @@ func (s *Server) setEntityStarred(ctx context.Context, userID, id string, starre
 			if err := s.store.Interactions.SetTrackStarred(ctx, userID, id, true); err != nil {
 				return subsonic.ErrGeneric
 			}
-			s.cache.Metadata.Delete(fmt.Sprintf("track:%s:%s", userID, id))
+			s.invalidateTrackMetadata(ctx, userID, track)
 			s.enqueueTrackLove(ctx, userID, id, db.OutboxKindLove)
 			return 0
 		}
@@ -65,7 +66,7 @@ func (s *Server) setEntityStarred(ctx context.Context, userID, id string, starre
 			return subsonic.ErrGeneric
 		}
 		if updated {
-			s.cache.Metadata.Delete(fmt.Sprintf("track:%s:%s", userID, id))
+			s.invalidateTrackMetadata(ctx, userID, track)
 			s.enqueueTrackLove(ctx, userID, id, db.OutboxKindUnlove)
 		}
 		return 0
@@ -76,7 +77,7 @@ func (s *Server) setEntityStarred(ctx context.Context, userID, id string, starre
 		return subsonic.ErrGeneric
 	}
 	if album != nil {
-		return s.applyAlbumStarred(ctx, userID, id, starred)
+		return s.applyAlbumStarred(ctx, userID, album, starred)
 	}
 
 	artist, err := s.store.Artists.GetArtist(ctx, userID, id)
@@ -89,20 +90,20 @@ func (s *Server) setEntityStarred(ctx context.Context, userID, id string, starre
 	return subsonic.ErrDataNotFound
 }
 
-func (s *Server) applyAlbumStarred(ctx context.Context, userID, albumID string, starred bool) int {
+func (s *Server) applyAlbumStarred(ctx context.Context, userID string, album *db.AlbumModel, starred bool) int {
 	if starred {
-		if err := s.store.Interactions.SetAlbumStarred(ctx, userID, albumID, true); err != nil {
+		if err := s.store.Interactions.SetAlbumStarred(ctx, userID, album.ID, true); err != nil {
 			return subsonic.ErrGeneric
 		}
-		s.cache.Metadata.Delete(fmt.Sprintf("album:%s:%s", userID, albumID))
+		s.invalidateAlbumMetadata(userID, album)
 		return 0
 	}
-	updated, err := s.store.Interactions.UnstarAlbum(ctx, userID, albumID)
+	updated, err := s.store.Interactions.UnstarAlbum(ctx, userID, album.ID)
 	if err != nil {
 		return subsonic.ErrGeneric
 	}
 	if updated {
-		s.cache.Metadata.Delete(fmt.Sprintf("album:%s:%s", userID, albumID))
+		s.invalidateAlbumMetadata(userID, album)
 	}
 	return 0
 }
@@ -112,7 +113,7 @@ func (s *Server) applyArtistStarred(ctx context.Context, userID, artistID string
 		if err := s.store.Interactions.SetArtistStarred(ctx, userID, artistID, true); err != nil {
 			return subsonic.ErrGeneric
 		}
-		s.cache.Metadata.Delete(fmt.Sprintf("artist:%s:%s", userID, artistID))
+		s.invalidateArtistMetadata(userID, artistID)
 		return 0
 	}
 	updated, err := s.store.Interactions.UnstarArtist(ctx, userID, artistID)
@@ -120,9 +121,57 @@ func (s *Server) applyArtistStarred(ctx context.Context, userID, artistID string
 		return subsonic.ErrGeneric
 	}
 	if updated {
-		s.cache.Metadata.Delete(fmt.Sprintf("artist:%s:%s", userID, artistID))
+		s.invalidateArtistMetadata(userID, artistID)
 	}
 	return 0
+}
+
+func (s *Server) invalidateTrackMetadata(ctx context.Context, userID string, track *db.TrackModel) {
+	if s.cache == nil || track == nil {
+		return
+	}
+	s.cache.Metadata.Delete(fmt.Sprintf("track:%s:%s", userID, track.ID))
+	if track.ArtistID.Valid && track.ArtistID.String != "" {
+		s.cache.Metadata.Delete(fmt.Sprintf("artist:%s:%s", userID, track.ArtistID.String))
+	}
+	for _, a := range track.ArtistsJSON {
+		if a.ID != "" {
+			s.cache.Metadata.Delete(fmt.Sprintf("artist:%s:%s", userID, a.ID))
+		}
+	}
+	for _, a := range track.AlbumArtistsJSON {
+		if a.ID != "" {
+			s.cache.Metadata.Delete(fmt.Sprintf("artist:%s:%s", userID, a.ID))
+		}
+	}
+	if track.AlbumID.Valid && track.AlbumID.String != "" {
+		s.cache.Metadata.Delete(fmt.Sprintf("album:%s:%s", userID, track.AlbumID.String))
+		if album, err := s.store.Albums.GetAlbum(ctx, userID, track.AlbumID.String); err == nil && album != nil {
+			s.invalidateAlbumMetadata(userID, album)
+		}
+	}
+}
+
+func (s *Server) invalidateAlbumMetadata(userID string, album *db.AlbumModel) {
+	if s.cache == nil || album == nil {
+		return
+	}
+	s.cache.Metadata.Delete(fmt.Sprintf("album:%s:%s", userID, album.ID))
+	if album.AlbumArtistID.Valid && album.AlbumArtistID.String != "" {
+		s.cache.Metadata.Delete(fmt.Sprintf("artist:%s:%s", userID, album.AlbumArtistID.String))
+	}
+	for _, a := range album.ArtistsJSON {
+		if a.ID != "" {
+			s.cache.Metadata.Delete(fmt.Sprintf("artist:%s:%s", userID, a.ID))
+		}
+	}
+}
+
+func (s *Server) invalidateArtistMetadata(userID, artistID string) {
+	if s.cache == nil || artistID == "" {
+		return
+	}
+	s.cache.Metadata.Delete(fmt.Sprintf("artist:%s:%s", userID, artistID))
 }
 
 func (s *Server) starHandler(w http.ResponseWriter, r *http.Request) {
@@ -178,7 +227,7 @@ func (s *Server) setRatingHandler(w http.ResponseWriter, r *http.Request) {
 			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 			return
 		}
-		s.cache.Metadata.Delete(fmt.Sprintf("track:%s:%s", user.ID, id))
+		s.invalidateTrackMetadata(ctx, user.ID, track)
 		s.respondOK(w, r)
 		return
 	}
@@ -193,7 +242,7 @@ func (s *Server) setRatingHandler(w http.ResponseWriter, r *http.Request) {
 			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 			return
 		}
-		s.cache.Metadata.Delete(fmt.Sprintf("album:%s:%s", user.ID, id))
+		s.invalidateAlbumMetadata(user.ID, album)
 		s.respondOK(w, r)
 		return
 	}
@@ -208,7 +257,7 @@ func (s *Server) setRatingHandler(w http.ResponseWriter, r *http.Request) {
 			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 			return
 		}
-		s.cache.Metadata.Delete(fmt.Sprintf("artist:%s:%s", user.ID, id))
+		s.invalidateArtistMetadata(user.ID, id)
 		s.respondOK(w, r)
 		return
 	}
@@ -330,7 +379,7 @@ func (s *Server) scrobbleTrack(ctx context.Context, user *types.User, id string,
 	if err = s.store.Interactions.IncrementTrackPlayCount(ctx, user.ID, id, when); err != nil {
 		return true, err
 	}
-	s.cache.Metadata.Delete(fmt.Sprintf("track:%s:%s", user.ID, id))
+	s.invalidateTrackMetadata(ctx, user.ID, track)
 
 	s.enqueueOutboxForUser(ctx, user.ID, []db.OutboxRow{{
 		UserID:    user.ID,
@@ -338,6 +387,17 @@ func (s *Server) scrobbleTrack(ctx context.Context, user *types.User, id string,
 		Kind:      db.OutboxKindScrobble,
 		EventTime: when,
 	}})
+	if s.webhooks != nil {
+		s.webhooks.Emit(webhooks.EventScrobbleCreated, map[string]any{
+			"userId":   user.ID,
+			"username": user.Username,
+			"trackId":  track.ID,
+			"title":    track.Title,
+			"artist":   track.Artist,
+			"album":    track.Album,
+			"playedAt": when.UTC().Format(time.RFC3339),
+		})
+	}
 	return true, nil
 }
 

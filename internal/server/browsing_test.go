@@ -545,6 +545,7 @@ func TestArtistImageURLAlwaysAbsolute(t *testing.T) {
 	}
 	assertFullLocalPublicCover(t, "getArtist[local]", arEnv.Artist.ArtistImageURL)
 
+	srv.config.TrustedProxies = []string{"192.0.2.1"}
 	proxyReq := httptest.NewRequest(http.MethodGet, "/rest/getArtist.view?"+testQS+"&apiKey="+apiKey+"&id="+artistID, nil)
 	proxyReq.Header.Set("X-Forwarded-Proto", "https")
 	proxyReq.Header.Set("X-Forwarded-Host", "music.example.com")

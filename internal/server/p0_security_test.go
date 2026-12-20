@@ -291,6 +291,7 @@ func TestP0SharePageInitialVisitPostCookieAndRelativeURLs(t *testing.T) {
 func TestP0RequestPublicBaseHostValidation(t *testing.T) {
 	srv := newTestServer(t)
 	srv.config.PublicURL = ""
+	srv.config.TrustedProxies = []string{"192.0.2.1"}
 
 	for _, bad := range []string{
 		"evil.com/path",

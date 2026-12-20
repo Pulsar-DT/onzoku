@@ -66,14 +66,21 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	view(mux, "/rest/getTranscodeDecision.view", s.authenticated(subsonic.PermStream, s.getTranscodeDecisionHandler))
 	view(mux, "/rest/getTranscodeStream.view", s.authenticated(subsonic.PermStream, s.getTranscodeStreamHandler))
 	view(mux, "/rest/hls.m3u8", s.authenticated(subsonic.PermStream, s.hlsHandler))
+	view(mux, "/rest/hlsSegment.view", s.authenticated(subsonic.PermStream, s.hlsSegmentHandler))
 	view(mux, "/rest/getCaptions.view", s.authenticated(subsonic.PermNone, s.getCaptionsHandler))
 	view(mux, "/rest/getCoverArt.view", s.authenticated(subsonic.PermNone, s.getCoverArtHandler))
+	view(mux, "/rest/onzokuSetCoverArt.view", s.authenticated(subsonic.PermNone, s.onzokuSetCoverArtHandler))
+	view(mux, "/rest/onzokuDeleteCoverArt.view", s.authenticated(subsonic.PermNone, s.onzokuDeleteCoverArtHandler))
+	mux.Handle("/api/coverArt", s.authenticated(subsonic.PermNone, s.apiCoverArtHandler))
 	view(mux, "/rest/getLyrics.view", s.authenticated(subsonic.PermNone, s.getLyricsHandler))
 	view(mux, "/rest/getLyricsByArtist.view", s.authenticated(subsonic.PermNone, s.getLyricsByArtistHandler))
 	view(mux, "/rest/getLyricsBySongId.view", s.authenticated(subsonic.PermNone, s.getLyricsBySongIdHandler))
 	view(mux, "/rest/getLyricProviders.view", s.authenticated(subsonic.PermNone, s.getLyricProvidersHandler))
 	view(mux, "/rest/setLyricProviders.view", s.authenticated(subsonic.PermNone, s.setLyricProvidersHandler))
 	view(mux, "/rest/getAvatar.view", s.authenticated(subsonic.PermNone, s.getAvatarHandler))
+	view(mux, "/rest/onzokuSetAvatar.view", s.authenticated(subsonic.PermNone, s.onzokuSetAvatarHandler))
+	view(mux, "/rest/onzokuDeleteAvatar.view", s.authenticated(subsonic.PermNone, s.onzokuDeleteAvatarHandler))
+	mux.Handle("/api/avatar", s.authenticated(subsonic.PermNone, s.apiAvatarHandler))
 
 	view(mux, "/rest/star.view", s.authenticated(subsonic.PermNone, s.starHandler))
 	view(mux, "/rest/unstar.view", s.authenticated(subsonic.PermNone, s.unstarHandler))
@@ -102,6 +109,7 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 
 	view(mux, "/rest/getPodcasts.view", s.authenticated(subsonic.PermNone, s.getPodcastsHandler))
 	view(mux, "/rest/getNewestPodcasts.view", s.authenticated(subsonic.PermNone, s.getNewestPodcastsHandler))
+	view(mux, "/rest/getPodcastEpisode.view", s.authenticated(subsonic.PermNone, s.getPodcastEpisodeHandler))
 	view(mux, "/rest/refreshPodcasts.view", s.authenticated(subsonic.PermPodcast, s.refreshPodcastsHandler))
 	view(mux, "/rest/createPodcastChannel.view", s.authenticated(subsonic.PermPodcast, s.createPodcastChannelHandler))
 	view(mux, "/rest/deletePodcastChannel.view", s.authenticated(subsonic.PermPodcast, s.deletePodcastChannelHandler))
@@ -162,6 +170,8 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	view(mux, "/rest/onzoku/discordPresence/qr/cancel", s.authenticated(subsonic.PermNone, s.onzokuDiscordPresenceQRCancelHandler))
 	view(mux, "/rest/onzoku/admin/users/invite", s.authenticated(subsonic.PermAdmin, s.onzokuAdminUserInviteHandler))
 	view(mux, "/rest/onzoku/admin/users/reset-link", s.authenticated(subsonic.PermAdmin, s.onzokuAdminUserResetLinkHandler))
+	view(mux, "/rest/onzokuAdminBackup", s.authenticated(subsonic.PermAdmin, s.onzokuAdminBackupHandler))
+	mux.Handle("/api/admin/backup", s.authenticated(subsonic.PermAdmin, s.onzokuAdminBackupHandler))
 	view(mux, "/rest/onzoku/invite/info", http.HandlerFunc(s.onzokuInviteInfoHandler))
 	view(mux, "/rest/onzoku/invite/accept", http.HandlerFunc(s.onzokuInviteAcceptHandler))
 	mux.Handle("/invite/", http.HandlerFunc(s.invitePageHandler))
@@ -210,6 +220,18 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	view(mux, "/rest/onzoku/tagger/apply", s.authenticated(subsonic.PermNone, s.taggerApplyHandler))
 	view(mux, "/rest/onzoku/tagger/skip", s.authenticated(subsonic.PermNone, s.taggerSkipHandler))
 	view(mux, "/rest/onzoku/tagger/delete", s.authenticated(subsonic.PermNone, s.taggerDeleteHandler))
+	view(mux, "/rest/onzoku/tagger/reidentify", s.authenticated(subsonic.PermNone, s.taggerReidentifyHandler))
+	view(mux, "/rest/onzokuTaggerReidentify.view", s.authenticated(subsonic.PermNone, s.taggerReidentifyHandler))
+	mux.Handle("/api/tagger/queue/reidentify", s.authenticated(subsonic.PermNone, s.taggerReidentifyHandler))
+	mux.Handle("/api/tagger/reidentify", s.authenticated(subsonic.PermNone, s.taggerReidentifyHandler))
+	view(mux, "/rest/onzoku/tagger/search", s.authenticated(subsonic.PermNone, s.taggerSearchHandler))
+	view(mux, "/rest/onzokuTaggerSearch.view", s.authenticated(subsonic.PermNone, s.taggerSearchHandler))
+	mux.Handle("/api/tagger/queue/search", s.authenticated(subsonic.PermNone, s.taggerSearchHandler))
+	mux.Handle("/api/tagger/search", s.authenticated(subsonic.PermNone, s.taggerSearchHandler))
+	view(mux, "/rest/onzoku/tagger/attach", s.authenticated(subsonic.PermNone, s.taggerAttachHandler))
+	view(mux, "/rest/onzokuTaggerAttach.view", s.authenticated(subsonic.PermNone, s.taggerAttachHandler))
+	mux.Handle("/api/tagger/queue/attach", s.authenticated(subsonic.PermNone, s.taggerAttachHandler))
+	mux.Handle("/api/tagger/attach", s.authenticated(subsonic.PermNone, s.taggerAttachHandler))
 	view(mux, "/rest/onzoku/tagger/enqueue-library", s.authenticated(subsonic.PermNone, s.taggerEnqueueLibraryHandler))
 
 	view(mux, "/rest/onzoku/tags/song", s.authenticated(subsonic.PermNone, s.onzokuTagsSongHandler))
@@ -222,6 +244,35 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	view(mux, "/rest/onzoku/sonic/config", s.authenticated(subsonic.PermAdmin, s.sonicConfigHandler))
 	view(mux, "/rest/onzoku/sonic/analyze", s.authenticated(subsonic.PermNone, s.sonicAnalyzeHandler))
 	view(mux, "/rest/onzoku/sonic/stop", s.authenticated(subsonic.PermAdmin, s.sonicStopHandler))
+
+	// Wave 2B: Webhooks
+	view(mux, "/rest/onzokuWebhooks", s.authenticated(subsonic.PermAdmin, s.onzokuWebhooksHandler))
+	view(mux, "/rest/onzokuWebhookTest", s.authenticated(subsonic.PermAdmin, s.onzokuWebhookTestHandler))
+	mux.Handle("/api/admin/webhooks", s.authenticated(subsonic.PermAdmin, s.onzokuWebhooksHandler))
+	mux.Handle("/api/admin/webhooks/", s.authenticated(subsonic.PermAdmin, s.onzokuWebhooksHandler))
+
+	// Wave 2B: Library Health Audit
+	view(mux, "/rest/onzokuLibraryHealth", s.authenticated(subsonic.PermAdmin, s.onzokuLibraryHealthHandler))
+	mux.Handle("/api/admin/libraryHealth", s.authenticated(subsonic.PermAdmin, s.onzokuLibraryHealthHandler))
+
+	// Wave 2B: Per-User Shared Playlists (AllowedUser)
+	view(mux, "/rest/onzokuPlaylistAccess", s.authenticated(subsonic.PermNone, s.onzokuPlaylistAccessHandler))
+	mux.Handle("/api/playlists/access", s.authenticated(subsonic.PermNone, s.onzokuPlaylistAccessHandler))
+
+	// Wave 2B: Background Lyrics Prefetch
+	view(mux, "/rest/onzokuLyricsPrefetch", s.authenticated(subsonic.PermAdmin, s.onzokuLyricsPrefetchHandler))
+	view(mux, "/rest/onzokuLyricsPrefetchStatus", s.authenticated(subsonic.PermAdmin, s.onzokuLyricsPrefetchStatusHandler))
+	mux.Handle("/api/admin/lyricsPrefetch", s.authenticated(subsonic.PermAdmin, s.onzokuLyricsPrefetchHandler))
+
+	// Wave 2B: Scrobble Export & Import
+	view(mux, "/rest/onzokuExportScrobbles", s.authenticated(subsonic.PermNone, s.onzokuExportScrobblesHandler))
+	view(mux, "/rest/onzokuImportScrobbles", s.authenticated(subsonic.PermNone, s.onzokuImportScrobblesHandler))
+	mux.Handle("/api/scrobbles/export", s.authenticated(subsonic.PermNone, s.onzokuExportScrobblesHandler))
+	mux.Handle("/api/scrobbles/import", s.authenticated(subsonic.PermNone, s.onzokuImportScrobblesHandler))
+
+	// Wave 2B: Audiobook & CUE Chapters
+	view(mux, "/rest/onzokuGetChapters", s.authenticated(subsonic.PermNone, s.onzokuGetChaptersHandler))
+	mux.Handle("/api/tracks/chapters", s.authenticated(subsonic.PermNone, s.onzokuGetChaptersHandler))
 
 	mux.HandleFunc("/healthz", s.healthzHandler)
 	mux.HandleFunc("/readyz", s.readyzHandler)

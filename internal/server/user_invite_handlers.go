@@ -604,7 +604,7 @@ func (s *Server) invitePageHandler(w http.ResponseWriter, r *http.Request) {
 	serverURL := s.effectivePublicURL()
 	if serverURL == "" {
 		scheme := "http"
-		if r.TLS != nil || strings.EqualFold(strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Proto"), ",")[0]), "https") {
+		if s.requestIsHTTPS(r) {
 			scheme = "https"
 		}
 		if r.Host != "" {

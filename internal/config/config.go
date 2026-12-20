@@ -22,10 +22,11 @@ const (
 
 // Config is the fully resolved, immutable-after-load server configuration.
 type Config struct {
-	Host           string
-	Port           int
-	TrustedProxies []string
-	DataDir        string
+	Host               string
+	Port               int
+	TrustedProxies     []string
+	CORSAllowedOrigins []string
+	DataDir            string
 	Libraries     []string
 	LogLevel      string
 	DBEngine      string
@@ -37,10 +38,20 @@ type Config struct {
 	Watch             bool
 	WatchDebounce     time.Duration
 	ComputeReplayGain bool
-	FFmpegPath        string
-	TranscodeDir  string
-	TranscodeWork int
-	LogRing       int
+	FFmpegPath                string
+	TranscodeDir              string
+	TranscodeWork             int
+	TranscodeReplayGain       string
+	TranscodeReplayGainPreamp float64
+	LogRing                   int
+
+	ProxyAuthEnabled    bool
+	ProxyAuthHeader     string
+	ProxyAuthAutoCreate bool
+
+	JukeboxEnabled bool
+	JukeboxBackend string
+	MPVPath        string
 
 	MasterKey string
 
@@ -62,11 +73,13 @@ type Config struct {
 	UploadMaxMB         int
 	UploadMaxUnpackedMB int
 	UploadFolder        string
-	PodcastMaxMB        int
+	PodcastMaxMB           int
+	PodcastRefreshInterval time.Duration
 
 	Federation             bool
 	FederationAllowPrivate bool
 	FederationCacheMB      int
+	WebhooksAllowPrivate   bool
 
 	Cache CacheConfig
 }
@@ -108,14 +121,23 @@ func defaults() *Config {
 		Watch:               false,
 		WatchDebounce:       5 * time.Second,
 		ComputeReplayGain:   true,
-		FFmpegPath:          "ffmpeg",
-		TranscodeDir:        "",
-		TranscodeWork:       runtime.NumCPU(),
-		LogRing:             5000,
+		FFmpegPath:                "ffmpeg",
+		TranscodeDir:              "",
+		TranscodeWork:             runtime.NumCPU(),
+		TranscodeReplayGain:       "",
+		TranscodeReplayGainPreamp: 0,
+		ProxyAuthEnabled:          false,
+		ProxyAuthHeader:           "Remote-User",
+		ProxyAuthAutoCreate:       false,
+		JukeboxEnabled:            false,
+		JukeboxBackend:            "",
+		MPVPath:                   "mpv",
+		LogRing:                   5000,
 		UploadMaxMB:         500,
 		UploadMaxUnpackedMB: 4096,
 		UploadFolder:        "Uploads",
-		PodcastMaxMB:        500,
+		PodcastMaxMB:           500,
+		PodcastRefreshInterval: time.Hour,
 		Federation:          false,
 		FederationAllowPrivate: false,
 		FederationCacheMB:   500,
@@ -131,10 +153,11 @@ func defaults() *Config {
 
 type fileConfig struct {
 	Server struct {
-		Host           *string   `json:"host"`
-		Port           *int      `json:"port"`
-		FFmpegPath     *string   `json:"ffmpegPath"`
-		TrustedProxies *[]string `json:"trustedProxies"`
+		Host               *string   `json:"host"`
+		Port               *int      `json:"port"`
+		FFmpegPath         *string   `json:"ffmpegPath"`
+		TrustedProxies     *[]string `json:"trustedProxies"`
+		CORSAllowedOrigins *[]string `json:"corsAllowedOrigins"`
 	} `json:"server"`
 	Paths struct {
 		Data      *string `json:"data"`
@@ -143,8 +166,20 @@ type fileConfig struct {
 	} `json:"paths"`
 	Libraries *[]string `json:"libraries"`
 	Transcode struct {
-		Workers *int `json:"workers"`
+		Workers          *int     `json:"workers"`
+		ReplayGain       *string  `json:"replayGain"`
+		ReplayGainPreamp *float64 `json:"replayGainPreamp"`
 	} `json:"transcode"`
+	ProxyAuth struct {
+		Enabled    *bool   `json:"enabled"`
+		Header     *string `json:"header"`
+		AutoCreate *bool   `json:"autoCreate"`
+	} `json:"proxyAuth"`
+	Jukebox struct {
+		Enabled *bool   `json:"enabled"`
+		Backend *string `json:"backend"`
+		MPVPath *string `json:"mpvPath"`
+	} `json:"jukebox"`
 	DB struct {
 		Engine *string `json:"engine"`
 		DSN    *string `json:"dsn"`
@@ -176,13 +211,17 @@ type fileConfig struct {
 		Folder        *string `json:"folder"`
 	} `json:"upload"`
 	Podcast struct {
-		MaxMB *int `json:"maxMB"`
+		MaxMB           *int    `json:"maxMB"`
+		RefreshInterval *string `json:"refreshInterval"`
 	} `json:"podcast"`
 	Federation struct {
 		Enabled      *bool `json:"enabled"`
 		AllowPrivate *bool `json:"allowPrivate"`
 		CacheMB      *int  `json:"cacheMB"`
 	} `json:"federation"`
+	Webhooks struct {
+		AllowPrivate *bool `json:"allowPrivate"`
+	} `json:"webhooks"`
 	MusicBrainz struct {
 		Base                *string  `json:"base"`
 		ArtistInfoAfterScan *bool    `json:"artistInfoAfterScan"`
@@ -217,6 +256,9 @@ func (f *fileConfig) apply(cfg *Config) {
 	if f.Server.TrustedProxies != nil {
 		cfg.TrustedProxies = append([]string(nil), (*f.Server.TrustedProxies)...)
 	}
+	if f.Server.CORSAllowedOrigins != nil {
+		cfg.CORSAllowedOrigins = append([]string(nil), (*f.Server.CORSAllowedOrigins)...)
+	}
 	if f.Paths.Data != nil {
 		cfg.DataDir = *f.Paths.Data
 	}
@@ -231,6 +273,30 @@ func (f *fileConfig) apply(cfg *Config) {
 	}
 	if f.Transcode.Workers != nil {
 		cfg.TranscodeWork = *f.Transcode.Workers
+	}
+	if f.Transcode.ReplayGain != nil {
+		cfg.TranscodeReplayGain = strings.ToLower(strings.TrimSpace(*f.Transcode.ReplayGain))
+	}
+	if f.Transcode.ReplayGainPreamp != nil {
+		cfg.TranscodeReplayGainPreamp = *f.Transcode.ReplayGainPreamp
+	}
+	if f.ProxyAuth.Enabled != nil {
+		cfg.ProxyAuthEnabled = *f.ProxyAuth.Enabled
+	}
+	if f.ProxyAuth.Header != nil {
+		cfg.ProxyAuthHeader = strings.TrimSpace(*f.ProxyAuth.Header)
+	}
+	if f.ProxyAuth.AutoCreate != nil {
+		cfg.ProxyAuthAutoCreate = *f.ProxyAuth.AutoCreate
+	}
+	if f.Jukebox.Enabled != nil {
+		cfg.JukeboxEnabled = *f.Jukebox.Enabled
+	}
+	if f.Jukebox.Backend != nil {
+		cfg.JukeboxBackend = strings.ToLower(strings.TrimSpace(*f.Jukebox.Backend))
+	}
+	if f.Jukebox.MPVPath != nil {
+		cfg.MPVPath = strings.TrimSpace(*f.Jukebox.MPVPath)
 	}
 	if f.DB.Engine != nil {
 		cfg.DBEngine = *f.DB.Engine
@@ -297,6 +363,14 @@ func (f *fileConfig) apply(cfg *Config) {
 	if f.Podcast.MaxMB != nil {
 		cfg.PodcastMaxMB = *f.Podcast.MaxMB
 	}
+	if f.Podcast.RefreshInterval != nil {
+		raw := strings.TrimSpace(*f.Podcast.RefreshInterval)
+		if raw == "0" {
+			cfg.PodcastRefreshInterval = 0
+		} else if d, err := time.ParseDuration(raw); err == nil && d >= 0 {
+			cfg.PodcastRefreshInterval = d
+		}
+	}
 	if f.Federation.Enabled != nil {
 		cfg.Federation = *f.Federation.Enabled
 	}
@@ -339,6 +413,9 @@ func (f *fileConfig) apply(cfg *Config) {
 	if f.CoverArt.Base != nil {
 		cfg.CAABase = *f.CoverArt.Base
 	}
+	if f.Webhooks.AllowPrivate != nil {
+		cfg.WebhooksAllowPrivate = *f.Webhooks.AllowPrivate
+	}
 }
 
 func configFilePath(opts LoadOptions) (string, error) {
@@ -377,6 +454,9 @@ func applyEnv(cfg *Config) error {
 	}
 	if v, ok := os.LookupEnv("ONZOKU_TRUSTED_PROXIES"); ok {
 		cfg.TrustedProxies = splitCSV(v)
+	}
+	if v, ok := os.LookupEnv("ONZOKU_CORS_ALLOWED_ORIGINS"); ok {
+		cfg.CORSAllowedOrigins = splitCSV(v)
 	}
 	if v := os.Getenv("ONZOKU_PORT"); v != "" {
 		port, err := strconv.Atoi(v)
@@ -470,6 +550,46 @@ func applyEnv(cfg *Config) error {
 			return fmt.Errorf("ONZOKU_TRANSCODE_WORKERS: %d below minimum 1", n)
 		}
 		cfg.TranscodeWork = n
+	}
+	if v, ok := os.LookupEnv("ONZOKU_TRANSCODE_REPLAYGAIN"); ok {
+		cfg.TranscodeReplayGain = strings.ToLower(strings.TrimSpace(v))
+	}
+	if v := os.Getenv("ONZOKU_TRANSCODE_REPLAYGAIN_PREAMP"); v != "" {
+		f, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+		if err != nil {
+			return fmt.Errorf("ONZOKU_TRANSCODE_REPLAYGAIN_PREAMP: %w", err)
+		}
+		cfg.TranscodeReplayGainPreamp = f
+	}
+	if v := os.Getenv("ONZOKU_PROXY_AUTH_ENABLED"); v != "" {
+		on, err := parseBoolEnv(v)
+		if err != nil {
+			return fmt.Errorf("ONZOKU_PROXY_AUTH_ENABLED: %w", err)
+		}
+		cfg.ProxyAuthEnabled = on
+	}
+	if v := os.Getenv("ONZOKU_PROXY_AUTH_HEADER"); v != "" {
+		cfg.ProxyAuthHeader = strings.TrimSpace(v)
+	}
+	if v := os.Getenv("ONZOKU_PROXY_AUTH_AUTO_CREATE"); v != "" {
+		on, err := parseBoolEnv(v)
+		if err != nil {
+			return fmt.Errorf("ONZOKU_PROXY_AUTH_AUTO_CREATE: %w", err)
+		}
+		cfg.ProxyAuthAutoCreate = on
+	}
+	if v := os.Getenv("ONZOKU_JUKEBOX_ENABLED"); v != "" {
+		on, err := parseBoolEnv(v)
+		if err != nil {
+			return fmt.Errorf("ONZOKU_JUKEBOX_ENABLED: %w", err)
+		}
+		cfg.JukeboxEnabled = on
+	}
+	if v, ok := os.LookupEnv("ONZOKU_JUKEBOX_BACKEND"); ok {
+		cfg.JukeboxBackend = strings.ToLower(strings.TrimSpace(v))
+	}
+	if v := os.Getenv("ONZOKU_MPV_PATH"); v != "" {
+		cfg.MPVPath = strings.TrimSpace(v)
 	}
 	if v := os.Getenv("ONZOKU_TRANS_CACHE_DIR"); v != "" {
 		cfg.TranscodeDir = v
@@ -604,6 +724,21 @@ func applyEnv(cfg *Config) error {
 		}
 		cfg.PodcastMaxMB = n
 	}
+	if v, ok := os.LookupEnv("ONZOKU_PODCAST_REFRESH_INTERVAL"); ok {
+		raw := strings.TrimSpace(v)
+		if raw == "0" {
+			cfg.PodcastRefreshInterval = 0
+		} else if raw != "" {
+			d, err := time.ParseDuration(raw)
+			if err != nil {
+				return fmt.Errorf("ONZOKU_PODCAST_REFRESH_INTERVAL: %w", err)
+			}
+			if d < 0 {
+				return fmt.Errorf("ONZOKU_PODCAST_REFRESH_INTERVAL: %s must be >= 0", raw)
+			}
+			cfg.PodcastRefreshInterval = d
+		}
+	}
 	if v := os.Getenv("ONZOKU_FEDERATION"); v != "" {
 		on, err := parseBoolEnv(v)
 		if err != nil {
@@ -627,6 +762,13 @@ func applyEnv(cfg *Config) error {
 			return fmt.Errorf("ONZOKU_FEDERATION_CACHE_MB: %d below minimum 1", n)
 		}
 		cfg.FederationCacheMB = n
+	}
+	if v := os.Getenv("ONZOKU_WEBHOOKS_ALLOW_PRIVATE"); v != "" {
+		on, err := parseBoolEnv(v)
+		if err != nil {
+			return fmt.Errorf("ONZOKU_WEBHOOKS_ALLOW_PRIVATE: %w", err)
+		}
+		cfg.WebhooksAllowPrivate = on
 	}
 	return nil
 }
@@ -755,6 +897,26 @@ func validate(cfg *Config) error {
 	}
 	if cfg.FederationCacheMB < 1 {
 		return fmt.Errorf("federation cache size %d MB below minimum 1", cfg.FederationCacheMB)
+	}
+	switch strings.ToLower(strings.TrimSpace(cfg.TranscodeReplayGain)) {
+	case "", "off", "none":
+		cfg.TranscodeReplayGain = ""
+	case "track", "album":
+		cfg.TranscodeReplayGain = strings.ToLower(strings.TrimSpace(cfg.TranscodeReplayGain))
+	default:
+		return fmt.Errorf("transcode replayGain %q must be empty, track, or album", cfg.TranscodeReplayGain)
+	}
+	if strings.TrimSpace(cfg.ProxyAuthHeader) == "" {
+		cfg.ProxyAuthHeader = "Remote-User"
+	}
+	switch strings.ToLower(strings.TrimSpace(cfg.JukeboxBackend)) {
+	case "", "noop", "disabled", "mpv":
+		cfg.JukeboxBackend = strings.ToLower(strings.TrimSpace(cfg.JukeboxBackend))
+	default:
+		return fmt.Errorf("jukebox backend %q must be noop, disabled, or mpv", cfg.JukeboxBackend)
+	}
+	if strings.TrimSpace(cfg.MPVPath) == "" {
+		cfg.MPVPath = "mpv"
 	}
 	if _, err := cfg.ParseTrustedProxies(); err != nil {
 		return err

@@ -21,6 +21,7 @@ func init() {
 	for ext, typ := range map[string]string{
 		".flac": "audio/flac",
 		".m4a":  "audio/mp4",
+		".m4b":  "audio/mp4",
 		".mp3":  "audio/mpeg",
 		".ogg":  "audio/ogg",
 		".opus": "audio/ogg",
@@ -29,6 +30,7 @@ func init() {
 		".aiff": "audio/aiff",
 		".wv":   "audio/wavpack",
 		".dsf":  "audio/dsf",
+		".webm": "audio/webm",
 	} {
 		_ = mime.AddExtensionType(ext, typ)
 	}
@@ -47,7 +49,7 @@ func (s *Server) respond(w http.ResponseWriter, r *http.Request, data *types.Sub
 	}
 
 	resp := types.Response{SubsonicResponse: *data}
-	w.Header().Set("Access-Control-Allow-Origin", "*")
+	s.applyCORSOrigin(w, r)
 
 	switch format {
 	case "json":

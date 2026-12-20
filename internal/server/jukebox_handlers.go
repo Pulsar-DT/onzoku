@@ -6,7 +6,6 @@ import (
 	"strconv"
 
 	"github.com/pulsar-dt/onzoku/internal/subsonic"
-	"github.com/pulsar-dt/onzoku/internal/types"
 )
 
 func (s *Server) jukeboxControlHandler(w http.ResponseWriter, r *http.Request) {
@@ -20,9 +19,9 @@ func (s *Server) jukeboxControlHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	resolveIDs := func() ([]types.Child, error) {
+	resolveIDs := func() ([]jukeboxEntry, error) {
 		ids := q["id"]
-		entries := make([]types.Child, 0, len(ids))
+		entries := make([]jukeboxEntry, 0, len(ids))
 		for _, id := range ids {
 			track, err := s.store.Tracks.GetTrack(ctx, user.ID, id)
 			if err != nil {
@@ -31,7 +30,10 @@ func (s *Server) jukeboxControlHandler(w http.ResponseWriter, r *http.Request) {
 			if track == nil {
 				return nil, errors.New("unknown id " + id)
 			}
-			entries = append(entries, track.ToAPI())
+			entries = append(entries, jukeboxEntry{
+				Child: track.ToAPI(),
+				Path:  track.Path,
+			})
 		}
 		return entries, nil
 	}
@@ -61,7 +63,7 @@ func (s *Server) jukeboxControlHandler(w http.ResponseWriter, r *http.Request) {
 			s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
 			return
 		}
-		s.jukebox.setQueue(entries)
+		s.jukebox.setQueueEntries(entries)
 		statusResp()
 	case "start":
 		if err := s.jukebox.start(-1); err != nil {
@@ -107,7 +109,7 @@ func (s *Server) jukeboxControlHandler(w http.ResponseWriter, r *http.Request) {
 			s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
 			return
 		}
-		s.jukebox.addQueue(entries)
+		s.jukebox.addQueueEntries(entries)
 		statusResp()
 	case "clear":
 		s.jukebox.clear()

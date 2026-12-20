@@ -20,8 +20,8 @@ import (
 
 var audioExts = map[string]bool{
 	"flac": true, "mp3": true, "ogg": true, "opus": true,
-	"m4a": true, "aac": true, "wav": true, "aiff": true,
-	"ape": true, "wv": true, "dsf": true,
+	"m4a": true, "m4b": true, "aac": true, "wav": true, "aiff": true,
+	"ape": true, "wv": true, "dsf": true, "webm": true,
 }
 
 var artExts = map[string]bool{
@@ -33,6 +33,10 @@ func Classify(ext string) string {
 	switch ext {
 	case "lrc":
 		return "lrc"
+	case "m3u", "m3u8":
+		return "playlist"
+	case "cue":
+		return "cue"
 	default:
 		if audioExts[ext] {
 			return "audio"
@@ -81,6 +85,7 @@ type ParsedFile struct {
 
 	SidecarPath string
 	SidecarText string
+	Chapters    []db.MediaChapterModel
 }
 
 func stableID(key string) string {

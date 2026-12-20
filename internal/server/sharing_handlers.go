@@ -1,10 +1,10 @@
 package server
 
 import (
+	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"fmt"
-	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/pulsar-dt/onzoku/internal/db"
 	"github.com/pulsar-dt/onzoku/internal/subsonic"
 	"github.com/pulsar-dt/onzoku/internal/types"
 	"golang.org/x/crypto/bcrypt"
@@ -92,15 +93,8 @@ func (l *sharePassRateLimiter) reset(key string) {
 
 var sharePassLimiter = newSharePassRateLimiter(sharePassMaxFailures, sharePassWindow)
 
-func sharePassRateKey(r *http.Request, shareID string) string {
-	ip := ""
-	if r != nil && r.RemoteAddr != "" {
-		if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
-			ip = host
-		} else {
-			ip = r.RemoteAddr
-		}
-	}
+func (s *Server) sharePassRateKey(r *http.Request, shareID string) string {
+	ip := s.authClientIP(r)
 	return ip + "|" + shareID
 }
 
@@ -179,13 +173,16 @@ func isValidRequestHost(host string) bool {
 	return true
 }
 
-func requestHeaderPublicBase(r *http.Request) string {
+func (s *Server) requestHeaderPublicBase(r *http.Request) string {
 	if r == nil {
 		return ""
 	}
+	trustedProxy := s.isTrustedProxyRequest(r)
 	host := ""
-	if xfh := strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Host"), ",")[0]); isValidRequestHost(xfh) {
-		host = xfh
+	if trustedProxy {
+		if xfh := strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Host"), ",")[0]); isValidRequestHost(xfh) {
+			host = xfh
+		}
 	}
 	if host == "" {
 		if rh := strings.TrimSpace(r.Host); isValidRequestHost(rh) {
@@ -196,9 +193,13 @@ func requestHeaderPublicBase(r *http.Request) string {
 		return ""
 	}
 	scheme := "http"
-	if proto := strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Proto"), ",")[0]); strings.EqualFold(proto, "https") {
-		scheme = "https"
-	} else if proto == "" && r.TLS != nil {
+	if trustedProxy {
+		if proto := strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Proto"), ",")[0]); strings.EqualFold(proto, "https") {
+			scheme = "https"
+		} else if proto == "" && r.TLS != nil {
+			scheme = "https"
+		}
+	} else if r.TLS != nil {
 		scheme = "https"
 	}
 	return scheme + "://" + host
@@ -208,7 +209,7 @@ func (s *Server) observeRequestPublicBase(r *http.Request) {
 	if s == nil || r == nil {
 		return
 	}
-	base := strings.TrimRight(requestHeaderPublicBase(r), "/")
+	base := strings.TrimRight(s.requestHeaderPublicBase(r), "/")
 	if !isPubliclyReachableURL(base) {
 		return
 	}
@@ -243,7 +244,7 @@ func (s *Server) requestPublicBase(r *http.Request) string {
 	if base := s.effectivePublicURL(); base != "" {
 		return base
 	}
-	if base := requestHeaderPublicBase(r); base != "" {
+	if base := s.requestHeaderPublicBase(r); base != "" {
 		return base
 	}
 	return s.effectivePublicURLBase()
@@ -313,13 +314,109 @@ func (s *Server) getSharesHandler(w http.ResponseWriter, r *http.Request) {
 	s.respond(w, r, resp)
 }
 
+func (s *Server) resolveShareTracks(ctx context.Context, user *types.User, rawIDs []string) ([]string, []*db.TrackModel, error) {
+	seen := make(map[string]struct{}, len(rawIDs))
+	var trackIDs []string
+	var tracks []*db.TrackModel
+
+	appendTracks := func(list []*db.TrackModel) {
+		for _, t := range list {
+			if t == nil || t.ID == "" {
+				continue
+			}
+			if _, dup := seen[t.ID]; dup {
+				continue
+			}
+			seen[t.ID] = struct{}{}
+			trackIDs = append(trackIDs, t.ID)
+			tracks = append(tracks, t)
+		}
+	}
+
+	now := time.Now().UTC()
+	for _, raw := range rawIDs {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+
+		// 1. Smart playlist (smart:<id>)
+		if strings.HasPrefix(id, db.SmartPlaylistIDPrefix) {
+			spID := strings.TrimPrefix(id, db.SmartPlaylistIDPrefix)
+			sp, err := s.store.SmartPlaylists.Get(ctx, spID)
+			if err != nil {
+				return nil, nil, err
+			}
+			if sp != nil && (user.AdminRole || sp.Public || sp.UserID == user.ID) {
+				list, err := s.store.SmartPlaylists.Evaluate(ctx, user.ID, sp, now)
+				if err != nil {
+					return nil, nil, err
+				}
+				appendTracks(list)
+			}
+			continue
+		}
+
+		// 2. Regular playlist
+		if pl, err := s.store.Playlists.GetPlaylist(ctx, id); err != nil {
+			return nil, nil, err
+		} else if pl != nil {
+			allowed, aErr := s.canReadPlaylist(ctx, user, pl)
+			if aErr != nil {
+				return nil, nil, aErr
+			}
+			if allowed {
+				list, err := s.store.Playlists.GetPlaylistTracks(ctx, user.ID, pl.ID)
+				if err != nil {
+					return nil, nil, err
+				}
+				appendTracks(list)
+			}
+			continue
+		}
+
+		// 3. Album (tracks ordered by disc/track number, filtered to user's visible libraries)
+		if al, err := s.store.Albums.GetAlbum(ctx, user.ID, id); err != nil {
+			return nil, nil, err
+		} else if al != nil {
+			list, err := s.store.Tracks.GetTracksByAlbum(ctx, user.ID, al.ID)
+			if err != nil {
+				return nil, nil, err
+			}
+			appendTracks(list)
+			continue
+		}
+
+		// 4. Artist (visible tracks in album/disc/track order)
+		if ar, err := s.store.Artists.GetArtist(ctx, user.ID, id); err != nil {
+			return nil, nil, err
+		} else if ar != nil {
+			list, err := s.store.Tracks.GetArtistTracksAlbumOrder(ctx, user.ID, ar.ID, 0)
+			if err != nil {
+				return nil, nil, err
+			}
+			appendTracks(list)
+			continue
+		}
+
+		// 5. Individual media_file track (visibility verified)
+		if tr, err := s.store.Tracks.GetTrack(ctx, user.ID, id); err != nil {
+			return nil, nil, err
+		} else if tr != nil {
+			appendTracks([]*db.TrackModel{tr})
+		}
+	}
+
+	return trackIDs, tracks, nil
+}
+
 func (s *Server) createShareHandler(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	user := subsonic.UserFromContext(ctx)
 	q := r.Form
 
-	ids := q["id"]
-	if len(ids) == 0 {
+	rawIDs := q["id"]
+	if len(rawIDs) == 0 {
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrMissingParameter))
 		return
 	}
@@ -336,22 +433,30 @@ func (s *Server) createShareHandler(w http.ResponseWriter, r *http.Request) {
 		expires = &t
 	}
 
+	resolvedIDs, resolvedTracks, err := s.resolveShareTracks(ctx, user, rawIDs)
+	if err != nil {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+		return
+	}
+	if len(resolvedIDs) == 0 {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
+		return
+	}
+
 	pwHash, err := hashSharePasswordBcrypt(q.Get("password"))
 	if err != nil {
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 		return
 	}
 	id := subsonic.GenerateID()
-	err = s.store.Interactions.CreateShare(ctx, user.ID, id, desc, pwHash, expires, ids)
+	err = s.store.Interactions.CreateShare(ctx, user.ID, id, desc, pwHash, expires, resolvedIDs)
 	if err != nil {
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 		return
 	}
-	entries := make([]types.Child, 0, len(ids))
-	for _, tid := range ids {
-		if t, _ := s.store.Tracks.GetTrack(ctx, user.ID, tid); t != nil {
-			entries = append(entries, t.ToAPI())
-		}
+	entries := make([]types.Child, 0, len(resolvedTracks))
+	for _, t := range resolvedTracks {
+		entries = append(entries, t.ToAPI())
 	}
 	sh := types.Share{
 		ID:          id,

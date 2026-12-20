@@ -22,6 +22,7 @@ import (
 	"github.com/pulsar-dt/onzoku/internal/scanner"
 	"github.com/pulsar-dt/onzoku/internal/subsonic"
 	"github.com/pulsar-dt/onzoku/internal/types"
+	"github.com/pulsar-dt/onzoku/internal/webhooks"
 )
 
 type uploadResolveError struct {
@@ -636,6 +637,7 @@ func (s *Server) uploadHandler(w http.ResponseWriter, r *http.Request) {
 
 	taggerStatus := "disabled"
 	taggerQueueID := ""
+	var taggerQueueIDs []string
 
 	if taggerActive {
 		if batchID != "" && !batchComplete {
@@ -651,7 +653,7 @@ func (s *Server) uploadHandler(w http.ResponseWriter, r *http.Request) {
 				toEnqueue, enqLibID, enqLibPath = s.popUploadBatch(user.ID, batchID, target.libID, target.libPath, audioPaths)
 			}
 			if len(toEnqueue) > 0 {
-				item, err := s.tagger.EnqueueUpload(s.bgCtx, enqLibID, enqLibPath, toEnqueue)
+				items, err := s.tagger.EnqueueUploadClustered(s.bgCtx, enqLibID, enqLibPath, toEnqueue)
 				if err != nil {
 					s.log.Warn("tagger: enqueue upload failed, falling back to direct ingest", "libraryId", enqLibID, "dir", enqLibPath, "err", err)
 					if s.scanner != nil {
@@ -661,9 +663,17 @@ func (s *Server) uploadHandler(w http.ResponseWriter, r *http.Request) {
 							}
 						}
 					}
-				} else if item != nil {
+				} else if len(items) > 0 {
 					taggerStatus = "queued"
-					taggerQueueID = item.ID
+					taggerQueueID = items[0].ID
+					if len(items) > 1 {
+						taggerQueueIDs = make([]string, 0, len(items))
+						for _, it := range items {
+							if it != nil && it.ID != "" {
+								taggerQueueIDs = append(taggerQueueIDs, it.ID)
+							}
+						}
+					}
 				}
 			}
 		}
@@ -673,12 +683,28 @@ func (s *Server) uploadHandler(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if s.webhooks != nil && len(uploads) > 0 {
+		trackIDs := make([]string, 0, len(uploads))
+		for _, u := range uploads {
+			if u.ID != "" {
+				trackIDs = append(trackIDs, u.ID)
+			}
+		}
+		s.webhooks.Emit(webhooks.EventUploadCompleted, map[string]any{
+			"username":      user.Username,
+			"uploadedCount": len(uploads),
+			"skippedCount":  len(skipped),
+			"trackIds":      trackIDs,
+		})
+	}
+
 	resp := subsonic.NewResponse(nil)
 	resp.Upload = &types.UploadResult{
-		Uploads:       uploads,
-		Skipped:       skipped,
-		TaggerStatus:  taggerStatus,
-		TaggerQueueID: taggerQueueID,
+		Uploads:        uploads,
+		Skipped:        skipped,
+		TaggerStatus:   taggerStatus,
+		TaggerQueueID:  taggerQueueID,
+		TaggerQueueIDs: taggerQueueIDs,
 	}
 	s.respond(w, r, resp)
 }
@@ -1219,6 +1245,7 @@ func (s *Server) setLibraryGlobal(ctx context.Context, libraryID int, ownerID st
 					s.cache.Metadata.Delete(fmt.Sprintf("artist:%s:%s", u.ID, ref.ArtistID))
 				}
 			}
+			s.ensureSonicCache().InvalidateUser(u.ID)
 		}
 		return nil
 	}
@@ -1230,6 +1257,7 @@ func (s *Server) setLibraryGlobal(ctx context.Context, libraryID int, ownerID st
 		if err := s.store.Users.GrantLibraryAccess(ctx, u.ID, libraryID); err != nil {
 			return err
 		}
+		s.ensureSonicCache().InvalidateUser(u.ID)
 	}
 	return nil
 }

@@ -754,6 +754,7 @@ func (s *Server) onzokuLibraryHandler(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
+		s.ensureSonicCache().InvalidateAll()
 		s.clearAuthCache()
 		lib, err := s.store.Core.GetLibrary(ctx, id)
 		if err != nil || lib == nil {

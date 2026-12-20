@@ -339,6 +339,7 @@ func TestSharePublicURLForRequest(t *testing.T) {
 		t.Fatalf("LAN host url = %q, want http://192.168.1.137:4500/share/abc", got)
 	}
 
+	srv.config.TrustedProxies = []string{"192.0.2.1"}
 	reqProxy := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:4500/rest/getShares.view", nil)
 	reqProxy.Header.Set("X-Forwarded-Proto", "https")
 	reqProxy.Header.Set("X-Forwarded-Host", "music.example.com")

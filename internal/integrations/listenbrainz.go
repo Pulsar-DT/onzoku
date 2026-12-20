@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -16,14 +17,89 @@ const (
 	DefaultListenBrainzBase     = "https://api.listenbrainz.org"
 	DefaultListenBrainzLabsBase = "https://labs.api.listenbrainz.org"
 	lbHTTPTimeout               = 15 * time.Second
+	lbRecTimeout                = 5 * time.Second
+	lbRecCacheTTL               = 6 * time.Hour
+	lbRecCacheMaxEntries        = 2048
 	defaultSimilarArtistsAlgo   = "session_based_days_7500_session_300_contribution_5_threshold_10_limit_100_filter_True_skip_30"
 	defaultSimilarRecsAlgo      = "session_based_days_7500_session_300_contribution_5_threshold_10_limit_100_filter_True_skip_30"
 )
+
+type lbCacheEntry[V any] struct {
+	val       V
+	expiresAt time.Time
+}
+
+type lbTTLCache[V any] struct {
+	mu      sync.Mutex
+	entries map[string]lbCacheEntry[V]
+	ttl     time.Duration
+	maxSize int
+}
+
+func newLBTTLCache[V any](ttl time.Duration, maxSize int) *lbTTLCache[V] {
+	return &lbTTLCache[V]{
+		entries: make(map[string]lbCacheEntry[V]),
+		ttl:     ttl,
+		maxSize: maxSize,
+	}
+}
+
+func (c *lbTTLCache[V]) get(key string, now time.Time) (V, bool) {
+	var zero V
+	if c == nil {
+		return zero, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e, ok := c.entries[key]
+	if !ok {
+		return zero, false
+	}
+	if !now.Before(e.expiresAt) {
+		delete(c.entries, key)
+		return zero, false
+	}
+	return e.val, true
+}
+
+func (c *lbTTLCache[V]) set(key string, val V, now time.Time) {
+	if c == nil || c.ttl <= 0 || c.maxSize <= 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.entries) >= c.maxSize {
+		for k, e := range c.entries {
+			if !now.Before(e.expiresAt) {
+				delete(c.entries, k)
+			}
+		}
+		if len(c.entries) >= c.maxSize {
+			var oldestKey string
+			var oldestExp time.Time
+			for k, e := range c.entries {
+				if oldestKey == "" || e.expiresAt.Before(oldestExp) {
+					oldestKey = k
+					oldestExp = e.expiresAt
+				}
+			}
+			if oldestKey != "" {
+				delete(c.entries, oldestKey)
+			}
+		}
+	}
+	c.entries[key] = lbCacheEntry[V]{val: val, expiresAt: now.Add(c.ttl)}
+}
 
 type ListenBrainzClient struct {
 	BaseURL     string
 	LabsBaseURL string
 	HTTP        *http.Client
+	RecTimeout  time.Duration
+
+	topRecCache    *lbTTLCache[[]LBTopRecording]
+	simRecCache    *lbTTLCache[[]LBSimilarRecording]
+	simArtistCache *lbTTLCache[[]LBSimilarArtist]
 }
 
 func NewListenBrainzClient(baseURL string) *ListenBrainzClient {
@@ -31,10 +107,22 @@ func NewListenBrainzClient(baseURL string) *ListenBrainzClient {
 		baseURL = DefaultListenBrainzBase
 	}
 	return &ListenBrainzClient{
-		BaseURL:     strings.TrimRight(baseURL, "/"),
-		LabsBaseURL: DefaultListenBrainzLabsBase,
-		HTTP:        &http.Client{Timeout: lbHTTPTimeout},
+		BaseURL:        strings.TrimRight(baseURL, "/"),
+		LabsBaseURL:    DefaultListenBrainzLabsBase,
+		HTTP:           &http.Client{Timeout: lbHTTPTimeout},
+		RecTimeout:     lbRecTimeout,
+		topRecCache:    newLBTTLCache[[]LBTopRecording](lbRecCacheTTL, lbRecCacheMaxEntries),
+		simRecCache:    newLBTTLCache[[]LBSimilarRecording](lbRecCacheTTL, lbRecCacheMaxEntries),
+		simArtistCache: newLBTTLCache[[]LBSimilarArtist](lbRecCacheTTL, lbRecCacheMaxEntries),
 	}
+}
+
+func (c *ListenBrainzClient) recContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	timeout := c.RecTimeout
+	if timeout <= 0 {
+		timeout = lbRecTimeout
+	}
+	return context.WithTimeout(ctx, timeout)
 }
 
 // VerifyToken validates a user token against ListenBrainz (/1/validate-token) and returns the ListenBrainz username.
@@ -285,8 +373,17 @@ func (c *ListenBrainzClient) TopRecordingsForArtist(ctx context.Context, artistM
 	if artistMBID == "" {
 		return nil, nil
 	}
+	cacheKey := strings.TrimRight(c.BaseURL, "/") + "|" + artistMBID
+	now := time.Now()
+	if cached, ok := c.topRecCache.get(cacheKey, now); ok {
+		return append([]LBTopRecording(nil), cached...), nil
+	}
+
+	reqCtx, cancel := c.recContext(ctx)
+	defer cancel()
+
 	u := fmt.Sprintf("%s/1/popularity/top-recordings-for-artist/%s", c.BaseURL, url.PathEscape(artistMBID))
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, u, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -306,6 +403,7 @@ func (c *ListenBrainzClient) TopRecordingsForArtist(ctx context.Context, artistM
 	if err := json.Unmarshal(data, &out); err != nil {
 		return nil, err
 	}
+	c.topRecCache.set(cacheKey, append([]LBTopRecording(nil), out...), time.Now())
 	return out, nil
 }
 
@@ -321,9 +419,18 @@ func (c *ListenBrainzClient) SimilarArtists(ctx context.Context, artistMBID stri
 	if artistMBID == "" || c.LabsBaseURL == "" {
 		return nil, nil
 	}
+	cacheKey := strings.TrimRight(c.LabsBaseURL, "/") + "|" + artistMBID
+	now := time.Now()
+	if cached, ok := c.simArtistCache.get(cacheKey, now); ok {
+		return append([]LBSimilarArtist(nil), cached...), nil
+	}
+
+	reqCtx, cancel := c.recContext(ctx)
+	defer cancel()
+
 	u := fmt.Sprintf("%s/similar-artists/json?artist_mbids=%s&algorithm=%s",
 		strings.TrimRight(c.LabsBaseURL, "/"), url.QueryEscape(artistMBID), url.QueryEscape(defaultSimilarArtistsAlgo))
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, u, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -343,6 +450,7 @@ func (c *ListenBrainzClient) SimilarArtists(ctx context.Context, artistMBID stri
 	if err := json.Unmarshal(data, &out); err != nil {
 		return nil, err
 	}
+	c.simArtistCache.set(cacheKey, append([]LBSimilarArtist(nil), out...), time.Now())
 	return out, nil
 }
 
@@ -359,9 +467,18 @@ func (c *ListenBrainzClient) SimilarRecordings(ctx context.Context, recordingMBI
 	if recordingMBID == "" || c.LabsBaseURL == "" {
 		return nil, nil
 	}
+	cacheKey := strings.TrimRight(c.LabsBaseURL, "/") + "|" + recordingMBID
+	now := time.Now()
+	if cached, ok := c.simRecCache.get(cacheKey, now); ok {
+		return append([]LBSimilarRecording(nil), cached...), nil
+	}
+
+	reqCtx, cancel := c.recContext(ctx)
+	defer cancel()
+
 	u := fmt.Sprintf("%s/similar-recordings/json?recording_mbids=%s&algorithm=%s",
 		strings.TrimRight(c.LabsBaseURL, "/"), url.QueryEscape(recordingMBID), url.QueryEscape(defaultSimilarRecsAlgo))
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, u, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -381,5 +498,6 @@ func (c *ListenBrainzClient) SimilarRecordings(ctx context.Context, recordingMBI
 	if err := json.Unmarshal(data, &out); err != nil {
 		return nil, err
 	}
+	c.simRecCache.set(cacheKey, append([]LBSimilarRecording(nil), out...), time.Now())
 	return out, nil
 }

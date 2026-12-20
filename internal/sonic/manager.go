@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pulsar-dt/onzoku/internal/db"
@@ -23,10 +24,11 @@ import (
 var analyzerPy []byte
 
 const (
-	configFileName   = "sonic-config.json"
-	analyzerFileName = "sonic-analyzer.py"
-	venvDirName      = "sonic-venv"
-	defaultThrottle  = 0
+	configFileName            = "sonic-config.json"
+	analyzerFileName          = "sonic-analyzer.py"
+	venvDirName               = "sonic-venv"
+	defaultThrottle           = 0
+	defaultInvalidateInterval = 5 * time.Second
 )
 
 // Runner executes external commands (python3, pip, analyzer.py).
@@ -59,8 +61,9 @@ type Manager struct {
 	runner         Runner
 	workerStarter  WorkerStarter
 	lookPath       func(string) (string, error)
-	throttle       time.Duration
-	config         Config
+	throttle           time.Duration
+	invalidateInterval time.Duration
+	config             Config
 	installing     bool
 	installed      bool
 	installChecked bool
@@ -81,15 +84,20 @@ func NewManager(dataDir string, store *db.Store, logger *slog.Logger) *Manager {
 	if logger == nil {
 		logger = slog.Default()
 	}
+	corpus := NewCorpusCache()
+	if store != nil && store.Users != nil {
+		corpus.SetLibAccessGen(store.Users.LibAccessGen)
+	}
 	m := &Manager{
-		dataDir:  dataDir,
-		store:    store,
-		logger:   logger,
-		runner:   execRunner{},
-		lookPath: exec.LookPath,
-		throttle: defaultThrottle,
-		config:   DefaultConfig(),
-		corpus:   NewCorpusCache(),
+		dataDir:            dataDir,
+		store:              store,
+		logger:             logger,
+		runner:             execRunner{},
+		lookPath:           exec.LookPath,
+		throttle:           defaultThrottle,
+		invalidateInterval: defaultInvalidateInterval,
+		config:             DefaultConfig(),
+		corpus:             corpus,
 	}
 	m.loadConfig()
 	return m
@@ -99,6 +107,9 @@ func NewManager(dataDir string, store *db.Store, logger *slog.Logger) *Manager {
 func (m *Manager) SetCorpusCache(c *CorpusCache) {
 	if m == nil {
 		return
+	}
+	if c != nil && m.store != nil && m.store.Users != nil {
+		c.SetLibAccessGen(m.store.Users.LibAccessGen)
 	}
 	m.mu.Lock()
 	m.corpus = c
@@ -599,12 +610,46 @@ func (m *Manager) startAnalysis(ctx context.Context, libraryIDs []int, scoped bo
 		jobs := make(chan db.TrackPathRow, n*2)
 		var poolWG sync.WaitGroup
 		var dbMu sync.Mutex
+		var corpusDirty atomic.Bool
+
+		flushCorpus := func() {
+			if corpusDirty.Swap(false) {
+				if m.store != nil && m.store.Sonic != nil {
+					m.store.Sonic.BumpGen()
+				}
+				m.InvalidateCorpusCache()
+			}
+		}
+
+		m.mu.RLock()
+		flushEvery := m.invalidateInterval
+		m.mu.RUnlock()
+		if flushEvery <= 0 {
+			flushEvery = defaultInvalidateInterval
+		}
+		flushStop := make(chan struct{})
+		flushDone := make(chan struct{})
+		go func() {
+			defer close(flushDone)
+			ticker := time.NewTicker(flushEvery)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ticker.C:
+					flushCorpus()
+				case <-flushStop:
+					return
+				case <-bgCtx.Done():
+					return
+				}
+			}
+		}()
 
 		for wIdx := 0; wIdx < n; wIdx++ {
 			poolWG.Add(1)
 			go func(workerID int) {
 				defer poolWG.Done()
-				m.runAnalysisWorker(bgCtx, workerID, starter, analyzerPath, jobs, &dbMu)
+				m.runAnalysisWorker(bgCtx, workerID, starter, analyzerPath, jobs, &dbMu, &corpusDirty)
 			}(wIdx)
 		}
 
@@ -618,6 +663,9 @@ func (m *Manager) startAnalysis(ctx context.Context, libraryIDs []int, scoped bo
 		}
 		close(jobs)
 		poolWG.Wait()
+		close(flushStop)
+		<-flushDone
+		flushCorpus()
 	}()
 
 	return nil
@@ -630,6 +678,7 @@ func (m *Manager) runAnalysisWorker(
 	analyzerPath string,
 	jobs <-chan db.TrackPathRow,
 	dbMu *sync.Mutex,
+	corpusDirty *atomic.Bool,
 ) {
 	var proc WorkerProcess
 	defer func() {
@@ -724,7 +773,7 @@ func (m *Manager) runAnalysisWorker(
 		}
 
 		dbMu.Lock()
-		saveErr := m.store.Sonic.Upsert(ctx, emb)
+		saveErr := m.store.Sonic.UpsertNoBump(ctx, emb)
 		if saveErr == nil && res.Mood != "" && len(tr.Moods) == 0 && m.store.Scanner != nil {
 			if err := m.store.Scanner.SetTrackMoods(ctx, tr.ID, db.JSONSlice[string]{res.Mood}); err != nil {
 				m.logger.Warn("failed to set track mood from sonic analysis", "trackId", tr.ID, "err", err)
@@ -733,8 +782,8 @@ func (m *Manager) runAnalysisWorker(
 			}
 		}
 		dbMu.Unlock()
-		if saveErr == nil {
-			m.InvalidateCorpusCache()
+		if saveErr == nil && corpusDirty != nil {
+			corpusDirty.Store(true)
 		}
 
 		if saveErr != nil {

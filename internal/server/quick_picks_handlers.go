@@ -102,14 +102,12 @@ func (s *Server) onzokuGetQuickPicksHandler(w http.ResponseWriter, r *http.Reque
 	seedStr := resolveQuickPicksSeed(user.ID, now, refreshRaw, customSeed)
 	rng := newSeededRNG(seedStr)
 
-	visible, err := s.store.Tracks.GetVisibleTracks(ctx, user.ID)
+	picks, err := s.buildQuickPicksScoped(ctx, user.ID, now, count, tracksPerPick, rng)
 	if err != nil {
-		s.log.Debug("getQuickPicks: load visible tracks", "user", user.ID, "err", err)
+		s.log.Debug("getQuickPicks: build picks", "user", user.ID, "err", err)
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 		return
 	}
-
-	picks := s.buildQuickPicks(ctx, user.ID, visible, now, count, tracksPerPick, rng)
 	if useCache && s.cache != nil {
 		s.cache.Metadata.Set(cacheKey, picks)
 	}
@@ -197,7 +195,7 @@ func (s *Server) respondQuickPicks(w http.ResponseWriter, r *http.Request, picks
 		QuickPicks:    &quickPicksPayload{Picks: picks},
 	}
 
-	w.Header().Set("Access-Control-Allow-Origin", "*")
+	s.applyCORSOrigin(w, r)
 
 	switch format {
 	case "json":
@@ -233,150 +231,94 @@ func (s *Server) respondQuickPicks(w http.ResponseWriter, r *http.Request, picks
 	}
 }
 
-func (s *Server) buildQuickPicks(
+func (s *Server) buildQuickPicksScoped(
 	ctx context.Context,
 	userID string,
-	visible []*db.TrackModel,
 	now time.Time,
 	count int,
 	tracksPerPick int,
 	rng *mathRand.Rand,
-) []quickPickCard {
-	if len(visible) == 0 {
-		return make([]quickPickCard, 0)
+) ([]quickPickCard, error) {
+	totalVisible, err := s.store.Tracks.CountVisibleTracks(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	if totalVisible == 0 {
+		return make([]quickPickCard, 0), nil
 	}
 
-	// Partition tracks into listening-history and metadata buckets in a single pass.
-	var (
-		starred       []*db.TrackModel
-		played        []*db.TrackModel
-		recentlyPlay  []*db.TrackModel
-		forgotten     []*db.TrackModel
-		unplayed      []*db.TrackModel
-		recentlyAdded []*db.TrackModel
-	)
-	moodMap := make(map[string][]*db.TrackModel)
-	genreMap := make(map[string][]*db.TrackModel)
-	decadeMap := make(map[int][]*db.TrackModel)
+	poolCap := tracksPerPick * 4
+	if poolCap < 80 {
+		poolCap = 80
+	}
 
+	starred, err := s.store.Tracks.GetStarredTracksBounded(ctx, userID, poolCap)
+	if err != nil {
+		return nil, err
+	}
+	played, err := s.store.Tracks.GetTopSongs(ctx, userID, poolCap)
+	if err != nil {
+		return nil, err
+	}
+	recentlyPlay, err := s.store.Tracks.GetRecentlyPlayedTracks(ctx, userID, tracksPerPick*2)
+	if err != nil {
+		return nil, err
+	}
 	forgottenCutoff := now.Add(-quickPicksForgottenAge)
+	forgotten, err := s.store.Tracks.GetForgottenFavoriteTracks(ctx, userID, forgottenCutoff, poolCap)
+	if err != nil {
+		return nil, err
+	}
+	unplayed, err := s.store.Tracks.GetUnplayedTracks(ctx, userID, poolCap)
+	if err != nil {
+		return nil, err
+	}
+	recentlyAdded, err := s.store.Tracks.GetRecentlyAddedTracks(ctx, userID, tracksPerPick*2)
+	if err != nil {
+		return nil, err
+	}
 
-	for _, t := range visible {
-		if t.StarredAt.Valid {
-			starred = append(starred, t)
-		}
-		if t.PlayCount > 0 {
-			played = append(played, t)
-		} else {
-			unplayed = append(unplayed, t)
-		}
-		if t.PlayDate.Valid {
-			recentlyPlay = append(recentlyPlay, t)
-			if (t.PlayCount >= 2 || t.StarredAt.Valid || t.UserRating >= 4) && t.PlayDate.Time.Before(forgottenCutoff) {
-				forgotten = append(forgotten, t)
-			}
-		}
-		if t.CreatedAt.Valid {
-			recentlyAdded = append(recentlyAdded, t)
-		}
-
-		// Moods (Sonic Analyzer or scanner tags).
-		seenMood := make(map[string]struct{}, len(t.MoodsJSON))
-		for _, rawMood := range t.MoodsJSON {
-			m := strings.ToLower(strings.TrimSpace(rawMood))
-			if m == "" {
-				continue
-			}
-			if _, dup := seenMood[m]; dup {
-				continue
-			}
-			seenMood[m] = struct{}{}
-			moodMap[m] = append(moodMap[m], t)
-		}
-
-		// Genres.
-		g := strings.TrimSpace(t.Genre)
-		if g == "" && len(t.GenresJSON) > 0 {
-			g = strings.TrimSpace(t.GenresJSON[0].Name)
-		}
-		if g != "" {
-			genreMap[g] = append(genreMap[g], t)
-		}
-
-		// Decades.
-		if t.Year >= 1900 && t.Year <= now.Year()+1 {
-			dec := (t.Year / 10) * 10
-			decadeMap[dec] = append(decadeMap[dec], t)
-		}
+	// Deterministic bounded discovery sample (without scanning the whole catalog).
+	discSampleSize := tracksPerPick * 6
+	if discSampleSize < 120 {
+		discSampleSize = 120
+	}
+	discOffset := 0
+	if totalVisible > discSampleSize {
+		discOffset = rng.IntN(totalVisible - discSampleSize + 1)
+	}
+	discoveryPool, err := s.store.Tracks.GetVisibleTracksPage(ctx, userID, discSampleSize, discOffset)
+	if err != nil {
+		return nil, err
 	}
 
 	var candidates []quickPickCard
 
 	// 1. Sonic mixes (Sonic Analyzer embeddings).
-	if sonicCards := s.buildSonicQuickPicks(ctx, userID, visible, starred, played, tracksPerPick, rng); len(sonicCards) > 0 {
+	if sonicCards := s.buildSonicQuickPicks(ctx, userID, discoveryPool, starred, played, tracksPerPick, rng); len(sonicCards) > 0 {
 		candidates = append(candidates, sonicCards...)
 	}
 
 	// 2. Starred favorites.
 	if len(starred) > 0 {
-		sort.Slice(starred, func(i, j int) bool {
-			ti, tj := starred[i].StarredAt.Time, starred[j].StarredAt.Time
-			if !ti.Equal(tj) {
-				return ti.After(tj)
-			}
-			return starred[i].ID < starred[j].ID
-		})
 		sampled := sampleDiverseTracks(starred, tracksPerPick, rng)
 		candidates = append(candidates, makeQuickPickCard("qp-starred", "Starred Favorites", "Tracks you've loved", "starred", sampled))
 	}
 
 	// 3. Most played / heavy rotation.
 	if len(played) > 0 {
-		sort.Slice(played, func(i, j int) bool {
-			if played[i].PlayCount != played[j].PlayCount {
-				return played[i].PlayCount > played[j].PlayCount
-			}
-			if played[i].PlayDate.Valid != played[j].PlayDate.Valid {
-				return played[i].PlayDate.Valid
-			}
-			if played[i].PlayDate.Valid && !played[i].PlayDate.Time.Equal(played[j].PlayDate.Time) {
-				return played[i].PlayDate.Time.After(played[j].PlayDate.Time)
-			}
-			return played[i].ID < played[j].ID
-		})
 		sampled := sampleTopQuartilePlusRandom(played, tracksPerPick, rng)
 		candidates = append(candidates, makeQuickPickCard("qp-heavy-rotation", "On Repeat", "Your most-played tracks", "heavy_rotation", sampled))
 	}
 
 	// 4. Recently played.
 	if len(recentlyPlay) > 0 {
-		sort.Slice(recentlyPlay, func(i, j int) bool {
-			ti, tj := recentlyPlay[i].PlayDate.Time, recentlyPlay[j].PlayDate.Time
-			if !ti.Equal(tj) {
-				return ti.After(tj)
-			}
-			return recentlyPlay[i].ID < recentlyPlay[j].ID
-		})
-		poolSize := tracksPerPick * 2
-		if poolSize > len(recentlyPlay) {
-			poolSize = len(recentlyPlay)
-		}
-		sampled := sampleDiverseTracks(recentlyPlay[:poolSize], tracksPerPick, rng)
+		sampled := sampleDiverseTracks(recentlyPlay, tracksPerPick, rng)
 		candidates = append(candidates, makeQuickPickCard("qp-recently-played", "Jump Back In", "From your recent listening", "recently_played", sampled))
 	}
 
 	// 5. Forgotten favorites.
 	if len(forgotten) > 0 {
-		sort.Slice(forgotten, func(i, j int) bool {
-			ti, tj := forgotten[i].PlayDate.Time, forgotten[j].PlayDate.Time
-			if !ti.Equal(tj) {
-				return ti.Before(tj)
-			}
-			if forgotten[i].PlayCount != forgotten[j].PlayCount {
-				return forgotten[i].PlayCount > forgotten[j].PlayCount
-			}
-			return forgotten[i].ID < forgotten[j].ID
-		})
 		sampled := sampleDiverseTracks(forgotten, tracksPerPick, rng)
 		candidates = append(candidates, makeQuickPickCard("qp-forgotten-favorites", "Forgotten Favorites", "Favorites you haven't played in a while", "forgotten_favorites", sampled))
 	}
@@ -387,38 +329,59 @@ func (s *Server) buildQuickPicks(
 		candidates = append(candidates, makeQuickPickCard("qp-unplayed", "Fresh Finds", "Unplayed tracks from your library", "unplayed", sampled))
 	}
 
-	// 7. Mood mixes (sorted keys first for determinism, then shuffled with rng).
-	if len(moodMap) > 0 {
-		moodKeys := make([]string, 0, len(moodMap))
-		for m, list := range moodMap {
-			if len(list) >= 2 || len(visible) < 6 {
-				moodKeys = append(moodKeys, m)
+	// 7. Mood mixes (targeted query for tracks that actually have moods).
+	moodPoolLimit := tracksPerPick * 12
+	if moodPoolLimit < 300 {
+		moodPoolLimit = 300
+	}
+	if moodTracks, merr := s.store.Tracks.GetTracksWithMoods(ctx, userID, moodPoolLimit); merr == nil && len(moodTracks) > 0 {
+		moodMap := make(map[string][]*db.TrackModel)
+		for _, t := range moodTracks {
+			seenMood := make(map[string]struct{}, len(t.MoodsJSON))
+			for _, rawMood := range t.MoodsJSON {
+				m := strings.ToLower(strings.TrimSpace(rawMood))
+				if m == "" {
+					continue
+				}
+				if _, dup := seenMood[m]; dup {
+					continue
+				}
+				seenMood[m] = struct{}{}
+				moodMap[m] = append(moodMap[m], t)
 			}
 		}
-		sort.Strings(moodKeys)
-		rng.Shuffle(len(moodKeys), func(i, j int) { moodKeys[i], moodKeys[j] = moodKeys[j], moodKeys[i] })
-		limit := 3
-		if len(moodKeys) < limit {
-			limit = len(moodKeys)
-		}
-		for _, m := range moodKeys[:limit] {
-			label := titleCaseLabel(m)
-			sampled := sampleDiverseTracks(moodMap[m], tracksPerPick, rng)
-			candidates = append(candidates, makeQuickPickCard(
-				"qp-mood-"+slugifyQuickPick(m),
-				label+" Vibes",
-				"Mood mix from your library",
-				"mood",
-				sampled,
-			))
+		if len(moodMap) > 0 {
+			moodKeys := make([]string, 0, len(moodMap))
+			for m, list := range moodMap {
+				if len(list) >= 2 || totalVisible < 6 {
+					moodKeys = append(moodKeys, m)
+				}
+			}
+			sort.Strings(moodKeys)
+			rng.Shuffle(len(moodKeys), func(i, j int) { moodKeys[i], moodKeys[j] = moodKeys[j], moodKeys[i] })
+			limit := 3
+			if len(moodKeys) < limit {
+				limit = len(moodKeys)
+			}
+			for _, m := range moodKeys[:limit] {
+				label := titleCaseLabel(m)
+				sampled := sampleDiverseTracks(moodMap[m], tracksPerPick, rng)
+				candidates = append(candidates, makeQuickPickCard(
+					"qp-mood-"+slugifyQuickPick(m),
+					label+" Vibes",
+					"Mood mix from your library",
+					"mood",
+					sampled,
+				))
+			}
 		}
 	}
 
-	// 8. Genre mixes.
-	if len(genreMap) > 0 {
-		genreKeys := make([]string, 0, len(genreMap))
-		for g, list := range genreMap {
-			if len(list) >= 2 || len(visible) < 6 {
+	// 8. Genre mixes (aggregate stats in SQL, then load only the selected genres).
+	if genreStats, gerr := s.store.Tracks.GetGenreStats(ctx, userID); gerr == nil && len(genreStats) > 0 {
+		genreKeys := make([]string, 0, len(genreStats))
+		for _, gs := range genreStats {
+			if g := strings.TrimSpace(gs.Value); g != "" && (gs.SongCount >= 2 || totalVisible < 6) {
 				genreKeys = append(genreKeys, g)
 			}
 		}
@@ -429,23 +392,25 @@ func (s *Server) buildQuickPicks(
 			limit = len(genreKeys)
 		}
 		for _, g := range genreKeys[:limit] {
-			sampled := sampleDiverseTracks(genreMap[g], tracksPerPick, rng)
-			candidates = append(candidates, makeQuickPickCard(
-				"qp-genre-"+slugifyQuickPick(g),
-				g+" Mix",
-				"Curated from your "+g+" collection",
-				"genre",
-				sampled,
-			))
+			if tracks, terr := s.store.Tracks.GetSongsByGenre(ctx, userID, g, poolCap, 0); terr == nil && len(tracks) > 0 {
+				sampled := sampleDiverseTracks(tracks, tracksPerPick, rng)
+				candidates = append(candidates, makeQuickPickCard(
+					"qp-genre-"+slugifyQuickPick(g),
+					g+" Mix",
+					"Curated from your "+g+" collection",
+					"genre",
+					sampled,
+				))
+			}
 		}
 	}
 
-	// 9. Decade throwbacks.
-	if len(decadeMap) > 0 {
-		decades := make([]int, 0, len(decadeMap))
-		for d, list := range decadeMap {
-			if len(list) >= 2 || len(visible) < 6 {
-				decades = append(decades, d)
+	// 9. Decade throwbacks (aggregate decades in SQL, then load only the selected decades).
+	if decadeStats, derr := s.store.Tracks.GetDecadeStats(ctx, userID, now.Year()+1); derr == nil && len(decadeStats) > 0 {
+		decades := make([]int, 0, len(decadeStats))
+		for _, ds := range decadeStats {
+			if ds.Count >= 2 || totalVisible < 6 {
+				decades = append(decades, ds.Decade)
 			}
 		}
 		sort.Ints(decades)
@@ -455,42 +420,33 @@ func (s *Server) buildQuickPicks(
 			limit = len(decades)
 		}
 		for _, d := range decades[:limit] {
-			label := fmt.Sprintf("%ds", d)
-			sampled := sampleDiverseTracks(decadeMap[d], tracksPerPick, rng)
-			candidates = append(candidates, makeQuickPickCard(
-				"qp-decade-"+label,
-				label+" Throwback",
-				"Tracks from the "+label,
-				"decade",
-				sampled,
-			))
+			if tracks, terr := s.store.Tracks.GetTracksByYearRange(ctx, userID, d, d+9, poolCap); terr == nil && len(tracks) > 0 {
+				label := fmt.Sprintf("%ds", d)
+				sampled := sampleDiverseTracks(tracks, tracksPerPick, rng)
+				candidates = append(candidates, makeQuickPickCard(
+					"qp-decade-"+label,
+					label+" Throwback",
+					"Tracks from the "+label,
+					"decade",
+					sampled,
+				))
+			}
 		}
 	}
 
 	// 10. Recently added.
 	if len(recentlyAdded) > 0 {
-		sort.Slice(recentlyAdded, func(i, j int) bool {
-			ti, tj := recentlyAdded[i].CreatedAt.Time, recentlyAdded[j].CreatedAt.Time
-			if !ti.Equal(tj) {
-				return ti.After(tj)
-			}
-			return recentlyAdded[i].ID < recentlyAdded[j].ID
-		})
-		poolSize := tracksPerPick * 2
-		if poolSize > len(recentlyAdded) {
-			poolSize = len(recentlyAdded)
-		}
-		sampled := sampleDiverseTracks(recentlyAdded[:poolSize], tracksPerPick, rng)
+		sampled := sampleDiverseTracks(recentlyAdded, tracksPerPick, rng)
 		candidates = append(candidates, makeQuickPickCard("qp-recently-added", "Recently Added", "Newest additions to your library", "recently_added", sampled))
 	}
 
-	// 11. Daily discovery / library shuffle (always available when visible > 0).
-	{
-		sampled := sampleDiverseTracks(visible, tracksPerPick, rng)
+	// 11. Daily discovery / library shuffle (always available when totalVisible > 0).
+	if len(discoveryPool) > 0 {
+		sampled := sampleDiverseTracks(discoveryPool, tracksPerPick, rng)
 		candidates = append(candidates, makeQuickPickCard("qp-discovery", "Daily Discovery", "A fresh mix from your library", "discovery", sampled))
 	}
 
-	return selectDiverseQuickPicks(candidates, count, rng)
+	return selectDiverseQuickPicks(candidates, count, rng), nil
 }
 
 func (s *Server) buildSonicQuickPicks(

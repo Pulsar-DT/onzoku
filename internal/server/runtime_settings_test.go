@@ -342,8 +342,9 @@ func TestPublicCoverURLBaseLiveAndFallback(t *testing.T) {
 	defer srv.Shutdown()
 	router := srv.Router()
 
-	// Ensure PublicURL starts empty.
+	// Ensure PublicURL starts empty and test proxy is trusted.
 	srv.config.PublicURL = ""
+	srv.config.TrustedProxies = []string{"192.0.2.1"}
 
 	// 1. Falls back to X-Forwarded-Proto + X-Forwarded-Host when PublicURL is unset.
 	reqProxy := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:4533/rest/getAlbumInfo2.view", nil)

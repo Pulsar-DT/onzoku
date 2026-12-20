@@ -66,6 +66,8 @@ type Engine struct {
 
 	OnScanComplete func()
 
+	OnScanFinished func(libraryID int64, libraryPath string, durationMs int64, hasChanges bool)
+
 	listenBzSyncHook func(ctx context.Context)
 	lbSyncMu         sync.Mutex
 	lbSyncRunning    bool
@@ -479,7 +481,7 @@ func (e *Engine) end(id int) {
 	delete(e.pauseReq, id)
 	delete(e.ingestedFiles, id)
 	delete(e.ingestedDirs, id)
-	if len(e.active) == 0 {
+	if len(e.active) == 0 && e.waitCh != nil {
 		close(e.waitCh)
 		e.waitCh = nil
 	}
@@ -706,13 +708,19 @@ func (e *Engine) run(scanID int, root string, forced bool) {
 		_ = e.store.Scanner.SetErrors(ctx, scanID, mustJSON(errs.snapshot()))
 		e.writeMu.Unlock()
 	}
+	e.syncM3UPlaylists(ctx, libIDForScan, walk)
+	e.syncCueSheets(ctx, libIDForScan, walk)
 	if hasChanges && e.OnScanComplete != nil {
 		e.OnScanComplete()
 	}
 	e.writeMu.Lock()
 	_ = e.store.Scanner.Complete(ctx, scanID, time.Now())
 	e.writeMu.Unlock()
-	e.log.Info("scan complete", "id", scanID, "library", root, "ms", time.Since(start).Milliseconds())
+	elapsedMs := time.Since(start).Milliseconds()
+	e.log.Info("scan complete", "id", scanID, "library", root, "ms", elapsedMs)
+	if e.OnScanFinished != nil {
+		e.OnScanFinished(int64(libIDForScan), root, elapsedMs, hasChanges)
+	}
 	e.StartCAAFill()
 	e.StartListenBrainzSync()
 	e.StartArtistInfo()
@@ -782,6 +790,8 @@ type walkResult struct {
 	dirCounts map[string]int
 	artByDir  map[string][]string
 	lrcFiles  map[string]string
+	m3uFiles  []string
+	cueFiles  []string
 }
 
 func (e *Engine) walk(ctx context.Context, root string) (*walkResult, error) {
@@ -935,6 +945,10 @@ func (e *Engine) walk(ctx context.Context, root string) (*walkResult, error) {
 			res.artByDir[filepath.Dir(path)] = append(res.artByDir[filepath.Dir(path)], path)
 		case "lrc":
 			addLRCFile(res.lrcFiles, path)
+		case "playlist":
+			res.m3uFiles = append(res.m3uFiles, path)
+		case "cue":
+			res.cueFiles = append(res.cueFiles, path)
 		}
 		return nil
 	})
@@ -1141,6 +1155,7 @@ func (e *Engine) execParse(ctx context.Context, scanID int, plan *Plan, walk *wa
 							pf.Track.ID = id
 						}
 						e.maybeComputeReplayGain(parseCtx, pf)
+						e.maybeExtractChapters(parseCtx, pf)
 					}
 					select {
 					case results <- result{path: path, pf: pf, err: err}:
@@ -1258,6 +1273,11 @@ func (e *Engine) execParse(ctx context.Context, scanID int, plan *Plan, walk *wa
 					}
 					if err := ts.Scanner.UpsertTrack(ctx, pf.Track); err != nil {
 						return err
+					}
+					if len(pf.Chapters) > 0 {
+						if err := ts.Tracks.SetTrackChapters(ctx, pf.Track.ID, pf.Chapters); err != nil {
+							return err
+						}
 					}
 					roles := make([]db.ArtistRole, 0, len(pf.Artists))
 					for _, a := range pf.Artists {

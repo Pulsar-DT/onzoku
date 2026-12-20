@@ -5,11 +5,13 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"path/filepath"
+	"strings"
 	"time"
 )
 
 const (
-	playlistCols = `p.id, p.owner_id, u.user_name, p.name, p.comment, p.public, p.path, p.sync, p.duration, p.song_count, p.size, p.created_at, p.updated_at`
+	playlistCols = `p.id, p.owner_id, u.user_name, p.name, p.comment, p.public, p.path, p.sync, p.source_path, p.duration, p.song_count, p.size, p.created_at, p.updated_at`
 
 	queryGetPlaylist = `
 		SELECT ` + playlistCols + `
@@ -32,9 +34,9 @@ const (
 
 	queryCreatePlaylist = `
 		INSERT INTO playlist (
-			id, owner_id, name, comment, public, path, sync,
+			id, owner_id, name, comment, public, path, sync, source_path,
 			duration, song_count, size, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 
 	queryUpdatePlaylist = `
 		UPDATE playlist SET
@@ -131,7 +133,7 @@ func (r *PlaylistRepo) Copy(db DBExecutor) *PlaylistRepo {
 func (r *PlaylistRepo) scanPlaylist(row Scannable) (*PlaylistModel, error) {
 	p := &PlaylistModel{}
 	err := row.Scan(
-		&p.ID, &p.OwnerID, &p.OwnerName, &p.Name, &p.Comment, &p.Public, &p.Path, &p.Sync,
+		&p.ID, &p.OwnerID, &p.OwnerName, &p.Name, &p.Comment, &p.Public, &p.Path, &p.Sync, &p.SourcePath,
 		&p.Duration, &p.SongCount, &p.Size, &p.CreatedAt, &p.UpdatedAt,
 	)
 	return p, err
@@ -226,7 +228,7 @@ func (r *PlaylistRepo) CreatePlaylist(ctx context.Context, p *PlaylistModel, tra
 
 		now := time.Now()
 		_, err := stmtCreate.ExecContext(ctx,
-			p.ID, p.OwnerID, p.Name, p.Comment, p.Public, p.Path, p.Sync,
+			p.ID, p.OwnerID, p.Name, p.Comment, p.Public, p.Path, p.Sync, p.SourcePath,
 			p.Duration, len(trackIDs), p.Size, now, now,
 		)
 		if err != nil {
@@ -341,4 +343,244 @@ func (r *PlaylistRepo) GetPlaylistTracks(ctx context.Context, userID, playlistID
 		return nil, err
 	}
 	return tracks, nil
+}
+
+// GetPlaylistBySourcePath fetches a scanner-synced playlist by its filesystem source_path.
+func (r *PlaylistRepo) GetPlaylistBySourcePath(ctx context.Context, sourcePath string) (*PlaylistModel, error) {
+	p, err := r.scanPlaylist(r.db.QueryRowContext(ctx,
+		`SELECT `+playlistCols+`
+		 FROM playlist p
+		 JOIN user u ON u.id = p.owner_id
+		 WHERE p.source_path = ?`,
+		sourcePath,
+	))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return p, err
+}
+
+// ListSyncedPlaylists returns all playlists that were synced from filesystem .m3u/.m3u8 files.
+func (r *PlaylistRepo) ListSyncedPlaylists(ctx context.Context) ([]*PlaylistModel, error) {
+	rows, err := r.db.QueryContext(ctx,
+		`SELECT `+playlistCols+`
+		 FROM playlist p
+		 JOIN user u ON u.id = p.owner_id
+		 WHERE p.source_path IS NOT NULL
+		 ORDER BY p.source_path ASC`,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	var playlists []*PlaylistModel
+	for rows.Next() {
+		p, err := r.scanPlaylist(rows)
+		if err != nil {
+			return nil, err
+		}
+		playlists = append(playlists, p)
+	}
+	return playlists, rows.Err()
+}
+
+// UpsertSyncedPlaylist creates or updates a scanner-synced playlist identified by sourcePath.
+// It never modifies user-created playlists (where source_path IS NULL).
+func (r *PlaylistRepo) UpsertSyncedPlaylist(ctx context.Context, newID, ownerID, name, comment, sourcePath string, public bool, trackIDs []string) (*PlaylistModel, error) {
+	existing, err := r.GetPlaylistBySourcePath(ctx, sourcePath)
+	if err != nil {
+		return nil, err
+	}
+	if existing == nil {
+		p := &PlaylistModel{
+			ID:         newID,
+			OwnerID:    ownerID,
+			Name:       name,
+			Comment:    comment,
+			Public:     public,
+			Path:       sourcePath,
+			Sync:       true,
+			SourcePath: sql.NullString{String: sourcePath, Valid: true},
+		}
+		if err := r.CreatePlaylist(ctx, p, trackIDs); err != nil {
+			return nil, err
+		}
+		return r.GetPlaylist(ctx, newID)
+	}
+
+	if err := r.UpdatePlaylistTracks(ctx, existing.ID, trackIDs); err != nil {
+		return nil, err
+	}
+	if err := r.UpdatePlaylistMetadata(ctx, existing.ID, name, comment, existing.Public); err != nil {
+		return nil, err
+	}
+	return r.GetPlaylist(ctx, existing.ID)
+}
+
+// DeleteSyncedPlaylistsMissing deletes scanner-synced playlists whose source_path lies under
+// rootDir and is absent from keepPaths. User-created playlists (source_path IS NULL) are never touched.
+func (r *PlaylistRepo) DeleteSyncedPlaylistsMissing(ctx context.Context, rootDir string, keepPaths map[string]bool) (int, error) {
+	synced, err := r.ListSyncedPlaylists(ctx)
+	if err != nil {
+		return 0, err
+	}
+	cleanRoot := filepath.Clean(rootDir)
+	deleted := 0
+	for _, p := range synced {
+		if !p.SourcePath.Valid || p.SourcePath.String == "" {
+			continue
+		}
+		sp := filepath.Clean(p.SourcePath.String)
+		rel, relErr := filepath.Rel(cleanRoot, sp)
+		if relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			continue
+		}
+		if keepPaths[sp] || keepPaths[p.SourcePath.String] {
+			continue
+		}
+		if err := r.DeletePlaylist(ctx, p.ID); err != nil {
+			return deleted, err
+		}
+		deleted++
+	}
+	return deleted, nil
+}
+
+// GetAllowedUsers returns the sorted usernames explicitly granted access to playlistID.
+func (r *PlaylistRepo) GetAllowedUsers(ctx context.Context, playlistID string) ([]string, error) {
+	rows, err := r.db.QueryContext(ctx,
+		`SELECT u.user_name
+		 FROM playlist_allowed_user pau
+		 JOIN user u ON u.id = pau.user_id
+		 WHERE pau.playlist_id = ?
+		 ORDER BY u.user_name ASC`,
+		playlistID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	var users []string
+	for rows.Next() {
+		var uname string
+		if err := rows.Scan(&uname); err != nil {
+			return nil, err
+		}
+		users = append(users, uname)
+	}
+	return users, rows.Err()
+}
+
+// GetAllowedUsersMap batch-fetches allowed usernames keyed by playlist_id.
+func (r *PlaylistRepo) GetAllowedUsersMap(ctx context.Context, playlistIDs []string) (map[string][]string, error) {
+	out := make(map[string][]string, len(playlistIDs))
+	if len(playlistIDs) == 0 {
+		return out, nil
+	}
+	placeholders := strings.Repeat("?,", len(playlistIDs)-1) + "?"
+	args := make([]any, len(playlistIDs))
+	for i, id := range playlistIDs {
+		args[i] = id
+	}
+	rows, err := r.db.QueryContext(ctx,
+		`SELECT pau.playlist_id, u.user_name
+		 FROM playlist_allowed_user pau
+		 JOIN user u ON u.id = pau.user_id
+		 WHERE pau.playlist_id IN (`+placeholders+`)
+		 ORDER BY u.user_name ASC`,
+		args...,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	for rows.Next() {
+		var pid, uname string
+		if err := rows.Scan(&pid, &uname); err != nil {
+			return nil, err
+		}
+		out[pid] = append(out[pid], uname)
+	}
+	return out, rows.Err()
+}
+
+// IsAllowedUser reports whether userID has been explicitly shared playlistID.
+func (r *PlaylistRepo) IsAllowedUser(ctx context.Context, playlistID, userID string) (bool, error) {
+	var one int
+	err := r.db.QueryRowContext(ctx,
+		`SELECT 1 FROM playlist_allowed_user WHERE playlist_id = ? AND user_id = ?`,
+		playlistID, userID,
+	).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// GetAllowedPlaylistIDsForUser returns the set of playlist IDs explicitly shared with userID.
+func (r *PlaylistRepo) GetAllowedPlaylistIDsForUser(ctx context.Context, userID string) (map[string]bool, error) {
+	rows, err := r.db.QueryContext(ctx,
+		`SELECT playlist_id FROM playlist_allowed_user WHERE user_id = ?`,
+		userID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	out := make(map[string]bool)
+	for rows.Next() {
+		var pid string
+		if err := rows.Scan(&pid); err != nil {
+			return nil, err
+		}
+		out[pid] = true
+	}
+	return out, rows.Err()
+}
+
+// AddAllowedUser grants userID read/play access to playlistID (idempotent).
+func (r *PlaylistRepo) AddAllowedUser(ctx context.Context, playlistID, userID string) error {
+	_, err := r.db.ExecContext(ctx,
+		`INSERT INTO playlist_allowed_user (playlist_id, user_id)
+		 VALUES (?, ?)
+		 ON CONFLICT (playlist_id, user_id) DO NOTHING`,
+		playlistID, userID,
+	)
+	return err
+}
+
+// RemoveAllowedUser revokes userID's explicit access to playlistID.
+func (r *PlaylistRepo) RemoveAllowedUser(ctx context.Context, playlistID, userID string) error {
+	_, err := r.db.ExecContext(ctx,
+		`DELETE FROM playlist_allowed_user WHERE playlist_id = ? AND user_id = ?`,
+		playlistID, userID,
+	)
+	return err
+}
+
+// SetAllowedUsers replaces the entire allowed-user list for playlistID.
+func (r *PlaylistRepo) SetAllowedUsers(ctx context.Context, playlistID string, userIDs []string) error {
+	return r.withTx(ctx, func(exec DBExecutor) error {
+		if _, err := exec.ExecContext(ctx, `DELETE FROM playlist_allowed_user WHERE playlist_id = ?`, playlistID); err != nil {
+			return err
+		}
+		for _, uid := range userIDs {
+			if _, err := exec.ExecContext(ctx,
+				`INSERT INTO playlist_allowed_user (playlist_id, user_id)
+				 VALUES (?, ?)
+				 ON CONFLICT (playlist_id, user_id) DO NOTHING`,
+				playlistID, uid,
+			); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }

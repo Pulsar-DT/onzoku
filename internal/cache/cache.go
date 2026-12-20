@@ -2,10 +2,13 @@ package cache
 
 import (
 	"sync"
+	"time"
 
 	"github.com/maypok86/otter"
 	"github.com/pulsar-dt/onzoku/internal/config"
 )
+
+const defaultMetadataTTL = 5 * time.Minute
 
 type Manager struct {
 	Auth otter.Cache[string, any]
@@ -39,6 +42,7 @@ func New(cfg *config.Config) (*Manager, error) {
 		metaSize = 1
 	}
 	metaCache, err := otter.MustBuilder[string, any](metaSize).
+		WithTTL(defaultMetadataTTL).
 		CollectStats().
 		Build()
 	if err != nil {

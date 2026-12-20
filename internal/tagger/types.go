@@ -150,6 +150,26 @@ type ApplyRequest struct {
 	PathTemplate  string      `json:"pathTemplate,omitempty"`
 }
 
+// SearchRequest describes a manual MusicBrainz search or direct MBID lookup for a queue item.
+type SearchRequest struct {
+	QueueID     string `json:"queueId"`
+	Artist      string `json:"artist,omitempty"`
+	Album       string `json:"album,omitempty"`
+	Title       string `json:"title,omitempty"`
+	Query       string `json:"query,omitempty"`
+	ReleaseID   string `json:"releaseId,omitempty"`
+	RecordingID string `json:"recordingId,omitempty"`
+	Limit       int    `json:"limit,omitempty"`
+}
+
+// AttachCandidateRequest attaches a search candidate or direct MBID lookup result to a queue item.
+type AttachCandidateRequest struct {
+	QueueID     string     `json:"queueId"`
+	ReleaseID   string     `json:"releaseId,omitempty"`
+	RecordingID string     `json:"recordingId,omitempty"`
+	Candidate   *Candidate `json:"candidate,omitempty"`
+}
+
 // TemplatePreset describes a named path template preset for the admin UI.
 type TemplatePreset struct {
 	Name        string `json:"name"`

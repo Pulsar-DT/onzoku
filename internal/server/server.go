@@ -12,10 +12,13 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"golang.org/x/sync/singleflight"
 
 	"github.com/pulsar-dt/onzoku/internal/cache"
 	"github.com/pulsar-dt/onzoku/internal/config"
@@ -29,6 +32,7 @@ import (
 	"github.com/pulsar-dt/onzoku/internal/sonic"
 	"github.com/pulsar-dt/onzoku/internal/subsonic"
 	"github.com/pulsar-dt/onzoku/internal/tagger"
+	"github.com/pulsar-dt/onzoku/internal/webhooks"
 )
 
 const shutdownGrace = 5 * time.Second
@@ -69,6 +73,7 @@ type Server struct {
 	scanStop     chan struct{}
 	scanTickerWG sync.WaitGroup
 	transcoder   *transcoder
+	hlsFlight    singleflight.Group
 
 	settingsMu          sync.RWMutex
 	settingsWriteMu     sync.Mutex
@@ -89,8 +94,10 @@ type Server struct {
 	discordSyncRunning bool
 	discordSyncClosed  bool
 
-	podcastWorker *podcast.Worker
-	tagger        *tagger.Manager
+	podcastWorker  *podcast.Worker
+	webhooks       *webhooks.Dispatcher
+	lyricsPrefetch *lyricsPrefetchManager
+	tagger         *tagger.Manager
 	sonic         *sonic.Manager
 	sonicCacheMu  sync.Mutex
 	sonicCache    *sonic.CorpusCache
@@ -106,6 +113,7 @@ type Server struct {
 
 	startedAt     time.Time
 	activeStreams atomic.Int64
+	httpMetrics   httpMetrics
 
 	bgCtx        context.Context
 	bgCancel     context.CancelFunc
@@ -124,6 +132,21 @@ func NewServer(conf *config.Config, logger *logging.Logger) (*Server, error) {
 			trustedProxies = parsed
 		}
 	}
+	jbLog := logger.With("jukebox")
+	var jbBackend JukeboxBackend = noopBackend{}
+	if conf != nil {
+		jbMode := strings.ToLower(strings.TrimSpace(conf.JukeboxBackend))
+		if jbMode == "mpv" || (jbMode == "" && conf.JukeboxEnabled) {
+			mpvB, mpvErr := newMPVBackend(conf.MPVPath, conf.DataDir, jbLog)
+			if mpvErr != nil {
+				jbLog.Warn("mpv jukebox backend unavailable, falling back to in-memory noop backend", "err", mpvErr)
+			} else {
+				jbBackend = mpvB
+				jbLog.Info("jukebox mpv backend enabled", "mpv", conf.MPVPath)
+			}
+		}
+	}
+
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	s := &Server{
 		cache:          cach,
@@ -133,7 +156,7 @@ func NewServer(conf *config.Config, logger *logging.Logger) (*Server, error) {
 		playback:       NewPlaybackManager(),
 		sharedSessions: NewSharedSessionHub(),
 		devicePair:     newDevicePairManager(),
-		jukebox:        newJukeboxState(),
+		jukebox:        newJukeboxStateWithBackend(jbBackend, jbLog),
 		log:       logger.With("server"),
 		logger:    logger,
 		startedAt:     time.Now(),
@@ -191,16 +214,19 @@ func (s *Server) ensureSonicCache() *sonic.CorpusCache {
 	}
 	s.sonicCacheMu.Lock()
 	defer s.sonicCacheMu.Unlock()
-	if s.sonicCache != nil {
-		return s.sonicCache
-	}
-	if s.sonic != nil {
-		if c := s.sonic.CorpusCache(); c != nil {
-			s.sonicCache = c
-			return c
+	if s.sonicCache == nil {
+		if s.sonic != nil {
+			if c := s.sonic.CorpusCache(); c != nil {
+				s.sonicCache = c
+			}
+		}
+		if s.sonicCache == nil {
+			s.sonicCache = sonic.NewCorpusCache()
 		}
 	}
-	s.sonicCache = sonic.NewCorpusCache()
+	if s.store != nil && s.store.Users != nil {
+		s.sonicCache.SetLibAccessGen(s.store.Users.LibAccessGen)
+	}
 	return s.sonicCache
 }
 
@@ -262,6 +288,11 @@ func (s *Server) Init() (err error) {
 	s.store, err = db.NewStoreWithReadPool(conn, readConn)
 	if err != nil {
 		return err
+	}
+	if s.config.DBEngine != config.DBPostgres {
+		s.store.SetMaintenanceStop(dbsqlite.StartMaintenance(
+			conn, dbsqlite.DefaultMaintenanceInterval, s.log.With("scope", "sqlite-maint"),
+		))
 	}
 	s.queue.SetStore(s.store)
 
@@ -330,12 +361,27 @@ func (s *Server) Init() (err error) {
 	s.sonic.SetCorpusCache(s.ensureSonicCache())
 	s.scanner.OnTracksCommitted = s.transcoder.InvalidateTracks
 	s.scanner.OnIngest = s.invalidateIngested
+	s.webhooks = webhooks.NewDispatcher(s.store.Webhooks, webhooks.Options{
+		AllowPrivate: s.config.WebhooksAllowPrivate,
+		Logger:       s.log.With("scope", "webhooks"),
+	})
+	s.lyricsPrefetch = newLyricsPrefetchManager(s)
 	s.scanner.OnScanComplete = func() {
 		s.invalidateScanCache()
 		if s.sonic != nil && s.sonic.AutoAnalyzeEnabled() {
 			if err := s.sonic.StartAnalysis(s.bgCtx, false); err != nil {
 				s.log.Debug("post-scan sonic analysis start skipped", "err", err)
 			}
+		}
+	}
+	s.scanner.OnScanFinished = func(libraryID int64, libraryPath string, durationMs int64, hasChanges bool) {
+		if s.webhooks != nil {
+			s.webhooks.Emit(webhooks.EventScanCompleted, map[string]any{
+				"libraryId":   libraryID,
+				"libraryPath": libraryPath,
+				"durationMs":  durationMs,
+				"hasChanges":  hasChanges,
+			})
 		}
 	}
 	if err := os.MkdirAll(s.config.TranscodeDir, 0o755); err != nil {
@@ -437,6 +483,17 @@ func (s *Server) startIntegrations() {
 
 	s.podcastWorker = podcast.NewWorker(
 		s.store, s.scanner, s.config.DataDir, s.config.PodcastMaxMB, s.log.With("scope", "podcast"))
+	s.podcastWorker.SetRefreshInterval(s.config.PodcastRefreshInterval)
+	s.podcastWorker.OnEpisodeDownloaded = func(ep *db.PodcastEpisodeModel, trackID string) {
+		if s.webhooks != nil && ep != nil {
+			s.webhooks.Emit(webhooks.EventPodcastDownloaded, map[string]any{
+				"episodeId": ep.ID,
+				"channelId": ep.ChannelID,
+				"title":     ep.Title,
+				"trackId":   trackID,
+			})
+		}
+	}
 	s.podcastWorker.Start()
 
 	s.discordPresence = integrations.NewDiscordPresenceManager(
@@ -741,6 +798,19 @@ func (s *Server) Shutdown() {
 		if s.sonic != nil {
 			s.sonic.Close()
 		}
+		if s.lyricsPrefetch != nil {
+			s.lyricsPrefetch.Stop()
+		}
+		if s.webhooks != nil {
+			whCtx, whCancel := context.WithTimeout(context.Background(), shutdownGrace)
+			_ = s.webhooks.Shutdown(whCtx)
+			whCancel()
+		}
+		if s.jukebox != nil {
+			if err := s.jukebox.Close(); err != nil {
+				s.log.Warn("closing jukebox backend", "error", err)
+			}
+		}
 
 		s.bgWG.Wait()
 
@@ -759,5 +829,5 @@ func (s *Server) Shutdown() {
 func (s *Server) Router() http.Handler {
 	mux := http.NewServeMux()
 	s.registerRoutes(mux)
-	return s.accessLog(cors(mux))
+	return s.accessLog(s.cors(mux))
 }

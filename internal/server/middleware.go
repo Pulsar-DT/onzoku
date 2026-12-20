@@ -2,6 +2,8 @@ package server
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/xml"
 	"fmt"
@@ -13,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pulsar-dt/onzoku/internal/db"
@@ -119,6 +122,88 @@ func (s *Server) trustedProxyPrefixes() []netip.Prefix {
 
 func (s *Server) authClientIP(r *http.Request) string {
 	return clientIPFromRequest(r, s.trustedProxyPrefixes())
+}
+
+func (s *Server) isTrustedProxyRequest(r *http.Request) bool {
+	if r == nil || r.RemoteAddr == "" {
+		return false
+	}
+	trusted := s.trustedProxyPrefixes()
+	if len(trusted) == 0 {
+		return false
+	}
+	remoteHost := r.RemoteAddr
+	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+		remoteHost = host
+	}
+	remoteAddr, err := netip.ParseAddr(strings.TrimSpace(remoteHost))
+	if err != nil {
+		return false
+	}
+	return isTrustedProxyAddr(remoteAddr.Unmap(), trusted)
+}
+
+func (s *Server) requestIsHTTPS(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if r.TLS != nil {
+		return true
+	}
+	if !s.isTrustedProxyRequest(r) {
+		return false
+	}
+	proto := strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Proto"), ",")[0])
+	return strings.EqualFold(proto, "https")
+}
+
+func (s *Server) applyCORSOrigin(w http.ResponseWriter, r *http.Request) {
+	if w == nil {
+		return
+	}
+	h := w.Header()
+	var allowed []string
+	if s != nil && s.config != nil {
+		allowed = s.config.CORSAllowedOrigins
+	}
+	if len(allowed) == 0 {
+		h.Set("Access-Control-Allow-Origin", "*")
+		return
+	}
+	for _, entry := range allowed {
+		if strings.TrimSpace(entry) == "*" {
+			h.Set("Access-Control-Allow-Origin", "*")
+			return
+		}
+	}
+	// Restrictive allow-list configured: responses vary by Origin.
+	hasVaryOrigin := false
+	for _, v := range h.Values("Vary") {
+		for _, part := range strings.Split(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(part), "Origin") {
+				hasVaryOrigin = true
+				break
+			}
+		}
+	}
+	if !hasVaryOrigin {
+		h.Add("Vary", "Origin")
+	}
+	if r == nil {
+		return
+	}
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == "" {
+		return
+	}
+	normOrigin := strings.TrimRight(origin, "/")
+	for _, entry := range allowed {
+		trimmed := strings.TrimRight(strings.TrimSpace(entry), "/")
+		if trimmed != "" && strings.EqualFold(trimmed, normOrigin) {
+			h.Set("Access-Control-Allow-Origin", origin)
+			return
+		}
+	}
 }
 
 func clientIPFromRequest(r *http.Request, trusted []netip.Prefix) string {
@@ -230,7 +315,7 @@ func (s *Server) respondTooManyRequests(w http.ResponseWriter, r *http.Request) 
 		retryAfter = 1
 	}
 	w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
-	w.Header().Set("Access-Control-Allow-Origin", "*")
+	s.applyCORSOrigin(w, r)
 
 	subResp := *subsonic.NewResponse(subsonic.NewError(subsonic.ErrUnauthorized))
 	errResp := types.Response{
@@ -319,6 +404,112 @@ func (s *Server) maybeUpdateLastLogin(userID string) {
 	}(userID)
 }
 
+func (s *Server) authenticateProxyUser(ctx context.Context, r *http.Request) (*db.UserModel, *types.Error) {
+	if s.config == nil || !s.config.ProxyAuthEnabled || !s.isTrustedProxyRequest(r) {
+		return nil, subsonic.NewError(subsonic.ErrMissingParameter)
+	}
+	if strings.TrimSpace(r.Header.Get("Authorization")) != "" {
+		return nil, subsonic.NewError(subsonic.ErrMissingParameter)
+	}
+	headerName := strings.TrimSpace(s.config.ProxyAuthHeader)
+	if headerName == "" {
+		headerName = "Remote-User"
+	}
+	username := strings.TrimSpace(r.Header.Get(headerName))
+	if username == "" {
+		return nil, subsonic.NewError(subsonic.ErrMissingParameter)
+	}
+	if !isValidUsername(username) {
+		return nil, subsonic.NewError(subsonic.ErrWrongCredentials)
+	}
+
+	cacheKey := "auth:user:" + username
+	if s.cache != nil {
+		if val, ok := s.cache.Auth.Get(cacheKey); ok {
+			if u, ok := val.(*db.UserModel); ok && u != nil {
+				return u, nil
+			}
+		}
+	}
+
+	user, dbErr := s.store.Users.GetUserByUsername(ctx, username)
+	if dbErr != nil {
+		s.log.Warn("proxy auth: lookup user", "username", username, "err", dbErr)
+		return nil, subsonic.NewError(subsonic.ErrGeneric)
+	}
+	if user != nil {
+		if s.cache != nil {
+			s.cache.Auth.Set(cacheKey, user)
+		}
+		return user, nil
+	}
+
+	if !s.config.ProxyAuthAutoCreate {
+		return nil, subsonic.NewError(subsonic.ErrWrongCredentials)
+	}
+
+	var rnd [32]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		s.log.Warn("proxy auth: generate random password", "err", err)
+		return nil, subsonic.NewError(subsonic.ErrGeneric)
+	}
+	encPass, err := subsonic.EncryptPassword(hex.EncodeToString(rnd[:]))
+	if err != nil {
+		s.log.Warn("proxy auth: encrypt random password", "err", err)
+		return nil, subsonic.NewError(subsonic.ErrGeneric)
+	}
+
+	libs, libsErr := s.store.Core.GetAllLibraries(ctx)
+	existing, usersErr := s.store.Users.GetAllUsers(ctx)
+
+	now := time.Now()
+	newUser := &db.UserModel{
+		ID:           subsonic.GenerateID(),
+		UserName:     username,
+		Name:         username,
+		Password:     encPass,
+		RoleAdmin:    false,
+		RoleSettings: true,
+		RoleStream:   true,
+		RoleDownload: true,
+		RolePlaylist: true,
+		RoleComment:  true,
+		RoleShare:    true,
+		CreatedAt:    now,
+		UpdatedAt:    now,
+	}
+	if err := s.store.Users.CreateUser(ctx, newUser); err != nil {
+		// Handle concurrent first-request auto-create race cleanly.
+		if raced, rerr := s.store.Users.GetUserByUsername(ctx, username); rerr == nil && raced != nil {
+			if s.cache != nil {
+				s.cache.Auth.Set(cacheKey, raced)
+			}
+			return raced, nil
+		}
+		s.log.Warn("proxy auth: auto-create user", "username", username, "err", err)
+		return nil, subsonic.NewError(subsonic.ErrGeneric)
+	}
+
+	if libsErr == nil && usersErr == nil {
+		for _, l := range libs {
+			if l.UserID != "" {
+				n, err := s.store.Users.CountLibraryAccess(ctx, l.ID)
+				if err != nil || n != len(existing) {
+					continue
+				}
+			}
+			if err := s.store.Users.GrantLibraryAccess(ctx, newUser.ID, l.ID); err != nil {
+				s.log.Warn("proxy auth: grant library", "user", newUser.ID, "lib", l.ID, "err", err)
+			}
+		}
+	}
+	if s.cache != nil {
+		s.cache.Auth.Set(cacheKey, newUser)
+	}
+	s.log.Info("proxy auth: auto-created user", "username", username)
+	return newUser, nil
+}
+
 func (s *Server) authenticated(requiredRole subsonic.Permission, next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
@@ -330,7 +521,8 @@ func (s *Server) authenticated(requiredRole subsonic.Permission, next http.Handl
 		}
 
 		maxBody := int64(1 << 20)
-		if r.URL.Path == "/rest/upload" || r.URL.Path == "/rest/upload.view" {
+		switch r.URL.Path {
+		case "/rest/upload", "/rest/upload.view":
 			uploadMB := s.config.UploadMaxUnpackedMB
 			if uploadMB < s.config.UploadMaxMB {
 				uploadMB = s.config.UploadMaxMB
@@ -339,12 +531,17 @@ func (s *Server) authenticated(requiredRole subsonic.Permission, next http.Handl
 				uploadMB = 100
 			}
 			maxBody = int64(uploadMB+2) << 20
+		case "/rest/onzokuSetCoverArt", "/rest/onzokuSetCoverArt.view", "/api/coverArt":
+			maxBody = 12 << 20
+		case "/rest/onzokuSetAvatar", "/rest/onzokuSetAvatar.view", "/api/avatar":
+			maxBody = 7 << 20
 		}
 		if r.Body != nil {
 			r.Body = http.MaxBytesReader(w, r.Body, maxBody)
 		}
 
-		params, err := subsonic.ParseParams(r)
+		allowProxyAuth := s.config != nil && s.config.ProxyAuthEnabled && s.isTrustedProxyRequest(r)
+		params, err := subsonic.ParseParamsWithOptions(r, allowProxyAuth)
 		if err != nil {
 			s.respond(w, r, subsonic.NewResponse(err))
 			return
@@ -358,6 +555,7 @@ func (s *Server) authenticated(requiredRole subsonic.Permission, next http.Handl
 		r = r.WithContext(ctx)
 
 		var user *db.UserModel
+		proxyAuthenticated := false
 
 		if params.ApiKey != "" {
 			hashed := subsonic.HashAPIKey(params.ApiKey)
@@ -401,6 +599,18 @@ func (s *Server) authenticated(requiredRole subsonic.Permission, next http.Handl
 				}
 				s.cache.Auth.Set(cacheKey, entry)
 			}
+		} else if params.Username == "" {
+			u, perr := s.authenticateProxyUser(ctx, r)
+			if perr != nil {
+				if perr.Code != subsonic.ErrMissingParameter {
+					authLimiter.recordFailure(failKey, time.Now())
+				}
+				s.respondError(w, r, perr)
+				return
+			}
+			user = u
+			params.Username = user.UserName
+			proxyAuthenticated = true
 		} else {
 			cacheKey := "auth:user:" + params.Username
 
@@ -428,7 +638,7 @@ func (s *Server) authenticated(requiredRole subsonic.Permission, next http.Handl
 			return
 		}
 
-		if params.ApiKey == "" && !subsonic.ValidateCredentials(user.Password, params) {
+		if params.ApiKey == "" && !proxyAuthenticated && !subsonic.ValidateCredentials(user.Password, params) {
 			authLimiter.recordFailure(failKey, time.Now())
 			s.respondError(w, r, subsonic.NewError(subsonic.ErrWrongCredentials))
 			return
@@ -465,7 +675,7 @@ type statusWriter struct {
 
 const uiContentSecurityPolicy = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'self'"
 
-func cors(next http.Handler) http.Handler {
+func (s *Server) cors(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
 		h.Set("X-Content-Type-Options", "nosniff")
@@ -473,7 +683,7 @@ func cors(next http.Handler) http.Handler {
 			h.Set("X-Frame-Options", "SAMEORIGIN")
 			h.Set("Referrer-Policy", "no-referrer")
 		}
-		h.Set("Access-Control-Allow-Origin", "*")
+		s.applyCORSOrigin(w, r)
 		h.Set("Access-Control-Allow-Methods", "GET, HEAD, POST, PUT, DELETE, OPTIONS")
 		h.Set("Access-Control-Allow-Headers", "Range, Content-Type, X-Onzoku-Session-Token")
 		h.Set("Access-Control-Expose-Headers", "Accept-Ranges, Content-Range, Content-Length")
@@ -502,6 +712,54 @@ func (w *statusWriter) Flush() {
 	}
 }
 
+type httpMetrics struct {
+	requestsTotal    atomic.Int64
+	requests2xx      atomic.Int64
+	requests3xx      atomic.Int64
+	requests4xx      atomic.Int64
+	requests5xx      atomic.Int64
+	durationNanosSum atomic.Int64
+	bucket10ms       atomic.Int64
+	bucket50ms       atomic.Int64
+	bucket250ms      atomic.Int64
+	bucket1s         atomic.Int64
+	bucket5s         atomic.Int64
+}
+
+func (m *httpMetrics) record(status int, dur time.Duration) {
+	m.requestsTotal.Add(1)
+	switch {
+	case status >= 200 && status < 300:
+		m.requests2xx.Add(1)
+	case status >= 300 && status < 400:
+		m.requests3xx.Add(1)
+	case status >= 400 && status < 500:
+		m.requests4xx.Add(1)
+	case status >= 500:
+		m.requests5xx.Add(1)
+	}
+	if dur < 0 {
+		dur = 0
+	}
+	m.durationNanosSum.Add(dur.Nanoseconds())
+	switch {
+	case dur <= 10*time.Millisecond:
+		m.bucket10ms.Add(1)
+		fallthrough
+	case dur <= 50*time.Millisecond:
+		m.bucket50ms.Add(1)
+		fallthrough
+	case dur <= 250*time.Millisecond:
+		m.bucket250ms.Add(1)
+		fallthrough
+	case dur <= time.Second:
+		m.bucket1s.Add(1)
+		fallthrough
+	case dur <= 5*time.Second:
+		m.bucket5s.Add(1)
+	}
+}
+
 func (s *Server) accessLog(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s.observeRequestPublicBase(r)
@@ -516,13 +774,15 @@ func (s *Server) accessLog(next http.Handler) http.Handler {
 		if status == 0 {
 			status = http.StatusOK
 		}
+		dur := time.Since(start)
+		s.httpMetrics.record(status, dur)
 		s.log.Debug("request",
 			"method", r.Method,
 			"path", accessLogPath(r.URL.Path),
 			"query", accessLogQuery(r),
 			"user", accessLogUser(r),
 			"status", status,
-			"ms", time.Since(start).Milliseconds(),
+			"ms", dur.Milliseconds(),
 		)
 	})
 }

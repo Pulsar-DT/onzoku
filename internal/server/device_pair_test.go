@@ -214,7 +214,8 @@ func TestDevicePairStartDefaultsFormAndHostFallback(t *testing.T) {
 	srv.config.PublicURL = ""
 	router := srv.Router()
 
-	// Start with form body and request host fallback.
+	// Start with form body and request host fallback behind a trusted proxy.
+	srv.config.TrustedProxies = []string{"192.0.2.1"}
 	form := url.Values{}
 	form.Set("deviceName", "Bedroom Shield")
 	req := httptest.NewRequest(http.MethodPost, "http://onzoku.local:4533/rest/onzoku/devicePair/start", strings.NewReader(form.Encode()))
@@ -519,8 +520,9 @@ func TestPairPageHandlerHTMLAndValidation(t *testing.T) {
 		}
 	}
 
-	// Host fallback when PublicURL is empty.
+	// Host fallback when PublicURL is empty behind a trusted proxy.
 	srv.config.PublicURL = ""
+	srv.config.TrustedProxies = []string{"192.0.2.1"}
 	fallbackReq := httptest.NewRequest(http.MethodGet, "http://tv.local:4533/pair/XYZ-234", nil)
 	fallbackReq.Header.Set("X-Forwarded-Proto", "https")
 	fallbackRec := httptest.NewRecorder()

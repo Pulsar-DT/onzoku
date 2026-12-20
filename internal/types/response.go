@@ -93,6 +93,7 @@ type SubsonicResponse struct {
 
 	Podcasts       *Podcasts       `json:"podcasts,omitempty" xml:"podcasts,omitempty"`
 	NewestPodcasts *NewestPodcasts `json:"newestPodcasts,omitempty" xml:"newestPodcasts,omitempty"`
+	PodcastEpisode *PodcastEpisode `json:"podcastEpisode,omitempty" xml:"podcastEpisode,omitempty"`
 
 	Lyrics     *Lyrics     `json:"lyrics,omitempty" xml:"lyrics,omitempty"`
 	LyricsList *LyricsList `json:"lyricsList,omitempty" xml:"lyricsList,omitempty"`

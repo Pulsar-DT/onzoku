@@ -593,30 +593,33 @@ func (m *APIKeyModel) ToAPI(username string) types.TokenInfo {
 }
 
 type PlaylistModel struct {
-	ID        string
-	OwnerID   string
-	Name      string
-	Comment   string
-	Public    bool
-	Path      string
-	Sync      bool
-	Duration  float64
-	SongCount int
-	Size      int64
-	CreatedAt sql.NullTime
-	UpdatedAt sql.NullTime
-	OwnerName string
+	ID           string
+	OwnerID      string
+	Name         string
+	Comment      string
+	Public       bool
+	Path         string
+	Sync         bool
+	SourcePath   sql.NullString
+	Duration     float64
+	SongCount    int
+	Size         int64
+	CreatedAt    sql.NullTime
+	UpdatedAt    sql.NullTime
+	OwnerName    string
+	AllowedUsers []string
 }
 
 func (m *PlaylistModel) ToAPI() types.Playlist {
 	p := types.Playlist{
-		ID:        m.ID,
-		Name:      m.Name,
-		Comment:   m.Comment,
-		Owner:     m.OwnerName,
-		Public:    m.Public,
-		SongCount: m.SongCount,
-		Duration:  int(m.Duration),
+		ID:          m.ID,
+		Name:        m.Name,
+		Comment:     m.Comment,
+		Owner:       m.OwnerName,
+		Public:      m.Public,
+		SongCount:   m.SongCount,
+		Duration:    int(m.Duration),
+		AllowedUser: m.AllowedUsers,
 	}
 
 	if m.CreatedAt.Valid {

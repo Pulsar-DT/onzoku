@@ -14,6 +14,7 @@ import (
 	"github.com/pulsar-dt/onzoku/internal/db"
 	"github.com/pulsar-dt/onzoku/internal/subsonic"
 	"github.com/pulsar-dt/onzoku/internal/types"
+	"github.com/pulsar-dt/onzoku/internal/webhooks"
 )
 
 var sharedSessionSSEPingInterval = 20 * time.Second
@@ -124,6 +125,14 @@ func (s *Server) onzokuSessionsCreateHandler(w http.ResponseWriter, r *http.Requ
 	if err != nil {
 		writeSessionError(w, err)
 		return
+	}
+	if s.webhooks != nil {
+		s.webhooks.Emit(webhooks.EventSessionCreated, map[string]any{
+			"sessionId": sess.ID,
+			"joinCode":  sess.JoinCode,
+			"owner":     sess.OwnerUsername,
+			"name":      sess.Name,
+		})
 	}
 	writeOnzokuJSON(w, http.StatusOK, map[string]any{
 		"session":     s.decorateSessionPublicURL(sess),
@@ -612,6 +621,9 @@ func (s *Server) onzokuSessionsGuestLeaveHandler(w http.ResponseWriter, r *http.
 }
 
 func (s *Server) onzokuSessionsGuestStreamHandler(w http.ResponseWriter, r *http.Request) {
+	s.activeStreams.Add(1)
+	defer s.activeStreams.Add(-1)
+
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		writeOnzokuError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
@@ -996,6 +1008,9 @@ func (s *Server) onzokuSessionsPeerTrackHandler(w http.ResponseWriter, r *http.R
 }
 
 func (s *Server) onzokuSessionsPeerStreamHandler(w http.ResponseWriter, r *http.Request) {
+	s.activeStreams.Add(1)
+	defer s.activeStreams.Add(-1)
+
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		writeOnzokuError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return

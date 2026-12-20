@@ -630,3 +630,270 @@ func (r *TrackRepo) ListPlaylistTrackCandidates(ctx context.Context, userID stri
 	}
 	return out, nil
 }
+
+// DecadeStat holds a decade (e.g. 1990, 2000) and the number of visible tracks in that decade.
+type DecadeStat struct {
+	Decade int
+	Count  int
+}
+
+// CountVisibleTracks returns the total number of tracks visible to userID.
+func (r *TrackRepo) CountVisibleTracks(ctx context.Context, userID string) (int, error) {
+	var total int
+	err := r.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM media_file WHERE library_id`+userLibAccess,
+		userID,
+	).Scan(&total)
+	if err != nil {
+		return 0, fmt.Errorf("count visible tracks: %w", err)
+	}
+	return total, nil
+}
+
+// GetTracksByRecordingMBIDs returns visible tracks whose MusicBrainz recording ID is in mbids.
+func (r *TrackRepo) GetTracksByRecordingMBIDs(ctx context.Context, userID string, mbids []string) ([]*TrackModel, error) {
+	if len(mbids) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]struct{}, len(mbids))
+	uniq := make([]string, 0, len(mbids))
+	for _, id := range mbids {
+		if id = strings.TrimSpace(id); id != "" {
+			if _, ok := seen[id]; !ok {
+				seen[id] = struct{}{}
+				uniq = append(uniq, id)
+			}
+		}
+	}
+	if len(uniq) == 0 {
+		return nil, nil
+	}
+	ph := make([]string, len(uniq))
+	args := make([]any, 0, len(uniq)+2)
+	args = append(args, userID)
+	for i, id := range uniq {
+		ph[i] = "?"
+		args = append(args, id)
+	}
+	args = append(args, userID)
+	query := queryGetTrackBase + ` WHERE t.mbz_recording_id IN (` + strings.Join(ph, ",") + `) AND t.library_id` + userLibAccess + ` ORDER BY t.id ASC`
+	return r.scanTracks(ctx, query, args...)
+}
+
+// GetTracksByLowerTitles returns visible tracks matching any lowercase title in lowerTitles.
+func (r *TrackRepo) GetTracksByLowerTitles(ctx context.Context, userID string, lowerTitles []string, limit int) ([]*TrackModel, error) {
+	if len(lowerTitles) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]struct{}, len(lowerTitles))
+	uniq := make([]string, 0, len(lowerTitles))
+	for _, title := range lowerTitles {
+		if title = strings.ToLower(strings.TrimSpace(title)); title != "" {
+			if _, ok := seen[title]; !ok {
+				seen[title] = struct{}{}
+				uniq = append(uniq, title)
+			}
+		}
+	}
+	if len(uniq) == 0 {
+		return nil, nil
+	}
+	if len(uniq) > 200 {
+		uniq = uniq[:200]
+	}
+	ph := make([]string, len(uniq))
+	args := make([]any, 0, len(uniq)+3)
+	args = append(args, userID)
+	for i, title := range uniq {
+		ph[i] = "?"
+		args = append(args, title)
+	}
+	args = append(args, userID)
+	query := queryGetTrackBase + ` WHERE LOWER(t.title) IN (` + strings.Join(ph, ",") + `) AND t.library_id` + userLibAccess + ` ORDER BY t.id ASC`
+	if limit > 0 {
+		query += ` LIMIT ?`
+		args = append(args, limit)
+	}
+	return r.scanTracks(ctx, query, args...)
+}
+
+// GetSimilarTrackCandidates fetches a bounded candidate pool of visible tracks sharing at least
+// one similarity signal (genre, artist, album, BPM window, year window, or user interaction)
+// with anchor, avoiding a full-catalog scan.
+func (r *TrackRepo) GetSimilarTrackCandidates(ctx context.Context, userID string, anchor *TrackModel, limit int) ([]*TrackModel, error) {
+	if anchor == nil || limit <= 0 {
+		return nil, nil
+	}
+	var conds []string
+	args := []any{userID, anchor.ID, userID}
+
+	if g := strings.TrimSpace(anchor.Genre); g != "" {
+		conds = append(conds, `LOWER(t.genre) = ?`)
+		args = append(args, strings.ToLower(g))
+	}
+	if anchor.ArtistID.Valid && anchor.ArtistID.String != "" {
+		conds = append(conds, `t.artist_id = ?`)
+		args = append(args, anchor.ArtistID.String)
+	}
+	if anchor.AlbumID.Valid && anchor.AlbumID.String != "" {
+		conds = append(conds, `t.album_id = ?`)
+		args = append(args, anchor.AlbumID.String)
+	}
+	if anchor.BPM > 0 {
+		conds = append(conds, `(t.bpm BETWEEN ? AND ?)`)
+		args = append(args, anchor.BPM-20, anchor.BPM+20)
+	}
+	if anchor.Year > 0 {
+		conds = append(conds, `(t.year BETWEEN ? AND ?)`)
+		args = append(args, anchor.Year-15, anchor.Year+15)
+	}
+	if anchor.StarredAt.Valid {
+		conds = append(conds, `s.starred_at IS NOT NULL`)
+	}
+	if anchor.UserRating > 0 {
+		minR := anchor.UserRating - 2
+		if minR < 1 {
+			minR = 1
+		}
+		maxR := anchor.UserRating + 2
+		if maxR > 5 {
+			maxR = 5
+		}
+		conds = append(conds, `(s.rating BETWEEN ? AND ?)`)
+		args = append(args, minR, maxR)
+	}
+	if anchor.PlayCount > 0 {
+		conds = append(conds, `s.play_count > 0`)
+	}
+
+	query := queryGetTrackBase + ` WHERE t.id <> ? AND t.library_id` + userLibAccess
+	if len(conds) > 0 {
+		query += ` AND (` + strings.Join(conds, ` OR `) + `)`
+	}
+	query += ` ORDER BY t.sort_title ASC, t.id ASC LIMIT ?`
+	args = append(args, limit)
+	return r.scanTracks(ctx, query, args...)
+}
+
+// GetStarredTracksBounded returns up to limit starred visible tracks ordered by starred_at DESC, id ASC.
+func (r *TrackRepo) GetStarredTracksBounded(ctx context.Context, userID string, limit int) ([]*TrackModel, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	query := queryGetTrackBase + `
+		WHERE s.starred_at IS NOT NULL
+		  AND t.library_id` + userLibAccess + `
+		ORDER BY s.starred_at DESC, t.id ASC
+		LIMIT ?`
+	return r.scanTracks(ctx, query, userID, userID, limit)
+}
+
+// GetRecentlyPlayedTracks returns up to limit visible tracks with a play_date, newest first.
+func (r *TrackRepo) GetRecentlyPlayedTracks(ctx context.Context, userID string, limit int) ([]*TrackModel, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	query := queryGetTrackBase + `
+		WHERE s.play_date IS NOT NULL
+		  AND t.library_id` + userLibAccess + `
+		ORDER BY s.play_date DESC, t.id ASC
+		LIMIT ?`
+	return r.scanTracks(ctx, query, userID, userID, limit)
+}
+
+// GetForgottenFavoriteTracks returns visible tracks played before cutoff that the user liked or played repeatedly.
+func (r *TrackRepo) GetForgottenFavoriteTracks(ctx context.Context, userID string, cutoff time.Time, limit int) ([]*TrackModel, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	query := queryGetTrackBase + `
+		WHERE s.play_date IS NOT NULL
+		  AND s.play_date < ?
+		  AND (IFNULL(s.play_count, 0) >= 2 OR s.starred_at IS NOT NULL OR IFNULL(s.rating, 0) >= 4)
+		  AND t.library_id` + userLibAccess + `
+		ORDER BY s.play_date ASC, s.play_count DESC, t.id ASC
+		LIMIT ?`
+	return r.scanTracks(ctx, query, userID, cutoff, userID, limit)
+}
+
+// GetUnplayedTracks returns up to limit visible tracks that userID has never played.
+func (r *TrackRepo) GetUnplayedTracks(ctx context.Context, userID string, limit int) ([]*TrackModel, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	query := queryGetTrackBase + `
+		WHERE (s.play_count IS NULL OR s.play_count = 0)
+		  AND t.library_id` + userLibAccess + `
+		ORDER BY t.sort_title ASC, t.id ASC
+		LIMIT ?`
+	return r.scanTracks(ctx, query, userID, userID, limit)
+}
+
+// GetRecentlyAddedTracks returns up to limit newest visible tracks by created_at DESC, id ASC.
+func (r *TrackRepo) GetRecentlyAddedTracks(ctx context.Context, userID string, limit int) ([]*TrackModel, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	query := queryGetTrackBase + `
+		WHERE t.created_at IS NOT NULL
+		  AND t.library_id` + userLibAccess + `
+		ORDER BY t.created_at DESC, t.id ASC
+		LIMIT ?`
+	return r.scanTracks(ctx, query, userID, userID, limit)
+}
+
+// GetDecadeStats returns visible track counts grouped by decade between 1900 and maxYear.
+func (r *TrackRepo) GetDecadeStats(ctx context.Context, userID string, maxYear int) ([]DecadeStat, error) {
+	query := `
+		SELECT (year / 10) * 10, COUNT(*)
+		FROM media_file
+		WHERE library_id` + userLibAccess + `
+		  AND year >= 1900 AND year <= ?
+		GROUP BY (year / 10) * 10
+		ORDER BY (year / 10) * 10 ASC`
+	rows, err := r.db.QueryContext(ctx, query, userID, maxYear)
+	if err != nil {
+		return nil, fmt.Errorf("get decade stats: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var out []DecadeStat
+	for rows.Next() {
+		var d DecadeStat
+		if err := rows.Scan(&d.Decade, &d.Count); err != nil {
+			return nil, fmt.Errorf("scan decade stat: %w", err)
+		}
+		out = append(out, d)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// GetTracksByYearRange returns up to limit visible tracks with minYear <= year <= maxYear.
+func (r *TrackRepo) GetTracksByYearRange(ctx context.Context, userID string, minYear, maxYear, limit int) ([]*TrackModel, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	query := queryGetTrackBase + `
+		WHERE t.year >= ? AND t.year <= ?
+		  AND t.library_id` + userLibAccess + `
+		ORDER BY t.sort_title ASC, t.id ASC
+		LIMIT ?`
+	return r.scanTracks(ctx, query, userID, minYear, maxYear, userID, limit)
+}
+
+// GetTracksWithMoods returns up to limit visible tracks that have at least one mood tag.
+func (r *TrackRepo) GetTracksWithMoods(ctx context.Context, userID string, limit int) ([]*TrackModel, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	query := queryGetTrackBase + `
+		WHERE t.moods_json IS NOT NULL
+		  AND t.moods_json <> ''
+		  AND t.moods_json <> '[]'
+		  AND t.library_id` + userLibAccess + `
+		ORDER BY t.sort_title ASC, t.id ASC
+		LIMIT ?`
+	return r.scanTracks(ctx, query, userID, userID, limit)
+}

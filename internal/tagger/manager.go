@@ -487,14 +487,58 @@ type applyOutput struct {
 	Moved        []movedFile `json:"moved"`
 }
 
-// EnqueueUpload creates a queue item for uploaded files and runs identification asynchronously.
+type searchInput struct {
+	Files             []string    `json:"files"`
+	CurrentTags       []TrackTags `json:"currentTags,omitempty"`
+	Artist            string      `json:"artist,omitempty"`
+	Album             string      `json:"album,omitempty"`
+	Title             string      `json:"title,omitempty"`
+	Query             string      `json:"query,omitempty"`
+	ReleaseID         string      `json:"releaseId,omitempty"`
+	RecordingID       string      `json:"recordingId,omitempty"`
+	Limit             int         `json:"limit,omitempty"`
+	PathTemplate      string      `json:"pathTemplate"`
+	SingletonTemplate string      `json:"singletonTemplate"`
+}
+
+type searchOutput struct {
+	Candidates []Candidate `json:"candidates"`
+}
+
+// EnqueueUpload creates a single queue item for uploaded files and runs identification asynchronously.
 // If the top candidate meets AutoApplyThreshold and ReviewAll is false, tags are auto-applied.
 func (m *Manager) EnqueueUpload(ctx context.Context, libraryID int, sourceDir string, files []string) (*QueueItem, error) {
 	if len(files) == 0 {
 		return nil, errors.New("no files provided")
 	}
+	return m.enqueueUploadCluster(ctx, libraryID, sourceDir, files, "")
+}
 
-	item, err := m.createQueueItem(libraryID, sourceDir, files)
+// EnqueueUploadClustered splits uploaded files into Picard-style album and singleton clusters
+// via ClusterFilesWithRoot and enqueues one QueueItem per cluster.
+func (m *Manager) EnqueueUploadClustered(ctx context.Context, libraryID int, sourceDir string, files []string) ([]*QueueItem, error) {
+	if len(files) == 0 {
+		return nil, errors.New("no files provided")
+	}
+
+	clusters := ClusterFilesWithRoot(sourceDir, files)
+	if len(clusters) == 0 {
+		return nil, errors.New("no files provided")
+	}
+
+	items := make([]*QueueItem, 0, len(clusters))
+	for _, cl := range clusters {
+		item, err := m.enqueueUploadCluster(ctx, libraryID, sourceDir, cl.Files, cl.Label)
+		if err != nil {
+			return items, err
+		}
+		items = append(items, item)
+	}
+	return items, nil
+}
+
+func (m *Manager) enqueueUploadCluster(_ context.Context, libraryID int, sourceDir string, files []string, label string) (*QueueItem, error) {
+	item, err := m.createQueueItemWithOpts(libraryID, sourceDir, files, false, strings.TrimSpace(label))
 	if err != nil {
 		return nil, err
 	}
@@ -557,6 +601,161 @@ func (m *Manager) EnqueueUpload(ctx context.Context, libraryID int, sourceDir st
 	}()
 
 	return &item, nil
+}
+
+// Reidentify re-runs identification on an existing queue item. When splitSingles is true
+// and the item contains multiple files, it replaces the multi-file queue item with one
+// singleton QueueItem per file and identifies each asynchronously.
+func (m *Manager) Reidentify(ctx context.Context, queueID string, splitSingles bool) ([]*QueueItem, error) {
+	queueID = strings.TrimSpace(queueID)
+	if queueID == "" {
+		return nil, errors.New("queueId is required")
+	}
+
+	m.mu.RLock()
+	installing := m.installing
+	m.mu.RUnlock()
+	if installing {
+		return nil, errors.New("beets installation is in progress")
+	}
+	if venvExists, ver := m.probeInstalledVersion(ctx); !venvExists || ver == "" {
+		return nil, errors.New("beets is not installed")
+	}
+
+	type identifyJob struct {
+		id        string
+		libraryID int
+		sourceDir string
+		files     []string
+	}
+
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return nil, errors.New("tagger manager is closed")
+	}
+	idx := -1
+	for i, it := range m.queue {
+		if it.ID == queueID {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("queue item %q not found", queueID)
+	}
+	orig := m.queue[idx]
+	if orig.Status == QueueStatusApplied {
+		m.mu.Unlock()
+		return nil, errors.New("cannot re-identify an already applied queue item")
+	}
+	if orig.Status == QueueStatusIdentifying {
+		m.mu.Unlock()
+		return nil, errors.New("queue item is already being identified")
+	}
+	if len(orig.Files) == 0 {
+		m.mu.Unlock()
+		return nil, errors.New("queue item has no files")
+	}
+
+	now := time.Now().UTC()
+	var (
+		resultItems []*QueueItem
+		jobs        []identifyJob
+	)
+
+	if splitSingles && len(orig.Files) > 1 {
+		newItems := make([]*QueueItem, 0, len(orig.Files))
+		for _, f := range orig.Files {
+			label := strings.TrimSuffix(filepath.Base(f), filepath.Ext(f))
+			if cls := ClusterFilesWithRoot(orig.SourceDir, []string{f}); len(cls) > 0 && cls[0].Label != "" {
+				label = cls[0].Label
+			}
+			single := &QueueItem{
+				ID:            newQueueID(),
+				CreatedAt:     now,
+				UpdatedAt:     now,
+				Status:        QueueStatusIdentifying,
+				LibraryID:     orig.LibraryID,
+				SourceDir:     orig.SourceDir,
+				IsLibraryItem: orig.IsLibraryItem,
+				Label:         label,
+				Files:         []string{f},
+			}
+			newItems = append(newItems, single)
+			cp := cloneQueueItem(single)
+			resultItems = append(resultItems, &cp)
+			jobs = append(jobs, identifyJob{
+				id:        single.ID,
+				libraryID: single.LibraryID,
+				sourceDir: single.SourceDir,
+				files:     []string{f},
+			})
+		}
+
+		replaced := make([]*QueueItem, 0, len(m.queue)-1+len(newItems))
+		replaced = append(replaced, m.queue[:idx]...)
+		replaced = append(replaced, newItems...)
+		replaced = append(replaced, m.queue[idx+1:]...)
+		m.queue = replaced
+	} else {
+		orig.Status = QueueStatusIdentifying
+		orig.Candidates = nil
+		orig.SelectedCandidateID = ""
+		orig.Error = ""
+		orig.UpdatedAt = now
+		cp := cloneQueueItem(orig)
+		resultItems = append(resultItems, &cp)
+		jobs = append(jobs, identifyJob{
+			id:        orig.ID,
+			libraryID: orig.LibraryID,
+			sourceDir: orig.SourceDir,
+			files:     append([]string(nil), orig.Files...),
+		})
+	}
+
+	if err := m.saveQueueLocked(); err != nil {
+		m.mu.Unlock()
+		return nil, err
+	}
+
+	m.wg.Add(len(jobs))
+	m.mu.Unlock()
+
+	for _, job := range jobs {
+		job := job
+		go func() {
+			defer m.wg.Done()
+			bgCtx, cancel := context.WithTimeout(m.ctx, 5*time.Minute)
+			defer cancel()
+
+			out, idErr := m.runIdentify(bgCtx, job.sourceDir, job.files)
+			if idErr != nil {
+				m.logger.Warn("tagger re-identification failed", "queueId", job.id, "libraryId", job.libraryID, "err", idErr)
+				m.setQueueError(job.id, idErr)
+				return
+			}
+
+			m.mu.Lock()
+			qItem := m.findQueueItemLocked(job.id)
+			if qItem == nil {
+				m.mu.Unlock()
+				return
+			}
+			qItem.CurrentTags = out.CurrentTags
+			qItem.Candidates = out.Candidates
+			qItem.Status = QueueStatusPendingReview
+			qItem.Error = ""
+			qItem.UpdatedAt = time.Now().UTC()
+			if err := m.saveQueueLocked(); err != nil {
+				m.logger.Error("failed to save tagger queue", "err", err)
+			}
+			m.mu.Unlock()
+		}()
+	}
+
+	return resultItems, nil
 }
 
 // EnqueueLibrary creates a library-sourced queue item for existing library files and runs
@@ -805,6 +1004,214 @@ func (m *Manager) Delete(id string) error {
 	}
 	m.queue = append(m.queue[:idx], m.queue[idx+1:]...)
 	return m.saveQueueLocked()
+}
+
+// SearchCandidates runs an interactive MusicBrainz search or direct MBID lookup
+// against the files of an existing queue item without mutating queue state.
+func (m *Manager) SearchCandidates(ctx context.Context, req SearchRequest) ([]Candidate, error) {
+	queueID := strings.TrimSpace(req.QueueID)
+	if queueID == "" {
+		return nil, errors.New("queueId is required")
+	}
+
+	artist := strings.TrimSpace(req.Artist)
+	album := strings.TrimSpace(req.Album)
+	title := strings.TrimSpace(req.Title)
+	query := strings.TrimSpace(req.Query)
+	releaseID := strings.TrimSpace(req.ReleaseID)
+	recordingID := strings.TrimSpace(req.RecordingID)
+	if artist == "" && album == "" && title == "" && query == "" && releaseID == "" && recordingID == "" {
+		return nil, errors.New("search query or MBID is required")
+	}
+
+	m.mu.RLock()
+	installing := m.installing
+	qItem := m.findQueueItemLocked(queueID)
+	if qItem == nil {
+		m.mu.RUnlock()
+		return nil, fmt.Errorf("queue item %q not found", queueID)
+	}
+	itemSnap := cloneQueueItem(qItem)
+	m.mu.RUnlock()
+
+	if installing {
+		return nil, errors.New("beets installation is in progress")
+	}
+	if venvExists, ver := m.probeInstalledVersion(ctx); !venvExists || ver == "" {
+		return nil, errors.New("beets is not installed")
+	}
+
+	limit := req.Limit
+	if limit <= 0 {
+		limit = 15
+	} else if limit > 25 {
+		limit = 25
+	}
+
+	out, err := m.runSearch(ctx, searchInput{
+		Files:       itemSnap.Files,
+		CurrentTags: itemSnap.CurrentTags,
+		Artist:      artist,
+		Album:       album,
+		Title:       title,
+		Query:       query,
+		ReleaseID:   releaseID,
+		RecordingID: recordingID,
+		Limit:       limit,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if out.Candidates == nil {
+		return []Candidate{}, nil
+	}
+	return out.Candidates, nil
+}
+
+// AttachCandidate attaches a manually searched or directly looked-up MusicBrainz
+// candidate to a queue item, prepending or updating it at index 0 and selecting it.
+func (m *Manager) AttachCandidate(ctx context.Context, req AttachCandidateRequest) (*QueueItem, *Candidate, error) {
+	queueID := strings.TrimSpace(req.QueueID)
+	if queueID == "" {
+		return nil, nil, errors.New("queueId is required")
+	}
+
+	m.mu.RLock()
+	installing := m.installing
+	qItem := m.findQueueItemLocked(queueID)
+	if qItem == nil {
+		m.mu.RUnlock()
+		return nil, nil, fmt.Errorf("queue item %q not found", queueID)
+	}
+	itemSnap := cloneQueueItem(qItem)
+	m.mu.RUnlock()
+
+	if itemSnap.Status == QueueStatusApplied {
+		return nil, nil, errors.New("cannot attach candidate to an already applied queue item")
+	}
+
+	releaseID := strings.TrimSpace(req.ReleaseID)
+	recordingID := strings.TrimSpace(req.RecordingID)
+
+	var attached Candidate
+	if req.Candidate != nil && len(req.Candidate.Tracks) > 0 {
+		attached = cloneCandidate(*req.Candidate)
+		if strings.TrimSpace(attached.ID) == "" {
+			switch {
+			case releaseID != "":
+				attached.ID = releaseID
+			case recordingID != "":
+				attached.ID = recordingID
+			default:
+				attached.ID = "manual-" + newQueueID()
+			}
+		}
+	} else if releaseID != "" || recordingID != "" || (req.Candidate != nil && strings.TrimSpace(req.Candidate.ID) != "") {
+		if installing {
+			return nil, nil, errors.New("beets installation is in progress")
+		}
+		if venvExists, ver := m.probeInstalledVersion(ctx); !venvExists || ver == "" {
+			return nil, nil, errors.New("beets is not installed")
+		}
+
+		lookupReleaseID := releaseID
+		lookupRecordingID := recordingID
+		if lookupReleaseID == "" && lookupRecordingID == "" && req.Candidate != nil {
+			lookupReleaseID = strings.TrimSpace(req.Candidate.ID)
+		}
+
+		out, err := m.runSearch(ctx, searchInput{
+			Files:       itemSnap.Files,
+			CurrentTags: itemSnap.CurrentTags,
+			ReleaseID:   lookupReleaseID,
+			RecordingID: lookupRecordingID,
+			Limit:       1,
+		})
+		if err != nil {
+			return nil, nil, err
+		}
+		if len(out.Candidates) == 0 {
+			return nil, nil, errors.New("no matching release or recording found on MusicBrainz")
+		}
+		attached = cloneCandidate(out.Candidates[0])
+	} else {
+		return nil, nil, errors.New("releaseId, recordingId, or candidate is required")
+	}
+
+	m.mu.Lock()
+	target := m.findQueueItemLocked(queueID)
+	if target == nil {
+		m.mu.Unlock()
+		return nil, nil, fmt.Errorf("queue item %q not found", queueID)
+	}
+	if target.Status == QueueStatusApplied {
+		m.mu.Unlock()
+		return nil, nil, errors.New("cannot attach candidate to an already applied queue item")
+	}
+
+	updatedCands := make([]Candidate, 0, len(target.Candidates)+1)
+	updatedCands = append(updatedCands, cloneCandidate(attached))
+	for _, existing := range target.Candidates {
+		if existing.ID == attached.ID {
+			continue
+		}
+		updatedCands = append(updatedCands, existing)
+	}
+	target.Candidates = updatedCands
+	target.SelectedCandidateID = attached.ID
+	if target.Status == QueueStatusError || target.Status == QueueStatusPendingReview {
+		target.Status = QueueStatusPendingReview
+	}
+	target.Error = ""
+	target.UpdatedAt = time.Now().UTC()
+
+	if err := m.saveQueueLocked(); err != nil {
+		m.mu.Unlock()
+		return nil, nil, err
+	}
+	updatedItem := cloneQueueItem(target)
+	attachedCopy := cloneCandidate(attached)
+	m.mu.Unlock()
+
+	return &updatedItem, &attachedCopy, nil
+}
+
+func (m *Manager) runSearch(ctx context.Context, in searchInput) (*searchOutput, error) {
+	helperPath, err := m.ensureHelperScript()
+	if err != nil {
+		return nil, err
+	}
+
+	m.mu.RLock()
+	cfg := m.config
+	runner := m.runner
+	m.mu.RUnlock()
+
+	if strings.TrimSpace(in.PathTemplate) == "" {
+		in.PathTemplate = cfg.PathTemplate
+	}
+	if strings.TrimSpace(in.SingletonTemplate) == "" {
+		in.SingletonTemplate = cfg.SingletonTemplate
+	}
+
+	payload, err := json.Marshal(in)
+	if err != nil {
+		return nil, fmt.Errorf("encode search payload: %w", err)
+	}
+
+	stdout, stderr, runErr := runner.Run(ctx, m.VenvPython(), []string{helperPath, "search"}, payload)
+	if runErr != nil {
+		return nil, errors.New(formatCommandError("search MusicBrainz", stderr, runErr))
+	}
+
+	var out searchOutput
+	if err := json.Unmarshal(stdout, &out); err != nil {
+		return nil, fmt.Errorf("decode search response: %w", err)
+	}
+	if out.Candidates == nil {
+		out.Candidates = []Candidate{}
+	}
+	return &out, nil
 }
 
 func (m *Manager) runIdentify(ctx context.Context, sourceDir string, files []string) (*identifyOutput, error) {
@@ -1159,6 +1566,19 @@ func cloneTrackTags(t TrackTags) TrackTags {
 	return t
 }
 
+func cloneCandidate(c Candidate) Candidate {
+	cc := c
+	if c.Tracks != nil {
+		cc.Tracks = make([]TrackMatch, len(c.Tracks))
+		for j, tm := range c.Tracks {
+			tm.Before = cloneTrackTags(tm.Before)
+			tm.After = cloneTrackTags(tm.After)
+			cc.Tracks[j] = tm
+		}
+	}
+	return cc
+}
+
 func cloneQueueItem(src *QueueItem) QueueItem {
 	cp := *src
 	if src.Files != nil {
@@ -1176,16 +1596,7 @@ func cloneQueueItem(src *QueueItem) QueueItem {
 	if src.Candidates != nil {
 		cp.Candidates = make([]Candidate, len(src.Candidates))
 		for i, c := range src.Candidates {
-			cc := c
-			if c.Tracks != nil {
-				cc.Tracks = make([]TrackMatch, len(c.Tracks))
-				for j, tm := range c.Tracks {
-					tm.Before = cloneTrackTags(tm.Before)
-					tm.After = cloneTrackTags(tm.After)
-					cc.Tracks[j] = tm
-				}
-			}
-			cp.Candidates[i] = cc
+			cp.Candidates[i] = cloneCandidate(c)
 		}
 	}
 	return cp

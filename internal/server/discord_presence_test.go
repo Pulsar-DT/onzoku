@@ -870,7 +870,8 @@ func TestDiscordPresenceFederatedListenAlongPublicCoverAndFallbacks(t *testing.T
 
 	router := srv.Router()
 
-	// 1. Simulate an incoming reverse-proxied request so the server observes the public base URL.
+	// 1. Simulate an incoming reverse-proxied request from a trusted proxy so the server observes the public base URL.
+	srv.config.TrustedProxies = []string{"192.0.2.1"}
 	pingReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:4533/rest/ping.view?u=admin&p=password&v=1.16.1&c=test&f=json", nil)
 	pingReq.Header.Set("X-Forwarded-Host", "music.example.com")
 	pingReq.Header.Set("X-Forwarded-Proto", "https")

@@ -113,6 +113,44 @@ func isRangeProbe(rangeHeader string) bool {
 	return strings.EqualFold(strings.TrimSpace(rangeHeader), "bytes=0-1")
 }
 
+func (s *Server) resolveReplayGainFilter(r *http.Request, track *db.TrackModel) string {
+	if track == nil {
+		return ""
+	}
+	modeRaw := ""
+	if r != nil {
+		if r.Form != nil {
+			modeRaw = strings.TrimSpace(r.Form.Get("replayGain"))
+		}
+		if modeRaw == "" && r.URL != nil {
+			modeRaw = strings.TrimSpace(r.URL.Query().Get("replayGain"))
+		}
+	}
+	if modeRaw == "" && s.config != nil {
+		modeRaw = s.config.TranscodeReplayGain
+	}
+	mode, ok := transcode.ParseReplayGainMode(modeRaw)
+	if !ok || mode == transcode.ReplayGainOff {
+		return ""
+	}
+	preamp := 0.0
+	if s.config != nil {
+		preamp = s.config.TranscodeReplayGainPreamp
+	}
+	opts := transcode.ReplayGainOptions{
+		Mode:            mode,
+		PreampDB:        preamp,
+		PreventClipping: true,
+		TrackGain:       track.RGTrackGain.Float64,
+		TrackPeak:       track.RGTrackPeak.Float64,
+		HasTrackGain:    track.RGTrackGain.Valid,
+		AlbumGain:       track.RGAlbumGain.Float64,
+		AlbumPeak:       track.RGAlbumPeak.Float64,
+		HasAlbumGain:    track.RGAlbumGain.Valid,
+	}
+	return transcode.ReplayGainFilter(opts)
+}
+
 func (s *Server) serveTranscoded(w http.ResponseWriter, r *http.Request, track *db.TrackModel, profile *transcode.Profile) error {
 	ctx := r.Context()
 
@@ -125,10 +163,16 @@ func (s *Server) serveTranscoded(w http.ResponseWriter, r *http.Request, track *
 		}
 	}
 
+	rgFilter := s.resolveReplayGainFilter(r, track)
+	cacheProfileKey := profile.ID
+	if rgFilter != "" {
+		cacheProfileKey = profile.ID + "|rg=" + rgFilter
+	}
+
 	mtime, _ := s.store.Scanner.GetFileMtime(ctx, track.Path)
 	cachePath := ""
 	if seekSec == 0 {
-		if p, err := s.transcoder.cachePathFor(track.ID, mtime, profile.ID, suffix); err == nil {
+		if p, err := s.transcoder.cachePathFor(track.ID, mtime, cacheProfileKey, suffix); err == nil {
 			cachePath = p
 		} else {
 			s.log.Warn("stream: invalid transcode cache path", "id", track.ID, "err", err)
@@ -234,7 +278,7 @@ func (s *Server) serveTranscoded(w http.ResponseWriter, r *http.Request, track *
 			defer encCancel()
 			defer s.transcoder.finishKey(key)
 			defer func() { <-s.transcoder.sem }()
-			err := s.transcoder.encode(encCtx, track.Path, profile, 0, key, io.Discard)
+			err := s.transcoder.encodeWithFilter(encCtx, track.Path, profile, 0, rgFilter, key, io.Discard)
 			if err == nil {
 				s.transcoder.evictAsync()
 			}
@@ -262,14 +306,14 @@ func (s *Server) serveTranscoded(w http.ResponseWriter, r *http.Request, track *
 		w.Header().Set("Accept-Ranges", "none")
 	}
 
-	err := s.encodeToClient(ctx, track, profile, seekSec, cachePath, writeHeaders, w)
+	err := s.encodeToClient(ctx, track, profile, seekSec, rgFilter, cachePath, writeHeaders, w)
 	if err == nil && cachePath != "" {
 		s.transcoder.evictAsync()
 	}
 	return err
 }
 
-func (s *Server) encodeToClient(ctx context.Context, track *db.TrackModel, profile *transcode.Profile, seekSec float64, cachePath string, writeHeaders func(), w http.ResponseWriter) error {
+func (s *Server) encodeToClient(ctx context.Context, track *db.TrackModel, profile *transcode.Profile, seekSec float64, audioFilter string, cachePath string, writeHeaders func(), w http.ResponseWriter) error {
 	if !s.transcoder.ffmpegReady() {
 		return errors.New("ffmpeg not found: " + s.transcoder.ffmpeg)
 	}
@@ -289,7 +333,7 @@ func (s *Server) encodeToClient(ctx context.Context, track *db.TrackModel, profi
 	var encErr error
 	go func() {
 		defer close(done)
-		encErr = s.transcoder.encode(encCtx, track.Path, profile, seekSec, cachePath, pw)
+		encErr = s.transcoder.encodeWithFilter(encCtx, track.Path, profile, seekSec, audioFilter, cachePath, pw)
 		pw.CloseWithError(encErr)
 	}()
 
@@ -409,6 +453,9 @@ func copyWithFlush(w io.Writer, rc *http.ResponseController, src io.Reader, writ
 }
 
 func (s *Server) getTranscodeStreamHandler(w http.ResponseWriter, r *http.Request) {
+	s.activeStreams.Add(1)
+	defer s.activeStreams.Add(-1)
+
 	ctx := r.Context()
 	user := subsonic.UserFromContext(ctx)
 

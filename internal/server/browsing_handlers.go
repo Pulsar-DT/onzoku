@@ -155,6 +155,10 @@ func (s *Server) getIndexesHandler(w http.ResponseWriter, r *http.Request) {
 	for _, k := range keys {
 		list := buckets[k]
 		sort.Slice(list, func(i, j int) bool {
+			ki, kj := strings.ToLower(stripIgnoredArticle(list[i].Name)), strings.ToLower(stripIgnoredArticle(list[j].Name))
+			if ki != kj {
+				return ki < kj
+			}
 			li, lj := strings.ToLower(list[i].Name), strings.ToLower(list[j].Name)
 			if li != lj {
 				return li < lj
@@ -241,7 +245,18 @@ func (s *Server) getGenresHandler(w http.ResponseWriter, r *http.Request) {
 	s.respond(w, r, resp)
 }
 
+func stripIgnoredArticle(name string) string {
+	trimmed := strings.TrimSpace(name)
+	if len(trimmed) > 4 && strings.EqualFold(trimmed[:4], "the ") {
+		if rest := strings.TrimSpace(trimmed[4:]); rest != "" {
+			return rest
+		}
+	}
+	return trimmed
+}
+
 func indexLetter(name string) string {
+	name = stripIgnoredArticle(name)
 	if name == "" {
 		return "#"
 	}
@@ -283,7 +298,19 @@ func (s *Server) getArtistsHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	sort.Strings(keys)
 	for _, k := range keys {
-		indices = append(indices, types.IndexID3{Name: k, Artist: indicesMap[k]})
+		list := indicesMap[k]
+		sort.Slice(list, func(i, j int) bool {
+			ki, kj := strings.ToLower(stripIgnoredArticle(list[i].Name)), strings.ToLower(stripIgnoredArticle(list[j].Name))
+			if ki != kj {
+				return ki < kj
+			}
+			li, lj := strings.ToLower(list[i].Name), strings.ToLower(list[j].Name)
+			if li != lj {
+				return li < lj
+			}
+			return list[i].ID < list[j].ID
+		})
+		indices = append(indices, types.IndexID3{Name: k, Artist: list})
 	}
 
 	resp := subsonic.NewResponse(nil)
@@ -737,6 +764,59 @@ func (s *Server) similarForArtist(ctx context.Context, user *types.User, artistI
 		own = removeID(own, anchorID)
 	}
 
+	if sonicCands, sonicOK := s.sonicSimilarTracksForArtist(ctx, user.ID, artistID, count); sonicOK && len(sonicCands) > 0 {
+		var posSonic []sonicCandidate
+		for _, c := range sonicCands {
+			if c.t == nil || c.t.ID == anchorID {
+				continue
+			}
+			if 1.0-c.distance > 0.1 {
+				posSonic = append(posSonic, c)
+			}
+		}
+		if len(posSonic) > 0 {
+			sonicMix := selectDiverseSonicMix(posSonic, "id:"+artistID, count, nil)
+			seen := make(map[string]struct{}, count+1)
+			if anchorID != "" {
+				seen[anchorID] = struct{}{}
+			}
+			out := make([]types.Child, 0, count)
+			add := func(t *db.TrackModel) {
+				if t == nil || len(out) >= count {
+					return
+				}
+				if _, ok := seen[t.ID]; ok {
+					return
+				}
+				seen[t.ID] = struct{}{}
+				out = append(out, t.ToAPI())
+			}
+
+			// Include a balanced share of the artist's own tracks alongside top sonic centroid neighbors.
+			ownShare := count / 3
+			if ownShare == 0 && count > 1 && len(own) > 0 {
+				ownShare = 1
+			}
+			for i := 0; i < len(own) && i < ownShare; i++ {
+				add(own[i])
+			}
+			for _, c := range sonicMix {
+				add(c.t)
+			}
+			for i := ownShare; i < len(own) && len(out) < count; i++ {
+				add(own[i])
+			}
+			if len(out) < count && len(genres) > 0 {
+				if fill, ferr := s.store.Tracks.GetTracksByGenresExcludingArtist(ctx, user.ID, genres, artistID, count); ferr == nil {
+					for _, t := range fill {
+						add(t)
+					}
+				}
+			}
+			return out, nil
+		}
+	}
+
 	var fill []*db.TrackModel
 	if len(own) < count && len(genres) > 0 {
 		fill, err = s.store.Tracks.GetTracksByGenresExcludingArtist(ctx, user.ID, genres, artistID, count)
@@ -774,9 +854,38 @@ type similarScored struct {
 }
 
 func (s *Server) similarSongsForTrack(ctx context.Context, user *types.User, anchor *db.TrackModel, count int) ([]types.Child, error) {
-	pool, err := s.store.Tracks.GetVisibleTracks(ctx, user.ID)
+	candLimit := count * 12
+	if candLimit < 400 {
+		candLimit = 400
+	}
+	if candLimit > 1000 {
+		candLimit = 1000
+	}
+
+	pool, err := s.store.Tracks.GetSimilarTrackCandidates(ctx, user.ID, anchor, candLimit)
 	if err != nil {
 		return nil, err
+	}
+	seenIDs := make(map[string]struct{}, len(pool)+1)
+	seenIDs[anchor.ID] = struct{}{}
+	for _, t := range pool {
+		seenIDs[t.ID] = struct{}{}
+	}
+
+	// If targeted signals returned fewer candidates than requested, top up with a bounded visible slice.
+	if len(pool) < count {
+		fallbackLimit := count * 4
+		if fallbackLimit < 100 {
+			fallbackLimit = 100
+		}
+		if extra, ferr := s.store.Tracks.GetVisibleTracksPage(ctx, user.ID, fallbackLimit, 0); ferr == nil {
+			for _, t := range extra {
+				if _, ok := seenIDs[t.ID]; !ok {
+					seenIDs[t.ID] = struct{}{}
+					pool = append(pool, t)
+				}
+			}
+		}
 	}
 
 	boosts := make(map[string]float64)
@@ -784,6 +893,38 @@ func (s *Server) similarSongsForTrack(ctx context.Context, user *types.User, anc
 		if sims, serr := s.listenBz.SimilarRecordings(ctx, anchor.MusicBrainzRecordingID); serr != nil {
 			s.log.Debug("getSimilarSongs: listenbrainz similar-recordings", "err", serr)
 		} else if len(sims) > 0 {
+			mbids := make([]string, 0, len(sims))
+			lowerTitles := make([]string, 0, len(sims))
+			for _, sim := range sims {
+				if sim.RecordingMBID != "" {
+					mbids = append(mbids, sim.RecordingMBID)
+				}
+				if sim.RecordingName != "" {
+					lowerTitles = append(lowerTitles, strings.ToLower(strings.TrimSpace(sim.RecordingName)))
+				}
+			}
+			// Pull any ListenBrainz-matched tracks not already in the targeted candidate pool.
+			if len(mbids) > 0 {
+				if matched, merr := s.store.Tracks.GetTracksByRecordingMBIDs(ctx, user.ID, mbids); merr == nil {
+					for _, t := range matched {
+						if _, ok := seenIDs[t.ID]; !ok {
+							seenIDs[t.ID] = struct{}{}
+							pool = append(pool, t)
+						}
+					}
+				}
+			}
+			if len(lowerTitles) > 0 {
+				if matched, merr := s.store.Tracks.GetTracksByLowerTitles(ctx, user.ID, lowerTitles, 200); merr == nil {
+					for _, t := range matched {
+						if _, ok := seenIDs[t.ID]; !ok {
+							seenIDs[t.ID] = struct{}{}
+							pool = append(pool, t)
+						}
+					}
+				}
+			}
+
 			poolMBID := make(map[string]string, len(pool))
 			poolKey := make(map[string]string, len(pool))
 			for _, t := range pool {
@@ -814,6 +955,56 @@ func (s *Server) similarSongsForTrack(ctx context.Context, user *types.User, anc
 			continue
 		}
 		scored = append(scored, similarScored{t, trackSimilarityPrecomputed(anchor, baseGenre, baseArtists, t) + boosts[t.ID]})
+	}
+
+	// Prioritize top sonic neighbors (strictly scoped to user's visible libraries via CorpusCache)
+	// and blend with ListenBrainz and metadata/genre fallbacks.
+	if sonicCands, sonicOK := s.localSonicSimilar(ctx, user.ID, anchor.ID, count); sonicOK && len(sonicCands) > 0 {
+		posSonic := make([]sonicCandidate, 0, len(sonicCands))
+		for _, c := range sonicCands {
+			if c.t == nil || c.t.ID == anchor.ID {
+				continue
+			}
+			sim := 1.0 - c.distance
+			if sim < 0.15 {
+				continue
+			}
+			// Slightly favor tracks corroborated by ListenBrainz similarity as well.
+			if b := boosts[c.t.ID]; b > 0 {
+				adj := c.distance - 0.05
+				if adj < 0 {
+					adj = 0
+				}
+				c.distance = adj
+			}
+			posSonic = append(posSonic, c)
+		}
+		if len(posSonic) > 0 {
+			sonicMix := selectDiverseSonicMix(posSonic, sonicArtistKey(anchor), count, nil)
+			mixedFallback := buildSimilarMix(scored, user.ID+"|"+anchor.ID, count)
+
+			out := make([]types.Child, 0, count)
+			used := make(map[string]struct{}, count+1)
+			used[anchor.ID] = struct{}{}
+			appendTrack := func(t *db.TrackModel) {
+				if t == nil || len(out) >= count {
+					return
+				}
+				if _, ok := used[t.ID]; ok {
+					return
+				}
+				used[t.ID] = struct{}{}
+				out = append(out, t.ToAPI())
+			}
+
+			for _, c := range sonicMix {
+				appendTrack(c.t)
+			}
+			for _, t := range mixedFallback {
+				appendTrack(t)
+			}
+			return out, nil
+		}
 	}
 
 	mixed := buildSimilarMix(scored, user.ID+"|"+anchor.ID, count)
@@ -1154,10 +1345,53 @@ func parseSimilarParams(q url.Values) (int, bool) {
 
 func (s *Server) fillSimilarArtists(ctx context.Context, r *http.Request, user *types.User, a *db.ArtistModel, count int, includeNotPresent bool) []types.ArtistID3 {
 	out := make([]types.ArtistID3, 0, len(a.SimilarArtists))
+	seenIDs := make(map[string]struct{})
+	seenNames := make(map[string]struct{})
+	seenIDs[a.ID] = struct{}{}
+	if norm := strings.ToLower(strings.TrimSpace(a.Name)); norm != "" {
+		seenNames[norm] = struct{}{}
+	}
+
+	// Prioritize artist-level sonic centroid similarity when embeddings are available.
+	if sonicArtists, ok := s.sonicSimilarArtists(ctx, user.ID, a.ID, count); ok {
+		for _, sa := range sonicArtists {
+			if sa == nil {
+				continue
+			}
+			if _, exists := seenIDs[sa.ID]; exists {
+				continue
+			}
+			seenIDs[sa.ID] = struct{}{}
+			if norm := strings.ToLower(strings.TrimSpace(sa.Name)); norm != "" {
+				seenNames[norm] = struct{}{}
+			}
+			out = append(out, s.artistToAPI(ctx, r, user.ID, sa))
+			if count > 0 && len(out) >= count {
+				return out
+			}
+		}
+	}
+
 	for _, n := range a.SimilarArtists {
+		norm := strings.ToLower(strings.TrimSpace(n))
+		if norm != "" {
+			if _, exists := seenNames[norm]; exists {
+				continue
+			}
+		}
 		if sa, err := s.store.Artists.GetArtistByName(ctx, user.ID, n); err == nil && sa != nil {
+			if _, exists := seenIDs[sa.ID]; exists {
+				continue
+			}
+			seenIDs[sa.ID] = struct{}{}
+			if norm != "" {
+				seenNames[norm] = struct{}{}
+			}
 			out = append(out, s.artistToAPI(ctx, r, user.ID, sa))
 		} else if includeNotPresent {
+			if norm != "" {
+				seenNames[norm] = struct{}{}
+			}
 			out = append(out, types.ArtistID3{Name: n})
 		}
 		if count > 0 && len(out) >= count {
@@ -1187,6 +1421,20 @@ func (s *Server) getArtistInfoHandler(w http.ResponseWriter, r *http.Request) {
 	info.MusicBrainzID = a.MusicBrainzArtistID
 	if a.LargeImageURL != "" {
 		info.LargeImageURL = s.artistImageURL(ctx, r, user.ID, a.ID, a.LargeImageURL)
+	}
+	count, includeNotPresent := parseSimilarParams(r.Form)
+	if simID3 := s.fillSimilarArtists(ctx, r, user, a, count, includeNotPresent); len(simID3) > 0 {
+		sim := make([]types.Artist, len(simID3))
+		for i, sa := range simID3 {
+			sim[i] = types.Artist{
+				ID:             sa.ID,
+				Name:           sa.Name,
+				ArtistImageURL: sa.ArtistImageURL,
+				Starred:        sa.Starred,
+				UserRating:     sa.UserRating,
+			}
+		}
+		info.SimilarArtist = sim
 	}
 	s.artistInfo.Enqueue(ctx, a.ID)
 	resp := subsonic.NewResponse(nil)

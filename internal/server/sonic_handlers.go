@@ -224,6 +224,96 @@ func (s *Server) localSonicSimilar(ctx context.Context, userID, anchorID string,
 	return cands, true
 }
 
+func (s *Server) sonicSimilarArtists(ctx context.Context, userID, artistID string, count int) ([]*db.ArtistModel, bool) {
+	if s.store == nil || s.store.Sonic == nil || artistID == "" {
+		return nil, false
+	}
+	trackArtist, err := s.store.Sonic.ListTrackArtistIDsForUser(ctx, userID)
+	if err != nil || len(trackArtist) == 0 {
+		return nil, false
+	}
+	overscan := count
+	if overscan <= 0 {
+		overscan = 20
+	}
+	if overscan < 20 {
+		overscan = 20
+	}
+	hits, ok, err := s.ensureSonicCache().SimilarArtists(ctx, s.store.Sonic, userID, artistID, trackArtist, overscan)
+	if err != nil || !ok || len(hits) == 0 {
+		return nil, false
+	}
+	ids := make([]string, 0, len(hits))
+	for _, h := range hits {
+		if h.Score <= 0 {
+			continue
+		}
+		ids = append(ids, h.ArtistID)
+	}
+	if len(ids) == 0 {
+		return nil, false
+	}
+	byID, err := s.store.Artists.GetArtistsByIDs(ctx, userID, ids)
+	if err != nil || len(byID) == 0 {
+		return nil, false
+	}
+	out := make([]*db.ArtistModel, 0, len(ids))
+	for _, id := range ids {
+		if a := byID[id]; a != nil {
+			out = append(out, a)
+			if count > 0 && len(out) >= count {
+				break
+			}
+		}
+	}
+	return out, len(out) > 0
+}
+
+func (s *Server) sonicSimilarTracksForArtist(ctx context.Context, userID, artistID string, count int) ([]sonicCandidate, bool) {
+	if s.store == nil || s.store.Sonic == nil || artistID == "" || count <= 0 {
+		return nil, false
+	}
+	trackArtist, err := s.store.Sonic.ListTrackArtistIDsForUser(ctx, userID)
+	if err != nil || len(trackArtist) == 0 {
+		return nil, false
+	}
+	overscan := count * 5
+	if overscan < sonicOverscanMin {
+		overscan = sonicOverscanMin
+	}
+	if overscan > maxSonicOverscan {
+		overscan = maxSonicOverscan
+	}
+	hits, ok, err := s.ensureSonicCache().SimilarTracksForArtist(ctx, s.store.Sonic, userID, artistID, trackArtist, overscan, true)
+	if err != nil || !ok || len(hits) == 0 {
+		return nil, false
+	}
+	ids := make([]string, 0, len(hits))
+	for _, h := range hits {
+		ids = append(ids, h.MediaFileID)
+	}
+	tracksByID, err := s.store.Tracks.GetTracksByIDs(ctx, userID, ids)
+	if err != nil || len(tracksByID) == 0 {
+		return nil, false
+	}
+	cands := make([]sonicCandidate, 0, len(hits))
+	for _, h := range hits {
+		t := tracksByID[h.MediaFileID]
+		if t == nil {
+			continue
+		}
+		dist := 1 - h.Score
+		if dist < 0 {
+			dist = 0
+		}
+		cands = append(cands, sonicCandidate{t: t, distance: dist, vec: h.StdEmbedding})
+	}
+	if len(cands) == 0 {
+		return nil, false
+	}
+	return cands, true
+}
+
 func (s *Server) getSonicSimilarTracksHandler(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	user := subsonic.UserFromContext(ctx)

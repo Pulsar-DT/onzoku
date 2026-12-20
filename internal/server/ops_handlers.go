@@ -2,11 +2,19 @@ package server
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
+	"os"
+	"strconv"
 	"strings"
 	"time"
+
+	"github.com/pulsar-dt/onzoku/internal/config"
+	"github.com/pulsar-dt/onzoku/internal/subsonic"
+	"github.com/pulsar-dt/onzoku/internal/types"
 )
 
 const opsCheckTimeout = 2 * time.Second
@@ -110,6 +118,13 @@ func (s *Server) metricsHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	scHits, scMisses, scScopes := s.ensureSonicCache().Stats()
 
+	var outboxPending int64
+	if s.store != nil && s.store.Integrations != nil {
+		if n, err := s.store.Integrations.CountPendingOutbox(ctx); err == nil {
+			outboxPending = n
+		}
+	}
+
 	uptime := 0.0
 	if !s.startedAt.IsZero() {
 		if d := time.Since(s.startedAt).Seconds(); d > 0 {
@@ -140,8 +155,159 @@ func (s *Server) metricsHandler(w http.ResponseWriter, r *http.Request) {
 	writeCounter("onzoku_sonic_cache_hits_total", "Total in-memory sonic corpus cache hits.", scHits)
 	writeCounter("onzoku_sonic_cache_misses_total", "Total in-memory sonic corpus cache misses.", scMisses)
 	writeGauge("onzoku_sonic_cache_scopes", "Number of cached user/global sonic corpus scopes.", scScopes)
+	writeGauge("onzoku_scrobble_outbox_pending", "Number of pending scrobble outbox items awaiting delivery.", outboxPending)
 	writeGauge("onzoku_uptime_seconds", "Server uptime in seconds.", fmt.Sprintf("%.3f", uptime))
+
+	// Otter in-memory cache statistics.
+	if s.cache != nil {
+		type cacheSnapshot struct {
+			name      string
+			hits      int64
+			misses    int64
+			evictions int64
+			ratio     float64
+			size      int
+		}
+		authSt := s.cache.Auth.Stats()
+		metaSt := s.cache.Metadata.Stats()
+		imgSt := s.cache.Images.Stats()
+		caches := []cacheSnapshot{
+			{"auth", authSt.Hits(), authSt.Misses(), authSt.EvictedCount(), authSt.Ratio(), s.cache.Auth.Size()},
+			{"metadata", metaSt.Hits(), metaSt.Misses(), metaSt.EvictedCount(), metaSt.Ratio(), s.cache.Metadata.Size()},
+			{"images", imgSt.Hits(), imgSt.Misses(), imgSt.EvictedCount(), imgSt.Ratio(), s.cache.Images.Size()},
+		}
+		fmt.Fprintf(&b, "# HELP onzoku_cache_hits_total Total in-memory Otter cache hits.\n# TYPE onzoku_cache_hits_total counter\n")
+		for _, c := range caches {
+			fmt.Fprintf(&b, "onzoku_cache_hits_total{cache=%q} %d\n", c.name, c.hits)
+		}
+		fmt.Fprintf(&b, "# HELP onzoku_cache_misses_total Total in-memory Otter cache misses.\n# TYPE onzoku_cache_misses_total counter\n")
+		for _, c := range caches {
+			fmt.Fprintf(&b, "onzoku_cache_misses_total{cache=%q} %d\n", c.name, c.misses)
+		}
+		fmt.Fprintf(&b, "# HELP onzoku_cache_evictions_total Total in-memory Otter cache evictions.\n# TYPE onzoku_cache_evictions_total counter\n")
+		for _, c := range caches {
+			fmt.Fprintf(&b, "onzoku_cache_evictions_total{cache=%q} %d\n", c.name, c.evictions)
+		}
+		fmt.Fprintf(&b, "# HELP onzoku_cache_hit_ratio In-memory Otter cache hit ratio.\n# TYPE onzoku_cache_hit_ratio gauge\n")
+		for _, c := range caches {
+			fmt.Fprintf(&b, "onzoku_cache_hit_ratio{cache=%q} %.6f\n", c.name, c.ratio)
+		}
+		fmt.Fprintf(&b, "# HELP onzoku_cache_size Current number of entries in the in-memory Otter cache.\n# TYPE onzoku_cache_size gauge\n")
+		for _, c := range caches {
+			fmt.Fprintf(&b, "onzoku_cache_size{cache=%q} %d\n", c.name, c.size)
+		}
+	}
+
+	// HTTP request counters and latency histogram.
+	httpTotal := s.httpMetrics.requestsTotal.Load()
+	httpDurSec := float64(s.httpMetrics.durationNanosSum.Load()) / float64(time.Second)
+	writeCounter("onzoku_http_requests_total", "Total HTTP requests served.", httpTotal)
+	fmt.Fprintf(&b, "# HELP onzoku_http_requests_by_status_total Total HTTP requests by status class.\n# TYPE onzoku_http_requests_by_status_total counter\n")
+	fmt.Fprintf(&b, "onzoku_http_requests_by_status_total{status_class=\"2xx\"} %d\n", s.httpMetrics.requests2xx.Load())
+	fmt.Fprintf(&b, "onzoku_http_requests_by_status_total{status_class=\"3xx\"} %d\n", s.httpMetrics.requests3xx.Load())
+	fmt.Fprintf(&b, "onzoku_http_requests_by_status_total{status_class=\"4xx\"} %d\n", s.httpMetrics.requests4xx.Load())
+	fmt.Fprintf(&b, "onzoku_http_requests_by_status_total{status_class=\"5xx\"} %d\n", s.httpMetrics.requests5xx.Load())
+	fmt.Fprintf(&b, "# HELP onzoku_http_request_duration_seconds HTTP request latency in seconds.\n# TYPE onzoku_http_request_duration_seconds histogram\n")
+	fmt.Fprintf(&b, "onzoku_http_request_duration_seconds_bucket{le=\"0.01\"} %d\n", s.httpMetrics.bucket10ms.Load())
+	fmt.Fprintf(&b, "onzoku_http_request_duration_seconds_bucket{le=\"0.05\"} %d\n", s.httpMetrics.bucket50ms.Load())
+	fmt.Fprintf(&b, "onzoku_http_request_duration_seconds_bucket{le=\"0.25\"} %d\n", s.httpMetrics.bucket250ms.Load())
+	fmt.Fprintf(&b, "onzoku_http_request_duration_seconds_bucket{le=\"1\"} %d\n", s.httpMetrics.bucket1s.Load())
+	fmt.Fprintf(&b, "onzoku_http_request_duration_seconds_bucket{le=\"5\"} %d\n", s.httpMetrics.bucket5s.Load())
+	fmt.Fprintf(&b, "onzoku_http_request_duration_seconds_bucket{le=\"+Inf\"} %d\n", httpTotal)
+	fmt.Fprintf(&b, "onzoku_http_request_duration_seconds_sum %.6f\n", httpDurSec)
+	fmt.Fprintf(&b, "onzoku_http_request_duration_seconds_count %d\n", httpTotal)
+
+	// Database pool statistics (write pool and read pool).
+	if s.store != nil && s.store.DB() != nil {
+		type poolStat struct {
+			name  string
+			stats sql.DBStats
+		}
+		pools := []poolStat{{name: "write", stats: s.store.DB().Stats()}}
+		if readDB := s.store.ReadDB(); readDB != nil {
+			pools = append(pools, poolStat{name: "read", stats: readDB.Stats()})
+		}
+		fmt.Fprintf(&b, "# HELP onzoku_db_open_connections Number of established database connections.\n# TYPE onzoku_db_open_connections gauge\n")
+		for _, p := range pools {
+			fmt.Fprintf(&b, "onzoku_db_open_connections{pool=%q} %d\n", p.name, p.stats.OpenConnections)
+		}
+		fmt.Fprintf(&b, "# HELP onzoku_db_in_use_connections Number of database connections currently in use.\n# TYPE onzoku_db_in_use_connections gauge\n")
+		for _, p := range pools {
+			fmt.Fprintf(&b, "onzoku_db_in_use_connections{pool=%q} %d\n", p.name, p.stats.InUse)
+		}
+		fmt.Fprintf(&b, "# HELP onzoku_db_idle_connections Number of idle database connections.\n# TYPE onzoku_db_idle_connections gauge\n")
+		for _, p := range pools {
+			fmt.Fprintf(&b, "onzoku_db_idle_connections{pool=%q} %d\n", p.name, p.stats.Idle)
+		}
+		fmt.Fprintf(&b, "# HELP onzoku_db_wait_count_total Total number of database connections waited for.\n# TYPE onzoku_db_wait_count_total counter\n")
+		for _, p := range pools {
+			fmt.Fprintf(&b, "onzoku_db_wait_count_total{pool=%q} %d\n", p.name, p.stats.WaitCount)
+		}
+		fmt.Fprintf(&b, "# HELP onzoku_db_wait_duration_seconds_total Total time blocked waiting for a database connection.\n# TYPE onzoku_db_wait_duration_seconds_total counter\n")
+		for _, p := range pools {
+			fmt.Fprintf(&b, "onzoku_db_wait_duration_seconds_total{pool=%q} %.6f\n", p.name, p.stats.WaitDuration.Seconds())
+		}
+	}
 
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte(b.String()))
+}
+
+func (s *Server) onzokuAdminBackupHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s == nil || s.store == nil || s.store.DB() == nil {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+		return
+	}
+	if s.config != nil && s.config.DBEngine == config.DBPostgres {
+		s.respondError(w, r, &types.Error{
+			Code:    subsonic.ErrGeneric,
+			Message: "Hot SQLite backup is only available when running with the SQLite database engine.",
+			HelpURL: subsonic.HelpURL,
+		})
+		return
+	}
+
+	// Reserve a unique temporary file path, then remove the empty placeholder because
+	// SQLite VACUUM INTO requires the destination file to not yet exist.
+	tmpFile, err := os.CreateTemp("", "onzoku-backup-*.db")
+	if err != nil {
+		s.log.Warn("admin backup: create temp file", "err", err)
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+		return
+	}
+	tmpPath := tmpFile.Name()
+	_ = tmpFile.Close()
+	_ = os.Remove(tmpPath)
+	defer func() {
+		_ = os.Remove(tmpPath)
+	}()
+
+	if _, err := s.store.DB().ExecContext(r.Context(), `VACUUM INTO ?`, tmpPath); err != nil {
+		s.log.Warn("admin backup: vacuum into failed", "err", err)
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+		return
+	}
+
+	f, err := os.Open(tmpPath)
+	if err != nil {
+		s.log.Warn("admin backup: open snapshot", "err", err)
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+		return
+	}
+	defer func() { _ = f.Close() }()
+
+	filename := fmt.Sprintf("onzoku-backup-%s.db", time.Now().UTC().Format("20060102-150405"))
+	w.Header().Set("Content-Type", "application/x-sqlite3")
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename=%q`, filename))
+	w.Header().Set("Cache-Control", "no-store")
+	if info, err := f.Stat(); err == nil {
+		w.Header().Set("Content-Length", strconv.FormatInt(info.Size(), 10))
+	}
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.Copy(w, f)
 }

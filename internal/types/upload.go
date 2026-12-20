@@ -20,8 +20,9 @@ type UploadSkipped struct {
 }
 
 type UploadResult struct {
-	Uploads       []Upload        `json:"upload,omitempty" xml:"upload"`
-	Skipped       []UploadSkipped `json:"skipped,omitempty" xml:"skipped"`
-	TaggerStatus  string          `json:"taggerStatus,omitempty" xml:"taggerStatus,attr,omitempty"`
-	TaggerQueueID string          `json:"taggerQueueId,omitempty" xml:"taggerQueueId,attr,omitempty"`
+	Uploads        []Upload        `json:"upload,omitempty" xml:"upload"`
+	Skipped        []UploadSkipped `json:"skipped,omitempty" xml:"skipped"`
+	TaggerStatus   string          `json:"taggerStatus,omitempty" xml:"taggerStatus,attr,omitempty"`
+	TaggerQueueID  string          `json:"taggerQueueId,omitempty" xml:"taggerQueueId,attr,omitempty"`
+	TaggerQueueIDs []string        `json:"taggerQueueIds,omitempty" xml:"taggerQueueIds,omitempty"`
 }

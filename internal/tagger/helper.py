@@ -5,20 +5,24 @@ Reads a JSON payload from stdin and writes a JSON response to stdout.
 All diagnostic output goes to stderr so stdout always contains clean JSON.
 
 Commands:
-    identify - Read current tags and query beets autotagger for match candidates.
+    identify - Read current tags and query AcoustID / MusicBrainz / beets autotagger for match candidates.
+    search   - Run interactive MusicBrainz search or direct release/recording MBID lookup.
     apply    - Write tags via mediafile, optionally embed cover art and organize files.
 """
 
 from __future__ import annotations
 
 import contextlib
+from difflib import SequenceMatcher
 import json
 import os
 import re
 import shutil
 import sys
+import time
 import traceback
 from typing import Any
+import unicodedata
 
 MAX_COVER_ART_BYTES = 10 * 1024 * 1024  # 10 MB
 COVER_ART_TIMEOUT_SECONDS = 10
@@ -27,9 +31,30 @@ DEFAULT_PATH_TEMPLATE = "$albumartist/$album ($year)/$track - $title"
 DEFAULT_SINGLETON_TEMPLATE = "$artist/$title"
 ARTIST_SEPARATOR = "; "
 
+USER_AGENT = "Onzoku/1.0 (+https://github.com/Pulsar-DT/onzoku)"
+MB_API_BASE = "https://musicbrainz.org/ws/2"
+MB_HTTP_TIMEOUT_SECONDS = 10
+ACOUSTID_RATE_LIMIT_SECONDS = 0.35
+MB_RATE_LIMIT_SECONDS = 1.05
+DEFAULT_ACOUSTID_API_KEY = "1vOwZtEn"
+ACOUSTID_MIN_SCORE = 0.50
+
+GARBAGE_CONFIDENCE_FLOOR = 15.0
+GARBAGE_CONFIDENCE_RELATIVE_FLOOR = 20.0
+GARBAGE_CONFIDENCE_STRONG_THRESHOLD = 40.0
+
+_last_acoustid_ts = 0.0
+_last_mb_ts = 0.0
+
 _UUID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 )
+_MB_URL_RE = re.compile(
+    r"(?:^|/)(release|recording)/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})(?:[/?#]|$)",
+    re.IGNORECASE,
+)
+_FILENAME_DISC_TRACK_RE = re.compile(r"^\s*(\d{1,2})-(\d{1,3})(?:\s|[-–—._)\]])")
+_FILENAME_TRACK_ONLY_RE = re.compile(r"^\s*(?:\[(\d{1,3})\]|(\d{1,3}))(?:\s*[-–—._)\]]\s*|\s+)")
 
 # Explicit multi-artist join tokens that are safe to split when only a combined
 # string is available (never split on '&', ',', or '/' because single artists
@@ -38,6 +63,52 @@ _ARTIST_SPLIT_RE = re.compile(
     r"(?:\s*;\s*|\s+(?:feat\.|ft\.|featuring|×)\s+)",
     re.IGNORECASE,
 )
+
+# Filename hint extraction patterns.
+_LEADING_TRACK_RE = re.compile(
+    r"^\s*(?:\[\d{1,3}\]|\d{1,2}-\d{1,3}|\d{1,3})\s*(?:[-–—._)\]]\s*|\s+(?=\S))"
+)
+_NOISE_SUFFIX_RE = re.compile(
+    r"(?:"
+    r"\s*[\(\[【](?:"
+    r"official\s*(?:music\s*)?video|official\s*m/?v|official\s*audio|"
+    r"music\s*video|lyric\s*video|lyrics?|visualizer|audio|m/?v|mv|"
+    r"hd|4k|hq|flac|mp3|wav|alac|aac|opus|ogg|lossless|hi-?res|web|cd|"
+    r"\d{2,4}\s*kbps|\d{2}\s*bit(?:\s*[-/]\s*\d{2,3}\s*khz)?|"
+    r"youtube|yt-dlp|オリジナル曲?|公式|歌詞付き?|フル|full"
+    r")[\)\]】]"
+    r"|\s*\[[A-Za-z0-9_-]{11}\]"
+    r")+\s*$",
+    re.IGNORECASE,
+)
+_FEAT_INLINE_RE = re.compile(
+    r"\s*(?:[\(\[]\s*(?:feat\.?|ft\.?|featuring)\s*\.?\s*([^\)\]]+?)\s*[\)\]]"
+    r"|\b(?:feat\.?|ft\.?|featuring)\s*\.?\s*(.+?))$",
+    re.IGNORECASE,
+)
+_CJK_SLASH_PIPE_RE = re.compile(r"\s*[⧸／｜]\s*|\s+[|/]\s+")
+_DASH_SPLIT_RE = re.compile(r"\s+[-–—]\s+")
+
+_VARIOUS_ARTISTS_SET = {
+    "various artists",
+    "various",
+    "va",
+    "v.a.",
+    "v/a",
+    "compilation",
+}
+
+_PENALIZED_SECONDARY_TYPES = {
+    "compilation",
+    "dj-mix",
+    "mixtape/street",
+    "live",
+    "remix",
+    "interview",
+    "audio drama",
+    "spokenword",
+    "demo",
+}
 
 
 def _is_trusted_cover_host(host: str) -> bool:
@@ -140,6 +211,580 @@ def _read_mediafile_artists(mf: Any, list_attr: str, str_attr: str) -> list[str]
     if len(list_vals) > 1 or (list_vals and len(str_vals) <= 1):
         return list_vals
     return str_vals
+
+
+def _normalize_text(value: str) -> str:
+    text = unicodedata.normalize("NFKC", value or "")
+    text = " ".join(text.casefold().split())
+    return text.strip()
+
+
+def _strip_feat(text: str) -> tuple[str, str]:
+    """Strip trailing 'feat. ...' / 'ft. ...' / 'featuring ...' from a string.
+
+    Returns (base_text, featured_text). Handles both 'feat. X' and 'feat.X'.
+    """
+    raw = (text or "").strip()
+    if not raw:
+        return "", ""
+    m = _FEAT_INLINE_RE.search(raw)
+    if not m:
+        return raw, ""
+    base = raw[: m.start()].strip(" -–—/|,;")
+    feat = (m.group(1) or m.group(2) or "").strip()
+    if not base:
+        return raw, ""
+    return base, feat
+
+
+def _clean_filename_stem(filename: str) -> str:
+    base = os.path.basename(filename or "")
+    stem = os.path.splitext(base)[0].strip()
+    if not stem:
+        return ""
+    # Strip leading track numbers (avoid stripping 4-digit years like "1984 - Artist").
+    if not re.match(r"^\s*(?:19|20)\d{2}\b", stem):
+        stripped = _LEADING_TRACK_RE.sub("", stem, count=1).strip()
+        if stripped:
+            stem = stripped
+    # Repeatedly strip trailing YouTube/rip noise suffixes.
+    for _ in range(4):
+        nxt = _NOISE_SUFFIX_RE.sub("", stem).strip()
+        if nxt == stem or not nxt:
+            break
+        stem = nxt
+    return stem
+
+
+def parse_filename_hints(filename: str) -> list[dict[str, str]]:
+    """Extract ordered (artist, title) search hints from an audio filename.
+
+    Handles standard 'Artist - Title', yt-dlp / CJK slash & pipe formats like
+    '虚無さん ⧸ ¿？ feat.flower.flac' (U+29F8, U+FF0F, U+FF5C), leading track
+    numbers, and YouTube/rip suffixes.
+    """
+    stem = _clean_filename_stem(filename)
+    if not stem:
+        return []
+
+    hints: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def add_hint(artist: str, title: str, raw_artist: str = "") -> None:
+        a = artist.strip()
+        t = title.strip()
+        ra = (raw_artist or a).strip()
+        if not t and not a:
+            return
+        key = (_normalize_text(a), _normalize_text(t))
+        if key in seen:
+            return
+        seen.add(key)
+        entry: dict[str, str] = {"artist": a, "title": t}
+        if ra and ra != a:
+            entry["raw_artist"] = ra
+        hints.append(entry)
+
+    # 1. CJK / yt-dlp slash & pipe separators: ⧸ (U+29F8), ／ (U+FF0F), ｜ (U+FF5C), ' | ', ' / '
+    slash_parts = [p.strip() for p in _CJK_SLASH_PIPE_RE.split(stem, maxsplit=1) if p.strip()]
+    if len(slash_parts) == 2:
+        left, right = slash_parts
+        left_base, left_feat = _strip_feat(left)
+        right_base, right_feat = _strip_feat(right)
+
+        # In Vocaloid / Japanese YouTube / yt-dlp titles, "Title ⧸ Artist feat.X" is
+        # the overwhelmingly common convention. Only flip primary order if left has
+        # 'feat.' and right does not.
+        if left_feat and not right_feat:
+            add_hint(left_base, right_base or right, raw_artist=left)
+            add_hint(right_base, left_base or left, raw_artist=right)
+        else:
+            add_hint(right_base, left_base or left, raw_artist=right)
+            add_hint(left_base, right_base or right, raw_artist=left)
+        return hints
+
+    # 2. Standard dash separators: ' - ', ' – ', ' — '
+    dash_parts = [p.strip() for p in _DASH_SPLIT_RE.split(stem) if p.strip()]
+    if len(dash_parts) >= 2:
+        left = dash_parts[0]
+        right = " - ".join(dash_parts[1:])
+        left_base, _ = _strip_feat(left)
+        right_base, right_feat = _strip_feat(right)
+
+        # Primary: Artist - Title (also extract feat from title if present).
+        raw_artist = f"{left} feat. {right_feat}".strip() if right_feat else left
+        add_hint(left_base, right_base or right, raw_artist=raw_artist)
+
+        # If 3+ dash segments (e.g. "Artist - Album - Title"), also try first & last.
+        if len(dash_parts) >= 3:
+            last_base, last_feat = _strip_feat(dash_parts[-1])
+            raw_a3 = f"{left} feat. {last_feat}".strip() if last_feat else left
+            add_hint(left_base, last_base or dash_parts[-1], raw_artist=raw_a3)
+
+        # Secondary swapped: Title - Artist (in case filename was inverted).
+        right_art_base, _ = _strip_feat(right)
+        add_hint(right_art_base, left_base or left, raw_artist=right)
+        return hints
+
+    # 3. Fallback: whole cleaned stem as title.
+    title_base, feat = _strip_feat(stem)
+    add_hint(feat, title_base or stem)
+    if feat:
+        add_hint("", title_base or stem)
+    return hints
+
+
+def _is_various_artists(value: str) -> bool:
+    return _normalize_text(value) in _VARIOUS_ARTISTS_SET
+
+
+def _string_similarity(a: str, b: str) -> float:
+    na = _normalize_text(a)
+    nb = _normalize_text(b)
+    if not na or not nb:
+        return 0.0
+    if na == nb:
+        return 1.0
+
+    ratio = SequenceMatcher(None, na, nb).ratio()
+
+    # Also compare compact forms without spaces/punctuation when non-empty.
+    ca = re.sub(r"[\s\-_.'\"!?,:;()\[\]{}]+", "", na)
+    cb = re.sub(r"[\s\-_.'\"!?,:;()\[\]{}]+", "", nb)
+    if ca and cb:
+        if ca == cb:
+            return 0.98
+        ratio = max(ratio, SequenceMatcher(None, ca, cb).ratio())
+
+    # Prefix / substring boost (critical for short stylized names like "¿?" vs "¿?shimon").
+    short, long_s = (na, nb) if len(na) <= len(nb) else (nb, na)
+    if len(short) >= 2 and long_s.startswith(short):
+        prefix_score = 0.78 + 0.17 * (len(short) / len(long_s))
+        ratio = max(ratio, prefix_score)
+    elif len(short) >= 3 and short in long_s:
+        sub_score = 0.70 + 0.18 * (len(short) / len(long_s))
+        ratio = max(ratio, sub_score)
+
+    return min(1.0, max(0.0, ratio))
+
+
+def _artist_similarity(
+    query_artist: str,
+    cand_artists: list[str],
+    raw_query_artist: str = "",
+) -> float:
+    q_base, q_feat = _strip_feat(raw_query_artist or query_artist)
+    if not q_base:
+        q_base = (query_artist or "").strip()
+    if not q_base and not q_feat:
+        return 0.0
+
+    cand_list = [a.strip() for a in (cand_artists or []) if a and a.strip()]
+    if not cand_list:
+        return 0.0
+
+    # Expand candidate list with joined form and feat-stripped forms.
+    cand_forms: list[str] = list(cand_list)
+    if len(cand_list) > 1:
+        cand_forms.append(" ".join(cand_list))
+        cand_forms.append(", ".join(cand_list))
+    for a in list(cand_list):
+        base_a, feat_a = _strip_feat(a)
+        if base_a and base_a != a:
+            cand_forms.append(base_a)
+        if feat_a:
+            cand_forms.append(feat_a)
+
+    # Best match for primary artist.
+    primary_sim = 0.0
+    if q_base:
+        for cf in cand_forms:
+            primary_sim = max(primary_sim, _string_similarity(q_base, cf))
+        # Also test full raw query against joined candidates.
+        if raw_query_artist and raw_query_artist != q_base:
+            for cf in cand_forms:
+                primary_sim = max(primary_sim, _string_similarity(raw_query_artist, cf))
+
+    # Bonus if featured artist also matches one of the candidate artists.
+    if q_feat:
+        feat_sim = 0.0
+        for cf in cand_forms:
+            feat_sim = max(feat_sim, _string_similarity(q_feat, cf))
+        if primary_sim > 0 and feat_sim >= 0.7:
+            primary_sim = min(1.0, primary_sim + 0.08 * feat_sim)
+        elif primary_sim == 0:
+            primary_sim = feat_sim
+
+    return min(1.0, max(0.0, primary_sim))
+
+
+def _duration_score(actual_sec: float, target_sec: float) -> float:
+    if not actual_sec or not target_sec or actual_sec <= 0 or target_sec <= 0:
+        return 0.5
+    diff = abs(float(actual_sec) - float(target_sec))
+    if diff <= 2.0:
+        return 1.0
+    if diff <= 5.0:
+        return 0.95 - (diff - 2.0) * 0.03
+    if diff <= 10.0:
+        return 0.86 - (diff - 5.0) * 0.05
+    if diff <= 20.0:
+        return 0.61 - (diff - 10.0) * 0.035
+    if diff <= 35.0:
+        return 0.26 - (diff - 20.0) * 0.015
+    return 0.0
+
+
+def score_acoustid_confidence(
+    acoustid_score: float,
+    actual_dur: float,
+    matched_dur: float,
+    has_release: bool = True,
+) -> float:
+    """Compute honest confidence (0..100) for an AcoustID fingerprint match.
+
+    A 0.95+ fingerprint match with matching duration (<= 5s diff) scores ~92-99%
+    even when embedded tags are completely empty or romanized.
+    """
+    score = max(0.0, min(1.0, float(acoustid_score or 0.0)))
+    conf = score * 100.0
+
+    if actual_dur and matched_dur and actual_dur > 0 and matched_dur > 0:
+        diff = abs(float(actual_dur) - float(matched_dur))
+        if diff <= 3.0:
+            pass
+        elif diff <= 5.0:
+            conf -= 1.5
+        elif diff <= 10.0:
+            conf -= 5.0
+        elif diff <= 20.0:
+            conf -= 12.0
+        elif diff <= 30.0:
+            conf -= 22.0
+        else:
+            conf -= 35.0
+
+    if not has_release:
+        conf -= 3.0
+
+    return round(max(0.0, min(99.5, conf)), 2)
+
+
+def score_metadata_confidence(
+    query_title: str,
+    query_artist: str,
+    cand_title: str,
+    cand_artists: list[str],
+    actual_dur: float,
+    cand_dur: float,
+    is_compilation: bool = False,
+    is_various_artists: bool = False,
+    mb_search_score: int = 0,
+    input_is_compilation: bool = False,
+    raw_query_artist: str = "",
+) -> float:
+    """Compute honest confidence (0..100) from title, artist, duration, and release quality."""
+    title_sim = _string_similarity(query_title, cand_title) if query_title else 0.0
+    artist_sim = (
+        _artist_similarity(query_artist, cand_artists, raw_query_artist=raw_query_artist)
+        if (query_artist or raw_query_artist)
+        else 0.0
+    )
+    has_dur = bool(actual_dur and cand_dur and actual_dur > 0 and cand_dur > 0)
+    dur_sim = _duration_score(actual_dur, cand_dur) if has_dur else 0.5
+
+    has_title = bool((query_title or "").strip())
+    has_artist = bool((query_artist or raw_query_artist or "").strip())
+
+    if has_title and has_artist:
+        if has_dur:
+            base = 0.45 * title_sim + 0.35 * artist_sim + 0.20 * dur_sim
+        else:
+            base = 0.55 * title_sim + 0.45 * artist_sim
+    elif has_title:
+        if has_dur:
+            base = min(0.85, 0.65 * title_sim + 0.35 * dur_sim)
+        else:
+            base = 0.72 * title_sim
+    elif has_artist:
+        base = 0.55 * artist_sim + (0.20 * dur_sim if has_dur else 0.0)
+    else:
+        return 0.0
+
+    # Strong duration mismatch penalty.
+    if has_dur:
+        diff = abs(float(actual_dur) - float(cand_dur))
+        if diff > 30.0:
+            base -= 0.25
+        elif diff > 15.0:
+            base -= 0.10
+
+    # Avoid random Various Artists / Compilation releases unless input is a compilation.
+    if not input_is_compilation:
+        if is_various_artists:
+            base -= 0.15
+        elif is_compilation:
+            base -= 0.08
+        else:
+            base += 0.02
+
+    if mb_search_score >= 95 and title_sim >= 0.8:
+        base += 0.02
+
+    return round(max(0.0, min(98.5, base * 100.0)), 2)
+
+
+def _parse_date_tuple(raw_date: Any) -> tuple[int, int, int]:
+    """Parse either a MusicBrainz date string ('YYYY-MM-DD') or AcoustID dict."""
+    if isinstance(raw_date, dict):
+        y = _int_or_zero(raw_date.get("year"))
+        m = _int_or_zero(raw_date.get("month")) or 12
+        d = _int_or_zero(raw_date.get("day")) or 31
+        if y > 0:
+            return (y, m, d)
+        return (9999, 12, 31)
+    s = _str_or_empty(raw_date)
+    if not s:
+        return (9999, 12, 31)
+    parts = [p for p in re.split(r"[-/.]", s) if p]
+    y = _int_or_zero(parts[0]) if len(parts) >= 1 else 0
+    if y <= 0:
+        return (9999, 12, 31)
+    m = _int_or_zero(parts[1]) if len(parts) >= 2 else 12
+    d = _int_or_zero(parts[2]) if len(parts) >= 3 else 31
+    return (y, m or 12, d or 31)
+
+
+def _parse_year_from_date(raw_date: Any) -> int:
+    y, _, _ = _parse_date_tuple(raw_date)
+    return y if 1800 <= y <= 2100 else 0
+
+
+def _extract_mb_artists(raw_artists: Any) -> list[str]:
+    """Extract artist names from either MB WS/2 artist-credit or AcoustID artists lists."""
+    out: list[str] = []
+    seen: set[str] = set()
+    if isinstance(raw_artists, list):
+        for entry in raw_artists:
+            name = ""
+            if isinstance(entry, dict):
+                if isinstance(entry.get("artist"), dict):
+                    name = _str_or_empty(entry["artist"].get("name")) or _str_or_empty(
+                        entry.get("name")
+                    )
+                else:
+                    name = _str_or_empty(entry.get("name"))
+            elif isinstance(entry, str):
+                name = entry.strip()
+            if not name:
+                continue
+            key = name.casefold()
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(name)
+    elif isinstance(raw_artists, str):
+        return _split_artist_string(raw_artists)
+    return out
+
+
+def _release_types(release: dict[str, Any]) -> tuple[str, set[str]]:
+    rg = release.get("release-group") or release.get("release_group") or {}
+    primary = _str_or_empty(
+        release.get("primary-type")
+        or release.get("primary_type")
+        or release.get("type")
+        or (rg.get("primary-type") if isinstance(rg, dict) else "")
+        or (rg.get("type") if isinstance(rg, dict) else "")
+    ).casefold()
+
+    raw_sec = (
+        release.get("secondary-types")
+        or release.get("secondary_types")
+        or release.get("secondarytypes")
+        or (rg.get("secondary-types") if isinstance(rg, dict) else None)
+        or (rg.get("secondarytypes") if isinstance(rg, dict) else None)
+        or []
+    )
+    sec: set[str] = set()
+    if isinstance(raw_sec, (list, tuple)):
+        for s in raw_sec:
+            val = _str_or_empty(s).casefold()
+            if val:
+                sec.add(val)
+    return primary, sec
+
+
+def _release_is_compilation(release: dict[str, Any]) -> bool:
+    primary, sec = _release_types(release)
+    if sec & _PENALIZED_SECONDARY_TYPES or "soundtrack" in sec:
+        return True
+    if primary in ("compilation", "soundtrack"):
+        return True
+    artists = _extract_mb_artists(
+        release.get("artist-credit") or release.get("artists") or []
+    )
+    if any(_is_various_artists(a) for a in artists):
+        return True
+    return False
+
+
+def _release_track_duration_sec(release: dict[str, Any]) -> float:
+    dur = release.get("track_duration_sec")
+    if dur:
+        try:
+            return float(dur)
+        except (TypeError, ValueError):
+            pass
+    for medium in release.get("media") or release.get("mediums") or []:
+        if not isinstance(medium, dict):
+            continue
+        for trk in medium.get("tracks") or medium.get("track") or []:
+            if not isinstance(trk, dict):
+                continue
+            length = trk.get("length")
+            if length:
+                val = float(length)
+                return val / 1000.0 if val > 10000 else val
+    return 0.0
+
+
+def _rank_mb_release(
+    release: dict[str, Any],
+    target_duration_sec: float = 0.0,
+    prefer_compilation: bool = False,
+) -> tuple[float, int, tuple[int, int, int]]:
+    """Compute sort key for ranking candidate MusicBrainz releases (higher is better)."""
+    score = 0.0
+    status = _str_or_empty(release.get("status")).casefold()
+    if status == "official":
+        score += 30.0
+    elif status == "promotion":
+        score += 10.0
+    elif status in ("bootleg", "pseudo-release"):
+        score -= 25.0
+    elif not status:
+        # AcoustID release objects omit status; treat neutrally (+15).
+        score += 15.0
+
+    primary, sec = _release_types(release)
+    if primary == "single":
+        score += 25.0
+    elif primary == "album":
+        score += 24.0
+    elif primary == "ep":
+        score += 22.0
+
+    if not prefer_compilation:
+        if sec & _PENALIZED_SECONDARY_TYPES:
+            score -= 40.0
+        elif "soundtrack" in sec:
+            score -= 22.0
+
+    artists = _extract_mb_artists(
+        release.get("artist-credit") or release.get("artists") or []
+    )
+    if any(_is_various_artists(a) for a in artists) and not prefer_compilation:
+        score -= 35.0
+
+    track_count = _int_or_zero(release.get("track-count") or release.get("track_count"))
+    if track_count == 0:
+        for medium in release.get("media") or release.get("mediums") or []:
+            if isinstance(medium, dict):
+                track_count += _int_or_zero(
+                    medium.get("track-count") or medium.get("track_count")
+                )
+    if not prefer_compilation and track_count >= 30:
+        score -= 15.0
+
+    rel_dur = _release_track_duration_sec(release)
+    if target_duration_sec > 0 and rel_dur > 0:
+        diff = abs(target_duration_sec - rel_dur)
+        if diff <= 3.0:
+            score += 15.0
+        elif diff <= 8.0:
+            score += 8.0
+        elif diff > 20.0:
+            score -= 15.0
+
+    date_tuple = _parse_date_tuple(release.get("date"))
+    has_date = 1 if date_tuple[0] < 9999 else 0
+    if has_date:
+        score += 5.0
+
+    caa = release.get("cover-art-archive")
+    if isinstance(caa, dict):
+        if caa.get("front"):
+            score += 4.0
+        elif caa.get("artwork"):
+            score += 2.0
+
+    # Invert date tuple so earlier original release dates rank higher when sorting descending.
+    neg_date = (-date_tuple[0], -date_tuple[1], -date_tuple[2])
+    return (score, has_date, neg_date)
+
+
+def select_best_release(
+    releases: list[dict[str, Any]],
+    target_duration_sec: float = 0.0,
+    prefer_compilation: bool = False,
+) -> dict[str, Any] | None:
+    """Pick the best official MusicBrainz release for a recording."""
+    valid = [r for r in (releases or []) if isinstance(r, dict) and _str_or_empty(r.get("id"))]
+    if not valid:
+        return None
+    valid.sort(
+        key=lambda r: _rank_mb_release(
+            r,
+            target_duration_sec=target_duration_sec,
+            prefer_compilation=prefer_compilation,
+        ),
+        reverse=True,
+    )
+    return valid[0]
+
+
+def filter_candidates(
+    candidates: list[dict[str, Any]],
+    max_results: int = 5,
+) -> list[dict[str, Any]]:
+    """Deduplicate, sort, and drop obvious low-confidence garbage candidates."""
+    if not candidates:
+        return []
+
+    # Deduplicate by (mbReleaseId or id, first track mbRecordingId) keeping highest confidence.
+    deduped: dict[tuple[str, str], dict[str, Any]] = {}
+    for cand in candidates:
+        conf = float(cand.get("confidence", 0.0) or 0.0)
+        if conf < GARBAGE_CONFIDENCE_FLOOR:
+            continue
+        tracks = cand.get("tracks") or []
+        rec_id = ""
+        rel_id = _str_or_empty(cand.get("id"))
+        if len(tracks) == 1 and isinstance(tracks[0], dict):
+            after = tracks[0].get("after") or {}
+            rec_id = _str_or_empty(after.get("mbRecordingId"))
+            if _str_or_empty(after.get("mbReleaseId")):
+                rel_id = _str_or_empty(after.get("mbReleaseId"))
+        key = (rel_id, rec_id)
+        existing = deduped.get(key)
+        if existing is None or conf > float(existing.get("confidence", 0.0) or 0.0):
+            deduped[key] = cand
+
+    kept = list(deduped.values())
+    if not kept:
+        return []
+
+    max_conf = max(float(c.get("confidence", 0.0) or 0.0) for c in kept)
+    if max_conf >= GARBAGE_CONFIDENCE_STRONG_THRESHOLD:
+        kept = [
+            c
+            for c in kept
+            if float(c.get("confidence", 0.0) or 0.0) >= GARBAGE_CONFIDENCE_RELATIVE_FLOOR
+        ]
+
+    kept.sort(key=lambda c: float(c.get("confidence", 0.0) or 0.0), reverse=True)
+    return kept[:max_results]
 
 
 def _sanitize_segment(value: str, fallback: str = "") -> str:
@@ -318,6 +963,854 @@ def _configure_beets(use_acoustid: bool, acoustid_key: str) -> None:
         print(f"warning: could not initialize beets plugins: {exc}", file=sys.stderr)
 
 
+def _resolve_acoustid_key(acoustid_key: str) -> str:
+    key = _str_or_empty(acoustid_key)
+    if key:
+        return key
+    try:
+        import beetsplug.chroma as chroma  # type: ignore[import-not-found]
+
+        chroma_key = _str_or_empty(getattr(chroma, "API_KEY", ""))
+        if chroma_key:
+            return chroma_key
+    except Exception:
+        pass
+    return DEFAULT_ACOUSTID_API_KEY
+
+
+def _throttle_acoustid() -> None:
+    global _last_acoustid_ts
+    now = time.monotonic()
+    elapsed = now - _last_acoustid_ts
+    if _last_acoustid_ts > 0 and elapsed < ACOUSTID_RATE_LIMIT_SECONDS:
+        time.sleep(ACOUSTID_RATE_LIMIT_SECONDS - elapsed)
+    _last_acoustid_ts = time.monotonic()
+
+
+def _throttle_mb() -> None:
+    global _last_mb_ts
+    now = time.monotonic()
+    elapsed = now - _last_mb_ts
+    if _last_mb_ts > 0 and elapsed < MB_RATE_LIMIT_SECONDS:
+        time.sleep(MB_RATE_LIMIT_SECONDS - elapsed)
+    _last_mb_ts = time.monotonic()
+
+
+def _acoustid_lookup_file(path: str, api_key: str) -> dict[str, Any] | None:
+    """Fingerprint path via fpcalc/pyacoustid and query the AcoustID web service."""
+    try:
+        import acoustid  # type: ignore[import-not-found]
+    except Exception as exc:
+        print(f"warning: pyacoustid unavailable: {exc}", file=sys.stderr)
+        return None
+
+    try:
+        duration, fp = acoustid.fingerprint_file(path)
+    except Exception as exc:
+        print(f"warning: acoustid fingerprint failed for {path}: {exc}", file=sys.stderr)
+        return None
+
+    try:
+        _throttle_acoustid()
+        resp = acoustid.lookup(
+            api_key,
+            fp,
+            duration,
+            meta="recordings releasegroups releases tracks compress",
+        )
+    except Exception as exc:
+        print(f"warning: acoustid lookup failed for {path}: {exc}", file=sys.stderr)
+        return None
+
+    if not isinstance(resp, dict) or resp.get("status") == "error":
+        print(f"warning: acoustid returned error for {path}: {resp}", file=sys.stderr)
+        return None
+
+    return {
+        "duration": float(duration or 0.0),
+        "fingerprint": fp,
+        "results": list(resp.get("results") or []),
+    }
+
+
+def _populate_chroma_cache(item: Any, lookup_result: dict[str, Any] | None) -> None:
+    """Populate beetsplug.chroma module caches so tag_album/tag_item actually use AcoustID."""
+    if not lookup_result:
+        return
+    try:
+        import beetsplug.chroma as chroma  # type: ignore[import-not-found]
+    except Exception:
+        return
+
+    item_path = getattr(item, "path", None)
+    if item_path is None:
+        return
+
+    results = sorted(
+        lookup_result.get("results") or [],
+        key=lambda r: float(r.get("score", 0.0) or 0.0),
+        reverse=True,
+    )
+
+    rec_ids: list[str] = []
+    rel_ids: list[str] = []
+    top_acoustid = ""
+    for res in results:
+        if float(res.get("score", 0.0) or 0.0) < ACOUSTID_MIN_SCORE:
+            continue
+        if not top_acoustid:
+            top_acoustid = _str_or_empty(res.get("id"))
+        for rec in res.get("recordings") or []:
+            rid = _str_or_empty(rec.get("id"))
+            if rid and rid not in rec_ids:
+                rec_ids.append(rid)
+            for rg in rec.get("releasegroups") or []:
+                for rel in rg.get("releases") or []:
+                    rel_id = _str_or_empty(rel.get("id"))
+                    if rel_id and rel_id not in rel_ids:
+                        rel_ids.append(rel_id)
+
+    matches_cache = getattr(chroma, "_matches", None)
+    if isinstance(matches_cache, dict) and (rec_ids or rel_ids):
+        matches_cache[item_path] = (rec_ids, rel_ids)
+
+    fp_cache = getattr(chroma, "_fingerprints", None)
+    if isinstance(fp_cache, dict) and lookup_result.get("fingerprint"):
+        fp = lookup_result["fingerprint"]
+        if isinstance(fp, bytes):
+            fp = fp.decode("ascii", errors="ignore")
+        fp_cache[item_path] = fp
+
+    acoustid_cache = getattr(chroma, "_acoustids", None)
+    if isinstance(acoustid_cache, dict) and top_acoustid:
+        acoustid_cache[item_path] = top_acoustid
+
+
+def _mb_get_json(endpoint: str, params: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    try:
+        import requests
+    except Exception as exc:
+        print(f"warning: requests unavailable for MusicBrainz lookup: {exc}", file=sys.stderr)
+        return None
+
+    q = dict(params or {})
+    q.setdefault("fmt", "json")
+    url = f"{MB_API_BASE}/{endpoint.lstrip('/')}"
+    for attempt in range(3):
+        try:
+            _throttle_mb()
+            resp = requests.get(
+                url,
+                params=q,
+                headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
+                timeout=MB_HTTP_TIMEOUT_SECONDS,
+            )
+            if resp.status_code in (429, 503) and attempt < 2:
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            if resp.status_code != 200:
+                print(
+                    f"warning: MusicBrainz HTTP {resp.status_code} for {endpoint}",
+                    file=sys.stderr,
+                )
+                return None
+            data = resp.json()
+            return data if isinstance(data, dict) else None
+        except Exception as exc:
+            if attempt < 2:
+                time.sleep(1.0 * (attempt + 1))
+                continue
+            print(f"warning: MusicBrainz request failed for {endpoint}: {exc}", file=sys.stderr)
+            return None
+    return None
+
+
+def _album_info_to_release_dict(album_info: Any) -> dict[str, Any]:
+    """Convert a beets AlbumInfo object to a normalized MusicBrainz-like release dict."""
+    tracks_list: list[dict[str, Any]] = []
+    for trk in getattr(album_info, "tracks", None) or []:
+        t_artists = _extract_info_artists(trk)
+        length = getattr(trk, "length", 0) or 0
+        tracks_list.append(
+            {
+                "position": _int_or_zero(getattr(trk, "medium_index", 0))
+                or _int_or_zero(getattr(trk, "index", 0)),
+                "number": str(
+                    _int_or_zero(getattr(trk, "medium_index", 0))
+                    or _int_or_zero(getattr(trk, "index", 0))
+                ),
+                "title": _str_or_empty(getattr(trk, "title", "")),
+                "length": int(round(float(length) * 1000)) if length else 0,
+                "medium": _int_or_zero(getattr(trk, "medium", 0)) or 1,
+                "recording": {
+                    "id": _str_or_empty(getattr(trk, "track_id", "")),
+                    "title": _str_or_empty(getattr(trk, "title", "")),
+                    "length": int(round(float(length) * 1000)) if length else 0,
+                    "artist-credit": [{"name": a, "artist": {"name": a}} for a in t_artists],
+                },
+                "artist-credit": [{"name": a, "artist": {"name": a}} for a in t_artists],
+            }
+        )
+
+    # Group tracks by medium number.
+    by_med: dict[int, list[dict[str, Any]]] = {}
+    for t in tracks_list:
+        by_med.setdefault(t["medium"], []).append(t)
+
+    media_format = _str_or_empty(getattr(album_info, "media", ""))
+    media_list: list[dict[str, Any]] = []
+    for pos in sorted(by_med.keys()):
+        m_tracks = by_med[pos]
+        media_list.append(
+            {
+                "position": pos,
+                "format": media_format,
+                "track-count": len(m_tracks),
+                "tracks": m_tracks,
+            }
+        )
+
+    a_artists = _extract_info_artists(album_info)
+    year = _int_or_zero(getattr(album_info, "year", 0))
+    label = _str_or_empty(getattr(album_info, "label", ""))
+    return {
+        "id": _str_or_empty(getattr(album_info, "album_id", "")),
+        "title": _str_or_empty(getattr(album_info, "album", "")),
+        "status": _str_or_empty(getattr(album_info, "albumstatus", "")) or "Official",
+        "country": _str_or_empty(getattr(album_info, "country", "")),
+        "date": str(year) if year > 0 else "",
+        "artist-credit": [{"name": a, "artist": {"name": a}} for a in a_artists],
+        "label-info": [{"label": {"name": label}}] if label else [],
+        "release-group": {
+            "primary-type": _str_or_empty(getattr(album_info, "albumtype", "")),
+            "secondary-types": list(getattr(album_info, "albumtypes", None) or []),
+        },
+        "media": media_list,
+    }
+
+
+def _fetch_mb_release(
+    release_id: str,
+    release_cache: dict[str, dict[str, Any] | None],
+) -> dict[str, Any] | None:
+    rel_id = _str_or_empty(release_id)
+    if not rel_id or not _UUID_RE.match(rel_id):
+        return None
+    if rel_id in release_cache:
+        return release_cache[rel_id]
+
+    data = _mb_get_json(
+        f"release/{rel_id}",
+        params={"inc": "recordings+artists+labels+release-groups"},
+    )
+    if data:
+        release_cache[rel_id] = data
+        return data
+
+    # Fallback: try beets' MusicBrainz plugin album_for_id if loaded.
+    try:
+        from beets import plugins
+
+        for plug in plugins.find_plugins():
+            fn = getattr(plug, "album_for_id", None)
+            if callable(fn):
+                info = fn(rel_id)
+                if info is not None:
+                    converted = _album_info_to_release_dict(info)
+                    release_cache[rel_id] = converted
+                    return converted
+    except Exception:
+        pass
+
+    release_cache[rel_id] = None
+    return None
+
+
+def _fetch_mb_recording(recording_id: str) -> dict[str, Any] | None:
+    rec_id = _str_or_empty(recording_id)
+    if not rec_id or not _UUID_RE.match(rec_id):
+        return None
+    return _mb_get_json(
+        f"recording/{rec_id}",
+        params={"inc": "artists+releases+release-groups+media"},
+    )
+
+
+def _escape_lucene_phrase(text: str) -> str:
+    return (text or "").replace("\\", "\\\\").replace('"', '\\"').strip()
+
+
+def _has_alnum_or_cjk(text: str) -> bool:
+    for ch in unicodedata.normalize("NFKC", text or ""):
+        if ch.isalnum():
+            return True
+    return False
+
+
+def _search_mb_recordings(title: str, artist: str) -> list[dict[str, Any]]:
+    """Search MusicBrainz WS/2 recordings using Lucene queries with fallback for stylized artists."""
+    clean_title = _escape_lucene_phrase(title)
+    clean_artist = _escape_lucene_phrase(unicodedata.normalize("NFKC", artist or ""))
+    if not clean_title:
+        return []
+
+    recordings: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+
+    def run_query(q: str) -> None:
+        data = _mb_get_json("recording", params={"query": q, "limit": 10})
+        if not data:
+            return
+        for rec in data.get("recordings") or []:
+            rid = _str_or_empty(rec.get("id"))
+            if rid and rid not in seen_ids:
+                seen_ids.add(rid)
+                recordings.append(rec)
+
+    if clean_artist and _has_alnum_or_cjk(clean_artist):
+        run_query(f'recording:"{clean_title}" AND artist:"{clean_artist}"')
+
+    # If artist is punctuation-only (e.g. "¿?" for "¿?shimon") or the strict query
+    # yielded too few results, also query by recording title alone.
+    if len(recordings) < 2:
+        run_query(f'recording:"{clean_title}"')
+
+    return recordings
+
+
+def _extract_acoustid_releases(rec: dict[str, Any]) -> list[dict[str, Any]]:
+    """Flatten AcoustID releasegroups -> releases into uniform release dicts for ranking."""
+    releases_out: list[dict[str, Any]] = []
+    for rg in rec.get("releasegroups") or []:
+        if not isinstance(rg, dict):
+            continue
+        rg_type = _str_or_empty(rg.get("type"))
+        rg_sec = list(rg.get("secondarytypes") or [])
+        rg_artists = rg.get("artists") or rec.get("artists") or []
+        rg_title = _str_or_empty(rg.get("title"))
+
+        for rel in rg.get("releases") or []:
+            if not isinstance(rel, dict):
+                continue
+            rel_id = _str_or_empty(rel.get("id"))
+            if not rel_id:
+                continue
+            entry = dict(rel)
+            entry.setdefault("title", rg_title)
+            entry.setdefault("artists", rg_artists)
+            entry["release-group"] = {
+                "primary-type": rg_type,
+                "secondary-types": rg_sec,
+            }
+            if rec.get("duration") and not entry.get("track_duration_sec"):
+                entry["track_duration_sec"] = float(rec["duration"])
+            releases_out.append(entry)
+    return releases_out
+
+
+def _find_track_in_release(
+    release_data: dict[str, Any],
+    recording_id: str,
+    fallback_title: str = "",
+) -> tuple[int, int, int, int, str, float, str, list[str]]:
+    """Locate track position/totals/media/duration inside a MusicBrainz or AcoustID release dict.
+
+    Returns (track_num, track_total, disc_num, disc_total, media_fmt, track_dur_sec, track_title, track_artists).
+    """
+    media_list = release_data.get("media") or release_data.get("mediums") or []
+    disc_total = len(media_list) or _int_or_zero(release_data.get("medium_count")) or 1
+    norm_fallback = _normalize_text(fallback_title)
+
+    best_match: tuple[int, int, int, int, str, float, str, list[str]] | None = None
+    first_track_fallback: tuple[int, int, int, int, str, float, str, list[str]] | None = None
+
+    for m_idx, medium in enumerate(media_list):
+        if not isinstance(medium, dict):
+            continue
+        disc_num = _int_or_zero(medium.get("position")) or (m_idx + 1)
+        m_fmt = _str_or_empty(medium.get("format"))
+        tracks = medium.get("tracks") or medium.get("track") or []
+        m_track_total = _int_or_zero(medium.get("track-count") or medium.get("track_count")) or len(tracks)
+
+        for t_idx, trk in enumerate(tracks):
+            if not isinstance(trk, dict):
+                continue
+            t_pos = _int_or_zero(trk.get("position") or trk.get("number")) or (t_idx + 1)
+            rec_obj = trk.get("recording") if isinstance(trk.get("recording"), dict) else {}
+            t_rec_id = _str_or_empty(rec_obj.get("id"))
+            t_title = _str_or_empty(trk.get("title")) or _str_or_empty(rec_obj.get("title"))
+            t_artists = _extract_mb_artists(
+                trk.get("artist-credit")
+                or trk.get("artists")
+                or rec_obj.get("artist-credit")
+                or []
+            )
+            raw_len = trk.get("length") or rec_obj.get("length") or 0
+            t_dur = 0.0
+            if raw_len:
+                val = float(raw_len)
+                t_dur = val / 1000.0 if val > 10000 else val
+
+            info_tuple = (
+                t_pos,
+                m_track_total,
+                disc_num,
+                disc_total,
+                m_fmt,
+                t_dur,
+                t_title,
+                t_artists,
+            )
+            if first_track_fallback is None:
+                first_track_fallback = info_tuple
+
+            if recording_id and t_rec_id == recording_id:
+                return info_tuple
+            if norm_fallback and t_title and _normalize_text(t_title) == norm_fallback:
+                best_match = info_tuple
+
+    if best_match is not None:
+        return best_match
+    if first_track_fallback is not None:
+        return first_track_fallback
+
+    t_total = _int_or_zero(release_data.get("track-count") or release_data.get("track_count"))
+    return (1 if t_total == 1 else 0, t_total, 1, disc_total, "", 0.0, fallback_title, [])
+
+
+def _extract_release_label(release_data: dict[str, Any]) -> str:
+    if _str_or_empty(release_data.get("label")):
+        return _str_or_empty(release_data.get("label"))
+    for li in release_data.get("label-info") or []:
+        if isinstance(li, dict):
+            lbl = li.get("label")
+            if isinstance(lbl, dict) and _str_or_empty(lbl.get("name")):
+                return _str_or_empty(lbl.get("name"))
+    return ""
+
+
+def _build_candidate_from_mb_release(
+    before: dict[str, Any],
+    release_data: dict[str, Any] | None,
+    recording_id: str,
+    rec_title: str,
+    rec_artists: list[str],
+    rec_dur_sec: float,
+    confidence: float,
+    data_source: str,
+    singleton_template: str,
+) -> dict[str, Any]:
+    rel = release_data or {}
+    rel_id = _str_or_empty(rel.get("id"))
+    album_title = _str_or_empty(rel.get("title")) or rec_title
+    album_artists = _extract_mb_artists(
+        rel.get("artist-credit") or rel.get("artists") or []
+    )
+
+    track_num, track_total, disc_num, disc_total, media_fmt, trk_dur, trk_title, trk_artists = (
+        _find_track_in_release(rel, recording_id, fallback_title=rec_title)
+        if rel
+        else (1, 1, 1, 1, "", rec_dur_sec, rec_title, rec_artists)
+    )
+
+    title = trk_title or rec_title or before.get("title", "")
+    artists = (
+        rec_artists
+        or trk_artists
+        or album_artists
+        or _normalize_artists(before.get("artists"), before.get("artist", ""))
+    )
+    if not album_artists:
+        album_artists = list(artists)
+
+    year = _parse_year_from_date(rel.get("date")) or before.get("year", 0)
+    country = _str_or_empty(rel.get("country"))
+    label = _extract_release_label(rel)
+
+    after = {
+        "path": before.get("path", ""),
+        "filename": before.get("filename", ""),
+        "title": title,
+        "artist": _join_artists(artists),
+        "artists": artists,
+        "album": album_title or before.get("album", ""),
+        "albumArtist": _join_artists(album_artists),
+        "albumArtists": album_artists,
+        "genre": before.get("genre", ""),
+        "year": year,
+        "track": track_num or before.get("track", 0),
+        "trackTotal": track_total or before.get("trackTotal", 0),
+        "disc": disc_num or before.get("disc", 0) or 1,
+        "discTotal": disc_total or before.get("discTotal", 0) or 1,
+        "duration": before.get("duration", 0) or _int_or_zero(round(trk_dur or rec_dur_sec)),
+        "format": before.get("format", ""),
+        "mbRecordingId": recording_id or before.get("mbRecordingId", ""),
+        "mbReleaseId": rel_id or before.get("mbReleaseId", ""),
+    }
+
+    dist = round(max(0.0, min(1.0, 1.0 - (confidence / 100.0))), 4)
+    ext = os.path.splitext(before.get("path", ""))[1]
+    dest_rel = render_path(singleton_template, after, ext)
+    cand_id = rel_id or recording_id or "singleton-1"
+
+    return {
+        "id": cand_id,
+        "dataSource": data_source,
+        "album": after["album"],
+        "artist": after["artist"],
+        "year": after["year"],
+        "country": country,
+        "media": media_fmt,
+        "label": label,
+        "trackCount": track_total or 1,
+        "confidence": round(confidence, 2),
+        "distance": dist,
+        "coverUrl": _cover_url_for_release(rel_id),
+        "tracks": [
+            {
+                "sourcePath": before.get("path", ""),
+                "before": before,
+                "after": after,
+                "destPath": dest_rel,
+                "distance": dist,
+            }
+        ],
+    }
+
+
+def _resolve_acoustid_singleton_candidates(
+    before: dict[str, Any],
+    lookup_result: dict[str, Any] | None,
+    singleton_template: str,
+    release_cache: dict[str, dict[str, Any] | None],
+) -> list[dict[str, Any]]:
+    if not lookup_result:
+        return []
+
+    actual_dur = float(before.get("duration") or lookup_result.get("duration") or 0.0)
+    results = sorted(
+        lookup_result.get("results") or [],
+        key=lambda r: float(r.get("score", 0.0) or 0.0),
+        reverse=True,
+    )
+
+    # Collect distinct top recordings with score >= ACOUSTID_MIN_SCORE.
+    rec_entries: list[tuple[float, dict[str, Any]]] = []
+    seen_recs: set[str] = set()
+    for res in results:
+        score = float(res.get("score", 0.0) or 0.0)
+        if score < ACOUSTID_MIN_SCORE:
+            continue
+        for rec in res.get("recordings") or []:
+            if not isinstance(rec, dict):
+                continue
+            rid = _str_or_empty(rec.get("id"))
+            if not rid or rid in seen_recs:
+                continue
+            seen_recs.add(rid)
+            rec_entries.append((score, rec))
+            if len(rec_entries) >= 5:
+                break
+        if len(rec_entries) >= 5:
+            break
+
+    candidates: list[dict[str, Any]] = []
+    for score, rec in rec_entries:
+        rec_id = _str_or_empty(rec.get("id"))
+        rec_title = _str_or_empty(rec.get("title"))
+        rec_artists = _extract_mb_artists(rec.get("artists") or [])
+        rec_dur = float(rec.get("duration") or 0.0)
+
+        rel_pool = _extract_acoustid_releases(rec)
+        # If AcoustID omitted releases/title, fetch the recording directly from MusicBrainz.
+        if not rel_pool or not rec_title:
+            mb_rec = _fetch_mb_recording(rec_id)
+            if mb_rec:
+                if not rec_title:
+                    rec_title = _str_or_empty(mb_rec.get("title"))
+                if not rec_artists:
+                    rec_artists = _extract_mb_artists(mb_rec.get("artist-credit") or [])
+                if not rec_dur and mb_rec.get("length"):
+                    rec_dur = float(mb_rec["length"]) / 1000.0
+                if not rel_pool:
+                    rel_pool = list(mb_rec.get("releases") or [])
+
+        best_rel = select_best_release(rel_pool, target_duration_sec=actual_dur)
+        enriched_rel = best_rel
+        if best_rel and _str_or_empty(best_rel.get("id")):
+            mb_full = _fetch_mb_release(best_rel["id"], release_cache)
+            if mb_full:
+                # Preserve release-group metadata if full response omits it.
+                if not mb_full.get("release-group") and best_rel.get("release-group"):
+                    mb_full["release-group"] = best_rel["release-group"]
+                enriched_rel = mb_full
+
+        matched_dur = rec_dur
+        if enriched_rel:
+            _, _, _, _, _, trk_dur, _, _ = _find_track_in_release(
+                enriched_rel, rec_id, fallback_title=rec_title
+            )
+            if trk_dur > 0:
+                matched_dur = trk_dur
+
+        conf = score_acoustid_confidence(
+            acoustid_score=score,
+            actual_dur=actual_dur,
+            matched_dur=matched_dur,
+            has_release=bool(enriched_rel),
+        )
+        candidates.append(
+            _build_candidate_from_mb_release(
+                before=before,
+                release_data=enriched_rel,
+                recording_id=rec_id,
+                rec_title=rec_title,
+                rec_artists=rec_artists,
+                rec_dur_sec=matched_dur,
+                confidence=conf,
+                data_source="AcoustID / MusicBrainz",
+                singleton_template=singleton_template,
+            )
+        )
+
+    return candidates
+
+
+def _identify_singleton_from_metadata(
+    before: dict[str, Any],
+    item: Any,
+    tag_item_fn: Any,
+    singleton_template: str,
+    release_cache: dict[str, dict[str, Any] | None],
+) -> list[dict[str, Any]]:
+    """Identify a singleton using embedded tags or filename hints via MusicBrainz WS/2 and beets."""
+    candidates: list[dict[str, Any]] = []
+    actual_dur = float(before.get("duration") or 0.0)
+    input_is_comp = _is_various_artists(before.get("albumArtist", "")) or _is_various_artists(
+        before.get("artist", "")
+    )
+
+    # Build ordered query hints: embedded tags first (if present), then filename hints.
+    hints: list[dict[str, str]] = []
+    tag_title = _str_or_empty(before.get("title", ""))
+    tag_artist = _str_or_empty(before.get("artist", ""))
+    if tag_title:
+        base_a, _ = _strip_feat(tag_artist)
+        hints.append(
+            {
+                "artist": base_a or tag_artist,
+                "title": tag_title,
+                "raw_artist": tag_artist,
+                "source": "tags",
+            }
+        )
+    fn_hints = parse_filename_hints(before.get("filename") or before.get("path", ""))
+    if not tag_title or not tag_artist:
+        for h in fn_hints:
+            hints.append(dict(h, source="filename"))
+    elif fn_hints:
+        # Keep primary filename hint as fallback if embedded tags are sparse/romanized.
+        hints.append(dict(fn_hints[0], source="filename"))
+
+    # Deduplicate hints by normalized (artist, title).
+    unique_hints: list[dict[str, str]] = []
+    seen_h: set[tuple[str, str]] = set()
+    for h in hints:
+        key = (_normalize_text(h.get("artist", "")), _normalize_text(h.get("title", "")))
+        if not key[1] or key in seen_h:
+            continue
+        seen_h.add(key)
+        unique_hints.append(h)
+
+    # 1. Direct MusicBrainz WS/2 recording search + release enrichment.
+    scored_recordings: list[tuple[float, dict[str, Any], dict[str, Any] | None, dict[str, str]]] = []
+    seen_rec_ids: set[str] = set()
+
+    for hint in unique_hints[:2]:
+        recs = _search_mb_recordings(hint.get("title", ""), hint.get("artist", ""))
+        for rec in recs:
+            rid = _str_or_empty(rec.get("id"))
+            if not rid or rid in seen_rec_ids:
+                continue
+            seen_rec_ids.add(rid)
+
+            rec_title = _str_or_empty(rec.get("title"))
+            rec_artists = _extract_mb_artists(rec.get("artist-credit") or [])
+            rec_dur = float(rec.get("length") or 0.0) / 1000.0 if rec.get("length") else 0.0
+            releases = list(rec.get("releases") or [])
+            best_rel = select_best_release(
+                releases,
+                target_duration_sec=actual_dur,
+                prefer_compilation=input_is_comp,
+            )
+
+            rel_is_comp = _release_is_compilation(best_rel) if best_rel else False
+            rel_artists = (
+                _extract_mb_artists(best_rel.get("artist-credit") or [])
+                if best_rel
+                else []
+            )
+            rel_is_va = any(_is_various_artists(a) for a in rel_artists)
+
+            conf = score_metadata_confidence(
+                query_title=hint.get("title", ""),
+                query_artist=hint.get("artist", ""),
+                cand_title=rec_title,
+                cand_artists=rec_artists,
+                actual_dur=actual_dur,
+                cand_dur=rec_dur,
+                is_compilation=rel_is_comp,
+                is_various_artists=rel_is_va,
+                mb_search_score=_int_or_zero(rec.get("score")),
+                input_is_compilation=input_is_comp,
+                raw_query_artist=hint.get("raw_artist", ""),
+            )
+            if conf >= GARBAGE_CONFIDENCE_FLOOR:
+                scored_recordings.append((conf, rec, best_rel, hint))
+
+        # Stop querying swapped/secondary hints once we already have a strong match.
+        if any(s[0] >= 80.0 for s in scored_recordings):
+            break
+
+    scored_recordings.sort(key=lambda x: x[0], reverse=True)
+    for conf, rec, best_rel, _hint in scored_recordings[:3]:
+        rid = _str_or_empty(rec.get("id"))
+        rec_title = _str_or_empty(rec.get("title"))
+        rec_artists = _extract_mb_artists(rec.get("artist-credit") or [])
+        rec_dur = float(rec.get("length") or 0.0) / 1000.0 if rec.get("length") else 0.0
+
+        enriched_rel = best_rel
+        if best_rel and _str_or_empty(best_rel.get("id")):
+            full_rel = _fetch_mb_release(best_rel["id"], release_cache)
+            if full_rel:
+                enriched_rel = full_rel
+
+        candidates.append(
+            _build_candidate_from_mb_release(
+                before=before,
+                release_data=enriched_rel,
+                recording_id=rid,
+                rec_title=rec_title,
+                rec_artists=rec_artists,
+                rec_dur_sec=rec_dur,
+                confidence=conf,
+                data_source="MusicBrainz",
+                singleton_template=singleton_template,
+            )
+        )
+
+    # 2. Run beets tag_item with temporary in-memory hint fields when embedded tags are blank
+    # (NEVER mutating `before` or saving to disk), and enrich with best MusicBrainz release.
+    primary_hint = unique_hints[0] if unique_hints else None
+    orig_item_title = getattr(item, "title", "")
+    orig_item_artist = getattr(item, "artist", "")
+    used_temp_hints = False
+    try:
+        if primary_hint and not _str_or_empty(orig_item_title):
+            item.title = primary_hint.get("title", "")
+            used_temp_hints = True
+        if primary_hint and not _str_or_empty(orig_item_artist) and primary_hint.get("artist"):
+            item.artist = primary_hint.get("artist", "")
+            used_temp_hints = True
+
+        res = _call_tag_item(tag_item_fn, item)
+        raw_candidates = _extract_candidates(res)
+    except Exception as exc:
+        print(f"warning: beets tag_item failed: {exc}", file=sys.stderr)
+        raw_candidates = []
+    finally:
+        if used_temp_hints:
+            try:
+                item.title = orig_item_title
+                item.artist = orig_item_artist
+            except Exception:
+                pass
+
+    ext = os.path.splitext(before.get("path", ""))[1]
+    for idx, match in enumerate(raw_candidates[:12]):
+        dist = _distance_to_float(getattr(match, "distance", 1.0))
+        info = getattr(match, "info", match)
+        after = _track_info_to_tags(info, before, album_info=None)
+        mb_rec_id = after.get("mbRecordingId", "")
+        mb_release_id = after.get("mbReleaseId", "")
+        country = _str_or_empty(getattr(info, "country", ""))
+        media_fmt = _str_or_empty(getattr(info, "media", ""))
+        label = _str_or_empty(getattr(info, "label", ""))
+        track_count = 1
+        conf = _confidence_from_distance(dist)
+
+        # Enrich singleton matches that lack album/release/cover art via MusicBrainz.
+        if mb_rec_id and (not after.get("album") or not mb_release_id):
+            mb_rec = _fetch_mb_recording(mb_rec_id)
+            if mb_rec:
+                best_rel = select_best_release(
+                    list(mb_rec.get("releases") or []),
+                    target_duration_sec=actual_dur,
+                    prefer_compilation=input_is_comp,
+                )
+                if best_rel and _str_or_empty(best_rel.get("id")):
+                    full_rel = _fetch_mb_release(best_rel["id"], release_cache) or best_rel
+                    enriched = _build_candidate_from_mb_release(
+                        before=before,
+                        release_data=full_rel,
+                        recording_id=mb_rec_id,
+                        rec_title=after.get("title", ""),
+                        rec_artists=after.get("artists") or [],
+                        rec_dur_sec=float(getattr(info, "length", 0) or 0.0),
+                        confidence=conf,
+                        data_source=_str_or_empty(getattr(info, "data_source", "")) or "MusicBrainz",
+                        singleton_template=singleton_template,
+                    )
+                    candidates.append(enriched)
+                    continue
+
+        # Re-score honestly if beets had to match from temporary hints.
+        if used_temp_hints and primary_hint:
+            cand_dur = float(getattr(info, "length", 0) or 0.0)
+            honest_conf = score_metadata_confidence(
+                query_title=primary_hint.get("title", ""),
+                query_artist=primary_hint.get("artist", ""),
+                cand_title=after.get("title", ""),
+                cand_artists=after.get("artists") or [],
+                actual_dur=actual_dur,
+                cand_dur=cand_dur,
+                input_is_compilation=input_is_comp,
+                raw_query_artist=primary_hint.get("raw_artist", ""),
+            )
+            conf = min(conf, honest_conf) if conf > 0 else honest_conf
+            dist = round(max(0.0, min(1.0, 1.0 - conf / 100.0)), 4)
+
+        cand_id = mb_release_id or mb_rec_id or f"singleton-{idx + 1}"
+        dest_rel = render_path(singleton_template, after, ext)
+        candidates.append(
+            {
+                "id": cand_id,
+                "dataSource": _str_or_empty(getattr(info, "data_source", "")) or "MusicBrainz",
+                "album": after.get("album", ""),
+                "artist": after.get("artist", ""),
+                "year": after.get("year", 0),
+                "country": country,
+                "media": media_fmt,
+                "label": label,
+                "trackCount": track_count,
+                "confidence": round(conf, 2),
+                "distance": round(dist, 4),
+                "coverUrl": _cover_url_for_release(mb_release_id),
+                "tracks": [
+                    {
+                        "sourcePath": before.get("path", ""),
+                        "before": before,
+                        "after": after,
+                        "destPath": dest_rel,
+                        "distance": round(dist, 4),
+                    }
+                ],
+            }
+        )
+
+    return candidates
+
+
 def _track_info_to_tags(
     info: Any,
     before: dict[str, Any],
@@ -419,6 +1912,53 @@ def _confidence_from_distance(distance: float) -> float:
     return round(max(0.0, min(100.0, (1.0 - distance) * 100.0)), 2)
 
 
+def _compute_track_distance(
+    before: dict[str, Any],
+    after: dict[str, Any],
+    track_info: Any,
+    raw_match_distance: Any,
+    album_dist: float,
+    item: Any = None,
+) -> float:
+    """Extract per-track distance from beets Distance.tracks or compute a per-track comparison."""
+    tracks_map = getattr(raw_match_distance, "tracks", None)
+    if isinstance(tracks_map, dict):
+        for key in (track_info, item):
+            if key is None:
+                continue
+            try:
+                if key in tracks_map:
+                    return round(_distance_to_float(tracks_map[key]), 4)
+            except TypeError:
+                pass
+
+    # Fallback: per-track comparison using title, artist, and duration.
+    b_title = _str_or_empty(before.get("title", ""))
+    b_artist = _str_or_empty(before.get("artist", ""))
+    b_dur = float(before.get("duration") or 0.0)
+    a_title = _str_or_empty(after.get("title", ""))
+    a_artists = after.get("artists") or _split_artist_string(after.get("artist", ""))
+    a_dur = float(getattr(track_info, "length", 0) or 0.0)
+
+    weights = 0.0
+    sim_sum = 0.0
+    if b_title and a_title:
+        sim_sum += 0.45 * _string_similarity(b_title, a_title)
+        weights += 0.45
+    if b_artist and a_artists:
+        sim_sum += 0.30 * _artist_similarity(b_artist, a_artists)
+        weights += 0.30
+    if b_dur > 0 and a_dur > 0:
+        sim_sum += 0.25 * _duration_score(b_dur, a_dur)
+        weights += 0.25
+
+    if weights <= 0:
+        return round(album_dist, 4)
+
+    track_dist = max(0.0, min(1.0, 1.0 - (sim_sum / weights)))
+    return round(track_dist, 4)
+
+
 def _extract_candidates(result: Any) -> list[Any]:
     # Handle beets 1.x / 2.x return shapes for tag_album and tag_item.
     if hasattr(result, "candidates"):
@@ -482,58 +2022,60 @@ def cmd_identify(payload: dict[str, Any]) -> dict[str, Any]:
     for p in files:
         items.append(Item.from_path(p))
 
+    # Perform real AcoustID fingerprinting & lookup before invoking beets autotagger,
+    # populating beetsplug.chroma caches so chroma actually contributes candidates & bonuses.
+    acoustid_results: dict[str, dict[str, Any] | None] = {}
+    if use_acoustid and shutil.which("fpcalc"):
+        resolved_key = _resolve_acoustid_key(acoustid_key)
+        for p, item in zip(files, items):
+            res = _acoustid_lookup_file(p, resolved_key)
+            acoustid_results[p] = res
+            _populate_chroma_cache(item, res)
+
+    release_cache: dict[str, dict[str, Any] | None] = {}
     candidates_out: list[dict[str, Any]] = []
 
     if len(items) == 1:
-        res = _call_tag_item(tag_item, items[0])
-        raw_candidates = _extract_candidates(res)
         before = current_tags[0]
-        ext = os.path.splitext(before["path"])[1]
-        for idx, match in enumerate(raw_candidates):
-            dist = _distance_to_float(getattr(match, "distance", 1.0))
-            info = getattr(match, "info", match)
-            after = _track_info_to_tags(info, before, album_info=None)
-            mb_release_id = after.get("mbReleaseId", "")
-            cand_id = (
-                _str_or_empty(getattr(info, "track_id", ""))
-                or mb_release_id
-                or f"singleton-{idx + 1}"
+        acoustid_cands = _resolve_acoustid_singleton_candidates(
+            before=before,
+            lookup_result=acoustid_results.get(files[0]),
+            singleton_template=singleton_template,
+            release_cache=release_cache,
+        )
+        candidates_out.extend(acoustid_cands)
+
+        # If AcoustID didn't yield a strong (>= 85%) match with release info, also run
+        # filename/tag MusicBrainz search + beets tag_item fallback.
+        has_strong_acoustid = any(
+            c.get("confidence", 0.0) >= 85.0 and c.get("album") for c in acoustid_cands
+        )
+        if not has_strong_acoustid:
+            meta_cands = _identify_singleton_from_metadata(
+                before=before,
+                item=items[0],
+                tag_item_fn=tag_item,
+                singleton_template=singleton_template,
+                release_cache=release_cache,
             )
-            dest_rel = render_path(singleton_template, after, ext)
-            candidates_out.append(
-                {
-                    "id": cand_id,
-                    "dataSource": _str_or_empty(getattr(info, "data_source", "")) or "MusicBrainz",
-                    "album": after.get("album", ""),
-                    "artist": after.get("artist", ""),
-                    "year": after.get("year", 0),
-                    "country": _str_or_empty(getattr(info, "country", "")),
-                    "media": _str_or_empty(getattr(info, "media", "")),
-                    "label": _str_or_empty(getattr(info, "label", "")),
-                    "trackCount": 1,
-                    "confidence": _confidence_from_distance(dist),
-                    "distance": round(dist, 4),
-                    "coverUrl": _cover_url_for_release(mb_release_id),
-                    "tracks": [
-                        {
-                            "sourcePath": before["path"],
-                            "before": before,
-                            "after": after,
-                            "destPath": dest_rel,
-                            "distance": round(dist, 4),
-                        }
-                    ],
-                }
-            )
+            candidates_out.extend(meta_cands)
     else:
         res = _call_tag_album(tag_album, items)
         raw_candidates = _extract_candidates(res)
+        total_items = len(items)
+
         for idx, match in enumerate(raw_candidates):
-            dist = _distance_to_float(getattr(match, "distance", 1.0))
+            raw_dist = getattr(match, "distance", 1.0)
+            dist = _distance_to_float(raw_dist)
             info = getattr(match, "info", None)
             mapping = getattr(match, "mapping", {}) or {}
             album_id = _str_or_empty(getattr(info, "album_id", "")) if info else ""
             cand_id = album_id or f"album-{idx + 1}"
+
+            # Penalize incomplete track mappings so partial matches don't claim high confidence.
+            if total_items > 0 and len(mapping) < total_items:
+                missing_ratio = float(total_items - len(mapping)) / float(total_items)
+                dist = min(1.0, dist + missing_ratio * 0.45)
 
             track_matches: list[dict[str, Any]] = []
             for item, track_info in mapping.items():
@@ -544,17 +2086,27 @@ def cmd_identify(payload: dict[str, Any]) -> dict[str, Any]:
                 after = _track_info_to_tags(track_info, before, album_info=info)
                 ext = os.path.splitext(item_path)[1]
                 dest_rel = render_path(path_template, after, ext)
+                track_dist = _compute_track_distance(
+                    before=before,
+                    after=after,
+                    track_info=track_info,
+                    raw_match_distance=raw_dist,
+                    album_dist=dist,
+                    item=item,
+                )
                 track_matches.append(
                     {
                         "sourcePath": item_path,
                         "before": before,
                         "after": after,
                         "destPath": dest_rel,
-                        "distance": round(dist, 4),
+                        "distance": track_dist,
                     }
                 )
 
-            track_matches.sort(key=lambda t: (t["after"].get("disc", 1), t["after"].get("track", 0)))
+            track_matches.sort(
+                key=lambda t: (t["after"].get("disc", 1), t["after"].get("track", 0))
+            )
 
             candidates_out.append(
                 {
@@ -574,11 +2126,937 @@ def cmd_identify(payload: dict[str, Any]) -> dict[str, Any]:
                 }
             )
 
-    candidates_out.sort(key=lambda c: c["confidence"], reverse=True)
     return {
         "currentTags": current_tags,
-        "candidates": candidates_out[:5],
+        "candidates": filter_candidates(candidates_out, max_results=12),
     }
+
+
+def extract_mbid(raw: str) -> tuple[str, str]:
+    """Extract (kind, uuid) from a bare UUID or MusicBrainz release/recording URL.
+
+    Returns ("release", uuid), ("recording", uuid), ("", uuid), or ("", "") if invalid.
+    """
+    text = _str_or_empty(raw)
+    if not text:
+        return ("", "")
+    if _UUID_RE.match(text):
+        return ("", text.lower())
+    m = _MB_URL_RE.search(text)
+    if m:
+        return (m.group(1).lower(), m.group(2).lower())
+    return ("", "")
+
+
+def _extract_filename_track_disc(filename: str) -> tuple[int, int]:
+    base = os.path.basename(filename or "")
+    stem = os.path.splitext(base)[0].strip()
+    if not stem:
+        return (0, 0)
+    if re.match(r"^\s*(?:19|20)\d{2}\b", stem):
+        return (0, 0)
+    m_dt = _FILENAME_DISC_TRACK_RE.match(stem)
+    if m_dt:
+        return (_int_or_zero(m_dt.group(1)), _int_or_zero(m_dt.group(2)))
+    m_t = _FILENAME_TRACK_ONLY_RE.match(stem)
+    if m_t:
+        return (0, _int_or_zero(m_t.group(1) or m_t.group(2)))
+    return (0, 0)
+
+
+def _blank_track_tags(path: str) -> dict[str, Any]:
+    filename = os.path.basename(path or "")
+    ext = os.path.splitext(filename)[1].lstrip(".").lower()
+    return {
+        "path": path or "",
+        "filename": filename,
+        "title": "",
+        "artist": "",
+        "artists": [],
+        "album": "",
+        "albumArtist": "",
+        "albumArtists": [],
+        "genre": "",
+        "year": 0,
+        "track": 0,
+        "trackTotal": 0,
+        "disc": 0,
+        "discTotal": 0,
+        "duration": 0,
+        "format": ext,
+        "mbRecordingId": "",
+        "mbReleaseId": "",
+    }
+
+
+def _normalize_search_before_tags(
+    files: list[str],
+    raw_current_tags: Any,
+) -> list[dict[str, Any]]:
+    tags_by_path: dict[str, dict[str, Any]] = {}
+    ordered_provided: list[dict[str, Any]] = []
+    if isinstance(raw_current_tags, list):
+        for entry in raw_current_tags:
+            if not isinstance(entry, dict):
+                continue
+            p = _str_or_empty(entry.get("path"))
+            item = dict(entry)
+            if p and not _str_or_empty(item.get("filename")):
+                item["filename"] = os.path.basename(p)
+            ordered_provided.append(item)
+            if p:
+                tags_by_path[p] = item
+
+    if not files:
+        return ordered_provided
+
+    out: list[dict[str, Any]] = []
+    for idx, p in enumerate(files):
+        if p in tags_by_path:
+            out.append(tags_by_path[p])
+            continue
+        if idx < len(ordered_provided) and not _str_or_empty(ordered_provided[idx].get("path")):
+            item = dict(ordered_provided[idx])
+            item["path"] = p
+            item["filename"] = os.path.basename(p)
+            out.append(item)
+            continue
+        if os.path.isfile(p):
+            try:
+                out.append(read_mediafile_tags(p))
+                continue
+            except Exception:
+                pass
+        out.append(_blank_track_tags(p))
+    return out
+
+
+def _flatten_release_tracks(release_data: dict[str, Any]) -> tuple[list[dict[str, Any]], int, str]:
+    """Flatten MusicBrainz release media/tracks into an ordered list of track dicts."""
+    media_list = release_data.get("media") or release_data.get("mediums") or []
+    disc_total = len(media_list) or _int_or_zero(release_data.get("medium_count")) or 1
+    flat: list[dict[str, Any]] = []
+    total_tracks = 0
+    media_formats: list[str] = []
+
+    for m_idx, medium in enumerate(media_list):
+        if not isinstance(medium, dict):
+            continue
+        disc_num = _int_or_zero(medium.get("position")) or (m_idx + 1)
+        m_fmt = _str_or_empty(medium.get("format"))
+        if m_fmt and m_fmt not in media_formats:
+            media_formats.append(m_fmt)
+        raw_tracks = medium.get("tracks") or medium.get("track") or []
+        m_track_total = (
+            _int_or_zero(medium.get("track-count") or medium.get("track_count")) or len(raw_tracks)
+        )
+        total_tracks += m_track_total
+
+        for t_idx, trk in enumerate(raw_tracks):
+            if not isinstance(trk, dict):
+                continue
+            pos = _int_or_zero(trk.get("position") or trk.get("number")) or (t_idx + 1)
+            rec_obj = trk.get("recording") if isinstance(trk.get("recording"), dict) else {}
+            t_rec_id = _str_or_empty(rec_obj.get("id"))
+            t_title = _str_or_empty(trk.get("title")) or _str_or_empty(rec_obj.get("title"))
+            t_artists = _extract_mb_artists(
+                trk.get("artist-credit")
+                or trk.get("artists")
+                or rec_obj.get("artist-credit")
+                or []
+            )
+            raw_len = trk.get("length") or rec_obj.get("length") or 0
+            t_dur = 0.0
+            if raw_len:
+                val = float(raw_len)
+                t_dur = val / 1000.0 if val > 10000 else val
+            flat.append(
+                {
+                    "disc": disc_num,
+                    "disc_total": disc_total,
+                    "track": pos,
+                    "track_total": m_track_total or len(raw_tracks),
+                    "media_fmt": m_fmt,
+                    "title": t_title,
+                    "artists": t_artists,
+                    "recording_id": t_rec_id,
+                    "duration": t_dur,
+                }
+            )
+
+    if total_tracks <= 0:
+        total_tracks = (
+            _int_or_zero(release_data.get("track-count") or release_data.get("track_count"))
+            or len(flat)
+        )
+    media_str = " + ".join(media_formats) if media_formats else ""
+    return flat, total_tracks, media_str
+
+
+def _score_file_to_release_track(
+    before: dict[str, Any],
+    rtrack: dict[str, Any],
+    prefer_recording_id: str = "",
+) -> float:
+    """Compute a similarity score in [0.0, 1.0] between a local file and a release track."""
+    rec_id = _str_or_empty(rtrack.get("recording_id"))
+    if rec_id and (
+        (prefer_recording_id and rec_id == prefer_recording_id)
+        or (_str_or_empty(before.get("mbRecordingId")) == rec_id)
+    ):
+        return 0.99
+
+    q_title = _str_or_empty(before.get("title"))
+    if not q_title:
+        fn = before.get("filename") or before.get("path") or ""
+        hints = parse_filename_hints(fn)
+        if hints:
+            q_title = _str_or_empty(hints[0].get("title"))
+        if not q_title:
+            q_title = _clean_filename_stem(fn)
+
+    r_title = _str_or_empty(rtrack.get("title"))
+    b_track = _int_or_zero(before.get("track"))
+    b_disc = _int_or_zero(before.get("disc"))
+    if b_track <= 0:
+        fn_disc, fn_track = _extract_filename_track_disc(
+            before.get("filename") or before.get("path") or ""
+        )
+        if fn_track > 0:
+            b_track = fn_track
+        if b_disc <= 0 and fn_disc > 0:
+            b_disc = fn_disc
+
+    b_dur = float(before.get("duration") or 0.0)
+    r_dur = float(rtrack.get("duration") or 0.0)
+
+    sim_sum = 0.0
+    weights = 0.0
+    if q_title and r_title:
+        sim_sum += 0.50 * _string_similarity(q_title, r_title)
+        weights += 0.50
+    if b_track > 0 and _int_or_zero(rtrack.get("track")) > 0:
+        if b_track == rtrack["track"] and (b_disc <= 0 or b_disc == rtrack["disc"]):
+            num_sim = 1.0
+        elif b_track == rtrack["track"]:
+            num_sim = 0.5
+        else:
+            num_sim = 0.0
+        sim_sum += 0.25 * num_sim
+        weights += 0.25
+    if b_dur > 0 and r_dur > 0:
+        sim_sum += 0.25 * _duration_score(b_dur, r_dur)
+        weights += 0.25
+
+    if weights <= 0.0:
+        return 0.50
+    return max(0.0, min(1.0, sim_sum / weights))
+
+
+def _build_release_candidate_for_files(
+    before_list: list[dict[str, Any]],
+    release_data: dict[str, Any],
+    path_template: str,
+    singleton_template: str,
+    data_source: str = "MusicBrainz (ID)",
+    prefer_recording_id: str = "",
+) -> dict[str, Any]:
+    """Map 1 or N local files onto a full MusicBrainz release dict with greedy best-pair assignment."""
+    rel_id = _str_or_empty(release_data.get("id"))
+    album_title = _str_or_empty(release_data.get("title"))
+    album_artists = _extract_mb_artists(
+        release_data.get("artist-credit") or release_data.get("artists") or []
+    )
+    year = _parse_year_from_date(release_data.get("date"))
+    country = _str_or_empty(release_data.get("country"))
+    label = _extract_release_label(release_data)
+    flat_tracks, total_track_count, media_fmt = _flatten_release_tracks(release_data)
+
+    is_singleton = len(before_list) == 1
+    tmpl = singleton_template if is_singleton else path_template
+
+    # Determine file -> release track assignments.
+    assignments: dict[int, tuple[int, float]] = {}
+    if len(before_list) == 1 and flat_tracks:
+        best_idx = 0
+        best_score = -1.0
+        for r_idx, rtrk in enumerate(flat_tracks):
+            sc = _score_file_to_release_track(
+                before_list[0], rtrk, prefer_recording_id=prefer_recording_id
+            )
+            if sc > best_score:
+                best_score = sc
+                best_idx = r_idx
+        assignments[0] = (best_idx, max(0.0, best_score))
+    elif len(before_list) > 1 and flat_tracks:
+        scored_pairs: list[tuple[float, int, int, int, int]] = []
+        for f_idx, before in enumerate(before_list):
+            for r_idx, rtrk in enumerate(flat_tracks):
+                sc = _score_file_to_release_track(
+                    before, rtrk, prefer_recording_id=prefer_recording_id
+                )
+                scored_pairs.append((sc, -abs(f_idx - r_idx), -r_idx, f_idx, r_idx))
+        scored_pairs.sort(reverse=True)
+        used_files: set[int] = set()
+        used_tracks: set[int] = set()
+        for sc, _, _, f_idx, r_idx in scored_pairs:
+            if f_idx in used_files or r_idx in used_tracks:
+                continue
+            used_files.add(f_idx)
+            used_tracks.add(r_idx)
+            assignments[f_idx] = (r_idx, sc)
+            if len(used_files) == len(before_list) or len(used_tracks) == len(flat_tracks):
+                break
+
+    track_matches: list[dict[str, Any]] = []
+    for f_idx, before in enumerate(before_list):
+        if f_idx in assignments:
+            r_idx, pair_score = assignments[f_idx]
+            rtrk = flat_tracks[r_idx]
+            t_artists = (
+                rtrk["artists"]
+                or album_artists
+                or _normalize_artists(before.get("artists"), before.get("artist", ""))
+            )
+            eff_album_artists = album_artists or list(t_artists)
+            after = {
+                "path": before.get("path", ""),
+                "filename": before.get("filename", ""),
+                "title": rtrk["title"] or before.get("title", ""),
+                "artist": _join_artists(t_artists),
+                "artists": t_artists,
+                "album": album_title or before.get("album", ""),
+                "albumArtist": _join_artists(eff_album_artists),
+                "albumArtists": eff_album_artists,
+                "genre": before.get("genre", ""),
+                "year": year or before.get("year", 0),
+                "track": rtrk["track"] or before.get("track", 0),
+                "trackTotal": rtrk["track_total"] or total_track_count or before.get("trackTotal", 0),
+                "disc": rtrk["disc"] or before.get("disc", 0) or 1,
+                "discTotal": rtrk["disc_total"] or before.get("discTotal", 0) or 1,
+                "duration": before.get("duration", 0) or _int_or_zero(round(rtrk["duration"])),
+                "format": before.get("format", ""),
+                "mbRecordingId": rtrk["recording_id"] or before.get("mbRecordingId", ""),
+                "mbReleaseId": rel_id or before.get("mbReleaseId", ""),
+            }
+            track_dist = round(max(0.0, min(1.0, 1.0 - pair_score)), 4)
+        else:
+            t_artists = (
+                _normalize_artists(before.get("artists"), before.get("artist", ""))
+                or album_artists
+            )
+            eff_album_artists = album_artists or list(t_artists)
+            after = {
+                "path": before.get("path", ""),
+                "filename": before.get("filename", ""),
+                "title": before.get("title", ""),
+                "artist": _join_artists(t_artists),
+                "artists": t_artists,
+                "album": album_title or before.get("album", ""),
+                "albumArtist": _join_artists(eff_album_artists),
+                "albumArtists": eff_album_artists,
+                "genre": before.get("genre", ""),
+                "year": year or before.get("year", 0),
+                "track": before.get("track", 0) or (f_idx + 1),
+                "trackTotal": total_track_count or before.get("trackTotal", 0) or len(before_list),
+                "disc": before.get("disc", 0) or 1,
+                "discTotal": before.get("discTotal", 0) or 1,
+                "duration": before.get("duration", 0),
+                "format": before.get("format", ""),
+                "mbRecordingId": before.get("mbRecordingId", ""),
+                "mbReleaseId": rel_id or before.get("mbReleaseId", ""),
+            }
+            track_dist = 0.65 if flat_tracks else 0.35
+
+        ext = os.path.splitext(before.get("path", ""))[1]
+        dest_rel = render_path(tmpl, after, ext)
+        track_matches.append(
+            {
+                "sourcePath": before.get("path", ""),
+                "before": before,
+                "after": after,
+                "destPath": dest_rel,
+                "distance": track_dist,
+            }
+        )
+
+    if len(track_matches) > 1:
+        track_matches.sort(
+            key=lambda t: (
+                t["after"].get("disc", 1),
+                t["after"].get("track", 0),
+                t.get("sourcePath", ""),
+            )
+        )
+
+    if track_matches:
+        avg_sim = sum(1.0 - float(t["distance"]) for t in track_matches) / float(len(track_matches))
+        conf = round(max(0.0, min(99.5, avg_sim * 100.0)), 2)
+        dist = round(max(0.0, min(1.0, 1.0 - (conf / 100.0))), 4)
+    else:
+        conf = 95.0
+        dist = 0.05
+
+    cand_artist = _join_artists(album_artists)
+    if not cand_artist and track_matches:
+        cand_artist = track_matches[0]["after"].get("artist", "")
+
+    return {
+        "id": rel_id or "release-1",
+        "dataSource": data_source,
+        "album": album_title,
+        "artist": cand_artist,
+        "year": year,
+        "country": country,
+        "media": media_fmt,
+        "label": label,
+        "trackCount": total_track_count or len(track_matches),
+        "confidence": conf,
+        "distance": dist,
+        "coverUrl": _cover_url_for_release(rel_id),
+        "tracks": track_matches,
+    }
+
+
+def _build_lucene_query(
+    *,
+    artist: str = "",
+    album: str = "",
+    title: str = "",
+    query: str = "",
+    mode: str = "recording",
+) -> str:
+    parts: list[str] = []
+    clean_artist = _escape_lucene_phrase(unicodedata.normalize("NFKC", artist or ""))
+    clean_album = _escape_lucene_phrase(album or "")
+    clean_title = _escape_lucene_phrase(title or "")
+    clean_query = _str_or_empty(query)
+
+    if mode == "release":
+        if clean_album:
+            parts.append(f'release:"{clean_album}"')
+        if clean_artist:
+            parts.append(f'artist:"{clean_artist}"')
+        if clean_title:
+            parts.append(f'"{clean_title}"')
+    else:
+        if clean_title:
+            parts.append(f'recording:"{clean_title}"')
+        if clean_artist:
+            parts.append(f'artist:"{clean_artist}"')
+        if clean_album:
+            parts.append(f'release:"{clean_album}"')
+
+    if clean_query:
+        if parts:
+            parts.append(f"({clean_query})")
+        else:
+            parts.append(clean_query)
+
+    return " AND ".join(parts)
+
+
+def _lookup_release_by_id(
+    release_id: str,
+    before_list: list[dict[str, Any]],
+    path_template: str,
+    singleton_template: str,
+) -> list[dict[str, Any]]:
+    data = _mb_get_json(
+        f"release/{release_id}",
+        params={"inc": "recordings artist-credits release-groups labels media"},
+    )
+    if not data or not _str_or_empty(data.get("id")):
+        return []
+    return [
+        _build_release_candidate_for_files(
+            before_list=before_list,
+            release_data=data,
+            path_template=path_template,
+            singleton_template=singleton_template,
+            data_source="MusicBrainz (ID)",
+        )
+    ]
+
+
+def _lookup_recording_by_id(
+    recording_id: str,
+    before_list: list[dict[str, Any]],
+    limit: int,
+    path_template: str,
+    singleton_template: str,
+) -> list[dict[str, Any]]:
+    rec = _mb_get_json(
+        f"recording/{recording_id}",
+        params={"inc": "releases artist-credits release-groups media"},
+    )
+    if not rec or not _str_or_empty(rec.get("id")):
+        return []
+
+    rec_id = _str_or_empty(rec.get("id"))
+    rec_title = _str_or_empty(rec.get("title"))
+    rec_artists = _extract_mb_artists(rec.get("artist-credit") or [])
+    rec_dur = float(rec.get("length") or 0.0) / 1000.0 if rec.get("length") else 0.0
+
+    primary_before = before_list[0] if before_list else _blank_track_tags("")
+    actual_dur = float(primary_before.get("duration") or 0.0)
+    input_is_comp = _is_various_artists(primary_before.get("albumArtist", "")) or _is_various_artists(
+        primary_before.get("artist", "")
+    )
+
+    def score_for_recording(rel: dict[str, Any] | None) -> float:
+        if _str_or_empty(primary_before.get("mbRecordingId")) == rec_id:
+            return 99.0
+        q_title = _str_or_empty(primary_before.get("title"))
+        q_artist = _str_or_empty(primary_before.get("artist"))
+        if not q_title:
+            fn_hints = parse_filename_hints(
+                primary_before.get("filename") or primary_before.get("path") or ""
+            )
+            if fn_hints:
+                q_title = fn_hints[0].get("title", "")
+                if not q_artist:
+                    q_artist = fn_hints[0].get("artist", "")
+        if q_title or q_artist:
+            rel_is_comp = _release_is_compilation(rel) if rel else False
+            rel_artists = (
+                _extract_mb_artists(rel.get("artist-credit") or []) if rel else []
+            )
+            rel_is_va = any(_is_various_artists(a) for a in rel_artists)
+            return score_metadata_confidence(
+                query_title=q_title,
+                query_artist=q_artist,
+                cand_title=rec_title,
+                cand_artists=rec_artists,
+                actual_dur=actual_dur,
+                cand_dur=rec_dur,
+                is_compilation=rel_is_comp,
+                is_various_artists=rel_is_va,
+                mb_search_score=100,
+                input_is_compilation=input_is_comp,
+            )
+        if actual_dur > 0 and rec_dur > 0:
+            return round(max(10.0, min(98.0, 50.0 + 48.0 * _duration_score(actual_dur, rec_dur))), 2)
+        return 90.0
+
+    releases = [
+        r for r in (rec.get("releases") or []) if isinstance(r, dict) and _str_or_empty(r.get("id"))
+    ]
+    releases.sort(
+        key=lambda r: _rank_mb_release(
+            r,
+            target_duration_sec=actual_dur,
+            prefer_compilation=input_is_comp,
+        ),
+        reverse=True,
+    )
+
+    candidates: list[dict[str, Any]] = []
+    if releases:
+        seen_rel_ids: set[str] = set()
+        for rel in releases:
+            rid = _str_or_empty(rel.get("id"))
+            if not rid or rid in seen_rel_ids:
+                continue
+            seen_rel_ids.add(rid)
+            if len(before_list) > 1:
+                cand = _build_release_candidate_for_files(
+                    before_list=before_list,
+                    release_data=rel,
+                    path_template=path_template,
+                    singleton_template=singleton_template,
+                    data_source="MusicBrainz (ID)",
+                    prefer_recording_id=rec_id,
+                )
+            else:
+                conf = score_for_recording(rel)
+                cand = _build_candidate_from_mb_release(
+                    before=primary_before,
+                    release_data=rel,
+                    recording_id=rec_id,
+                    rec_title=rec_title,
+                    rec_artists=rec_artists,
+                    rec_dur_sec=rec_dur,
+                    confidence=conf,
+                    data_source="MusicBrainz (ID)",
+                    singleton_template=singleton_template,
+                )
+            candidates.append(cand)
+            if len(candidates) >= limit:
+                break
+    else:
+        conf = score_for_recording(None)
+        if len(before_list) <= 1:
+            candidates.append(
+                _build_candidate_from_mb_release(
+                    before=primary_before,
+                    release_data=None,
+                    recording_id=rec_id,
+                    rec_title=rec_title,
+                    rec_artists=rec_artists,
+                    rec_dur_sec=rec_dur,
+                    confidence=conf,
+                    data_source="MusicBrainz (ID)",
+                    singleton_template=singleton_template,
+                )
+            )
+        else:
+            synth_release = {
+                "id": "",
+                "title": "",
+                "artist-credit": [{"artist": {"name": a}} for a in rec_artists],
+                "media": [
+                    {
+                        "position": 1,
+                        "track-count": 1,
+                        "tracks": [
+                            {
+                                "position": 1,
+                                "title": rec_title,
+                                "length": int(round(rec_dur * 1000)) if rec_dur else 0,
+                                "recording": {
+                                    "id": rec_id,
+                                    "title": rec_title,
+                                    "length": int(round(rec_dur * 1000)) if rec_dur else 0,
+                                    "artist-credit": [{"artist": {"name": a}} for a in rec_artists],
+                                },
+                            }
+                        ],
+                    }
+                ],
+            }
+            cand = _build_release_candidate_for_files(
+                before_list=before_list,
+                release_data=synth_release,
+                path_template=path_template,
+                singleton_template=singleton_template,
+                data_source="MusicBrainz (ID)",
+                prefer_recording_id=rec_id,
+            )
+            cand["id"] = rec_id
+            candidates.append(cand)
+
+    return candidates
+
+
+def _score_release_search_hit(
+    rel: dict[str, Any],
+    query_album: str,
+    query_artist: str,
+    file_count: int,
+) -> float:
+    mb_score = max(0.0, min(100.0, float(_int_or_zero(rel.get("score")))))
+    rel_title = _str_or_empty(rel.get("title"))
+    rel_artists = _extract_mb_artists(rel.get("artist-credit") or rel.get("artists") or [])
+
+    sim_sum = 0.0
+    weights = 0.0
+    if query_album and rel_title:
+        sim_sum += 0.45 * _string_similarity(query_album, rel_title)
+        weights += 0.45
+    if query_artist and rel_artists:
+        sim_sum += 0.35 * _artist_similarity(query_artist, rel_artists)
+        weights += 0.35
+
+    if weights > 0.0:
+        sim_pct = (sim_sum / weights) * 100.0
+        conf = 0.55 * sim_pct + 0.45 * mb_score
+    else:
+        conf = mb_score * 0.92
+
+    # Slight track-count proximity adjustment when matching multi-file batches.
+    track_count = _int_or_zero(rel.get("track-count") or rel.get("track_count"))
+    if track_count <= 0:
+        for medium in rel.get("media") or []:
+            if isinstance(medium, dict):
+                track_count += _int_or_zero(medium.get("track-count") or medium.get("track_count"))
+    if file_count > 1 and track_count > 0:
+        diff = abs(file_count - track_count)
+        if diff == 0:
+            conf += 4.0
+        elif diff <= 2:
+            conf += 1.0
+        elif diff > max(5, file_count):
+            conf -= 8.0
+
+    status = _str_or_empty(rel.get("status")).casefold()
+    if status in ("bootleg", "pseudo-release"):
+        conf -= 10.0
+
+    return round(max(0.0, min(99.0, conf)), 2)
+
+
+def _search_releases_summary(
+    lucene_q: str,
+    limit: int,
+    query_album: str,
+    query_artist: str,
+    file_count: int,
+) -> list[dict[str, Any]]:
+    data = _mb_get_json("release", params={"query": lucene_q, "limit": limit})
+    if not data:
+        return []
+
+    candidates: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for rel in data.get("releases") or []:
+        if not isinstance(rel, dict):
+            continue
+        rel_id = _str_or_empty(rel.get("id"))
+        if not rel_id or rel_id in seen_ids:
+            continue
+        seen_ids.add(rel_id)
+
+        artists = _extract_mb_artists(rel.get("artist-credit") or rel.get("artists") or [])
+        _, total_tracks, media_fmt = _flatten_release_tracks(rel)
+        conf = _score_release_search_hit(rel, query_album, query_artist, file_count)
+        dist = round(max(0.0, min(1.0, 1.0 - (conf / 100.0))), 4)
+
+        candidates.append(
+            {
+                "id": rel_id,
+                "dataSource": "MusicBrainz",
+                "album": _str_or_empty(rel.get("title")),
+                "artist": _join_artists(artists),
+                "year": _parse_year_from_date(rel.get("date")),
+                "country": _str_or_empty(rel.get("country")),
+                "media": media_fmt,
+                "label": _extract_release_label(rel),
+                "trackCount": total_tracks,
+                "confidence": conf,
+                "distance": dist,
+                "coverUrl": _cover_url_for_release(rel_id),
+                "tracks": [],
+            }
+        )
+
+    candidates.sort(key=lambda c: float(c.get("confidence", 0.0) or 0.0), reverse=True)
+    return candidates[:limit]
+
+
+def _search_recordings_interactive(
+    lucene_q: str,
+    limit: int,
+    before: dict[str, Any],
+    query_title: str,
+    query_artist: str,
+    singleton_template: str,
+) -> list[dict[str, Any]]:
+    data = _mb_get_json("recording", params={"query": lucene_q, "limit": limit})
+    if not data:
+        return []
+
+    actual_dur = float(before.get("duration") or 0.0)
+    input_is_comp = _is_various_artists(before.get("albumArtist", "")) or _is_various_artists(
+        before.get("artist", "")
+    )
+
+    deduped: dict[tuple[str, str], dict[str, Any]] = {}
+    for rec in data.get("recordings") or []:
+        if not isinstance(rec, dict):
+            continue
+        rec_id = _str_or_empty(rec.get("id"))
+        if not rec_id:
+            continue
+
+        rec_title = _str_or_empty(rec.get("title"))
+        rec_artists = _extract_mb_artists(rec.get("artist-credit") or [])
+        rec_dur = float(rec.get("length") or 0.0) / 1000.0 if rec.get("length") else 0.0
+        mb_score = _int_or_zero(rec.get("score"))
+
+        best_rel = select_best_release(
+            list(rec.get("releases") or []),
+            target_duration_sec=actual_dur,
+            prefer_compilation=input_is_comp,
+        )
+        rel_is_comp = _release_is_compilation(best_rel) if best_rel else False
+        rel_artists = (
+            _extract_mb_artists(best_rel.get("artist-credit") or []) if best_rel else []
+        )
+        rel_is_va = any(_is_various_artists(a) for a in rel_artists)
+
+        if query_title or query_artist:
+            conf = score_metadata_confidence(
+                query_title=query_title,
+                query_artist=query_artist,
+                cand_title=rec_title,
+                cand_artists=rec_artists,
+                actual_dur=actual_dur,
+                cand_dur=rec_dur,
+                is_compilation=rel_is_comp,
+                is_various_artists=rel_is_va,
+                mb_search_score=mb_score,
+                input_is_compilation=input_is_comp,
+            )
+        else:
+            # Freeform query: combine MB Lucene score with duration proximity and release quality.
+            base = max(0.0, min(1.0, float(mb_score) / 100.0))
+            if actual_dur > 0 and rec_dur > 0:
+                dur_sim = _duration_score(actual_dur, rec_dur)
+                base = 0.70 * base + 0.30 * dur_sim
+                diff = abs(actual_dur - rec_dur)
+                if diff > 30.0:
+                    base -= 0.20
+                elif diff > 15.0:
+                    base -= 0.08
+            if not input_is_comp:
+                if rel_is_va:
+                    base -= 0.12
+                elif rel_is_comp:
+                    base -= 0.06
+            conf = round(max(0.0, min(98.5, base * 100.0)), 2)
+
+        cand = _build_candidate_from_mb_release(
+            before=before,
+            release_data=best_rel,
+            recording_id=rec_id,
+            rec_title=rec_title,
+            rec_artists=rec_artists,
+            rec_dur_sec=rec_dur,
+            confidence=conf,
+            data_source="MusicBrainz",
+            singleton_template=singleton_template,
+        )
+        key = (_str_or_empty(cand.get("id")), rec_id)
+        existing = deduped.get(key)
+        if existing is None or float(cand["confidence"]) > float(existing["confidence"]):
+            deduped[key] = cand
+
+    results = list(deduped.values())
+    results.sort(key=lambda c: float(c.get("confidence", 0.0) or 0.0), reverse=True)
+    return results[:limit]
+
+
+def cmd_search(payload: dict[str, Any]) -> dict[str, Any]:
+    """Run interactive MusicBrainz search or direct release/recording MBID lookup."""
+    files = [str(f) for f in (payload.get("files") or []) if f]
+    before_list = _normalize_search_before_tags(files, payload.get("currentTags"))
+    path_template = _str_or_empty(payload.get("pathTemplate", "")) or DEFAULT_PATH_TEMPLATE
+    singleton_template = (
+        _str_or_empty(payload.get("singletonTemplate", "")) or DEFAULT_SINGLETON_TEMPLATE
+    )
+
+    raw_limit = _int_or_zero(payload.get("limit"))
+    limit = max(1, min(25, raw_limit if raw_limit > 0 else 15))
+
+    artist = _str_or_empty(payload.get("artist"))
+    album = _str_or_empty(payload.get("album"))
+    title = _str_or_empty(payload.get("title"))
+    query = _str_or_empty(payload.get("query"))
+    raw_release_id = _str_or_empty(payload.get("releaseId"))
+    raw_recording_id = _str_or_empty(payload.get("recordingId"))
+
+    resolved_release_id = ""
+    resolved_recording_id = ""
+    ambiguous_query_uuid = ""
+
+    # Detect bare UUIDs or full MusicBrainz URLs across releaseId, recordingId, and query.
+    if raw_release_id:
+        kind, mbid = extract_mbid(raw_release_id)
+        if mbid:
+            if kind == "recording":
+                resolved_recording_id = mbid
+            else:
+                resolved_release_id = mbid
+
+    if raw_recording_id:
+        kind, mbid = extract_mbid(raw_recording_id)
+        if mbid:
+            if kind == "release" and not resolved_release_id:
+                resolved_release_id = mbid
+            elif kind != "release" and not resolved_recording_id:
+                resolved_recording_id = mbid
+
+    if not resolved_release_id and not resolved_recording_id and query:
+        kind, mbid = extract_mbid(query)
+        if mbid:
+            if kind == "release":
+                resolved_release_id = mbid
+            elif kind == "recording":
+                resolved_recording_id = mbid
+            else:
+                ambiguous_query_uuid = mbid
+
+    if resolved_release_id:
+        cands = _lookup_release_by_id(
+            release_id=resolved_release_id,
+            before_list=before_list,
+            path_template=path_template,
+            singleton_template=singleton_template,
+        )
+        return {"candidates": cands}
+
+    if resolved_recording_id:
+        cands = _lookup_recording_by_id(
+            recording_id=resolved_recording_id,
+            before_list=before_list,
+            limit=limit,
+            path_template=path_template,
+            singleton_template=singleton_template,
+        )
+        return {"candidates": cands}
+
+    if ambiguous_query_uuid:
+        cands = _lookup_release_by_id(
+            release_id=ambiguous_query_uuid,
+            before_list=before_list,
+            path_template=path_template,
+            singleton_template=singleton_template,
+        )
+        if not cands:
+            cands = _lookup_recording_by_id(
+                recording_id=ambiguous_query_uuid,
+                before_list=before_list,
+                limit=limit,
+                path_template=path_template,
+                singleton_template=singleton_template,
+            )
+        return {"candidates": cands}
+
+    # Custom text search.
+    if not any((artist, album, title, query)):
+        return {"candidates": []}
+
+    use_release_search = len(before_list) > 1 or (bool(album) and not bool(title))
+    if use_release_search:
+        lucene_q = _build_lucene_query(
+            artist=artist,
+            album=album,
+            title=title,
+            query=query,
+            mode="release",
+        )
+        if not lucene_q:
+            return {"candidates": []}
+        cands = _search_releases_summary(
+            lucene_q=lucene_q,
+            limit=limit,
+            query_album=album,
+            query_artist=artist,
+            file_count=len(before_list),
+        )
+        return {"candidates": cands}
+
+    lucene_q = _build_lucene_query(
+        artist=artist,
+        album=album,
+        title=title,
+        query=query,
+        mode="recording",
+    )
+    if not lucene_q:
+        return {"candidates": []}
+
+    primary_before = before_list[0] if before_list else _blank_track_tags("")
+    cands = _search_recordings_interactive(
+        lucene_q=lucene_q,
+        limit=limit,
+        before=primary_before,
+        query_title=title,
+        query_artist=artist,
+        singleton_template=singleton_template,
+    )
+    return {"candidates": cands}
 
 
 def _fetch_cover_art(url: str) -> bytes | None:
@@ -592,7 +3070,7 @@ def _fetch_cover_art(url: str) -> bytes | None:
 
         import requests
 
-        headers = {"User-Agent": "Onzoku/1.0 (+https://github.com/Pulsar-DT/onzoku)"}
+        headers = {"User-Agent": USER_AGENT}
         current_url = url
         resp = None
         for _ in range(MAX_COVER_REDIRECTS + 1):
@@ -793,7 +3271,7 @@ def cmd_apply(payload: dict[str, Any]) -> dict[str, Any]:
 
 def main() -> int:
     if len(sys.argv) < 2:
-        print("usage: helper.py <identify|apply>", file=sys.stderr)
+        print("usage: helper.py <identify|search|apply>", file=sys.stderr)
         return 2
 
     command = sys.argv[1]
@@ -809,6 +3287,8 @@ def main() -> int:
         with contextlib.redirect_stdout(sys.stderr):
             if command == "identify":
                 result = cmd_identify(payload)
+            elif command == "search":
+                result = cmd_search(payload)
             elif command == "apply":
                 result = cmd_apply(payload)
             else:

@@ -4,8 +4,107 @@ package transcode
 import (
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 )
+
+// ReplayGain normalization modes for server-side transcoding.
+const (
+	ReplayGainOff   = ""
+	ReplayGainTrack = "track"
+	ReplayGainAlbum = "album"
+)
+
+// ReplayGainOptions controls optional server-side ReplayGain volume adjustment during transcoding.
+type ReplayGainOptions struct {
+	Mode            string  // "", "track", or "album"
+	PreampDB        float64 // optional preamp offset in dB
+	PreventClipping bool    // clamp gain using peak amplitude when peak > 0
+	TrackGain       float64
+	TrackPeak       float64
+	HasTrackGain    bool
+	AlbumGain       float64
+	AlbumPeak       float64
+	HasAlbumGain    bool
+}
+
+// ParseReplayGainMode validates and normalizes a ReplayGain mode parameter.
+func ParseReplayGainMode(raw string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "off", "none":
+		return ReplayGainOff, true
+	case ReplayGainTrack:
+		return ReplayGainTrack, true
+	case ReplayGainAlbum:
+		return ReplayGainAlbum, true
+	default:
+		return "", false
+	}
+}
+
+// EffectiveReplayGainDB computes the dB adjustment to apply for opts.
+// Returns (0, false) when ReplayGain is disabled, unavailable, or negligible.
+func EffectiveReplayGainDB(opts ReplayGainOptions) (float64, bool) {
+	mode, ok := ParseReplayGainMode(opts.Mode)
+	if !ok || mode == ReplayGainOff {
+		return 0, false
+	}
+
+	var baseGain, peak float64
+	var hasGain bool
+	switch mode {
+	case ReplayGainTrack:
+		if opts.HasTrackGain {
+			baseGain = opts.TrackGain
+			peak = opts.TrackPeak
+			hasGain = true
+		} else if opts.HasAlbumGain {
+			baseGain = opts.AlbumGain
+			peak = opts.AlbumPeak
+			hasGain = true
+		}
+	case ReplayGainAlbum:
+		if opts.HasAlbumGain {
+			baseGain = opts.AlbumGain
+			peak = opts.AlbumPeak
+			hasGain = true
+		} else if opts.HasTrackGain {
+			baseGain = opts.TrackGain
+			peak = opts.TrackPeak
+			hasGain = true
+		}
+	}
+	if !hasGain || math.IsNaN(baseGain) || math.IsInf(baseGain, 0) {
+		return 0, false
+	}
+
+	gain := baseGain + opts.PreampDB
+	if math.IsNaN(gain) || math.IsInf(gain, 0) {
+		return 0, false
+	}
+
+	if opts.PreventClipping && peak > 0 && !math.IsNaN(peak) && !math.IsInf(peak, 0) {
+		maxGain := -20.0 * math.Log10(peak)
+		if !math.IsNaN(maxGain) && !math.IsInf(maxGain, 0) && gain > maxGain {
+			gain = maxGain
+		}
+	}
+
+	if math.Abs(gain) < 0.01 {
+		return 0, false
+	}
+	return gain, true
+}
+
+// ReplayGainFilter returns the ffmpeg audio filter expression (e.g. "volume=-4.50dB")
+// or "" when no adjustment should be applied.
+func ReplayGainFilter(opts ReplayGainOptions) string {
+	gain, ok := EffectiveReplayGainDB(opts)
+	if !ok {
+		return ""
+	}
+	return fmt.Sprintf("volume=%.2fdB", gain)
+}
 
 // Profile mirrors db.TranscodeProfile (the resolver stays DB-free).
 type Profile struct {

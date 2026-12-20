@@ -29,6 +29,14 @@ func isMultipartUpload(r *http.Request) bool {
 }
 
 func ParseParams(r *http.Request) (*Params, *types.Error) {
+	return ParseParamsWithOptions(r, false)
+}
+
+// ParseParamsWithOptions parses Subsonic authentication and request parameters.
+// When allowNoAuth is true, requests without explicit Subsonic credentials
+// (no u/p/t/s/apiKey) are allowed through with empty auth fields so callers
+// (e.g. trusted-proxy SSO middleware) can resolve the user from proxy headers.
+func ParseParamsWithOptions(r *http.Request, allowNoAuth bool) (*Params, *types.Error) {
 	q := r.URL.Query()
 	queryHasAuth := q.Has("apiKey") || (q.Has("u") && (q.Has("p") || (q.Has("t") && q.Has("s"))))
 
@@ -67,18 +75,24 @@ func ParseParams(r *http.Request) (*Params, *types.Error) {
 
 	hasApiKey := q.Has("apiKey")
 	hasPassword := q.Has("u") && (q.Has("p") || (q.Has("t") && q.Has("s")))
+	hasPartialUserAuth := q.Has("u") && !hasPassword
 
 	if hasApiKey && hasPassword {
 		return nil, NewError(ErrConflictingAuth)
 	}
 
-	if !hasApiKey && !hasPassword {
+	noExplicitAuth := !hasApiKey && !hasPassword
+	if noExplicitAuth && (!allowNoAuth || hasPartialUserAuth) {
 		return nil, NewError(ErrMissingParameter)
 	}
 
 	version := q.Get("v")
 	if version == "" {
-		return nil, NewError(ErrMissingParameter)
+		if noExplicitAuth && allowNoAuth {
+			version = ApiVersion
+		} else {
+			return nil, NewError(ErrMissingParameter)
+		}
 	}
 	if err := checkVersionCompatibility(version, ApiVersion); err != nil {
 		return nil, err
@@ -86,7 +100,11 @@ func ParseParams(r *http.Request) (*Params, *types.Error) {
 
 	client := q.Get("c")
 	if client == "" {
-		return nil, NewError(ErrMissingParameter)
+		if noExplicitAuth && allowNoAuth {
+			client = "proxy"
+		} else {
+			return nil, NewError(ErrMissingParameter)
+		}
 	}
 
 	format := q.Get("f")

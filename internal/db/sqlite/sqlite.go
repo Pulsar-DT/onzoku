@@ -1,16 +1,23 @@
 package sqlite
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
+	"log/slog"
 	"runtime"
 	"strings"
+	"sync"
+	"time"
 
 	_ "github.com/mattn/go-sqlite3"
 )
 
 // BatchDefault is the scanner's per-commit write batch on SQLite.
 const BatchDefault = 200
+
+// DefaultMaintenanceInterval is how often background WAL checkpoint + PRAGMA optimize runs.
+const DefaultMaintenanceInterval = 30 * time.Minute
 
 // Open opens the SQLite database at path with WAL journaling on a single write connection.
 func Open(path string) (*sql.DB, error) {
@@ -93,4 +100,53 @@ func isMemoryPath(path string) bool {
 		lower == ":memory:" ||
 		strings.HasPrefix(lower, "file::memory:") ||
 		strings.Contains(lower, "mode=memory")
+}
+
+// RunMaintenance performs a non-blocking passive WAL checkpoint and query planner optimization.
+func RunMaintenance(ctx context.Context, db *sql.DB) error {
+	if db == nil {
+		return nil
+	}
+	if _, err := db.ExecContext(ctx, "PRAGMA wal_checkpoint(PASSIVE);"); err != nil {
+		return fmt.Errorf("sqlite wal_checkpoint: %w", err)
+	}
+	if _, err := db.ExecContext(ctx, "PRAGMA optimize;"); err != nil {
+		return fmt.Errorf("sqlite optimize: %w", err)
+	}
+	return nil
+}
+
+// StartMaintenance launches a periodic background ticker that runs RunMaintenance on db
+// until the returned stop function is called. Safe to call stop multiple times.
+func StartMaintenance(db *sql.DB, interval time.Duration, log *slog.Logger) func() {
+	if db == nil || interval <= 0 {
+		return func() {}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				mCtx, mCancel := context.WithTimeout(ctx, 30*time.Second)
+				err := RunMaintenance(mCtx, db)
+				mCancel()
+				if err != nil && ctx.Err() == nil && log != nil {
+					log.Warn("sqlite maintenance failed", "err", err)
+				}
+			}
+		}
+	}()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			cancel()
+			<-done
+		})
+	}
 }

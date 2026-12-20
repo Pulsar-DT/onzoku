@@ -11,6 +11,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pulsar-dt/onzoku/internal/db"
@@ -18,66 +20,226 @@ import (
 )
 
 const (
-	downloadHeaderTimeout = 30 * time.Second
-	downloadTimeout       = 10 * time.Minute
+	downloadHeaderTimeout  = 30 * time.Second
+	downloadTimeout        = 10 * time.Minute
+	defaultRefreshInterval = time.Hour
 )
 
 type Worker struct {
-	store   *db.Store
-	engine  *scanner.Engine
-	dataDir string
-	maxMB   int
-	log     *slog.Logger
-	client  *http.Client
-	stop    chan struct{}
-	done    chan struct{}
+	store           *db.Store
+	engine          *scanner.Engine
+	dataDir         string
+	maxMB           int
+	log             *slog.Logger
+	client          *http.Client
+	refreshInterval     time.Duration
+	fetchFeed           func(ctx context.Context, rawURL string) (*Feed, error)
+	OnEpisodeDownloaded func(ep *db.PodcastEpisodeModel, trackID string)
+
+	mu         sync.Mutex
+	runCtx     context.Context
+	runCancel  context.CancelFunc
+	stop       chan struct{}
+	done       chan struct{}
+	stopOnce   sync.Once
+	started    bool
+	refreshing atomic.Bool
+	refreshWG  sync.WaitGroup
 }
 
 func NewWorker(store *db.Store, engine *scanner.Engine, dataDir string, maxMB int, log *slog.Logger) *Worker {
-	return &Worker{
-		store:   store,
-		engine:  engine,
-		dataDir: dataDir,
-		maxMB:   maxMB,
-		log:     log,
-		client:  newSafeHTTPClient(0, downloadHeaderTimeout),
-		stop:    make(chan struct{}),
-		done:    make(chan struct{}),
+	if log == nil {
+		log = slog.Default()
 	}
+	runCtx, runCancel := context.WithCancel(context.Background())
+	return &Worker{
+		store:           store,
+		engine:          engine,
+		dataDir:         dataDir,
+		maxMB:           maxMB,
+		log:             log,
+		client:          newSafeHTTPClient(0, downloadHeaderTimeout),
+		refreshInterval: defaultRefreshInterval,
+		fetchFeed:       Fetch,
+		runCtx:          runCtx,
+		runCancel:       runCancel,
+		stop:            make(chan struct{}),
+		done:            make(chan struct{}),
+	}
+}
+
+// SetRefreshInterval configures the periodic background feed refresh interval.
+// A non-positive duration disables periodic refreshes (manual TriggerRefresh still works).
+func (w *Worker) SetRefreshInterval(d time.Duration) {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	w.refreshInterval = d
+	w.mu.Unlock()
+}
+
+// SetFetchFunc overrides the RSS feed fetcher (primarily for testing).
+func (w *Worker) SetFetchFunc(fn func(ctx context.Context, rawURL string) (*Feed, error)) {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	if fn == nil {
+		w.fetchFeed = Fetch
+	} else {
+		w.fetchFeed = fn
+	}
+	w.mu.Unlock()
 }
 
 // Start launches the worker goroutine.
 func (w *Worker) Start() {
+	w.mu.Lock()
+	if w.started {
+		w.mu.Unlock()
+		return
+	}
+	w.started = true
+	ctx := w.runCtx
+	w.mu.Unlock()
+
 	go func() {
 		defer close(w.done)
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		go func() {
-			<-w.stop
-			cancel()
-		}()
 		w.Run(ctx)
 	}()
 }
 
-// Stop halts the worker and waits for it to exit.
+// Stop halts the worker and waits for it (and any in-flight refresh) to exit.
 func (w *Worker) Stop() {
-	close(w.stop)
-	<-w.done
+	if w == nil {
+		return
+	}
+	w.stopOnce.Do(func() {
+		w.mu.Lock()
+		started := w.started
+		cancel := w.runCancel
+		w.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		close(w.stop)
+		if started {
+			<-w.done
+		}
+		w.refreshWG.Wait()
+	})
 }
 
-// Run is the worker loop: every 5 s, drain the download queue (sequentially, 1 at a time) until empty.
+// Run is the worker loop: every 5 s, drain the download queue (sequentially, 1 at a time) until empty,
+// and optionally trigger periodic feed refreshes at the configured interval.
 func (w *Worker) Run(ctx context.Context) {
+	w.mu.Lock()
+	refreshEvery := w.refreshInterval
+	w.mu.Unlock()
+
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
+
+	var refreshCh <-chan time.Time
+	if refreshEvery > 0 {
+		rt := time.NewTicker(refreshEvery)
+		defer rt.Stop()
+		refreshCh = rt.C
+	}
+
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
 			w.drain(ctx)
+		case <-refreshCh:
+			w.TriggerRefresh()
 		}
 	}
+}
+
+// TriggerRefresh starts an asynchronous, deduplicated refresh of all podcast channels.
+// Returns true if a new refresh was started, or false if one is already running or the worker is stopped.
+func (w *Worker) TriggerRefresh() bool {
+	if w == nil {
+		return false
+	}
+	w.mu.Lock()
+	ctx := w.runCtx
+	w.mu.Unlock()
+	if ctx == nil || ctx.Err() != nil {
+		return false
+	}
+	if !w.refreshing.CompareAndSwap(false, true) {
+		return false
+	}
+	w.refreshWG.Add(1)
+	go func() {
+		defer w.refreshWG.Done()
+		defer w.refreshing.Store(false)
+		if err := w.RefreshAll(ctx); err != nil && ctx.Err() == nil {
+			w.log.Warn("podcast refresh failed", "err", err)
+		}
+	}()
+	return true
+}
+
+// RefreshAll fetches all subscribed podcast feeds and upserts newly discovered episodes.
+func (w *Worker) RefreshAll(ctx context.Context) error {
+	if w == nil || w.store == nil || w.store.Extras == nil {
+		return nil
+	}
+	channels, err := w.store.Extras.GetAllChannels(ctx)
+	if err != nil {
+		return err
+	}
+	w.mu.Lock()
+	fetcher := w.fetchFeed
+	w.mu.Unlock()
+	if fetcher == nil {
+		fetcher = Fetch
+	}
+	for _, ch := range channels {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		feed, ferr := fetcher(ctx, ch.URL)
+		now := time.Now()
+		if ferr != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			w.log.Warn("podcast refresh", "channel", ch.ID, "err", ferr)
+			_ = w.store.Extras.UpdateChannel(ctx, ch.ID, ch.Title, ch.Description, ch.CoverArt, ch.OriginalImageURL, "error", ferr.Error(), now)
+			continue
+		}
+		_ = w.store.Extras.UpdateChannel(ctx, ch.ID, feed.Title, feed.Description, ch.CoverArt, feed.ImageURL, "completed", "", now)
+		for _, e := range feed.Episodes {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			ep := &db.PodcastEpisodeModel{
+				ID:          scanner.StableID("podcastepisode|" + strings.ToLower(e.URL)),
+				ChannelID:   ch.ID,
+				Enclosure:   e.URL,
+				Title:       e.Title,
+				Description: e.Description,
+				Status:      "new",
+				Duration:    e.Duration,
+				FileSize:    e.Size,
+			}
+			if !e.PubDate.IsZero() {
+				ep.PublishDate.Valid = true
+				ep.PublishDate.Time = e.PubDate
+			}
+			if err := w.store.Extras.UpsertEpisode(ctx, ep); err != nil {
+				w.log.Warn("podcast refresh: upsert episode", "channel", ch.ID, "err", err)
+			}
+		}
+	}
+	return nil
 }
 
 func (w *Worker) drain(ctx context.Context) {
@@ -136,7 +298,13 @@ func (w *Worker) processEpisode(ctx context.Context, ep *db.PodcastEpisodeModel)
 		_ = os.Remove(dst)
 		return fmt.Errorf("ingest: %w", err)
 	}
-	return w.store.Extras.UpdateEpisodeDownload(ctx, ep.ID, pf.Track.ID, pf.Track.ID, pf.Track.Size)
+	if err := w.store.Extras.UpdateEpisodeDownload(ctx, ep.ID, pf.Track.ID, pf.Track.ID, pf.Track.Size); err != nil {
+		return err
+	}
+	if w.OnEpisodeDownloaded != nil {
+		w.OnEpisodeDownloaded(ep, pf.Track.ID)
+	}
+	return nil
 }
 
 func (w *Worker) download(ctx context.Context, rawURL, dstNoExt string, limit int64) (string, error) {

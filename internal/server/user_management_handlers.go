@@ -396,6 +396,7 @@ func (s *Server) updateUserHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.cache.Metadata.Clear()
+		s.ensureSonicCache().InvalidateUser(user.ID)
 	}
 
 	s.clearAuthCache()
@@ -429,6 +430,11 @@ func (s *Server) deleteUserHandler(w http.ResponseWriter, r *http.Request) {
 	if err := s.store.Users.DeleteUser(ctx, user.ID); err != nil {
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 		return
+	}
+	if deletedOwnedLib {
+		s.ensureSonicCache().InvalidateAll()
+	} else {
+		s.ensureSonicCache().InvalidateUser(user.ID)
 	}
 
 	if s.discordPresence != nil {

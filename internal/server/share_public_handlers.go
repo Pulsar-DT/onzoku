@@ -86,7 +86,7 @@ func (s *Server) setShareCookie(w http.ResponseWriter, r *http.Request, sh *db.S
 		Path:     "/",
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
-		Secure:   r.TLS != nil || strings.EqualFold(strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Proto"), ",")[0]), "https"),
+		Secure:   s.requestIsHTTPS(r),
 	}
 	if sh.Expires.Valid {
 		c.Expires = sh.Expires.Time
@@ -161,7 +161,7 @@ func (s *Server) sharePageHandler(w http.ResponseWriter, r *http.Request) {
 	badPass := false
 
 	if sh.Password != "" {
-		key := sharePassRateKey(r, sh.ID)
+		key := s.sharePassRateKey(r, sh.ID)
 		if r.Method == http.MethodPost {
 			_ = r.ParseForm()
 			pass := r.PostForm.Get("pass")
@@ -255,7 +255,7 @@ func (s *Server) shareGate(w http.ResponseWriter, r *http.Request, shareID, pass
 	if sh.Password != "" && s.hasValidShareCookie(r, sh) {
 		return sh, true
 	}
-	key := sharePassRateKey(r, sh.ID)
+	key := s.sharePassRateKey(r, sh.ID)
 	if sh.Password != "" && !sharePassLimiter.allow(key, time.Now()) {
 		w.Header().Set("Retry-After", strconv.Itoa(int(sharePassWindow.Seconds())))
 		w.WriteHeader(http.StatusTooManyRequests)
@@ -313,6 +313,9 @@ func (s *Server) getShareViewHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) shareStreamViewHandler(w http.ResponseWriter, r *http.Request) {
+	s.activeStreams.Add(1)
+	defer s.activeStreams.Add(-1)
+
 	ctx := r.Context()
 	if err := r.ParseForm(); err != nil {
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
@@ -464,7 +467,7 @@ func (s *Server) publicCoverViewHandler(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 		if sh.Password != "" && !s.hasValidShareCookie(r, sh) {
-			key := sharePassRateKey(r, sh.ID)
+			key := s.sharePassRateKey(r, sh.ID)
 			if !sharePassLimiter.allow(key, time.Now()) {
 				w.Header().Set("Retry-After", strconv.Itoa(int(sharePassWindow.Seconds())))
 				s.publicCoverError(w, http.StatusTooManyRequests, "too many password attempts\n")

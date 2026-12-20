@@ -669,3 +669,84 @@ func (r *InteractionRepo) DeletePlayQueue(ctx context.Context, userID string) er
 	_, err := stmt.ExecContext(ctx, userID)
 	return err
 }
+
+// ScrobbleExportRow represents one exported scrobble enriched with track metadata.
+type ScrobbleExportRow struct {
+	PlayedAtMs    int64
+	TrackID       string
+	Title         string
+	Artist        string
+	Album         string
+	Duration      float64
+	MusicBrainzID string
+}
+
+// ExportUserScrobbles returns all scrobbles for userID ordered chronologically (oldest first).
+func (r *InteractionRepo) ExportUserScrobbles(ctx context.Context, userID string) ([]ScrobbleExportRow, error) {
+	rows, err := r.db.QueryContext(ctx, `
+		SELECT
+			s.submission_time,
+			s.media_file_id,
+			COALESCE(t.title, ''),
+			COALESCE(t.artist, ''),
+			COALESCE(t.album, ''),
+			COALESCE(t.duration, 0),
+			COALESCE(t.mbz_recording_id, '')
+		FROM scrobbles s
+		LEFT JOIN media_file t ON t.id = s.media_file_id
+		WHERE s.user_id = ?
+		ORDER BY s.submission_time ASC, s.media_file_id ASC`,
+		userID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	var out []ScrobbleExportRow
+	for rows.Next() {
+		var row ScrobbleExportRow
+		if err := rows.Scan(
+			&row.PlayedAtMs,
+			&row.TrackID,
+			&row.Title,
+			&row.Artist,
+			&row.Album,
+			&row.Duration,
+			&row.MusicBrainzID,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, row)
+	}
+	return out, rows.Err()
+}
+
+// ImportScrobbleIfNotExists inserts a scrobble at submissionTimeMs if an identical
+// (user_id, media_file_id, submission_time) row does not already exist, returning true if inserted.
+func (r *InteractionRepo) ImportScrobbleIfNotExists(ctx context.Context, userID, trackID string, submissionTimeMs int64) (bool, error) {
+	var exists int
+	err := r.db.QueryRowContext(ctx,
+		`SELECT 1 FROM scrobbles WHERE user_id = ? AND media_file_id = ? AND submission_time = ? LIMIT 1`,
+		userID, trackID, submissionTimeMs,
+	).Scan(&exists)
+	if err == nil {
+		return false, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return false, err
+	}
+
+	stmt := ResolveStmt(r.db, r.stmtAddScrobble)
+	if _, err := stmt.ExecContext(ctx, userID, trackID, submissionTimeMs); err != nil {
+		return false, err
+	}
+	if r.scrobbleGen != nil {
+		r.scrobbleGen.Add(1)
+	}
+	playedAt := time.UnixMilli(submissionTimeMs).UTC()
+	if err := r.IncrementTrackPlayCount(ctx, userID, trackID, playedAt); err != nil {
+		return true, err
+	}
+	return true, nil
+}
