@@ -935,7 +935,7 @@ func TestWave2AJukeboxBackendAndMPVIPC(t *testing.T) {
 	if err != nil {
 		t.Fatalf("listen unix: %v", err)
 	}
-	defer ln.Close()
+	defer func() { _ = ln.Close() }()
 
 	var cmdsMu sync.Mutex
 	var receivedCmds []string
@@ -946,7 +946,7 @@ func TestWave2AJukeboxBackendAndMPVIPC(t *testing.T) {
 		if err != nil {
 			return
 		}
-		defer conn.Close()
+		defer func() { _ = conn.Close() }()
 		sc := bufio.NewScanner(conn)
 		for sc.Scan() {
 			var req struct {

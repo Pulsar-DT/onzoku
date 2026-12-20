@@ -46,9 +46,8 @@ const (
 var allowPrivateURLs = false
 
 var (
-	discCoverID       = regexp.MustCompile(`^(al-.+)-d([0-9]+)$`)
-	playlistCoverExts = []string{".jpg", ".jpeg", ".png", ".webp"}
-	customCoverExts   = []string{".jpg", ".jpeg", ".png", ".webp"}
+	discCoverID     = regexp.MustCompile(`^(al-.+)-d([0-9]+)$`)
+	customCoverExts = []string{".jpg", ".jpeg", ".png", ".webp"}
 	avatarExts        = []string{".png", ".jpg", ".jpeg", ".webp"}
 
 	ssrfBlockedPrefixes = []netip.Prefix{

@@ -479,10 +479,6 @@ func (j *jukeboxState) setQueueEntries(queue []jukeboxEntry) {
 	}
 }
 
-func (j *jukeboxState) addQueue(queue []types.Child) {
-	j.addQueueEntries(childrenToJukeboxEntries(queue))
-}
-
 func (j *jukeboxState) addQueueEntries(queue []jukeboxEntry) {
 	j.mu.Lock()
 	defer j.mu.Unlock()

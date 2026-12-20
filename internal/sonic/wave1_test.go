@@ -241,6 +241,7 @@ func TestManagerBatchAnalysisDebouncesCorpusInvalidation(t *testing.T) {
 
 	m := NewManager(dataDir, store, nil)
 	defer m.Close()
+	m.SetLookPath(func(name string) (string, error) { return "/usr/bin/" + name, nil })
 	m.mu.Lock()
 	m.installed = true
 	m.installChecked = true
