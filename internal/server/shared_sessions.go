@@ -1309,6 +1309,7 @@ func (h *SharedSessionHub) applyCommandLocked(entry *sessionEntry, username stri
 		scheduleStartAtLocked(sess, nowMs)
 
 	case "next":
+		prevIdx := sess.CurrentIndex
 		if len(sess.Queue) == 0 {
 			sess.CurrentIndex = 0
 			sess.PositionMs = 0
@@ -1322,6 +1323,9 @@ func (h *SharedSessionHub) applyCommandLocked(entry *sessionEntry, username stri
 			sess.CurrentIndex = 0
 			sess.PositionMs = 0
 			sess.PositionUpdatedAt = nowMs
+			if sess.CurrentIndex == prevIdx {
+				sess.SeekRevision++
+			}
 		} else {
 			sess.CurrentIndex = len(sess.Queue) - 1
 			sess.PositionMs = 0
@@ -1331,6 +1335,7 @@ func (h *SharedSessionHub) applyCommandLocked(entry *sessionEntry, username stri
 		scheduleStartAtLocked(sess, nowMs)
 
 	case "previous":
+		prevIdx := sess.CurrentIndex
 		if len(sess.Queue) == 0 {
 			sess.CurrentIndex = 0
 			sess.PositionMs = 0
@@ -1344,10 +1349,16 @@ func (h *SharedSessionHub) applyCommandLocked(entry *sessionEntry, username stri
 			sess.CurrentIndex = len(sess.Queue) - 1
 			sess.PositionMs = 0
 			sess.PositionUpdatedAt = nowMs
+			if sess.CurrentIndex == prevIdx {
+				sess.SeekRevision++
+			}
 		} else {
 			sess.CurrentIndex = 0
 			sess.PositionMs = 0
 			sess.PositionUpdatedAt = nowMs
+			if sess.CurrentIndex == prevIdx {
+				sess.SeekRevision++
+			}
 		}
 		scheduleStartAtLocked(sess, nowMs)
 
@@ -1355,9 +1366,13 @@ func (h *SharedSessionHub) applyCommandLocked(entry *sessionEntry, username stri
 		if req.Index == nil || *req.Index < 0 || *req.Index >= len(sess.Queue) {
 			return SharedSession{}, nowMs, fmt.Errorf("%w: index out of range", errSessionBadRequest)
 		}
+		prevIdx := sess.CurrentIndex
 		sess.CurrentIndex = *req.Index
 		sess.PositionMs = 0
 		sess.PositionUpdatedAt = nowMs
+		if sess.CurrentIndex == prevIdx {
+			sess.SeekRevision++
+		}
 		scheduleStartAtLocked(sess, nowMs)
 
 	case "setQueue":

@@ -2468,6 +2468,55 @@ func TestSharedSessionSeekRevisionTracking(t *testing.T) {
 	if fedUpd.SeekRevision != 3 {
 		t.Fatalf("UpdateFederatedState SeekRevision = %d, want 3", fedUpd.SeekRevision)
 	}
+
+	// Same-track jump restarts at 0:00 and increments SeekRevision so playing peers resync.
+	sameIdx := snap.CurrentIndex
+	snap, _, err = hub.ExecuteCommand("alice", SessionCommandRequest{
+		SessionID: sess.ID,
+		DeviceID:  "dev-1",
+		Command:   "jump",
+		Index:     &sameIdx,
+	})
+	if err != nil {
+		t.Fatalf("same-track jump: %v", err)
+	}
+	if snap.SeekRevision != 3 || snap.PositionMs != 0 {
+		t.Fatalf("after same-track jump: SeekRevision=%d PositionMs=%d, want 3/0", snap.SeekRevision, snap.PositionMs)
+	}
+
+	// 1-track queue with repeatMode=all: next and previous both restart the track and bump SeekRevision.
+	singleSess, _, err := hub.Create("bob", CreateSessionRequest{
+		DeviceID:   "dev-bob",
+		Queue:      []string{"solo-1"},
+		Playing:    boolPtr(true),
+		PositionMs: int64Ptr(30_000),
+		RepeatMode: "all",
+	})
+	if err != nil {
+		t.Fatalf("Create single-track session: %v", err)
+	}
+	snap, _, err = hub.ExecuteCommand("bob", SessionCommandRequest{
+		SessionID: singleSess.ID,
+		DeviceID:  "dev-bob",
+		Command:   "next",
+	})
+	if err != nil {
+		t.Fatalf("single-track repeat-all next: %v", err)
+	}
+	if snap.SeekRevision != 1 || snap.PositionMs != 0 || snap.CurrentIndex != 0 {
+		t.Fatalf("after single-track next: rev=%d pos=%d idx=%d, want 1/0/0", snap.SeekRevision, snap.PositionMs, snap.CurrentIndex)
+	}
+	snap, _, err = hub.ExecuteCommand("bob", SessionCommandRequest{
+		SessionID: singleSess.ID,
+		DeviceID:  "dev-bob",
+		Command:   "previous",
+	})
+	if err != nil {
+		t.Fatalf("single-track repeat-all previous: %v", err)
+	}
+	if snap.SeekRevision != 2 || snap.PositionMs != 0 || snap.CurrentIndex != 0 {
+		t.Fatalf("after single-track previous: rev=%d pos=%d idx=%d, want 2/0/0", snap.SeekRevision, snap.PositionMs, snap.CurrentIndex)
+	}
 }
 
 func TestSharedSessionCreateInPlaceSetsLastCommandDeviceID(t *testing.T) {
