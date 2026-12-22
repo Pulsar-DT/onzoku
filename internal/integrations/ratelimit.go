@@ -22,7 +22,7 @@ func NewRateLimiter(perSec float64) *RateLimiter {
 
 // Acquire waits for the next request slot, or ctx to be cancelled.
 func (r *RateLimiter) Acquire(ctx context.Context) error {
-	if r == nil || r.interval == 0 {
+	if r == nil {
 		return nil
 	}
 	r.mu.Lock()
@@ -31,7 +31,9 @@ func (r *RateLimiter) Acquire(ctx context.Context) error {
 	if next.Before(now) {
 		next = now
 	}
-	r.next = next.Add(r.interval)
+	if r.interval > 0 {
+		r.next = next.Add(r.interval)
+	}
 	wait := next.Sub(now)
 	r.mu.Unlock()
 	if wait <= 0 {
@@ -45,4 +47,18 @@ func (r *RateLimiter) Acquire(ctx context.Context) error {
 	case <-timer.C:
 		return nil
 	}
+}
+
+// Backoff pushes the next available request slot at least d from now so all
+// callers sharing this limiter pause together during upstream rate limits.
+func (r *RateLimiter) Backoff(d time.Duration) {
+	if r == nil || d <= 0 {
+		return
+	}
+	r.mu.Lock()
+	until := time.Now().Add(d)
+	if until.After(r.next) {
+		r.next = until
+	}
+	r.mu.Unlock()
 }

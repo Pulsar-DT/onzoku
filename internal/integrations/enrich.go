@@ -18,11 +18,39 @@ import (
 )
 
 const (
-	artistBioMax     = 255
-	albumNotesMax    = 255
-	imageDownloadCap = 10 << 20
-	imageHTTPTimeout = 20 * time.Second
+	artistBioMax             = 255
+	albumNotesMax            = 255
+	imageDownloadCap         = 10 << 20
+	imageHTTPTimeout         = 20 * time.Second
+	enrichEnqueueTimeout     = 90 * time.Second
+	enrichMaxRetryPasses     = 2
+	enrichCooldownBase       = 5 * time.Second
+	enrichCooldownMax        = 60 * time.Second
+	albumEnrichedNotifyEvery = 50
 )
+
+func enrichCooldownDelay(base time.Duration, step int) time.Duration {
+	if base <= 0 {
+		base = enrichCooldownBase
+	}
+	if step <= 1 {
+		if base > enrichCooldownMax {
+			return enrichCooldownMax
+		}
+		return base
+	}
+	d := base
+	for i := 1; i < step; i++ {
+		if d >= enrichCooldownMax/2 {
+			return enrichCooldownMax
+		}
+		d *= 2
+	}
+	if d > enrichCooldownMax {
+		return enrichCooldownMax
+	}
+	return d
+}
 
 // ArtistInfoEngine enriches artists using MusicBrainz + Wikipedia REST summaries + ListenBrainz Labs similar-artists.
 type ArtistInfoEngine struct {
@@ -33,6 +61,7 @@ type ArtistInfoEngine struct {
 	artArtistDir string
 	log          *slog.Logger
 	http         *http.Client
+	cooldownBase time.Duration
 
 	mu          sync.Mutex
 	inFlight    map[string]bool
@@ -121,9 +150,7 @@ func (e *ArtistInfoEngine) startPass(ctx context.Context, libraryIDs []int) {
 			e.passRunning = false
 			e.mu.Unlock()
 		}()
-		runCtx, cancel := context.WithTimeout(baseCtx, SyncRunTimeout)
-		defer cancel()
-		if n, err := e.runPassForLibraries(runCtx, libraryIDs); err != nil {
+		if n, err := e.runPassForLibraries(baseCtx, libraryIDs); err != nil {
 			e.log.Warn("artist-info pass", "processed", n, "err", err)
 		} else {
 			e.log.Info("artist-info pass done", "processed", n)
@@ -149,15 +176,45 @@ func (e *ArtistInfoEngine) runPassForLibraries(ctx context.Context, libraryIDs [
 		return 0, err
 	}
 	done := 0
-	for _, a := range pending {
-		if ctx.Err() != nil {
-			return done, ctx.Err()
+	queue := pending
+	for round := 0; len(queue) > 0 && round <= enrichMaxRetryPasses; round++ {
+		if round > 0 {
+			e.log.Info("artist-info: retrying transiently failed artists", "round", round, "count", len(queue))
+			if err := sleepWithContext(ctx, enrichCooldownDelay(e.cooldownBase, round)); err != nil {
+				return done, err
+			}
 		}
-		if err := e.enrichOne(ctx, a); err != nil {
-			e.log.Debug("artist-info: enrich", "artist", a.Name, "err", err)
-			continue
+		var retryQueue []*db.ArtistModel
+		roundDone := 0
+		consecutiveErrs := 0
+		for _, a := range queue {
+			if ctx.Err() != nil {
+				return done, ctx.Err()
+			}
+			if err := e.enrichOne(ctx, a); err != nil {
+				if ctx.Err() != nil {
+					return done, ctx.Err()
+				}
+				consecutiveErrs++
+				e.log.Warn("artist-info: enrich failed, will retry", "artist", a.Name, "err", err)
+				retryQueue = append(retryQueue, a)
+				if err := sleepWithContext(ctx, enrichCooldownDelay(e.cooldownBase, consecutiveErrs)); err != nil {
+					return done, err
+				}
+				continue
+			}
+			consecutiveErrs = 0
+			done++
+			roundDone++
 		}
-		done++
+		if len(retryQueue) == 0 {
+			break
+		}
+		if round > 0 && roundDone == 0 {
+			e.log.Warn("artist-info: retry round made no progress, stopping pass", "remaining", len(retryQueue))
+			break
+		}
+		queue = retryQueue
 	}
 	return done, nil
 }
@@ -190,7 +247,7 @@ func (e *ArtistInfoEngine) Enqueue(ctx context.Context, artistID string) {
 			delete(e.inFlight, artistID)
 			e.mu.Unlock()
 		}()
-		runCtx, cancel := context.WithTimeout(baseCtx, 30*time.Second)
+		runCtx, cancel := context.WithTimeout(baseCtx, enrichEnqueueTimeout)
 		defer cancel()
 		_ = e.enrichOne(runCtx, a)
 	}()
@@ -276,6 +333,7 @@ type AlbumInfoEngine struct {
 	mb              *MusicBrainzClient
 	log             *slog.Logger
 	OnAlbumEnriched func()
+	cooldownBase    time.Duration
 
 	mu          sync.Mutex
 	inFlight    map[string]bool
@@ -361,9 +419,7 @@ func (e *AlbumInfoEngine) startPass(ctx context.Context, libraryIDs []int) {
 			e.passRunning = false
 			e.mu.Unlock()
 		}()
-		runCtx, cancel := context.WithTimeout(baseCtx, SyncRunTimeout)
-		defer cancel()
-		n, err := e.runPassForLibraries(runCtx, libraryIDs)
+		n, err := e.runPassForLibraries(baseCtx, libraryIDs)
 		if err != nil {
 			e.log.Warn("album-info pass", "processed", n, "err", err)
 		} else {
@@ -393,15 +449,48 @@ func (e *AlbumInfoEngine) runPassForLibraries(ctx context.Context, libraryIDs []
 		return 0, err
 	}
 	done := 0
-	for _, a := range pending {
-		if ctx.Err() != nil {
-			return done, ctx.Err()
+	queue := pending
+	for round := 0; len(queue) > 0 && round <= enrichMaxRetryPasses; round++ {
+		if round > 0 {
+			e.log.Info("album-info: retrying transiently failed albums", "round", round, "count", len(queue))
+			if err := sleepWithContext(ctx, enrichCooldownDelay(e.cooldownBase, round)); err != nil {
+				return done, err
+			}
 		}
-		if err := e.enrichOne(ctx, a); err != nil {
-			e.log.Debug("album-info: enrich", "album", a.Name, "err", err)
-			continue
+		var retryQueue []*db.AlbumModel
+		roundDone := 0
+		consecutiveErrs := 0
+		for _, a := range queue {
+			if ctx.Err() != nil {
+				return done, ctx.Err()
+			}
+			if err := e.enrichOne(ctx, a); err != nil {
+				if ctx.Err() != nil {
+					return done, ctx.Err()
+				}
+				consecutiveErrs++
+				e.log.Warn("album-info: enrich failed, will retry", "album", a.Name, "err", err)
+				retryQueue = append(retryQueue, a)
+				if err := sleepWithContext(ctx, enrichCooldownDelay(e.cooldownBase, consecutiveErrs)); err != nil {
+					return done, err
+				}
+				continue
+			}
+			consecutiveErrs = 0
+			done++
+			roundDone++
+			if e.OnAlbumEnriched != nil && done%albumEnrichedNotifyEvery == 0 {
+				e.OnAlbumEnriched()
+			}
 		}
-		done++
+		if len(retryQueue) == 0 {
+			break
+		}
+		if round > 0 && roundDone == 0 {
+			e.log.Warn("album-info: retry round made no progress, stopping pass", "remaining", len(retryQueue))
+			break
+		}
+		queue = retryQueue
 	}
 	return done, nil
 }
@@ -434,7 +523,7 @@ func (e *AlbumInfoEngine) Enqueue(ctx context.Context, albumID string) {
 			delete(e.inFlight, albumID)
 			e.mu.Unlock()
 		}()
-		runCtx, cancel := context.WithTimeout(baseCtx, 30*time.Second)
+		runCtx, cancel := context.WithTimeout(baseCtx, enrichEnqueueTimeout)
 		defer cancel()
 		if err := e.enrichOne(runCtx, a); err == nil && e.OnAlbumEnriched != nil {
 			e.OnAlbumEnriched()

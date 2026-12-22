@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -17,11 +18,15 @@ import (
 )
 
 const (
-	caaWorkers = 4
-	caaRate    = time.Second
-	caaTimeout = 15 * time.Second
-	caaFillMax = 30 * time.Minute
+	caaWorkers       = 4
+	caaRate          = time.Second
+	caaTimeout       = 15 * time.Second
+	caaMaxRetries    = 5
+	caaMaxRetryDelay = 60 * time.Second
+	caaMaxRetryAfter = 5 * time.Minute
 )
+
+var caaRetryBase = 2 * time.Second
 
 const defaultCAABaseURL = "https://coverartarchive.org/release/"
 
@@ -45,8 +50,7 @@ func (e *Engine) StartCAAFill() {
 
 func (e *Engine) caaFill(parent context.Context) {
 	defer e.bgWG.Done()
-	ctx, cancel := context.WithTimeout(parent, caaFillMax)
-	defer cancel()
+	ctx := parent
 	defer func() {
 		e.caaMu.Lock()
 		e.caaRunning = false
@@ -61,15 +65,16 @@ func (e *Engine) caaFill(parent context.Context) {
 
 	client := &http.Client{Timeout: caaTimeout}
 	var rlMu sync.Mutex
-	var last time.Time
+	var next time.Time
 	throttle := func() bool {
 		rlMu.Lock()
 		now := time.Now()
-		wait := last.Add(caaRate).Sub(now)
-		if wait < 0 {
-			wait = 0
+		slot := next
+		if slot.Before(now) {
+			slot = now
 		}
-		last = now.Add(wait)
+		next = slot.Add(caaRate)
+		wait := slot.Sub(now)
 		rlMu.Unlock()
 		if wait > 0 {
 			timer := time.NewTimer(wait)
@@ -81,6 +86,17 @@ func (e *Engine) caaFill(parent context.Context) {
 			}
 		}
 		return ctx.Err() == nil
+	}
+	backoff := func(d time.Duration) {
+		if d <= 0 {
+			return
+		}
+		rlMu.Lock()
+		until := time.Now().Add(d)
+		if until.After(next) {
+			next = until
+		}
+		rlMu.Unlock()
 	}
 
 	jobs := make(chan db.CAACandidate, caaWorkers)
@@ -97,7 +113,7 @@ func (e *Engine) caaFill(parent context.Context) {
 				if !throttle() {
 					return
 				}
-				if err := e.caaFetchAlbum(ctx, client, c); err != nil {
+				if err := e.caaFetchAlbumWithBackoff(ctx, client, c, backoff); err != nil {
 					if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 						return
 					}
@@ -127,7 +143,82 @@ feedLoop:
 	e.log.Info("caa fill complete", "albums", len(cands), "filled", filled)
 }
 
+func isCAARetryableStatus(status int) bool {
+	switch status {
+	case http.StatusTooManyRequests,
+		http.StatusBadGateway,
+		http.StatusServiceUnavailable,
+		http.StatusGatewayTimeout:
+		return true
+	default:
+		return false
+	}
+}
+
+func parseCAARetryAfter(header string, now time.Time) (time.Duration, bool) {
+	v := strings.TrimSpace(header)
+	if v == "" {
+		return 0, false
+	}
+	if secs, err := strconv.Atoi(v); err == nil {
+		if secs <= 0 {
+			return 0, false
+		}
+		d := time.Duration(secs) * time.Second
+		if d > caaMaxRetryAfter {
+			d = caaMaxRetryAfter
+		}
+		return d, true
+	}
+	if t, err := http.ParseTime(v); err == nil {
+		d := t.Sub(now)
+		if d <= 0 {
+			return 0, false
+		}
+		if d > caaMaxRetryAfter {
+			d = caaMaxRetryAfter
+		}
+		return d, true
+	}
+	return 0, false
+}
+
+func caaRetryDelay(attempt int) time.Duration {
+	d := caaRetryBase
+	if d <= 0 {
+		d = 2 * time.Second
+	}
+	for i := 0; i < attempt; i++ {
+		if d >= caaMaxRetryDelay/2 {
+			return caaMaxRetryDelay
+		}
+		d *= 2
+	}
+	if d > caaMaxRetryDelay {
+		return caaMaxRetryDelay
+	}
+	return d
+}
+
+func caaSleep(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
 func (e *Engine) caaFetchAlbum(ctx context.Context, client *http.Client, c db.CAACandidate) error {
+	return e.caaFetchAlbumWithBackoff(ctx, client, c, nil)
+}
+
+func (e *Engine) caaFetchAlbumWithBackoff(ctx context.Context, client *http.Client, c db.CAACandidate, backoff func(time.Duration)) error {
 	var urls []string
 	base := strings.TrimSuffix(e.caaBase, "/")
 	if base == "" {
@@ -155,36 +246,70 @@ func (e *Engine) caaFetchAlbum(ctx context.Context, client *http.Client, c db.CA
 	var data []byte
 	var raw, mime string
 	for _, u := range urls {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-		if err != nil {
-			return err
-		}
-		req.Header.Set("User-Agent", "onzoku (OpenSubsonic server; cover fill)")
-		resp, err := client.Do(req)
-		if err != nil {
-			return err
-		}
-		if resp.StatusCode == http.StatusNotFound {
+		var found bool
+		for attempt := 0; ; attempt++ {
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+			if err != nil {
+				return err
+			}
+			req.Header.Set("User-Agent", "onzoku (OpenSubsonic server; cover fill)")
+			resp, err := client.Do(req)
+			if err != nil {
+				if ctx.Err() != nil || attempt >= caaMaxRetries {
+					return err
+				}
+				if serr := caaSleep(ctx, caaRetryDelay(attempt)); serr != nil {
+					return serr
+				}
+				continue
+			}
+			if resp.StatusCode == http.StatusNotFound {
+				_ = resp.Body.Close()
+				break
+			}
+			if isCAARetryableStatus(resp.StatusCode) && attempt < caaMaxRetries {
+				wait, ok := parseCAARetryAfter(resp.Header.Get("Retry-After"), time.Now())
+				if !ok {
+					wait = caaRetryDelay(attempt)
+				}
+				_ = resp.Body.Close()
+				if backoff != nil &&
+					(resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable) {
+					backoff(wait)
+				}
+				if serr := caaSleep(ctx, wait); serr != nil {
+					return serr
+				}
+				continue
+			}
+			if resp.StatusCode != http.StatusOK {
+				_ = resp.Body.Close()
+				return fmt.Errorf("caa /front: http %d", resp.StatusCode)
+			}
+			mime = resp.Header.Get("Content-Type")
+			if !strings.HasPrefix(mime, "image/") {
+				_ = resp.Body.Close()
+				return fmt.Errorf("caa /front: content type %q", mime)
+			}
+			d, err := io.ReadAll(io.LimitReader(resp.Body, 10<<20))
 			_ = resp.Body.Close()
-			continue
+			if err != nil {
+				if ctx.Err() != nil || attempt >= caaMaxRetries {
+					return err
+				}
+				if serr := caaSleep(ctx, caaRetryDelay(attempt)); serr != nil {
+					return serr
+				}
+				continue
+			}
+			if len(d) > 0 {
+				data = d
+				raw = u
+				found = true
+			}
+			break
 		}
-		if resp.StatusCode != http.StatusOK {
-			_ = resp.Body.Close()
-			return fmt.Errorf("caa /front: http %d", resp.StatusCode)
-		}
-		mime = resp.Header.Get("Content-Type")
-		if !strings.HasPrefix(mime, "image/") {
-			_ = resp.Body.Close()
-			return fmt.Errorf("caa /front: content type %q", mime)
-		}
-		d, err := io.ReadAll(io.LimitReader(resp.Body, 10<<20))
-		_ = resp.Body.Close()
-		if err != nil {
-			return err
-		}
-		if len(d) > 0 {
-			data = d
-			raw = u
+		if found {
 			break
 		}
 	}

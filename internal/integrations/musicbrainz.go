@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -19,9 +20,13 @@ const (
 	DefaultMusicBrainzBase = "https://musicbrainz.org/ws/2"
 	DefaultWikipediaBase   = "https://en.wikipedia.org/api/rest_v1"
 	DefaultWikidataBase    = "https://www.wikidata.org/w/api.php"
-	mbHTTPTimeout          = 15 * time.Second
-	mbResponseCap          = 2 << 20
-	mbUserAgent            = "Onzoku/1.0 (https://github.com/Pulsar-DT/onzoku)"
+	mbHTTPTimeout           = 15 * time.Second
+	mbResponseCap           = 2 << 20
+	mbUserAgent             = "Onzoku/1.0 (https://github.com/Pulsar-DT/onzoku)"
+	mbDefaultMaxRetries     = 5
+	mbDefaultRetryBaseDelay = 2 * time.Second
+	mbMaxRetryDelay         = 60 * time.Second
+	mbMaxRetryAfter         = 5 * time.Minute
 )
 
 var (
@@ -33,11 +38,13 @@ var (
 
 // MusicBrainzClient queries MusicBrainz WS/2 (plus Wikipedia REST summaries via MB url-rels for artist bios).
 type MusicBrainzClient struct {
-	BaseURL       string
-	WikipediaBase string
-	WikidataBase  string
-	HTTP          *http.Client
-	Limiter       *RateLimiter
+	BaseURL        string
+	WikipediaBase  string
+	WikidataBase   string
+	HTTP           *http.Client
+	Limiter        *RateLimiter
+	RetryBaseDelay time.Duration
+	MaxRetries     int
 }
 
 // NewMusicBrainzClient builds a MusicBrainz WS/2 client.
@@ -76,34 +83,152 @@ type MBReleaseInfo struct {
 	Notes            string
 }
 
+func (c *MusicBrainzClient) retryBaseDelay() time.Duration {
+	if c != nil && c.RetryBaseDelay > 0 {
+		return c.RetryBaseDelay
+	}
+	return mbDefaultRetryBaseDelay
+}
+
+func (c *MusicBrainzClient) maxRetries() int {
+	if c != nil && c.MaxRetries > 0 {
+		return c.MaxRetries
+	}
+	return mbDefaultMaxRetries
+}
+
+func isRetryableStatus(status int) bool {
+	switch status {
+	case http.StatusTooManyRequests,
+		http.StatusBadGateway,
+		http.StatusServiceUnavailable,
+		http.StatusGatewayTimeout:
+		return true
+	default:
+		return false
+	}
+}
+
+func parseRetryAfter(header string, now time.Time) (time.Duration, bool) {
+	v := strings.TrimSpace(header)
+	if v == "" {
+		return 0, false
+	}
+	if secs, err := strconv.Atoi(v); err == nil {
+		if secs <= 0 {
+			return 0, false
+		}
+		d := time.Duration(secs) * time.Second
+		if d > mbMaxRetryAfter {
+			d = mbMaxRetryAfter
+		}
+		return d, true
+	}
+	if t, err := http.ParseTime(v); err == nil {
+		d := t.Sub(now)
+		if d <= 0 {
+			return 0, false
+		}
+		if d > mbMaxRetryAfter {
+			d = mbMaxRetryAfter
+		}
+		return d, true
+	}
+	return 0, false
+}
+
+func retryDelay(base time.Duration, attempt int) time.Duration {
+	if base <= 0 {
+		base = mbDefaultRetryBaseDelay
+	}
+	d := base
+	for i := 0; i < attempt; i++ {
+		if d >= mbMaxRetryDelay/2 {
+			return mbMaxRetryDelay
+		}
+		d *= 2
+	}
+	if d > mbMaxRetryDelay {
+		return mbMaxRetryDelay
+	}
+	return d
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
 func (c *MusicBrainzClient) getJSON(ctx context.Context, rawURL string, rateLimit bool, out any) (int, error) {
-	if rateLimit && c.Limiter != nil {
-		if err := c.Limiter.Acquire(ctx); err != nil {
+	maxRetries := c.maxRetries()
+	baseDelay := c.retryBaseDelay()
+
+	for attempt := 0; ; attempt++ {
+		if rateLimit && c.Limiter != nil {
+			if err := c.Limiter.Acquire(ctx); err != nil {
+				return 0, err
+			}
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+		if err != nil {
 			return 0, err
 		}
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
-	if err != nil {
-		return 0, err
-	}
-	req.Header.Set("User-Agent", mbUserAgent)
-	req.Header.Set("Accept", "application/json")
-	res, err := c.HTTP.Do(req)
-	if err != nil {
-		return 0, err
-	}
-	defer func() { _ = res.Body.Close() }()
-	data, err := io.ReadAll(io.LimitReader(res.Body, mbResponseCap))
-	if err != nil {
-		return res.StatusCode, err
-	}
-	if res.StatusCode != http.StatusOK {
+		req.Header.Set("User-Agent", mbUserAgent)
+		req.Header.Set("Accept", "application/json")
+		res, err := c.HTTP.Do(req)
+		if err != nil {
+			if ctx.Err() != nil || attempt >= maxRetries {
+				return 0, err
+			}
+			wait := retryDelay(baseDelay, attempt)
+			if serr := sleepWithContext(ctx, wait); serr != nil {
+				return 0, serr
+			}
+			continue
+		}
+		data, readErr := io.ReadAll(io.LimitReader(res.Body, mbResponseCap))
+		_ = res.Body.Close()
+		if readErr != nil {
+			if ctx.Err() != nil || attempt >= maxRetries {
+				return res.StatusCode, readErr
+			}
+			wait := retryDelay(baseDelay, attempt)
+			if serr := sleepWithContext(ctx, wait); serr != nil {
+				return res.StatusCode, serr
+			}
+			continue
+		}
+		if res.StatusCode == http.StatusOK {
+			if err := json.Unmarshal(data, out); err != nil {
+				return res.StatusCode, err
+			}
+			return res.StatusCode, nil
+		}
+		if isRetryableStatus(res.StatusCode) && attempt < maxRetries {
+			wait, ok := parseRetryAfter(res.Header.Get("Retry-After"), time.Now())
+			if !ok {
+				wait = retryDelay(baseDelay, attempt)
+			}
+			if rateLimit && c.Limiter != nil &&
+				(res.StatusCode == http.StatusTooManyRequests || res.StatusCode == http.StatusServiceUnavailable) {
+				c.Limiter.Backoff(wait)
+			}
+			if serr := sleepWithContext(ctx, wait); serr != nil {
+				return res.StatusCode, serr
+			}
+			continue
+		}
 		return res.StatusCode, fmt.Errorf("http %d: %s", res.StatusCode, truncate(string(data), 200))
 	}
-	if err := json.Unmarshal(data, out); err != nil {
-		return res.StatusCode, err
-	}
-	return res.StatusCode, nil
 }
 
 type mbRelation struct {
