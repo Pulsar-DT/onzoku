@@ -1,0 +1,116 @@
+<div align="center">
+  <img src="icon/onzoku-icon.svg" alt="Onzoku" width="84" height="84" />
+  <h1>Onzoku</h1>
+  <p><strong>使用 Go 编写的高性能自托管 OpenSubsonic 1.16.1 音乐服务器 —— <a href="https://github.com/Pulsar-DT/kikite/blob/main/README.zh-CN.md">Kikite</a> 的官方后端（开箱内置 Kikite Web）。</strong></p>
+
+  <p>
+    <a href="https://github.com/Pulsar-DT/kikite/blob/main/README.zh-CN.md"><img src="https://img.shields.io/badge/Companion%20Client-Kikite-0f766e?style=flat-square&logo=flutter&logoColor=white" alt="配套客户端: Kikite" /></a>
+    <a href="https://github.com/Pulsar-DT/kikite-integrations/blob/main/README.zh-CN.md"><img src="https://img.shields.io/badge/Ecosystem-Kikite%20Integrations-0f766e?style=flat-square" alt="Kikite Integrations" /></a>
+    <a href="https://github.com/Pulsar-DT/onzoku/releases"><img src="https://img.shields.io/github/v/release/Pulsar-DT/onzoku?include_prereleases&style=flat-square&color=0f766e" alt="Release" /></a>
+    <a href="https://github.com/Pulsar-DT/onzoku/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Pulsar-DT/onzoku/ci.yml?style=flat-square&label=CI" alt="CI" /></a>
+    <img src="https://img.shields.io/badge/Go-1.26-007d9c?style=flat-square&logo=go&logoColor=white" alt="Go 1.26" />
+    <img src="https://img.shields.io/badge/docker-amd64%20%7C%20arm64-1d63ed?style=flat-square&logo=docker&logoColor=white" alt="Docker 多架构" />
+    <img src="https://img.shields.io/badge/OpenSubsonic-1.16.1-0f766e?style=flat-square" alt="OpenSubsonic" />
+    <a href="LICENSE"><img src="https://img.shields.io/github/license/Pulsar-DT/onzoku?style=flat-square&color=334155" alt="License" /></a>
+  </p>
+
+  <p>
+    <a href="#快速开始"><strong>快速开始</strong></a> •
+    <a href="#核心特性">核心特性</a> •
+    <a href="https://github.com/Pulsar-DT/onzoku/wiki"><strong>Wiki</strong></a> •
+    <a href="docs/zh-CN/README.md">中文文档</a> •
+    <a href="#开发与测试">开发与测试</a> •
+    <a href="https://github.com/Pulsar-DT/kikite/blob/main/README.zh-CN.md">Kikite 客户端</a> •
+    <a href="https://github.com/Pulsar-DT/kikite-integrations/blob/main/README.zh-CN.md">生态集成</a>
+  </p>
+
+[English](README.md) | **简体中文**
+
+</div>
+
+> **内置 Web 界面：** 多架构 Docker 镜像（`linux/amd64`、`linux/arm64`）与发布版二进制文件均开箱内置 **[Kikite](https://github.com/Pulsar-DT/kikite/blob/main/README.zh-CN.md)** Web SPA（`v0.0.93`，在 Kikite 发布新版本时通过 `kikite-web-updated` 自动同步）、服务器管理后台（Server Admin UI）、`ffmpeg`/`ffprobe`、`mpv`、`python3`、`chromaprint` 以及预构建的 **Beets** 虚拟环境。
+
+---
+
+## 快速开始
+
+### Docker Compose — PostgreSQL（推荐）
+
+```bash
+curl -O https://raw.githubusercontent.com/Pulsar-DT/onzoku/main/docker-compose.postgres.example.yml
+cp docker-compose.postgres.example.yml docker-compose.yml
+# 修改 POSTGRES_PASSWORD、ONZOKU_DB_DSN 以及你的 /music 挂载路径
+docker compose up -d
+```
+
+### Docker Compose — SQLite（单容器部署）
+
+```bash
+curl -O https://raw.githubusercontent.com/Pulsar-DT/onzoku/main/docker-compose.sqlite.example.yml
+cp docker-compose.sqlite.example.yml docker-compose.yml
+# 修改你的 /music 挂载路径
+docker compose up -d
+```
+
+启动完成后：
+- **Kikite Web 播放器与服务器管理后台：** `http://localhost:4100/`（默认管理员账号：`admin` / `password` —— 请立即在 **Settings → Server admin → Users** 中修改密码）
+- **OpenSubsonic API：** `http://localhost:4100/rest/`
+- **预编译静态 Linux 二进制文件：** [`onzoku-linux-amd64`（直接下载）](https://github.com/Pulsar-DT/onzoku/releases/latest/download/onzoku-linux-amd64) · [所有发布版本](https://github.com/Pulsar-DT/onzoku/releases)
+
+> **挂载卷说明：** 容器默认以非 root 用户 `onzoku`（`1000:1000`）运行。若使用宿主机目录绑定挂载 `/data`，请执行 `mkdir -p ./onzoku_data && sudo chown -R 1000:1000 ./onzoku_data`（或在 Compose 中设置 `user: "${UID}:${GID}"`）。反向代理与 TLS 配置请参阅 **[快速入门指南](docs/zh-CN/getting-started.md)**。
+
+<details>
+  <summary><strong>从源码构建（Go 1.26+ 与 FFmpeg）</strong></summary>
+
+```bash
+git clone https://github.com/Pulsar-DT/onzoku.git
+cd onzoku
+make build
+./dist/onzoku --data ./data
+
+# 可选：嵌入预构建的 Kikite Web 资源包
+cp -r /path/to/kikite/build/web/* internal/webclient/dist/
+CGO_ENABLED=1 go build -tags "sqlite_fts5 embed_web" -o onzoku ./cmd/main
+```
+
+</details>
+
+---
+
+## 核心特性
+
+- **OpenSubsonic 1.16.1 + 自适应流媒体与章节支持** —— 兼容 [Kikite](https://github.com/Pulsar-DT/kikite/blob/main/README.zh-CN.md)、Symfonium、Feishin、Tempo 与 Amperfy，提供 **HLS 自适应流媒体**（`/rest/hls.m3u8`）、带削波保护的**服务端 ReplayGain 转码**、**M3U/M3U8 自动同步**、**`.cue` 分轨表与 `.m4b` 有声书章节**、支持嵌套规则组与实时预览的智能播放列表、按用户共享播放列表、**ListenBrainz/MusicBrainz 艺人热门歌曲**（支持本地播放次数与专辑顺序兜底，最高 5,000 首），以及 96 维 MIR **声学相似度（Sonic Similarity）**（`sonicSimilarity` 扩展 + 艺人级声学质心）。([API 指南 →](docs/zh-CN/api-and-opensubsonic.md))
+- **共享、联邦与访客一起听（Listen-Along）** —— 基于代理加固 SSE 流（`no-transform` / `identity`）的实时多设备及跨服务器同步听歌会话，支持临时访客访问（`/rest/onzoku/sessions/guest/*`）、隐私保护的 `GET /session/<CODE>` URI 跳转页、联邦对等节点曲目路由（`/rest/onzoku/sessions/peer/*`），以及覆盖手动跳转、同曲重播（`jump`/`next`/`previous`）与循环重启的单调 `SeekRevision` 同步。([一起听与联邦指南 →](docs/zh-CN/listen-along-and-federation.md))
+- **Discord Gateway 在线状态、Webhook 与生态集成** —— 按用户独立运行的服务端 Discord Rich Presence（支持 Token 或扫码登录，AES-GCM 加密），支持多艺人格式化、**Join Listen-Along** 按钮及联邦 `publicCover.view` 封面缩略图；**HMAC-SHA256 签名出站 Webhook**；**ListenBrainz** 播放记录同步、历史镜像、热门曲目、Labs 相似度及播放记录导入导出；并在 **[Kikite Integrations](https://github.com/Pulsar-DT/kikite-integrations/blob/main/README.zh-CN.md)** 中提供桌面、OBS 与 CLI 工具。([Discord RPC 与集成指南 →](docs/zh-CN/discord-rpc-and-integrations.md))
+- **按用户、按媒体库隔离与 TV 二维码配对** —— 多媒体库权限隔离，支持 **TV / 设备二维码配对**（`/pair/<CODE>`）、个人 API 密钥、反向代理请求头认证（`Remote-User`）、按用户共享播放列表、自定义封面与头像、同步偏好设置，以及与 `PermAdmin` 清晰分离的媒体库级整理权限。([媒体库、权限与用户指南 →](docs/zh-CN/libraries-permissions-and-users.md))
+- **多源歌词、Picard 风格标签器与声学分析器** —— 支持内嵌标签、`.lrc`/`.ttml` 同名附属文件、LRCLib、lrc.red 与网易云音乐（NetEase），支持 `.lrc` 自动保存与**后台歌词预取**；**Picard 风格 AcoustID + MusicBrainz 标签器**，具备专辑聚类、交互式候选匹配、单曲差异对比、MusicBrainz 搜索/重新识别、手动附加 MBID/URL、手动标签覆盖与媒体库入队；支持直接编辑现有曲目标签；内置支持 `autoAnalyze` 的多工作线程**声学分析器（Sonic Analyzer）**。([歌词、标签与 Beets 指南 →](docs/zh-CN/lyrics-tagging-and-beets.md))
+- **面向大型媒体库与可观测性设计** —— 支持 PostgreSQL 或 SQLite（WAL 读写连接池分离 + FTS5 + 256 MiB mmap + `VACUUM INTO` 热备份）、**媒体库健康检查（Library Health Audit）**、`/healthz` + `/readyz` + 增强版 Prometheus `/metrics`、`ONZOKU_TRUSTED_PROXIES` 与 CORS 白名单、`fsnotify` 实时监听、EBU R128 ReplayGain、自定义 FFmpeg 转码配置（`-frag_duration 1000000`）以及 `mpv` 点唱机（Jukebox）。([配置与环境变量指南 →](docs/zh-CN/configuration-and-environment.md))
+
+---
+
+## 文档与 Wiki
+
+完整指南收录于 **[Onzoku GitHub Wiki](https://github.com/Pulsar-DT/onzoku/wiki)** 与仓库内 [`docs/zh-CN/`](docs/zh-CN/README.md) 目录：
+
+| 文档 | 涵盖主题 |
+|---|---|
+| **[快速入门](docs/zh-CN/getting-started.md)** | Docker Compose（PostgreSQL 与 SQLite）、源码构建、内置 Kikite Web（`v0.0.93`）、TV 二维码配对与反向代理配置 |
+| **[配置与环境变量](docs/zh-CN/configuration-and-environment.md)** | CLI 参数、全部 `ONZOKU_*` 环境变量、反向代理认证、CORS、HLS 自适应流媒体、ReplayGain 转码与 `mpv` 点唱机 |
+| **[媒体库、权限与用户](docs/zh-CN/libraries-permissions-and-users.md)** | 多媒体库架构、M3U/CUE/M4B 扫描、TV 配对、共享播放列表、自定义封面与 `PermAdmin` 权限矩阵 |
+| **[一起听与联邦](docs/zh-CN/listen-along-and-federation.md)** | 共享会话、临时访客、节点曲目路由、`/session/<CODE>`、SSE 代理加固与 `SeekRevision` 同步 |
+| **[Discord RPC 与集成](docs/zh-CN/discord-rpc-and-integrations.md)** | Discord Gateway 在线状态与扫码登录、签名出站 Webhook、ListenBrainz 热门歌曲/导入导出与 MusicBrainz |
+| **[歌词、标签与 Beets](docs/zh-CN/lyrics-tagging-and-beets.md)** | 同步歌词与后台预取、Picard 风格 AcoustID + MusicBrainz 标签器、直接标签编辑与声学分析器 |
+| **[API 与 OpenSubsonic](docs/zh-CN/api-and-opensubsonic.md)** | OpenSubsonic 1.16.1 兼容性、HLS、Webhook、章节、`/rest/onzoku/*` 扩展与 [领域契约](docs/zh-CN/contracts.md) |
+| **[故障排查与常见问题](docs/zh-CN/troubleshooting-and-faq.md)** | 反向代理 / SSE、FFmpeg/HLS 诊断、Webhook、媒体库健康检查、SQLite 热备份与权限问题 |
+
+---
+
+## 开发与测试
+
+```bash
+make test       # 单元测试（SQLite FTS5）
+make test-full  # 带竞态检测的完整测试套件（设置 ONZOKU_PARITY_PG_DSN 可运行 Postgres 一致性测试）
+make lint       # 使用 sqlite_fts5 构建标签运行 golangci-lint
+```
+
+- 生态系统：**[Kikite 客户端](https://github.com/Pulsar-DT/kikite/blob/main/README.zh-CN.md)** · **[Kikite Integrations](https://github.com/Pulsar-DT/kikite-integrations/blob/main/README.zh-CN.md)** · 贡献指南：[`AGENTS.md`](AGENTS.md) · 领域契约：[`docs/zh-CN/contracts.md`](docs/zh-CN/contracts.md) · 一致性测试套件：[`docs/conformance/`](docs/conformance/) · 更新日志：[`CHANGELOG.md`](CHANGELOG.md) · 许可证：[`LICENSE`](LICENSE)
