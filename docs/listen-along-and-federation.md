@@ -14,10 +14,12 @@ Authenticated users can create and join synchronized listening rooms via `/rest/
 - `POST /rest/onzoku/sessions/command` — Send playback, queue, or session control commands (`play`, `pause`, `seek`, `queue`, etc.).
 - `GET /rest/onzoku/sessions/events` — Real-time **Server-Sent Events (SSE)** stream delivering session state updates.
 
-### Synchronized Playback & Monotonic `SeekRevision`
+### Synchronized Playback, Monotonic `SeekRevision` & SSE Hardening
 
 - **Adaptive RTT-measured scheduled playback (`startAtMs`):** Sessions coordinate start timestamps so listeners begin playback together with minimal drift.
-- **Monotonic `SeekRevision`:** `SharedSession` maintains a monotonically increasing `SeekRevision` counter (propagated across federated mirrors) that increments **only on explicit user seeks**. Clients reposition mid-song only when `SeekRevision` advances — preventing jittery heartbeat/drift resyncs — while metadata-only commands stay completely off the playback clock.
+- **Monotonic `SeekRevision` (explicit seeks, same-track restarts & loop sync):** `SharedSession` maintains a monotonically increasing `SeekRevision` counter (propagated across federated mirrors). It increments on explicit `seek` commands **and** whenever a `jump`, `next`, or `previous` command restarts the currently playing track at `0:00` — including jumping to the current index, `previous` at index `0`, and `next`/`previous` wrapping on a single-track queue with `repeatMode=all`. Clients reposition mid-song only when `SeekRevision` advances, eliminating jittery drift resyncs while ensuring same-track restarts and loop transitions stay synchronized across all peers. Metadata-only commands stay completely off the playback clock.
+- **Accurate command attribution on in-place session updates:** Updating an existing session via `Create` sets `LastCommandDeviceID` to the initiating device so other connected devices never skip the update as an echo.
+- **Proxy-hardened SSE streams:** Both `/rest/onzoku/sessions/events` and `/rest/onzoku/sessions/guest/events` send `Cache-Control: no-cache, no-transform`, `Content-Encoding: identity`, and `X-Accel-Buffering: no` so reverse proxies and CDNs do not buffer or gzip-transform real-time events.
 - **Same-server cross-library fallback:** If two members of the same session have disjoint library permissions, Onzoku automatically allows active session members to resolve track metadata, audio streams, cover art, and lyrics for tracks queued by other members in that session.
 
 ---

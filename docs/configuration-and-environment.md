@@ -35,7 +35,11 @@ Boolean environment variables accept `true`/`false`, `on`/`off`, `1`/`0`, or `ye
 | `ONZOKU_CONFIG` | `config.json` | Path to JSON configuration file. |
 | `ONZOKU_HOST` | `0.0.0.0` | HTTP bind address. |
 | `ONZOKU_PORT` | `4100` | HTTP listen port. |
-| `ONZOKU_TRUSTED_PROXIES` | — | Comma-separated trusted proxy IPs or CIDRs (e.g. `127.0.0.1,10.0.0.0/8`) allowed to supply `X-Forwarded-For` / `X-Real-IP` for rate-limiting and client IP extraction. |
+| `ONZOKU_TRUSTED_PROXIES` | — | Comma-separated trusted proxy IPs or CIDRs (e.g. `127.0.0.1,10.0.0.0/8`) allowed to supply `X-Forwarded-For` / `X-Real-IP`, `X-Forwarded-Host` / `X-Forwarded-Proto`, and reverse-proxy auth headers. |
+| `ONZOKU_CORS_ALLOWED_ORIGINS` | `*` *(empty)* | Comma-separated allowed CORS origins (e.g. `https://music.example.com,https://app.example.com`). When empty, sends `Access-Control-Allow-Origin: *`; when set, echoes matching `Origin` with `Vary: Origin`. |
+| `ONZOKU_PROXY_AUTH_ENABLED` | `false` | Enable reverse-proxy SSO header authentication (e.g. Authelia, Authentik, Pomerium). Only honored when the direct peer IP matches `ONZOKU_TRUSTED_PROXIES` and no `Authorization` header is present. |
+| `ONZOKU_PROXY_AUTH_HEADER` | `Remote-User` | Request header carrying the authenticated username when `ONZOKU_PROXY_AUTH_ENABLED=true`. |
+| `ONZOKU_PROXY_AUTH_AUTO_CREATE` | `false` | Automatically provision a standard (non-admin) Onzoku user on first proxy-authenticated request if the username does not exist yet. |
 | `ONZOKU_DATA` | `./data` | Persistent data directory. |
 | `ONZOKU_LIBRARIES` | — | Comma-separated music library root paths (e.g. `/music,/podcasts`). |
 | `ONZOKU_DB` | `postgres` | Database engine: `postgres` or `sqlite`. |
@@ -57,7 +61,12 @@ Boolean environment variables accept `true`/`false`, `on`/`off`, `1`/`0`, or `ye
 | `ONZOKU_COMPUTE_REPLAYGAIN` | `true` | Compute EBU R128 ReplayGain tags via FFmpeg when missing. |
 | `ONZOKU_FFMPEG_PATH` | `ffmpeg` | Path to the `ffmpeg` binary. |
 | `ONZOKU_TRANSCODE_WORKERS` | `NumCPU` | Concurrent FFmpeg transcode workers (minimum `1`). |
-| `ONZOKU_TRANS_CACHE_DIR` | `<data>/transcode` | Directory for cached transcoded streams. |
+| `ONZOKU_TRANS_CACHE_DIR` | `<data>/transcode` | Directory for cached transcoded streams and HLS segments (`<transcode>/hls/`). |
+| `ONZOKU_TRANSCODE_REPLAYGAIN` | `off` *(empty)* | Default server-side ReplayGain mode applied during FFmpeg transcoding: `off`/`none`, `track`, or `album` (can be overridden per request via `?replayGain=`). |
+| `ONZOKU_TRANSCODE_REPLAYGAIN_PREAMP` | `0` | Preamp offset in dB added to ReplayGain transcoding gain (still clamped by peak clipping protection). |
+| `ONZOKU_JUKEBOX_ENABLED` | `false` | Enable the server-side OpenSubsonic Jukebox controller (`jukeboxControl.view`). |
+| `ONZOKU_JUKEBOX_BACKEND` | — | Jukebox audio backend: `mpv` (controls `mpv` over Unix domain socket JSON IPC) or `noop` (in-memory mock backend). |
+| `ONZOKU_MPV_PATH` | `mpv` | Path to the `mpv` binary when `ONZOKU_JUKEBOX_BACKEND=mpv`. |
 | `ONZOKU_TAGGER_PYTHON` | — | Path to a pre-built Python interpreter containing `beets`, `pyacoustid`, and `requests` (set to `/opt/tagger-venv/bin/python` in the official Docker image). |
 
 ### Uploads, Podcasts & Caches
@@ -68,18 +77,20 @@ Boolean environment variables accept `true`/`false`, `on`/`off`, `1`/`0`, or `ye
 | `ONZOKU_UPLOAD_MAX_MB` | `500` | Maximum single upload file size in MB (minimum `1`). |
 | `ONZOKU_UPLOAD_MAX_UNPACKED_MB` | `4096` | Maximum total unpacked archive size in MB (minimum `1`; ZIP-slip and bomb protected). |
 | `ONZOKU_PODCAST_MAX_MB` | `500` | Maximum podcast episode download size in MB (minimum `1`). |
+| `ONZOKU_PODCAST_REFRESH_INTERVAL` | `1h` | Go duration for automatic background podcast feed refresh (`0` disables periodic refresh; manual `refreshPodcasts.view` still works). |
 | `ONZOKU_AUTH_CACHE_SIZE` | `1000` | Auth lookup LRU cache entry cap. |
 | `ONZOKU_METADATA_CACHE_SIZE` | `5000` | Metadata lookup LRU cache entry cap. |
 | `ONZOKU_COVER_CACHE_SIZE` | `512` | Cover art disk cache cap in MB (minimum `1`). |
-| `ONZOKU_TRANS_CACHE_SIZE` | `1024` | Transcode disk cache cap in MB (minimum `1`). |
+| `ONZOKU_TRANS_CACHE_SIZE` | `1024` | Transcode (including HLS) disk cache cap in MB (minimum `1`). |
 
-### Federation & Logging
+### Federation, Webhooks & Logging
 
 | Variable | Default | Description |
 |---|---|---|
 | `ONZOKU_FEDERATION` | `false` | Enable cross-server Federated Listen-Along sessions. |
 | `ONZOKU_FEDERATION_ALLOW_PRIVATE` | `false` | Allow federation peer URLs resolving to private/LAN IP ranges (disables private-IP SSRF rejection for trusted LANs). |
 | `ONZOKU_FEDERATION_CACHE_MB` | `500` | Federated media and cover art disk cache cap in MB (minimum `1`). |
+| `ONZOKU_WEBHOOKS_ALLOW_PRIVATE` | `false` | Allow outbound webhook targets resolving to private/RFC 1918 or loopback IP ranges on trusted LANs (disables private-IP SSRF protection for webhooks). |
 | `ONZOKU_LOG_LEVEL` | `info` | Log level: `debug`, `info`, `warn`, or `error`. |
 | `ONZOKU_LOG_RING` | `5000` | In-memory log ring buffer capacity for **Server Admin → Logs** (minimum `100`). |
 
@@ -169,8 +180,27 @@ Onzoku uses FFmpeg for on-demand audio transcoding and exposes admin-managed **T
 
 Because audio-only transcodes strip video (`-vn`), FFmpeg's `frag_keyframe` flag alone cannot split on video keyframes and would buffer an entire track into a single oversized `moof` box, causing backward seeks or stalls on linear HTTP streams. Onzoku passes `-frag_duration 1000000` (1 second in microseconds) alongside `-movflags frag_keyframe+empty_moov+default_base_moof` and `-flush_packets 1`, ensuring smooth, low-latency linear MP4/AAC streaming across browsers, mobile players, and `libmpv`/`ffmpeg` clients.
 
+### Server-Side ReplayGain Transcoding
+
+Onzoku can apply loudness normalization directly during FFmpeg transcoding (`stream.view`, `getTranscodeStream.view`, and `hls.m3u8`):
+
+- **Server default:** Set `ONZOKU_TRANSCODE_REPLAYGAIN=track` or `album` (default `off`), plus an optional dB offset via `ONZOKU_TRANSCODE_REPLAYGAIN_PREAMP` (default `0`).
+- **Per-request override:** Clients can pass `?replayGain=track|album|off|none` on stream, transcode, or HLS requests.
+- **Fallback & peak clipping protection:** If the preferred tag (`track` or `album`) is missing on a file, Onzoku falls back to the alternate gain tag; whenever peak metadata is available (`> 0`), applied gain is clamped against `-20 * log10(peak)` to prevent digital clipping. Negligible gains (`|gain| < 0.01 dB`) skip the filter.
+- **Cache isolation:** Resolved ReplayGain filters are embedded into the transcode cache key (`|rg=<filter>`), so ReplayGain and un-normalized streams never collide, and FLAC streams bypass `-c:a copy` (re-encoding to FLAC) whenever a volume filter is active.
+
+### HLS Adaptive Streaming
+
+Onzoku serves **VOD HTTP Live Streaming (HLS)** playlists and MPEG-TS segments for adaptive bitrate playback (`PermStream`):
+
+- `GET/HEAD /rest/hls.m3u8?id=<trackId>[&bitRate=<kbps>...][&replayGain=track|album|off]`
+  - **Single `bitRate` (or omitted, default `192` kbps):** Generates a cached `#EXT-X-VERSION:3` VOD media playlist using FFmpeg AAC stereo (`-c:a aac -ac 2`, `6s` `.ts` segments, clamped `32`–`512` kbps and capped by the user's `MaxBitRate`). Concurrent requests for the same variant are deduplicated via singleflight.
+  - **Multiple `bitRate` params** (e.g. `bitRate=128&bitRate=256`, also supports `<kbps>@<res>` syntax): Returns an HLS **master playlist** (`#EXT-X-STREAM-INF:BANDWIDTH=...,CODECS="mp4a.40.2"`) pointing to per-bitrate `/rest/hls.m3u8` variant playlists, preserving `replayGain` and client auth credentials.
+- `GET/HEAD /rest/hlsSegment.view?id=<trackId>&key=<key>&seg=seg_00000.ts` — Serves individual cached `video/mp2t` segments (`Cache-Control: private, max-age=3600`) with strict segment filename validation and directory containment.
+- HLS segments are cached under `<transcode>/hls/<key>/`, share the `ONZOKU_TRANS_CACHE_SIZE` LRU eviction budget, and are automatically invalidated when a track is re-scanned.
+
 ### Transcode Cache & Concurrency
 
 - Concurrent transcodes are bounded by `ONZOKU_TRANSCODE_WORKERS` (default `NumCPU`).
-- Completed transcodes are atomically written to `ONZOKU_TRANS_CACHE_DIR` and LRU-evicted once total disk usage exceeds `ONZOKU_TRANS_CACHE_SIZE` (default `1024` MB).
+- Completed transcodes and HLS variants are atomically written to `ONZOKU_TRANS_CACHE_DIR` and LRU-evicted once total disk usage exceeds `ONZOKU_TRANS_CACHE_SIZE` (default `1024` MB).
 - Admins can inspect cache usage via `/rest/onzoku/transcodeStats` and clear cached files via `/rest/onzoku/transcodeClear`.

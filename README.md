@@ -5,6 +5,7 @@
 
   <p>
     <a href="https://github.com/Pulsar-DT/kikite"><img src="https://img.shields.io/badge/Companion%20Client-Kikite-2dd4bf?style=flat-square&logo=flutter&logoColor=white" alt="Companion Client: Kikite" /></a>
+    <a href="https://github.com/Pulsar-DT/kikite-integrations"><img src="https://img.shields.io/badge/Ecosystem-Kikite%20Integrations-2dd4bf?style=flat-square" alt="Kikite Integrations" /></a>
     <a href="https://github.com/Pulsar-DT/onzoku/releases"><img src="https://img.shields.io/github/v/release/Pulsar-DT/onzoku?include_prereleases&style=flat-square&color=2dd4bf" alt="Release" /></a>
     <a href="https://github.com/Pulsar-DT/onzoku/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Pulsar-DT/onzoku/ci.yml?style=flat-square&label=CI" alt="CI" /></a>
     <img src="https://img.shields.io/badge/Go-1.26-00ADD8?style=flat-square&logo=go&logoColor=white" alt="Go 1.26" />
@@ -19,11 +20,12 @@
     <a href="https://github.com/Pulsar-DT/onzoku/wiki"><strong>Wiki</strong></a> •
     <a href="docs/README.md">Docs</a> •
     <a href="#development">Development</a> •
-    <a href="https://github.com/Pulsar-DT/kikite">Kikite Client</a>
+    <a href="https://github.com/Pulsar-DT/kikite">Kikite Client</a> •
+    <a href="https://github.com/Pulsar-DT/kikite-integrations">Integrations</a>
   </p>
 </div>
 
-> **Bundled Web UI:** Multi-arch Docker images (`linux/amd64`, `linux/arm64`) ship with the **[Kikite](https://github.com/Pulsar-DT/kikite)** web player, Server Admin UI, `ffmpeg`, `mpv`, `python3`, `chromaprint`, and a pre-built **Beets** venv ready out of the box.
+> **Bundled Web UI:** Multi-arch Docker images (`linux/amd64`, `linux/arm64`) and release binaries ship with the **[Kikite](https://github.com/Pulsar-DT/kikite)** Web SPA (`v0.0.93`, auto-synced on Kikite releases via `kikite-web-updated`), Server Admin UI, `ffmpeg`/`ffprobe`, `mpv`, `python3`, `chromaprint`, and a pre-built **Beets** venv ready out of the box.
 
 ---
 
@@ -74,12 +76,12 @@ CGO_ENABLED=1 go build -tags "sqlite_fts5 embed_web" -o onzoku ./cmd/main
 
 ## Highlights
 
-- **OpenSubsonic 1.16.1 + Onzoku Extensions** — Works with [Kikite](https://github.com/Pulsar-DT/kikite), Symfonium, Feishin, Tempo, and Amperfy, plus smart playlists with nested groups & live preview, `.m3u8` import/export, listening stats, 96-dim MIR sonic similarity (Z-score, CSLS, MMR, `CorpusCache`), full discography `getTopSongs` (up to 5,000 tracks), and absolute `artistImageUrl` URLs. ([API Guide →](docs/api-and-opensubsonic.md))
-- **Shared, Federated & Guest Listen-Along** — Real-time SSE multi-device and cross-server listening sessions with Temporary Guest access (`/rest/onzoku/sessions/guest/*`), privacy-preserving `GET /session/<CODE>` URI handoff, federated peer-track routing (`/rest/onzoku/sessions/peer/*`), and monotonic `SeekRevision` sync. ([Guide →](docs/listen-along-and-federation.md))
-- **Server-Side Discord Gateway Presence** — Per-user Discord Rich Presence (token or QR login, AES-GCM encrypted) with multi-artist formatting, **Join Listen-Along** Gateway buttons, and federated `publicCover.view` thumbnails. ([Guide →](docs/discord-rpc-and-integrations.md))
-- **Per-User & Per-Library Scoping** — Multi-library isolation with per-user API keys, synced preferences, ListenBrainz, per-library MusicBrainz enrichment, lyrics provider rankings, sonic analysis, and tag editing cleanly separated from `PermAdmin`. ([Guide →](docs/libraries-permissions-and-users.md))
-- **Multi-Source Lyrics, Tagging & Beets** — Embedded tags, `.lrc`/`.ttml` sidecars, LRCLib, lrc.red, and NetEase with provenance-preserving `.lrc` auto-save, direct library tag editing (`/rest/onzoku/tags/*`), Visual Beets + Chromaprint tagger, and multi-worker Sonic Analyzer. ([Guide →](docs/lyrics-tagging-and-beets.md))
-- **Built for Large Libraries & Observability** — PostgreSQL or SQLite (WAL read/write pool split + FTS5 + 256 MiB mmap), `/healthz` + `/readyz` + `/metrics`, `ONZOKU_TRUSTED_PROXIES` rate-limit support, `fsnotify` watcher, EBU R128 ReplayGain, custom FFmpeg transcode profiles (`-frag_duration 1000000`), and `mpv` Jukebox. ([Config Guide →](docs/configuration-and-environment.md))
+- **OpenSubsonic 1.16.1 + Adaptive Streaming & Chapters** — Works with [Kikite](https://github.com/Pulsar-DT/kikite), Symfonium, Feishin, Tempo, and Amperfy, adding **HLS adaptive streaming** (`/rest/hls.m3u8`), **server-side ReplayGain transcoding** with clipping protection, **M3U/M3U8 auto-sync**, **`.cue` sheet & `.m4b` audiobook chapters**, smart playlists with nested groups & live preview, per-user shared playlists, **ListenBrainz/MusicBrainz artist top songs** (with local play-count & album-order fallback up to 5,000 tracks), and 96-dim MIR **Sonic Similarity** (`sonicSimilarity` extension + artist-level centroids). ([API Guide →](docs/api-and-opensubsonic.md))
+- **Shared, Federated & Guest Listen-Along** — Real-time SSE multi-device and cross-server listening sessions with proxy-hardened SSE streams (`no-transform` / `identity`), Temporary Guest access (`/rest/onzoku/sessions/guest/*`), privacy-preserving `GET /session/<CODE>` URI handoff, federated peer-track routing (`/rest/onzoku/sessions/peer/*`), and monotonic `SeekRevision` sync across explicit seeks, same-track restarts (`jump`/`next`/`previous`), and loop restarts. ([Guide →](docs/listen-along-and-federation.md))
+- **Discord Gateway Presence, Webhooks & Integrations** — Per-user server-side Discord Rich Presence (token or QR login, AES-GCM encrypted) with multi-artist formatting, **Join Listen-Along** buttons, and federated `publicCover.view` thumbnails; **HMAC-SHA256 signed outbound webhooks**; **ListenBrainz** scrobbling, history sync, top recordings, Labs similarity, and scrobble export/import; plus desktop/OBS/CLI tools in **[Kikite Integrations](https://github.com/Pulsar-DT/kikite-integrations)**. ([Guide →](docs/discord-rpc-and-integrations.md))
+- **Per-User, Per-Library & TV Pairing** — Multi-library isolation with **TV / Device QR pairing** (`/pair/<CODE>`), personal API keys, reverse-proxy header auth (`Remote-User`), per-user shared playlists, custom cover art & avatars, synced preferences, and library-scoped curation cleanly separated from `PermAdmin`. ([Guide →](docs/libraries-permissions-and-users.md))
+- **Multi-Source Lyrics, Picard-Style Tagger & Sonic Analyzer** — Embedded tags, `.lrc`/`.ttml` sidecars, LRCLib, lrc.red, and NetEase with `.lrc` auto-save and **background lyrics prefetch**; a **Picard-style AcoustID + MusicBrainz tagger** with album clustering, interactive candidates, per-track diffs, MusicBrainz search/reidentify, manual MBID/URL attach, manual tag overrides, and library enqueue; direct tag editing; and a multi-worker **Sonic Analyzer** with `autoAnalyze`. ([Guide →](docs/lyrics-tagging-and-beets.md))
+- **Built for Large Libraries & Observability** — PostgreSQL or SQLite (WAL read/write pool split + FTS5 + 256 MiB mmap + hot `VACUUM INTO` backup), **Library Health Audit**, `/healthz` + `/readyz` + expanded Prometheus `/metrics`, `ONZOKU_TRUSTED_PROXIES` & CORS allow-list, `fsnotify` watcher, EBU R128 ReplayGain, custom FFmpeg transcode profiles (`-frag_duration 1000000`), and `mpv` Jukebox. ([Config Guide →](docs/configuration-and-environment.md))
 
 ---
 
@@ -89,14 +91,14 @@ Full guides live on the **[Onzoku GitHub Wiki](https://github.com/Pulsar-DT/onzo
 
 | Guide | Topics |
 |---|---|
-| **[Getting Started](docs/getting-started.md)** | Docker Compose (PostgreSQL & SQLite), source builds, first-run setup, reverse proxies |
-| **[Configuration & Environment](docs/configuration-and-environment.md)** | CLI flags, all `ONZOKU_*` env vars, `config.json`, live settings, DB & FFmpeg transcoding |
-| **[Libraries, Permissions & Users](docs/libraries-permissions-and-users.md)** | Multi-library architecture, per-user vs. `PermAdmin` matrix, API keys & scanning |
-| **[Listen-Along & Federation](docs/listen-along-and-federation.md)** | Shared sessions, temporary guests, peer-track routing, `/session/<CODE>` & `SeekRevision` |
-| **[Discord RPC & Integrations](docs/discord-rpc-and-integrations.md)** | Server-side Discord Gateway Presence & QR login, Join buttons, ListenBrainz & MusicBrainz |
-| **[Lyrics, Tagging & Beets](docs/lyrics-tagging-and-beets.md)** | Synced lyrics providers, Beets + Chromaprint tagger, direct tag editing & Sonic Analyzer |
-| **[API & OpenSubsonic](docs/api-and-opensubsonic.md)** | OpenSubsonic 1.16.1 compliance, `/rest/onzoku/*` extensions & [Domain Contracts](docs/contracts.md) |
-| **[Troubleshooting & FAQ](docs/troubleshooting-and-faq.md)** | Reverse proxy / SSE, FFmpeg diagnostics, permissions, federation & backups |
+| **[Getting Started](docs/getting-started.md)** | Docker Compose (PostgreSQL & SQLite), source builds, embedded Kikite Web (`v0.0.93`), TV QR pairing & reverse proxies |
+| **[Configuration & Environment](docs/configuration-and-environment.md)** | CLI flags, all `ONZOKU_*` env vars, proxy auth, CORS, HLS adaptive streaming, ReplayGain transcoding & `mpv` Jukebox |
+| **[Libraries, Permissions & Users](docs/libraries-permissions-and-users.md)** | Multi-library architecture, M3U/CUE/M4B scanning, TV pairing, shared playlists, custom art & `PermAdmin` matrix |
+| **[Listen-Along & Federation](docs/listen-along-and-federation.md)** | Shared sessions, temporary guests, peer-track routing, `/session/<CODE>`, SSE hardening & `SeekRevision` sync |
+| **[Discord RPC & Integrations](docs/discord-rpc-and-integrations.md)** | Discord Gateway Presence & QR login, signed outbound webhooks, ListenBrainz top songs/export & MusicBrainz |
+| **[Lyrics, Tagging & Beets](docs/lyrics-tagging-and-beets.md)** | Synced lyrics & prefetch, Picard-style AcoustID + MusicBrainz tagger, direct tag editing & Sonic Analyzer |
+| **[API & OpenSubsonic](docs/api-and-opensubsonic.md)** | OpenSubsonic 1.16.1 compliance, HLS, webhooks, chapters, `/rest/onzoku/*` extensions & [Domain Contracts](docs/contracts.md) |
+| **[Troubleshooting & FAQ](docs/troubleshooting-and-faq.md)** | Reverse proxy / SSE, FFmpeg/HLS diagnostics, webhooks, Library Health Audit, hot SQLite backups & permissions |
 
 ---
 
@@ -108,4 +110,4 @@ make test-full  # Race-detected suite (set ONZOKU_PARITY_PG_DSN for Postgres par
 make lint       # golangci-lint with sqlite_fts5 tags
 ```
 
-- Companion client: **[Kikite](https://github.com/Pulsar-DT/kikite)** · Contributor guide: [`AGENTS.md`](AGENTS.md) · Contracts: [`docs/contracts.md`](docs/contracts.md) · Conformance: [`docs/conformance/`](docs/conformance/) · Changelog: [`CHANGELOG.md`](CHANGELOG.md) · License: [`LICENSE`](LICENSE)
+- Ecosystem: **[Kikite Client](https://github.com/Pulsar-DT/kikite)** · **[Kikite Integrations](https://github.com/Pulsar-DT/kikite-integrations)** · Contributor guide: [`AGENTS.md`](AGENTS.md) · Contracts: [`docs/contracts.md`](docs/contracts.md) · Conformance: [`docs/conformance/`](docs/conformance/) · Changelog: [`CHANGELOG.md`](CHANGELOG.md) · License: [`LICENSE`](LICENSE)

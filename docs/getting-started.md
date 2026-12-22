@@ -8,10 +8,10 @@ This guide covers deploying **Onzoku** with Docker Compose (PostgreSQL or SQLite
 
 Multi-arch images (`linux/amd64` and `linux/arm64`) are published to `ghcr.io/pulsar-dt/onzoku:latest`. The runtime image includes:
 
-- Static Onzoku Go binary with SQLite FTS5 and **embedded Kikite Web SPA**
-- `ffmpeg` (transcoding, EBU R128 ReplayGain, Sonic Analyzer)
+- Static Onzoku Go binary with SQLite FTS5 and **embedded Kikite Web SPA** (`v0.0.93`, automatically synced and rebuilt via CI `kikite-web-updated` dispatch whenever Kikite Web releases)
+- `ffmpeg` and `ffprobe` (transcoding, HLS adaptive streaming, EBU R128 ReplayGain, `.m4b` audiobook chapters, Sonic Analyzer)
 - `mpv` (server jukebox mode)
-- `python3`, `chromaprint` (`fpcalc`), and a pre-built **Beets venv** (`/opt/tagger-venv`, wired via `ONZOKU_TAGGER_PYTHON=/opt/tagger-venv/bin/python`)
+- `python3`, `chromaprint` (`fpcalc`), and a pre-built **Beets + AcoustID venv** (`/opt/tagger-venv`, wired via `ONZOKU_TAGGER_PYTHON=/opt/tagger-venv/bin/python`)
 
 ```bash
 curl -O https://raw.githubusercontent.com/Pulsar-DT/onzoku/main/docker-compose.postgres.example.yml
@@ -108,8 +108,8 @@ volumes:
 ### Prerequisites
 
 - **Go 1.26+** with **CGO enabled** (`CGO_ENABLED=1`) and a C compiler (`gcc`) for SQLite FTS5
-- **FFmpeg** on `PATH` (for transcoding, ReplayGain, and Sonic Analyzer)
-- Optional: `mpv` (jukebox), `python3` + `chromaprint` (`fpcalc`) for Beets tagger or Sonic Analyzer
+- **FFmpeg & `ffprobe`** on `PATH` (for transcoding, HLS streaming, ReplayGain, `.m4b` chapters, and Sonic Analyzer)
+- Optional: `mpv` (jukebox), `python3` + `chromaprint` (`fpcalc`) for the Picard-style AcoustID + MusicBrainz tagger or Sonic Analyzer
 
 ### Build Headless Binary
 
@@ -154,23 +154,25 @@ Once Onzoku is running:
 4. Review **Settings → Server admin → Libraries** to verify your music folders and start an initial scan.
 5. Configure live server settings (real-time watcher, scan interval, ReplayGain, uploads, federation, and public URL) in **Settings → Server admin → Settings**.
 
-The OpenSubsonic API is available at `http://localhost:4100/rest/` for Kikite (Desktop, Mobile, Car, Web) and third-party clients (Symfonium, Feishin, Tempo, Amperfy, etc.).
+The OpenSubsonic API is available at `http://localhost:4100/rest/` for Kikite (Desktop, Mobile, TV, Car, Web) and third-party clients (Symfonium, Feishin, Tempo, Amperfy, etc.). For Android TV / Google TV / Fire TV clients, sign in effortlessly via **TV QR Device Pairing** (scan the QR code or enter the 6-character code in **Settings → Server & Account → Pair a TV / Device**).
 
 ---
 
 ## Reverse Proxy Setup
 
-Running Onzoku behind a TLS-terminating reverse proxy (Caddy, Nginx, Traefik, etc.) is strongly recommended — especially for **Public Shares**, **Federated Listen-Along**, **Discord "Join Listen-Along" buttons**, and **absolute `artistImageUrl` / `publicCover.view` URLs**.
+Running Onzoku behind a TLS-terminating reverse proxy (Caddy, Nginx, Traefik, etc.) is strongly recommended — especially for **Public Shares**, **Federated Listen-Along**, **TV QR pairing links**, **Discord "Join Listen-Along" buttons**, and **absolute `artistImageUrl` / `publicCover.view` URLs**.
 
 ### How Onzoku Resolves Its Public Base URL
 
 Onzoku resolves its external URL in the following precedence order:
 
 1. **Explicit `PublicURL`** (`ONZOKU_PUBLIC_URL`, `publicUrl` in `config.json`, or live `publicUrl` in **Server Admin → Settings**).
-2. **Reverse-proxy headers** (`X-Forwarded-Proto` and `X-Forwarded-Host`), validated against host injection.
-3. **Request `Host` header** (with scheme derived from TLS / `X-Forwarded-Proto`).
+2. **Reverse-proxy headers** (`X-Forwarded-Proto` and `X-Forwarded-Host`) — **trusted only when the direct peer IP matches `ONZOKU_TRUSTED_PROXIES`** (validated against host injection). Requests from untrusted peers ignore spoofed `X-Forwarded-*` headers.
+3. **Request `Host` header** (with scheme derived from TLS).
 
-In addition, Onzoku caches the **observed public base URL** from incoming proxied requests (`X-Forwarded-Proto` + `X-Forwarded-Host`) whenever the URL is publicly reachable. Background tasks such as server-side Discord Rich Presence sync can therefore generate valid public `https://` Join Listen-Along and `publicCover.view` links even if `ONZOKU_PUBLIC_URL` was not explicitly set. Setting `ONZOKU_PUBLIC_URL` (or live `publicUrl`) is still recommended for deterministic links.
+When `ONZOKU_TRUSTED_PROXIES` is configured (e.g. `127.0.0.1,172.16.0.0/12`), Onzoku also caches the **observed public base URL** from incoming proxied requests whenever the URL is publicly reachable, so background tasks such as server-side Discord Rich Presence sync can generate valid public `https://` links automatically. Setting `ONZOKU_PUBLIC_URL` (or live `publicUrl`) is still recommended for deterministic links.
+
+> **Proxy SSO / Forward Auth:** If your reverse proxy authenticates users via Authelia, Authentik, or Pomerium, you can enable trusted header authentication via `ONZOKU_PROXY_AUTH_ENABLED=true` (requires `ONZOKU_TRUSTED_PROXIES`; see [Configuration & Environment](configuration-and-environment.md)).
 
 ### Caddy Example
 
