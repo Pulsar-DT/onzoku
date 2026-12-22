@@ -4,14 +4,14 @@
   <p><strong>A fast, self-hosted OpenSubsonic 1.16.1 music server written in Go — the official backend for <a href="https://github.com/Pulsar-DT/kikite">Kikite</a> (with Kikite Web bundled out of the box).</strong></p>
 
   <p>
-    <a href="https://github.com/Pulsar-DT/kikite"><img src="https://img.shields.io/badge/Companion%20Client-Kikite-2dd4bf?style=flat-square&logo=flutter&logoColor=white" alt="Companion Client: Kikite" /></a>
-    <a href="https://github.com/Pulsar-DT/kikite-integrations"><img src="https://img.shields.io/badge/Ecosystem-Kikite%20Integrations-2dd4bf?style=flat-square" alt="Kikite Integrations" /></a>
-    <a href="https://github.com/Pulsar-DT/onzoku/releases"><img src="https://img.shields.io/github/v/release/Pulsar-DT/onzoku?include_prereleases&style=flat-square&color=2dd4bf" alt="Release" /></a>
+    <a href="https://github.com/Pulsar-DT/kikite"><img src="https://img.shields.io/badge/Companion%20Client-Kikite-0f766e?style=flat-square&logo=flutter&logoColor=white" alt="Companion Client: Kikite" /></a>
+    <a href="https://github.com/Pulsar-DT/kikite-integrations"><img src="https://img.shields.io/badge/Ecosystem-Kikite%20Integrations-0f766e?style=flat-square" alt="Kikite Integrations" /></a>
+    <a href="https://github.com/Pulsar-DT/onzoku/releases"><img src="https://img.shields.io/github/v/release/Pulsar-DT/onzoku?include_prereleases&style=flat-square&color=0f766e" alt="Release" /></a>
     <a href="https://github.com/Pulsar-DT/onzoku/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Pulsar-DT/onzoku/ci.yml?style=flat-square&label=CI" alt="CI" /></a>
-    <img src="https://img.shields.io/badge/Go-1.26-00ADD8?style=flat-square&logo=go&logoColor=white" alt="Go 1.26" />
-    <img src="https://img.shields.io/badge/docker-amd64%20%7C%20arm64-2496ed?style=flat-square&logo=docker&logoColor=white" alt="Docker Multi-Arch" />
-    <img src="https://img.shields.io/badge/OpenSubsonic-1.16.1-2dd4bf?style=flat-square" alt="OpenSubsonic" />
-    <a href="LICENSE"><img src="https://img.shields.io/github/license/Pulsar-DT/onzoku?style=flat-square" alt="License" /></a>
+    <img src="https://img.shields.io/badge/Go-1.26-007d9c?style=flat-square&logo=go&logoColor=white" alt="Go 1.26" />
+    <img src="https://img.shields.io/badge/docker-amd64%20%7C%20arm64-1d63ed?style=flat-square&logo=docker&logoColor=white" alt="Docker Multi-Arch" />
+    <img src="https://img.shields.io/badge/OpenSubsonic-1.16.1-0f766e?style=flat-square" alt="OpenSubsonic" />
+    <a href="LICENSE"><img src="https://img.shields.io/github/license/Pulsar-DT/onzoku?style=flat-square&color=334155" alt="License" /></a>
   </p>
 
   <p>
