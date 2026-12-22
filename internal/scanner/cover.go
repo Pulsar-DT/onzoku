@@ -435,7 +435,19 @@ func (e *Engine) clearAlbumCover(ctx context.Context, albumID string) error {
 	return err
 }
 
+func (e *Engine) activeScanCount() int {
+	e.mu.Lock()
+	n := len(e.active)
+	e.mu.Unlock()
+	return n
+}
+
 func (e *Engine) cleanupOrphans(ctx context.Context) {
+	// Skip global art garbage collection while another library scan is concurrently
+	// active so we never delete in-flight temp files or uncommitted embedded art.
+	if e.activeScanCount() > 1 {
+		return
+	}
 	artDir := filepath.Join(e.dataDir, artDirName)
 	albumIDs, err := e.store.Scanner.ListAlbumIDs(ctx)
 	if err != nil {
@@ -452,7 +464,7 @@ func (e *Engine) cleanupOrphans(ctx context.Context) {
 
 	if entries, err := os.ReadDir(artDir); err == nil {
 		for _, en := range entries {
-			if en.IsDir() {
+			if en.IsDir() || strings.HasPrefix(en.Name(), ".cover-") {
 				continue
 			}
 			if !keep[filepath.Join(artDir, en.Name())] {
@@ -463,7 +475,7 @@ func (e *Engine) cleanupOrphans(ctx context.Context) {
 	albumDir := filepath.Join(artDir, "album")
 	if entries, err := os.ReadDir(albumDir); err == nil {
 		for _, en := range entries {
-			if en.IsDir() {
+			if en.IsDir() || strings.HasPrefix(en.Name(), ".cover-") || strings.Contains(en.Name(), ".src.") {
 				continue
 			}
 			if id, ok := albumFileID(en.Name()); !ok || !albumSet[id] {

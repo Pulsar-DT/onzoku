@@ -300,7 +300,8 @@ func TestConcurrentFirstScan(t *testing.T) {
 			t.Fatalf("iter %d: count: %v", i, err)
 		}
 		if n != 15 {
-			t.Errorf("iter %d: media_file = %d, want 15", i, n)
+			st, _ := e.Status(context.Background())
+			t.Errorf("iter %d: media_file = %d, want 15 (status=%+v)", i, n, st)
 		}
 		_ = dbh.Close()
 	}

@@ -170,10 +170,12 @@ func TestDiscordPresenceEncryptedStorageAndGatewayFlow(t *testing.T) {
 	secretToken := "mfa.super-secret-discord-token-12345"
 	enabled := true
 	showParty := true
+	imgNone := "none"
 	saved, err := mgr.SaveConfig(ctx, userID, DiscordPresenceUpdateRequest{
 		Enabled:          &enabled,
 		Token:            &secretToken,
 		ShowSessionParty: &showParty,
+		ImagePriority:    &imgNone,
 	})
 	if err != nil {
 		t.Fatalf("SaveConfig: %v", err)

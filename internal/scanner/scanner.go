@@ -331,6 +331,8 @@ func (e *Engine) trigger(ctx context.Context, libraryID int, forced bool) (start
 	if err != nil {
 		return nil, nil, err
 	}
+	e.writeMu.Lock()
+	defer e.writeMu.Unlock()
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	for _, p := range roots {
