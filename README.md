@@ -1,3 +1,7 @@
+<p align="right">
+  <strong>English</strong> | <a href="README.zh-CN.md">简体中文</a>
+</p>
+
 <div align="center">
   <img src="icon/onzoku-icon.svg" alt="Onzoku" width="84" height="84" />
   <h1>Onzoku</h1>
@@ -23,9 +27,6 @@
     <a href="https://github.com/Pulsar-DT/kikite">Kikite Client</a> •
     <a href="https://github.com/Pulsar-DT/kikite-integrations">Integrations</a>
   </p>
-
-**English** | [简体中文](README.zh-CN.md)
-
 </div>
 
 > **Bundled Web UI:** Multi-arch Docker images (`linux/amd64`, `linux/arm64`) and release binaries ship with the **[Kikite](https://github.com/Pulsar-DT/kikite)** Web SPA (`v0.0.93`, auto-synced on Kikite releases via `kikite-web-updated`), Server Admin UI, `ffmpeg`/`ffprobe`, `mpv`, `python3`, `chromaprint`, and a pre-built **Beets** venv ready out of the box.

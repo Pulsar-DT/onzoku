@@ -1,3 +1,7 @@
+<p align="right">
+  <a href="README.md">English</a> | <strong>简体中文</strong>
+</p>
+
 <div align="center">
   <img src="icon/onzoku-icon.svg" alt="Onzoku" width="84" height="84" />
   <h1>Onzoku</h1>
@@ -23,9 +27,6 @@
     <a href="https://github.com/Pulsar-DT/kikite/blob/main/README.zh-CN.md">Kikite 客户端</a> •
     <a href="https://github.com/Pulsar-DT/kikite-integrations/blob/main/README.zh-CN.md">生态集成</a>
   </p>
-
-[English](README.md) | **简体中文**
-
 </div>
 
 > **内置 Web 界面：** 多架构 Docker 镜像（`linux/amd64`、`linux/arm64`）与发布版二进制文件均开箱内置 **[Kikite](https://github.com/Pulsar-DT/kikite/blob/main/README.zh-CN.md)** Web SPA（`v0.0.93`，在 Kikite 发布新版本时通过 `kikite-web-updated` 自动同步）、服务器管理后台（Server Admin UI）、`ffmpeg`/`ffprobe`、`mpv`、`python3`、`chromaprint` 以及预构建的 **Beets** 虚拟环境。
