@@ -14,80 +14,86 @@ import (
 	"go.senan.xyz/taglib"
 
 	"github.com/pulsar-dt/onzoku/internal/db"
+	"github.com/pulsar-dt/onzoku/internal/scanner"
 	"github.com/pulsar-dt/onzoku/internal/subsonic"
 	"github.com/pulsar-dt/onzoku/internal/tagger"
 	"github.com/pulsar-dt/onzoku/internal/types"
 )
 
 type songTagsResponse struct {
-	ID            string   `json:"id"`
-	Path          string   `json:"path"`
-	Title         string   `json:"title"`
-	Artist        string   `json:"artist"`
-	Artists       []string `json:"artists"`
-	Album         string   `json:"album"`
-	AlbumArtist   string   `json:"albumArtist"`
-	AlbumArtists  []string `json:"albumArtists"`
-	Genre         string   `json:"genre"`
-	Year          int      `json:"year"`
-	Track         int      `json:"track"`
-	TrackTotal    int      `json:"trackTotal"`
-	Disc          int      `json:"disc"`
-	DiscTotal     int      `json:"discTotal"`
-	Comment       string   `json:"comment"`
-	Label         string   `json:"label"`
-	MBRecordingID string   `json:"mbRecordingId"`
-	MBReleaseID   string   `json:"mbReleaseId"`
+	ID             string   `json:"id"`
+	Path           string   `json:"path"`
+	Title          string   `json:"title"`
+	Artist         string   `json:"artist"`
+	Artists        []string `json:"artists"`
+	Album          string   `json:"album"`
+	AlbumArtist    string   `json:"albumArtist"`
+	AlbumArtists   []string `json:"albumArtists"`
+	Genre          string   `json:"genre"`
+	Year           int      `json:"year"`
+	Track          int      `json:"track"`
+	TrackTotal     int      `json:"trackTotal"`
+	Disc           int      `json:"disc"`
+	DiscTotal      int      `json:"discTotal"`
+	Comment        string   `json:"comment"`
+	Label          string   `json:"label"`
+	ExplicitStatus string   `json:"explicitStatus"`
+	MBRecordingID  string   `json:"mbRecordingId"`
+	MBReleaseID    string   `json:"mbReleaseId"`
 }
 
 type songTagUpdateRequest struct {
-	ID           string   `json:"id"`
-	Title        *string  `json:"title"`
-	Artist       *string  `json:"artist"`
-	Artists      []string `json:"artists"`
-	Album        *string  `json:"album"`
-	AlbumArtist  *string  `json:"albumArtist"`
-	AlbumArtists []string `json:"albumArtists"`
-	Genre        *string  `json:"genre"`
-	Year         *int     `json:"year"`
-	Track        *int     `json:"track"`
-	TrackTotal   *int     `json:"trackTotal"`
-	Disc         *int     `json:"disc"`
-	DiscTotal    *int     `json:"discTotal"`
-	Comment      *string  `json:"comment"`
-	Label        *string  `json:"label"`
+	ID             string   `json:"id"`
+	Title          *string  `json:"title"`
+	Artist         *string  `json:"artist"`
+	Artists        []string `json:"artists"`
+	Album          *string  `json:"album"`
+	AlbumArtist    *string  `json:"albumArtist"`
+	AlbumArtists   []string `json:"albumArtists"`
+	Genre          *string  `json:"genre"`
+	Year           *int     `json:"year"`
+	Track          *int     `json:"track"`
+	TrackTotal     *int     `json:"trackTotal"`
+	Disc           *int     `json:"disc"`
+	DiscTotal      *int     `json:"discTotal"`
+	Comment        *string  `json:"comment"`
+	Label          *string  `json:"label"`
+	ExplicitStatus *string  `json:"explicitStatus"`
 }
 
 type albumTagsTrackSummary struct {
-	ID     string `json:"id"`
-	Title  string `json:"title"`
-	Artist string `json:"artist"`
-	Track  int    `json:"track"`
-	Disc   int    `json:"disc"`
+	ID             string `json:"id"`
+	Title          string `json:"title"`
+	Artist         string `json:"artist"`
+	Track          int    `json:"track"`
+	Disc           int    `json:"disc"`
+	ExplicitStatus string `json:"explicitStatus"`
 }
 
 type albumTagsResponse struct {
-	ID           string                  `json:"id"`
-	Name         string                  `json:"name"`
-	AlbumArtist  string                  `json:"albumArtist"`
-	AlbumArtists []string                `json:"albumArtists"`
-	Genre        string                  `json:"genre"`
-	Year         int                     `json:"year"`
-	Label        string                  `json:"label"`
-	DiscTotal    int                     `json:"discTotal"`
-	TrackCount   int                     `json:"trackCount"`
-	Tracks       []albumTagsTrackSummary `json:"tracks"`
+	ID             string                  `json:"id"`
+	Name           string                  `json:"name"`
+	AlbumArtist    string                  `json:"albumArtist"`
+	AlbumArtists   []string                `json:"albumArtists"`
+	Genre          string                  `json:"genre"`
+	Year           int                     `json:"year"`
+	Label          string                  `json:"label"`
+	ExplicitStatus string                  `json:"explicitStatus"`
+	DiscTotal      int                     `json:"discTotal"`
+	TrackCount     int                     `json:"trackCount"`
+	Tracks         []albumTagsTrackSummary `json:"tracks"`
 }
 
 type albumTagUpdateRequest struct {
-	ID          string  `json:"id"`
-	Album       *string `json:"album"`
-	AlbumArtist *string `json:"albumArtist"`
-	Artist      *string `json:"artist"`
-	Genre       *string `json:"genre"`
-	Year        *int    `json:"year"`
-	Label       *string `json:"label"`
-	DiscTotal   *int    `json:"discTotal"`
+	ID             string  `json:"id"`
+	Album          *string `json:"album"`
+	AlbumArtist    *string `json:"albumArtist"`
+	Artist         *string `json:"artist"`
+	Genre          *string `json:"genre"`
+	Year           *int    `json:"year"`
+	Label          *string `json:"label"`
+	ExplicitStatus *string `json:"explicitStatus"`
+	DiscTotal      *int    `json:"discTotal"`
 }
 
 type artistTagsAlbumSummary struct {
@@ -269,6 +275,14 @@ func (s *Server) updateSongTagsHandler(w http.ResponseWriter, r *http.Request) {
 		writeTaggerError(w, http.StatusBadRequest, "id is required")
 		return
 	}
+	if req.ExplicitStatus != nil {
+		norm, ok := scanner.NormalizeExplicitStatus(*req.ExplicitStatus)
+		if !ok {
+			writeTaggerError(w, http.StatusBadRequest, "explicitStatus must be empty, explicit, or clean")
+			return
+		}
+		req.ExplicitStatus = &norm
+	}
 
 	track, err := s.store.Tracks.GetTrack(ctx, user.ID, req.ID)
 	if err != nil {
@@ -367,6 +381,7 @@ func (s *Server) getAlbumTagsHandler(w http.ResponseWriter, r *http.Request) {
 		genreVals       []string
 		yearVals        []int
 		labelVals       []string
+		explicitVals    []string
 		discTotalVals   []int
 		maxDisc         int
 	)
@@ -395,6 +410,7 @@ func (s *Server) getAlbumTagsHandler(w http.ResponseWriter, r *http.Request) {
 		if st.Label != "" {
 			labelVals = append(labelVals, st.Label)
 		}
+		explicitVals = append(explicitVals, st.ExplicitStatus)
 		if st.DiscTotal > 0 {
 			discTotalVals = append(discTotalVals, st.DiscTotal)
 		}
@@ -402,11 +418,12 @@ func (s *Server) getAlbumTagsHandler(w http.ResponseWriter, r *http.Request) {
 			maxDisc = st.Disc
 		}
 		trackSummaries = append(trackSummaries, albumTagsTrackSummary{
-			ID:     t.ID,
-			Title:  st.Title,
-			Artist: st.Artist,
-			Track:  st.Track,
-			Disc:   st.Disc,
+			ID:             t.ID,
+			Title:          st.Title,
+			Artist:         st.Artist,
+			Track:          st.Track,
+			Disc:           st.Disc,
+			ExplicitStatus: st.ExplicitStatus,
 		})
 	}
 
@@ -441,6 +458,8 @@ func (s *Server) getAlbumTagsHandler(w http.ResponseWriter, r *http.Request) {
 		commonLabel = album.RecordLabelsJSON[0].Name
 	}
 
+	commonExplicit := commonStringValue(explicitVals)
+
 	commonDiscTotal := commonIntValue(discTotalVals)
 	if commonDiscTotal == 0 {
 		commonDiscTotal = maxDisc
@@ -448,16 +467,17 @@ func (s *Server) getAlbumTagsHandler(w http.ResponseWriter, r *http.Request) {
 
 	writeTaggerJSON(w, http.StatusOK, map[string]any{
 		"album": albumTagsResponse{
-			ID:           album.ID,
-			Name:         album.Name,
-			AlbumArtist:  commonAlbumArtist,
-			AlbumArtists: albumArtists,
-			Genre:        commonGenre,
-			Year:         commonYear,
-			Label:        commonLabel,
-			DiscTotal:    commonDiscTotal,
-			TrackCount:   len(tracks),
-			Tracks:       trackSummaries,
+			ID:             album.ID,
+			Name:           album.Name,
+			AlbumArtist:    commonAlbumArtist,
+			AlbumArtists:   albumArtists,
+			Genre:          commonGenre,
+			Year:           commonYear,
+			Label:          commonLabel,
+			ExplicitStatus: commonExplicit,
+			DiscTotal:      commonDiscTotal,
+			TrackCount:     len(tracks),
+			Tracks:         trackSummaries,
 		},
 	})
 }
@@ -479,6 +499,14 @@ func (s *Server) updateAlbumTagsHandler(w http.ResponseWriter, r *http.Request) 
 	if req.ID == "" {
 		writeTaggerError(w, http.StatusBadRequest, "id is required")
 		return
+	}
+	if req.ExplicitStatus != nil {
+		norm, ok := scanner.NormalizeExplicitStatus(*req.ExplicitStatus)
+		if !ok {
+			writeTaggerError(w, http.StatusBadRequest, "explicitStatus must be empty, explicit, or clean")
+			return
+		}
+		req.ExplicitStatus = &norm
 	}
 
 	album, err := s.store.Albums.GetAlbum(ctx, user.ID, req.ID)
@@ -527,14 +555,15 @@ func (s *Server) updateAlbumTagsHandler(w http.ResponseWriter, r *http.Request) 
 
 		existingTags, _ := taglib.ReadTags(resolved)
 		updates := buildSongTagUpdates(songTagUpdateRequest{
-			ID:          t.ID,
-			Album:       req.Album,
-			AlbumArtist: req.AlbumArtist,
-			Artist:      req.Artist,
-			Genre:       req.Genre,
-			Year:        req.Year,
-			Label:       req.Label,
-			DiscTotal:   req.DiscTotal,
+			ID:             t.ID,
+			Album:          req.Album,
+			AlbumArtist:    req.AlbumArtist,
+			Artist:         req.Artist,
+			Genre:          req.Genre,
+			Year:           req.Year,
+			Label:          req.Label,
+			ExplicitStatus: req.ExplicitStatus,
+			DiscTotal:      req.DiscTotal,
 		}, existingTags)
 
 		if len(updates) == 0 {
@@ -1129,6 +1158,10 @@ func readSongTagsWithFallback(track *db.TrackModel, resolvedPath string) songTag
 		res.Label = v
 	}
 
+	if v := scanner.ParseExplicitFromTags(tags); v != "" {
+		res.ExplicitStatus = v
+	}
+
 	if v := firstTagVal(tags, "MUSICBRAINZ_TRACKID"); v != "" {
 		res.MBRecordingID = v
 	}
@@ -1169,24 +1202,25 @@ func songTagsFromTrackModel(track *db.TrackModel) songTagsResponse {
 	}
 
 	return songTagsResponse{
-		ID:            track.ID,
-		Path:          track.Path,
-		Title:         track.Title,
-		Artist:        artistStr,
-		Artists:       artists,
-		Album:         track.Album,
-		AlbumArtist:   albumArtistStr,
-		AlbumArtists:  albumArtists,
-		Genre:         track.Genre,
-		Year:          track.Year,
-		Track:         track.TrackNumber,
-		TrackTotal:    0,
-		Disc:          track.DiscNumber,
-		DiscTotal:     0,
-		Comment:       track.Comment,
-		Label:         track.Label,
-		MBRecordingID: track.MusicBrainzRecordingID,
-		MBReleaseID:   track.MBZAlbumReleaseID,
+		ID:             track.ID,
+		Path:           track.Path,
+		Title:          track.Title,
+		Artist:         artistStr,
+		Artists:        artists,
+		Album:          track.Album,
+		AlbumArtist:    albumArtistStr,
+		AlbumArtists:   albumArtists,
+		Genre:          track.Genre,
+		Year:           track.Year,
+		Track:          track.TrackNumber,
+		TrackTotal:     0,
+		Disc:           track.DiscNumber,
+		DiscTotal:      0,
+		Comment:        track.Comment,
+		Label:          track.Label,
+		ExplicitStatus: track.ExplicitStatus,
+		MBRecordingID:  track.MusicBrainzRecordingID,
+		MBReleaseID:    track.MBZAlbumReleaseID,
 	}
 }
 
@@ -1342,7 +1376,34 @@ func buildSongTagUpdates(req songTagUpdateRequest, existingTags map[string][]str
 		}
 	}
 
+	if req.ExplicitStatus != nil {
+		applyExplicitTagUpdates(updates, *req.ExplicitStatus, existingTags)
+	}
+
 	return updates
+}
+
+func applyExplicitTagUpdates(updates map[string][]string, explicitStatus string, existingTags map[string][]string) {
+	norm, ok := scanner.NormalizeExplicitStatus(explicitStatus)
+	if !ok {
+		return
+	}
+	switch norm {
+	case "explicit":
+		updates["EXPLICIT"] = []string{"true"}
+		updates["ITUNESADVISORY"] = []string{"1"}
+	case "clean":
+		updates["EXPLICIT"] = []string{"false"}
+		updates["ITUNESADVISORY"] = []string{"2"}
+	default:
+		updates["EXPLICIT"] = []string{}
+		updates["ITUNESADVISORY"] = []string{}
+		for _, k := range []string{"RTNG", "ADVISORY", "CONTENTADVISORY", "PARENTAL_ADVISORY", "PARENTALADVISORY"} {
+			if len(existingTags[k]) > 0 {
+				updates[k] = []string{}
+			}
+		}
+	}
 }
 
 func firstTagVal(tags map[string][]string, key string) string {

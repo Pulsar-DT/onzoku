@@ -52,20 +52,20 @@ func (s *Server) openDB() (writeDB, readDB *sql.DB, err error) {
 }
 
 type Server struct {
-	store          *db.Store
-	cache          *cache.Manager
-	config         *config.Config
-	trustedProxies []netip.Prefix
+	store             *db.Store
+	cache             *cache.Manager
+	config            *config.Config
+	trustedProxies    []netip.Prefix
 	queue             *QueueManager
 	playback          *PlaybackManager
 	sharedSessions    *SharedSessionHub
 	federatedSessions *FederatedSessionManager
 	devicePair        *devicePairManager
 	jukebox           *jukeboxState
-	scanner   *scanner.Engine
-	log       *slog.Logger
-	logger    *logging.Logger
-	lyricProv *lyricsProvider
+	scanner           *scanner.Engine
+	log               *slog.Logger
+	logger            *logging.Logger
+	lyricProv         *lyricsProvider
 
 	scanTrigMu   sync.Mutex
 	fsWatcher    *scanner.FSWatcher
@@ -80,14 +80,14 @@ type Server struct {
 	observedPublicURLMu sync.RWMutex
 	observedPublicURL   string
 
-	mb           *integrations.MusicBrainzClient
-	listenBz     *integrations.ListenBrainzClient
-	outbox       *integrations.OutboxWorker
-	outboxStop   chan struct{}
-	outboxWait   sync.WaitGroup
-	listenBzSync    *integrations.ListenBrainzSyncEngine
-	artistInfo      *integrations.ArtistInfoEngine
-	albumInfo       *integrations.AlbumInfoEngine
+	mb                 *integrations.MusicBrainzClient
+	listenBz           *integrations.ListenBrainzClient
+	outbox             *integrations.OutboxWorker
+	outboxStop         chan struct{}
+	outboxWait         sync.WaitGroup
+	listenBzSync       *integrations.ListenBrainzSyncEngine
+	artistInfo         *integrations.ArtistInfoEngine
+	albumInfo          *integrations.AlbumInfoEngine
 	discordPresence    *integrations.DiscordPresenceManager
 	discordSyncMu      sync.Mutex
 	discordSyncPending map[string]SharedSession
@@ -97,10 +97,11 @@ type Server struct {
 	podcastWorker  *podcast.Worker
 	webhooks       *webhooks.Dispatcher
 	lyricsPrefetch *lyricsPrefetchManager
+	explicitTagger *explicitTaggerManager
 	tagger         *tagger.Manager
-	sonic         *sonic.Manager
-	sonicCacheMu  sync.Mutex
-	sonicCache    *sonic.CorpusCache
+	sonic          *sonic.Manager
+	sonicCacheMu   sync.Mutex
+	sonicCache     *sonic.CorpusCache
 
 	uploadBatchMu sync.Mutex
 	uploadBatches map[string]*uploadBatch
@@ -149,23 +150,23 @@ func NewServer(conf *config.Config, logger *logging.Logger) (*Server, error) {
 
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	s := &Server{
-		cache:          cach,
-		config:         conf,
-		trustedProxies: trustedProxies,
-		queue:          NewQueueManager(),
-		playback:       NewPlaybackManager(),
-		sharedSessions: NewSharedSessionHub(),
-		devicePair:     newDevicePairManager(),
-		jukebox:        newJukeboxStateWithBackend(jbBackend, jbLog),
-		log:       logger.With("server"),
-		logger:    logger,
-		startedAt:     time.Now(),
-		bgCtx:         bgCtx,
-		bgCancel:      bgCancel,
+		cache:             cach,
+		config:            conf,
+		trustedProxies:    trustedProxies,
+		queue:             NewQueueManager(),
+		playback:          NewPlaybackManager(),
+		sharedSessions:    NewSharedSessionHub(),
+		devicePair:        newDevicePairManager(),
+		jukebox:           newJukeboxStateWithBackend(jbBackend, jbLog),
+		log:               logger.With("server"),
+		logger:            logger,
+		startedAt:         time.Now(),
+		bgCtx:             bgCtx,
+		bgCancel:          bgCancel,
 		uploadBatches:     make(map[string]*uploadBatch),
 		guestAuthLimiter:  newSharePassRateLimiter(guestAuthMaxFailures, guestAuthWindow),
 		inviteAuthLimiter: newSharePassRateLimiter(inviteAuthMaxFailures, inviteAuthWindow),
-		lyricProv:     newLyricsProvider(logger.With("lyrics"), conf.DataDir),
+		lyricProv:         newLyricsProvider(logger.With("lyrics"), conf.DataDir),
 		transcoder: newTranscoder(conf.FFmpegPath, conf.TranscodeDir, conf.Cache.TranscodeMB,
 			conf.TranscodeWork, logger.With("transcode")),
 		sonicCache: sonic.NewCorpusCache(),
@@ -366,6 +367,7 @@ func (s *Server) Init() (err error) {
 		Logger:       s.log.With("scope", "webhooks"),
 	})
 	s.lyricsPrefetch = newLyricsPrefetchManager(s)
+	s.explicitTagger = newExplicitTaggerManager(s)
 	s.scanner.OnScanComplete = func() {
 		s.invalidateScanCache()
 		if s.sonic != nil && s.sonic.AutoAnalyzeEnabled() {
@@ -800,6 +802,9 @@ func (s *Server) Shutdown() {
 		}
 		if s.lyricsPrefetch != nil {
 			s.lyricsPrefetch.Stop()
+		}
+		if s.explicitTagger != nil {
+			s.explicitTagger.Stop()
 		}
 		if s.webhooks != nil {
 			whCtx, whCancel := context.WithTimeout(context.Background(), shutdownGrace)

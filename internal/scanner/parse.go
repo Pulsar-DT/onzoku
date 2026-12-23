@@ -389,12 +389,87 @@ func parseReplayGain(s string) float64 {
 	return f
 }
 
+// NormalizeExplicitStatus normalizes a user- or API-supplied explicit status
+// into one of "", "explicit", or "clean". The second return value is false
+// when raw is non-empty and unrecognized.
+func NormalizeExplicitStatus(raw string) (string, bool) {
+	v := strings.ToLower(strings.TrimSpace(raw))
+	switch v {
+	case "", "none", "unset", "unknown":
+		return "", true
+	case "explicit", "true", "1", "yes", "y", "4":
+		return "explicit", true
+	case "clean", "false", "0", "no", "n", "2", "edited":
+		return "clean", true
+	default:
+		return "", false
+	}
+}
+
 func parseExplicit(s string) string {
 	switch strings.ToLower(strings.TrimSpace(s)) {
-	case "true", "1", "yes":
+	case "explicit", "true", "1", "yes", "y", "4":
 		return "explicit"
-	case "false", "0", "no":
+	case "clean", "false", "0", "no", "n", "2", "edited":
 		return "clean"
+	}
+	return ""
+}
+
+func parseITunesAdvisory(s string) string {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "1", "4", "explicit", "true", "yes", "y":
+		return "explicit"
+	case "2", "clean", "edited", "false", "no", "n":
+		return "clean"
+	case "0", "none", "unset":
+		// In iTunes/MP4 rtng and ITUNESADVISORY tags, 0 means "none/unspecified".
+		return ""
+	}
+	return ""
+}
+
+// ParseExplicitFromTags extracts the normalized explicit status ("explicit",
+// "clean", or "") from a TagLib PropertyMap across standard Vorbis, ID3v2,
+// MP4/iTunes, and APE tag keys.
+func ParseExplicitFromTags(tags map[string][]string) string {
+	if len(tags) == 0 {
+		return ""
+	}
+	if v := parseExplicit(first(tags["EXPLICIT"])); v != "" {
+		return v
+	}
+	advisoryKeys := []string{
+		"ITUNESADVISORY",
+		"RTNG",
+		"ADVISORY",
+		"CONTENTADVISORY",
+		"PARENTAL_ADVISORY",
+		"PARENTALADVISORY",
+	}
+	for _, key := range advisoryKeys {
+		if v := parseITunesAdvisory(first(tags[key])); v != "" {
+			return v
+		}
+	}
+	// Fallback for non-canonical or custom-prefixed keys (e.g. TXXX:ITUNESADVISORY
+	// or ----:com.apple.iTunes:EXPLICIT).
+	for k, vals := range tags {
+		upper := strings.ToUpper(strings.TrimSpace(k))
+		if upper == "EXPLICIT" || strings.HasSuffix(upper, ":EXPLICIT") {
+			if v := parseExplicit(first(vals)); v != "" {
+				return v
+			}
+		}
+		if upper == "ITUNESADVISORY" || strings.HasSuffix(upper, ":ITUNESADVISORY") ||
+			upper == "RTNG" || strings.HasSuffix(upper, ":RTNG") ||
+			upper == "ADVISORY" || strings.HasSuffix(upper, ":ADVISORY") ||
+			upper == "CONTENTADVISORY" || strings.HasSuffix(upper, ":CONTENTADVISORY") ||
+			upper == "PARENTAL_ADVISORY" || upper == "PARENTALADVISORY" {
+			if v := parseITunesAdvisory(first(vals)); v != "" {
+				return v
+			}
+		}
 	}
 	return ""
 }
@@ -531,7 +606,7 @@ func parseFile(path string) (*ParsedFile, error) {
 	track.ReleaseType = first(tags["RELEASETYPE"])
 	track.DisplayComposer = formatDisplayNames(composerNames(tags["COMPOSER"]))
 	track.Comment = first(tags["DESCRIPTION"])
-	track.ExplicitStatus = parseExplicit(first(tags["EXPLICIT"]))
+	track.ExplicitStatus = ParseExplicitFromTags(tags)
 
 	trackArtistNames := make([]string, len(artistRefs))
 	for i, a := range artistRefs {

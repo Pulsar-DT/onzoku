@@ -20,21 +20,21 @@ type MediaChapterModel struct {
 
 // LibraryHealthTrackRow holds lightweight per-track metadata used by the Library Health audit API.
 type LibraryHealthTrackRow struct {
-	ID                 string
-	LibraryID          int64
-	Path               string
-	Title              string
-	Artist             string
-	Album              string
-	Year               int
-	Duration           float64
-	Size               int64
-	BitRate            int
-	Suffix             string
-	HasCoverArt        bool
-	HasReplayGain      bool
-	HasSonicEmbedding  bool
-	FileHash           string
+	ID                string
+	LibraryID         int64
+	Path              string
+	Title             string
+	Artist            string
+	Album             string
+	Year              int
+	Duration          float64
+	Size              int64
+	BitRate           int
+	Suffix            string
+	HasCoverArt       bool
+	HasReplayGain     bool
+	HasSonicEmbedding bool
+	FileHash          string
 }
 
 // LyricsPrefetchTrackRow holds the minimal track fields needed by the background lyrics prefetcher.
@@ -45,6 +45,27 @@ type LyricsPrefetchTrackRow struct {
 	Artist   string
 	Album    string
 	Duration float64
+}
+
+// ExplicitTaggerTrackRow holds the minimal track fields needed by the automatic explicit tagger.
+type ExplicitTaggerTrackRow struct {
+	ID             string
+	LibraryID      sql.NullInt64
+	AlbumID        sql.NullString
+	Path           string
+	Title          string
+	Artist         string
+	Album          string
+	Duration       float64
+	ExplicitStatus string
+}
+
+// ExplicitLibraryStats summarizes explicit tagging coverage across a library (or all libraries).
+type ExplicitLibraryStats struct {
+	Total    int `json:"total"`
+	Explicit int `json:"explicit"`
+	Clean    int `json:"clean"`
+	Untagged int `json:"untagged"`
 }
 
 // ScrobbleMatchTrackRow holds lightweight metadata for matching imported scrobbles to visible tracks.
@@ -254,6 +275,120 @@ func (r *TrackRepo) GetTrackPathIndex(ctx context.Context, libraryID int64) (exa
 		lower[strings.ToLower(path)] = id
 	}
 	return exact, lower, rows.Err()
+}
+
+// ListTracksForExplicitTagging returns tracks eligible for automatic explicit tagging.
+// When force is false, only tracks with empty explicit_status are returned.
+// When libraryID > 0, results are restricted to that library.
+func (r *TrackRepo) ListTracksForExplicitTagging(ctx context.Context, libraryID int, force bool, limit int) ([]ExplicitTaggerTrackRow, error) {
+	var where []string
+	var args []any
+	where = append(where, "title != '' AND artist != ''")
+	if !force {
+		where = append(where, "(explicit_status IS NULL OR explicit_status = '')")
+	}
+	if libraryID > 0 {
+		where = append(where, "library_id = ?")
+		args = append(args, libraryID)
+	}
+	q := `
+		SELECT id, library_id, album_id, path, title, artist, album, duration, explicit_status
+		FROM media_file
+		WHERE ` + strings.Join(where, " AND ") + `
+		ORDER BY created_at DESC, id ASC`
+	if limit > 0 {
+		q += ` LIMIT ?`
+		args = append(args, limit)
+	}
+
+	rows, err := r.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	var out []ExplicitTaggerTrackRow
+	for rows.Next() {
+		var row ExplicitTaggerTrackRow
+		if err := rows.Scan(
+			&row.ID, &row.LibraryID, &row.AlbumID, &row.Path,
+			&row.Title, &row.Artist, &row.Album, &row.Duration, &row.ExplicitStatus,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, row)
+	}
+	return out, rows.Err()
+}
+
+// CountExplicitStats returns explicit/clean/untagged track counts for a library (or all libraries if libraryID <= 0).
+func (r *TrackRepo) CountExplicitStats(ctx context.Context, libraryID int) (ExplicitLibraryStats, error) {
+	q := `
+		SELECT
+			COUNT(*) AS total,
+			COALESCE(SUM(CASE WHEN LOWER(explicit_status) = 'explicit' THEN 1 ELSE 0 END), 0) AS explicit_cnt,
+			COALESCE(SUM(CASE WHEN LOWER(explicit_status) = 'clean' THEN 1 ELSE 0 END), 0) AS clean_cnt
+		FROM media_file`
+	var args []any
+	if libraryID > 0 {
+		q += ` WHERE library_id = ?`
+		args = append(args, libraryID)
+	}
+	var st ExplicitLibraryStats
+	if err := r.db.QueryRowContext(ctx, q, args...).Scan(&st.Total, &st.Explicit, &st.Clean); err != nil {
+		return ExplicitLibraryStats{}, err
+	}
+	st.Untagged = st.Total - st.Explicit - st.Clean
+	if st.Untagged < 0 {
+		st.Untagged = 0
+	}
+	return st, nil
+}
+
+// UpdateTrackExplicitStatus updates media_file.explicit_status for one track.
+func (r *TrackRepo) UpdateTrackExplicitStatus(ctx context.Context, trackID, explicitStatus string) error {
+	_, err := r.db.ExecContext(ctx,
+		`UPDATE media_file SET explicit_status = ? WHERE id = ?`,
+		explicitStatus, trackID,
+	)
+	return err
+}
+
+// RecomputeAlbumExplicitStatus recalculates album.explicit_status from its tracks:
+// any "explicit" track marks the album "explicit"; else any "clean" marks it "clean"; else "".
+func (r *TrackRepo) RecomputeAlbumExplicitStatus(ctx context.Context, albumID string) error {
+	if strings.TrimSpace(albumID) == "" {
+		return nil
+	}
+	rows, err := r.db.QueryContext(ctx,
+		`SELECT DISTINCT LOWER(explicit_status) FROM media_file WHERE album_id = ? AND explicit_status != ''`,
+		albumID,
+	)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rows.Close() }()
+
+	status := ""
+	for rows.Next() {
+		var v string
+		if err := rows.Scan(&v); err != nil {
+			return err
+		}
+		switch strings.TrimSpace(v) {
+		case "explicit":
+			status = "explicit"
+		case "clean":
+			if status != "explicit" {
+				status = "clean"
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	_, err = r.db.ExecContext(ctx, `UPDATE album SET explicit_status = ? WHERE id = ?`, status, albumID)
+	return err
 }
 
 // GetTrackDurationByID returns a track's duration in seconds.

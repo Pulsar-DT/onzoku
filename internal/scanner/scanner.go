@@ -213,8 +213,8 @@ func New(store *db.Store, paths []string, workers, batch int, dataDir string, lo
 		libOf: map[int]int{}, pauseReq: map[int]bool{},
 		ingestedFiles: map[int]map[string]bool{},
 		ingestedDirs:  map[int]map[string]bool{},
-		caaBase: caaBase,
-		rgSem:   make(chan struct{}, rgSlots),
+		caaBase:       caaBase,
+		rgSem:         make(chan struct{}, rgSlots),
 	}
 }
 
@@ -1624,7 +1624,7 @@ func (e *Engine) finalize(ctx context.Context, scanID int, walk *walkResult, err
 	}
 	explicitModes := map[string]string{}
 	if rows, err := e.store.Scanner.AlbumExplicitModes(ctx); err == nil {
-		explicitModes, _ = groupNames(rows, nil)
+		explicitModes = rollupAlbumExplicit(rows)
 	}
 	labelMap := map[string][]string{}
 	if rows, err := e.store.Scanner.AlbumLabelRows(ctx); err == nil {
@@ -1896,6 +1896,28 @@ func dedupStrings(in []string) []string {
 		if !seen[s] {
 			seen[s] = true
 			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// rollupAlbumExplicit reduces per-album track explicit_status counts to a single
+// album-level status: if ANY track on the album is "explicit", the album is
+// "explicit"; otherwise if any track is "clean", the album is "clean".
+func rollupAlbumExplicit(rows []db.NameCount) map[string]string {
+	out := make(map[string]string)
+	for _, r := range rows {
+		if r.Count <= 0 {
+			continue
+		}
+		val := strings.ToLower(strings.TrimSpace(r.Name))
+		switch val {
+		case "explicit":
+			out[r.AlbumID] = "explicit"
+		case "clean":
+			if out[r.AlbumID] != "explicit" {
+				out[r.AlbumID] = "clean"
+			}
 		}
 	}
 	return out

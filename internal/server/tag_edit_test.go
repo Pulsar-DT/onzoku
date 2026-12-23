@@ -908,3 +908,112 @@ func TestTaggerEnqueueLibraryAndDeleteSafety(t *testing.T) {
 		t.Fatalf("CRITICAL: real audio file on disk missing after Skip(): %v", err)
 	}
 }
+
+func TestTagEditExplicitStatusRoundTripAndAlbumRollup(t *testing.T) {
+	srv := newTestServer(t)
+	ctx := context.Background()
+
+	userID, adminKey, libID := seedLibraryUser(t, srv, "admin_explicit", true)
+	lib, err := srv.store.Core.GetLibrary(ctx, libID)
+	if err != nil || lib == nil {
+		t.Fatalf("get library: %v", err)
+	}
+
+	track1Path := filepath.Join(lib.Path, "ExplicitAlbum", "01.flac")
+	track2Path := filepath.Join(lib.Path, "ExplicitAlbum", "02.flac")
+	copyFixtureFLAC(t, track1Path, map[string][]string{
+		"TITLE":       {"Clean Intro"},
+		"ARTIST":      {"Tester"},
+		"ALBUM":       {"Explicit Album"},
+		"ALBUMARTIST": {"Tester"},
+		"TRACKNUMBER": {"1/2"},
+		"EXPLICIT":    {"false"},
+	})
+	copyFixtureFLAC(t, track2Path, map[string][]string{
+		"TITLE":       {"Wild Track"},
+		"ARTIST":      {"Tester"},
+		"ALBUM":       {"Explicit Album"},
+		"ALBUMARTIST": {"Tester"},
+		"TRACKNUMBER": {"2/2"},
+	})
+
+	pf1, err := srv.scanner.IngestOne(ctx, track1Path, libID)
+	if err != nil {
+		t.Fatalf("ingest track 1: %v", err)
+	}
+	pf2, err := srv.scanner.IngestOne(ctx, track2Path, libID)
+	if err != nil {
+		t.Fatalf("ingest track 2: %v", err)
+	}
+	albumID := pf1.Album.ID
+
+	// Initially track 1 is clean, track 2 is unset -> album is clean.
+	al, err := srv.store.Albums.GetAlbum(ctx, userID, albumID)
+	if err != nil || al == nil {
+		t.Fatalf("get album: %v", err)
+	}
+	if al.ExplicitStatus != "clean" {
+		t.Fatalf("initial album explicitStatus = %q, want clean", al.ExplicitStatus)
+	}
+
+	// Mark track 2 explicit via song tag editor.
+	w := callOnzokuJSON(t, srv, http.MethodPost, "/rest/onzoku/tags/song", adminKey, songTagUpdateRequest{
+		ID:             pf2.Track.ID,
+		ExplicitStatus: tagStrPtr("explicit"),
+	})
+	if w.Code != http.StatusOK {
+		t.Fatalf("POST song tags explicit code = %d body = %s", w.Code, w.Body.String())
+	}
+	var songResp struct {
+		Song songTagsResponse `json:"song"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &songResp); err != nil {
+		t.Fatalf("decode song resp: %v", err)
+	}
+	if songResp.Song.ExplicitStatus != "explicit" {
+		t.Fatalf("song explicitStatus = %q, want explicit", songResp.Song.ExplicitStatus)
+	}
+
+	// Verify file tags written to disk.
+	diskTags, err := taglib.ReadTags(track2Path)
+	if err != nil {
+		t.Fatalf("read tags: %v", err)
+	}
+	if got := scanner.ParseExplicitFromTags(diskTags); got != "explicit" {
+		t.Fatalf("disk tags parsed explicit = %q, want explicit (tags=%v)", got, diskTags)
+	}
+
+	// Album rollup must now be "explicit" even though track 1 is "clean".
+	al, err = srv.store.Albums.GetAlbum(ctx, userID, albumID)
+	if err != nil || al == nil {
+		t.Fatalf("get album after track explicit: %v", err)
+	}
+	if al.ExplicitStatus != "explicit" {
+		t.Fatalf("album explicitStatus after 1 explicit + 1 clean = %q, want explicit", al.ExplicitStatus)
+	}
+
+	// Invalid explicitStatus must be rejected with 400.
+	w = callOnzokuJSON(t, srv, http.MethodPost, "/rest/onzoku/tags/song", adminKey, songTagUpdateRequest{
+		ID:             pf2.Track.ID,
+		ExplicitStatus: tagStrPtr("invalid_value"),
+	})
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("invalid explicitStatus code = %d, want 400", w.Code)
+	}
+
+	// Clear explicitStatus across the whole album via album tag editor.
+	w = callOnzokuJSON(t, srv, http.MethodPost, "/rest/onzoku/tags/album", adminKey, albumTagUpdateRequest{
+		ID:             albumID,
+		ExplicitStatus: tagStrPtr(""),
+	})
+	if w.Code != http.StatusOK {
+		t.Fatalf("POST album tags clear explicit code = %d body = %s", w.Code, w.Body.String())
+	}
+	al, err = srv.store.Albums.GetAlbum(ctx, userID, albumID)
+	if err != nil || al == nil {
+		t.Fatalf("get album after clear: %v", err)
+	}
+	if al.ExplicitStatus != "" {
+		t.Fatalf("album explicitStatus after clear = %q, want empty", al.ExplicitStatus)
+	}
+}

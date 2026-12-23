@@ -361,3 +361,54 @@ func TestAlbumDirFor(t *testing.T) {
 		}
 	}
 }
+
+func TestParseExplicitFromTags(t *testing.T) {
+	cases := []struct {
+		name string
+		tags map[string][]string
+		want string
+	}{
+		{"empty", nil, ""},
+		{"explicit true", map[string][]string{"EXPLICIT": {"true"}}, "explicit"},
+		{"explicit yes", map[string][]string{"EXPLICIT": {"YES"}}, "explicit"},
+		{"explicit word", map[string][]string{"EXPLICIT": {"explicit"}}, "explicit"},
+		{"explicit clean", map[string][]string{"EXPLICIT": {"clean"}}, "clean"},
+		{"explicit false", map[string][]string{"EXPLICIT": {"false"}}, "clean"},
+		{"explicit 0", map[string][]string{"EXPLICIT": {"0"}}, "clean"},
+		{"itunes 1", map[string][]string{"ITUNESADVISORY": {"1"}}, "explicit"},
+		{"itunes 4", map[string][]string{"ITUNESADVISORY": {"4"}}, "explicit"},
+		{"itunes 2", map[string][]string{"ITUNESADVISORY": {"2"}}, "clean"},
+		{"itunes 0 unset", map[string][]string{"ITUNESADVISORY": {"0"}}, ""},
+		{"rtng 1", map[string][]string{"RTNG": {"1"}}, "explicit"},
+		{"rtng 2", map[string][]string{"RTNG": {"2"}}, "clean"},
+		{"advisory word", map[string][]string{"ADVISORY": {"Explicit"}}, "explicit"},
+		{"content advisory clean", map[string][]string{"CONTENTADVISORY": {"Clean"}}, "clean"},
+		{"custom prefixed", map[string][]string{"TXXX:ITUNESADVISORY": {"1"}}, "explicit"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ParseExplicitFromTags(tc.tags); got != tc.want {
+				t.Errorf("ParseExplicitFromTags(%v) = %q, want %q", tc.tags, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRollupAlbumExplicit(t *testing.T) {
+	rows := []db.NameCount{
+		{AlbumID: "mixed", Name: "clean", Count: 9},
+		{AlbumID: "mixed", Name: "explicit", Count: 1},
+		{AlbumID: "cleanOnly", Name: "clean", Count: 5},
+		{AlbumID: "explicitOnly", Name: "explicit", Count: 2},
+	}
+	got := rollupAlbumExplicit(rows)
+	if got["mixed"] != "explicit" {
+		t.Errorf("mixed album = %q, want explicit (any explicit track marks album explicit)", got["mixed"])
+	}
+	if got["cleanOnly"] != "clean" {
+		t.Errorf("cleanOnly album = %q, want clean", got["cleanOnly"])
+	}
+	if got["explicitOnly"] != "explicit" {
+		t.Errorf("explicitOnly album = %q, want explicit", got["explicitOnly"])
+	}
+}

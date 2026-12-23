@@ -264,6 +264,13 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	view(mux, "/rest/onzokuLyricsPrefetchStatus", s.authenticated(subsonic.PermAdmin, s.onzokuLyricsPrefetchStatusHandler))
 	mux.Handle("/api/admin/lyricsPrefetch", s.authenticated(subsonic.PermAdmin, s.onzokuLyricsPrefetchHandler))
 
+	// Automatic Explicit Song Tagger
+	view(mux, "/rest/onzoku/explicit/tagger", s.authenticated(subsonic.PermAdmin, s.onzokuExplicitTaggerHandler))
+	view(mux, "/rest/onzoku/explicit/status", s.authenticated(subsonic.PermAdmin, s.onzokuExplicitTaggerStatusHandler))
+	view(mux, "/rest/onzokuExplicitTagger", s.authenticated(subsonic.PermAdmin, s.onzokuExplicitTaggerHandler))
+	view(mux, "/rest/onzokuExplicitTaggerStatus", s.authenticated(subsonic.PermAdmin, s.onzokuExplicitTaggerStatusHandler))
+	mux.Handle("/api/admin/explicitTagger", s.authenticated(subsonic.PermAdmin, s.onzokuExplicitTaggerHandler))
+
 	// Wave 2B: Scrobble Export & Import
 	view(mux, "/rest/onzokuExportScrobbles", s.authenticated(subsonic.PermNone, s.onzokuExportScrobblesHandler))
 	view(mux, "/rest/onzokuImportScrobbles", s.authenticated(subsonic.PermNone, s.onzokuImportScrobblesHandler))

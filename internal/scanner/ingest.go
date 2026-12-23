@@ -193,7 +193,7 @@ func (e *Engine) finalizeAlbum(ctx context.Context, albumID string, libID int, p
 	}
 	explicitModes := map[string]string{}
 	if rows, e2 := e.store.Scanner.AlbumExplicitModesForAlbum(ctx, albumID); e2 == nil {
-		explicitModes, _ = groupNames(rows, nil)
+		explicitModes = rollupAlbumExplicit(rows)
 	}
 
 	names := artistNames[albumID]
