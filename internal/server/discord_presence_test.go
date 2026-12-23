@@ -713,13 +713,32 @@ func TestSharedSessionSoloHostDiscordRPCJoinButton(t *testing.T) {
 	}
 
 	// 2. Non-HTTPS / LAN PublicURL -> buttons and metadata omitted.
+	// Drain any duplicate HTTPS OP 3 emitted concurrently during handshake/initial sync.
 	srv.settingsMu.Lock()
 	srv.config.PublicURL = "http://192.168.1.50:4533"
 	srv.settingsMu.Unlock()
 	srv.syncDiscordPresenceForSession(ctx, sess)
-	actLAN := readOP3()
-	if actLAN.Party != nil || len(actLAN.Buttons) != 0 || actLAN.Metadata != nil {
-		t.Fatalf("expected party/buttons/metadata omitted for LAN HTTP PublicURL, got %+v", actLAN)
+	deadline := time.After(3 * time.Second)
+	var actLAN op3Act
+	for {
+		select {
+		case msg := <-op3Ch:
+			b, _ := json.Marshal(msg)
+			var frame struct {
+				D struct {
+					Activities []op3Act `json:"activities"`
+				} `json:"d"`
+			}
+			if err := json.Unmarshal(b, &frame); err != nil || len(frame.D.Activities) != 1 {
+				t.Fatalf("unexpected OP 3 frame: %s", b)
+			}
+			actLAN = frame.D.Activities[0]
+			if actLAN.Party == nil && len(actLAN.Buttons) == 0 && actLAN.Metadata == nil {
+				return
+			}
+		case <-deadline:
+			t.Fatalf("expected party/buttons/metadata omitted for LAN HTTP PublicURL, last got %+v", actLAN)
+		}
 	}
 }
 

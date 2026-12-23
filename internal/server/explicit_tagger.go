@@ -325,9 +325,10 @@ func (m *explicitTaggerManager) tagOne(
 
 	m.mu.Lock()
 	m.status.Processed++
-	if res.Status == "explicit" {
+	switch res.Status {
+	case "explicit":
 		m.status.TaggedExplicit++
-	} else if res.Status == "clean" {
+	case "clean":
 		m.status.TaggedClean++
 	}
 	if writeErr != nil {
@@ -750,7 +751,7 @@ func selectBestExplicitCandidate(row db.ExplicitTaggerTrackRow, cands []explicit
 			// Also compare against full artist string (in case row.Artist has multiple artists).
 			fullRowArtist := normalizeMatchText(row.Artist)
 			fullCandArtist := normalizeMatchText(c.Artist)
-			if !(strings.Contains(fullRowArtist, candArtist) || strings.Contains(fullCandArtist, wantArtist)) {
+			if !strings.Contains(fullRowArtist, candArtist) && !strings.Contains(fullCandArtist, wantArtist) {
 				continue
 			}
 			artistScore = 0.85
@@ -1106,7 +1107,7 @@ func (s *Server) onzokuExplicitTaggerHandler(w http.ResponseWriter, r *http.Requ
 		if req.WriteTags != nil {
 			opts.WriteTags = *req.WriteTags
 		} else if raw := strings.TrimSpace(r.FormValue("writeTags")); raw != "" {
-			opts.WriteTags = !(strings.EqualFold(raw, "false") || raw == "0")
+			opts.WriteTags = !strings.EqualFold(raw, "false") && raw != "0"
 		}
 		if req.DelayMs != nil {
 			opts.DelayMs = *req.DelayMs
