@@ -299,6 +299,8 @@ jobs:
     if: needs.resolve.outputs.should_run == 'true' && needs.resolve.outputs.is_tag_release == 'true'
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v7
         with:
@@ -325,6 +327,34 @@ jobs:
           mv ./release-out/onzoku "./release-assets/onzoku-linux-amd64"
           chmod +x "./release-assets/onzoku-linux-amd64"
           file "./release-assets/onzoku-linux-amd64"
+          (cd release-assets && sha256sum onzoku-linux-amd64 > SHA256SUMS.txt && cat SHA256SUMS.txt)
+      - name: Sign release artifacts with Pulsar-DT GPG key
+        working-directory: release-assets
+        env:
+          PULSAR_GPG_SIGNING_KEY: ${{ secrets.PULSAR_GPG_SIGNING_KEY }}
+          PULSAR_GPG_PASSPHRASE: ${{ secrets.PULSAR_GPG_PASSPHRASE }}
+        run: |
+          if [ -z "$PULSAR_GPG_SIGNING_KEY" ]; then
+            echo "::notice::PULSAR_GPG_SIGNING_KEY not set; skipping GPG signatures"
+            exit 0
+          fi
+          GNUPGHOME="$(mktemp -d)"
+          export GNUPGHOME
+          chmod 700 "$GNUPGHOME"
+          printf '%s' "$PULSAR_GPG_SIGNING_KEY" | gpg --batch --import
+          gpg --batch --yes --pinentry-mode loopback --passphrase "$PULSAR_GPG_PASSPHRASE" \
+            --armor --detach-sign --output SHA256SUMS.txt.asc SHA256SUMS.txt
+          gpg --verify SHA256SUMS.txt.asc SHA256SUMS.txt
+          gpg --batch --yes --pinentry-mode loopback --passphrase "$PULSAR_GPG_PASSPHRASE" \
+            --armor --detach-sign --output onzoku-linux-amd64.asc onzoku-linux-amd64
+          gpg --verify onzoku-linux-amd64.asc onzoku-linux-amd64
+          rm -rf "$GNUPGHOME"
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: |
+            release-assets/onzoku-linux-amd64
+            release-assets/SHA256SUMS.txt
       - name: Create Release and Upload Assets
         uses: softprops/action-gh-release@v2
         with:
