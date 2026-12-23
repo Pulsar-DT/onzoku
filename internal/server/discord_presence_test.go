@@ -678,68 +678,58 @@ func TestSharedSessionSoloHostDiscordRPCJoinButton(t *testing.T) {
 			ButtonURLs []string `json:"button_urls"`
 		} `json:"metadata"`
 	}
-	readOP3 := func() op3Act {
+	waitOP3 := func(desc string, match func(op3Act) bool) op3Act {
 		t.Helper()
-		select {
-		case msg := <-op3Ch:
-			b, _ := json.Marshal(msg)
-			var frame struct {
-				D struct {
-					Activities []op3Act `json:"activities"`
-				} `json:"d"`
+		deadline := time.After(3 * time.Second)
+		var last op3Act
+		for {
+			select {
+			case msg := <-op3Ch:
+				b, _ := json.Marshal(msg)
+				var frame struct {
+					D struct {
+						Activities []op3Act `json:"activities"`
+					} `json:"d"`
+				}
+				if err := json.Unmarshal(b, &frame); err != nil || len(frame.D.Activities) != 1 {
+					t.Fatalf("unexpected OP 3 frame: %s", b)
+				}
+				last = frame.D.Activities[0]
+				if match(last) {
+					return last
+				}
+			case <-deadline:
+				t.Fatalf("timed out waiting for OP 3 (%s); last got %+v", desc, last)
+				return last
 			}
-			if err := json.Unmarshal(b, &frame); err != nil || len(frame.D.Activities) != 1 {
-				t.Fatalf("unexpected OP 3 frame: %s", b)
-			}
-			return frame.D.Activities[0]
-		case <-time.After(3 * time.Second):
-			t.Fatalf("timed out waiting for OP 3")
-			return op3Act{}
 		}
 	}
 
 	// 1. Public HTTPS URL -> solo host emits party [1, 2], Join Listen-Along button, and button_urls.
-	srv.syncDiscordPresenceForSession(ctx, sess)
+	// Serialize through onSharedSessionUpdated so we never race with the async Create/setDiscordRpc sync.
+	srv.onSharedSessionUpdated(sess)
 	wantURL := "https://music.example.com/session/" + sess.JoinCode
-	act := readOP3()
-	if act.Party == nil || act.Party.ID != sess.ID || len(act.Party.Size) != 2 || act.Party.Size[0] != 1 || act.Party.Size[1] != 2 {
-		t.Fatalf("expected solo party [1, 2], got %+v", act.Party)
-	}
-	if len(act.Buttons) != 1 || act.Buttons[0] != "Join Listen-Along" {
-		t.Fatalf("expected Join Listen-Along button, got %+v", act.Buttons)
-	}
-	if act.Metadata == nil || len(act.Metadata.ButtonURLs) != 1 || act.Metadata.ButtonURLs[0] != wantURL {
-		t.Fatalf("expected button_urls=[%q], got %+v", wantURL, act.Metadata)
-	}
+	waitOP3("solo party [1, 2] with Join Listen-Along button", func(act op3Act) bool {
+		return act.Party != nil &&
+			act.Party.ID == sess.ID &&
+			len(act.Party.Size) == 2 &&
+			act.Party.Size[0] == 1 &&
+			act.Party.Size[1] == 2 &&
+			len(act.Buttons) == 1 &&
+			act.Buttons[0] == "Join Listen-Along" &&
+			act.Metadata != nil &&
+			len(act.Metadata.ButtonURLs) == 1 &&
+			act.Metadata.ButtonURLs[0] == wantURL
+	})
 
 	// 2. Non-HTTPS / LAN PublicURL -> buttons and metadata omitted.
-	// Drain any duplicate HTTPS OP 3 emitted concurrently during handshake/initial sync.
 	srv.settingsMu.Lock()
 	srv.config.PublicURL = "http://192.168.1.50:4533"
 	srv.settingsMu.Unlock()
-	srv.syncDiscordPresenceForSession(ctx, sess)
-	deadline := time.After(3 * time.Second)
-	var actLAN op3Act
-	for {
-		select {
-		case msg := <-op3Ch:
-			b, _ := json.Marshal(msg)
-			var frame struct {
-				D struct {
-					Activities []op3Act `json:"activities"`
-				} `json:"d"`
-			}
-			if err := json.Unmarshal(b, &frame); err != nil || len(frame.D.Activities) != 1 {
-				t.Fatalf("unexpected OP 3 frame: %s", b)
-			}
-			actLAN = frame.D.Activities[0]
-			if actLAN.Party == nil && len(actLAN.Buttons) == 0 && actLAN.Metadata == nil {
-				return
-			}
-		case <-deadline:
-			t.Fatalf("expected party/buttons/metadata omitted for LAN HTTP PublicURL, last got %+v", actLAN)
-		}
-	}
+	srv.onSharedSessionUpdated(sess)
+	waitOP3("party/buttons/metadata omitted for LAN HTTP PublicURL", func(act op3Act) bool {
+		return act.Party == nil && len(act.Buttons) == 0 && act.Metadata == nil
+	})
 }
 
 func makeDiscordTestPNG(t *testing.T) []byte {
