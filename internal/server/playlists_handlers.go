@@ -38,6 +38,13 @@ func (s *Server) filterAccessibleTrackIDs(ctx context.Context, userID string, tr
 	return filtered, nil
 }
 
+func isPlaylistOwnerOrAdmin(user *types.User, pl *db.PlaylistModel) bool {
+	if user == nil || pl == nil {
+		return false
+	}
+	return user.AdminRole || pl.OwnerID == user.ID
+}
+
 func (s *Server) canReadPlaylist(ctx context.Context, user *types.User, pl *db.PlaylistModel) (bool, error) {
 	if user == nil || pl == nil {
 		return false, nil
@@ -46,6 +53,26 @@ func (s *Server) canReadPlaylist(ctx context.Context, user *types.User, pl *db.P
 		return true, nil
 	}
 	return s.store.Playlists.IsAllowedUser(ctx, pl.ID, user.ID)
+}
+
+func (s *Server) canEditPlaylist(ctx context.Context, user *types.User, pl *db.PlaylistModel) (bool, error) {
+	if user == nil || pl == nil {
+		return false, nil
+	}
+	if user.AdminRole || pl.OwnerID == user.ID {
+		return true, nil
+	}
+	return s.store.Playlists.CanEditPlaylist(ctx, pl.ID, user.ID)
+}
+
+func (s *Server) canReadSmartPlaylist(ctx context.Context, user *types.User, sp *db.SmartPlaylistModel) (bool, error) {
+	if user == nil || sp == nil {
+		return false, nil
+	}
+	if user.AdminRole || sp.Public || sp.UserID == user.ID {
+		return true, nil
+	}
+	return s.store.Playlists.IsSmartPlaylistAllowedUser(ctx, sp.ID, user.ID)
 }
 
 func (s *Server) populateAllowedUsers(ctx context.Context, models []*db.PlaylistModel) {
@@ -135,8 +162,26 @@ func (s *Server) getPlaylistsHandler(w http.ResponseWriter, r *http.Request) {
 			if sErr != nil {
 				err = sErr
 			} else {
+				seenSmart := make(map[string]struct{}, len(smartModels))
+				for _, sp := range smartModels {
+					seenSmart[sp.ID] = struct{}{}
+				}
+				if allowedSmartIDs, aErr := s.store.Playlists.GetAllowedSmartPlaylistIDsForUser(ctx, user.ID); aErr == nil {
+					for rawID := range allowedSmartIDs {
+						if _, ok := seenSmart[rawID]; ok {
+							continue
+						}
+						if sp, gErr := s.store.SmartPlaylists.Get(ctx, rawID); gErr == nil && sp != nil {
+							smartModels = append(smartModels, sp)
+							seenSmart[sp.ID] = struct{}{}
+						}
+					}
+				}
 				for _, sp := range smartModels {
 					if pl, evalErr := s.smartPlaylistSummaryToAPI(ctx, user.ID, sp); evalErr == nil {
+						if allowedUsers, aErr := s.store.Playlists.GetSmartPlaylistAllowedUsers(ctx, sp.ID); aErr == nil && len(allowedUsers) > 0 {
+							pl.AllowedUser = allowedUsers
+						}
 						playlists = append(playlists, pl)
 					}
 				}
@@ -171,7 +216,12 @@ func (s *Server) getPlaylistHandler(w http.ResponseWriter, r *http.Request) {
 			s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
 			return
 		}
-		if !user.AdminRole && !sp.Public && sp.UserID != user.ID {
+		canRead, rErr := s.canReadSmartPlaylist(ctx, user, sp)
+		if rErr != nil {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+			return
+		}
+		if !canRead {
 			s.respondError(w, r, subsonic.NewError(subsonic.ErrUnauthorized))
 			return
 		}
@@ -179,6 +229,9 @@ func (s *Server) getPlaylistHandler(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 			return
+		}
+		if allowedUsers, aErr := s.store.Playlists.GetSmartPlaylistAllowedUsers(ctx, sp.ID); aErr == nil && len(allowedUsers) > 0 {
+			plAPI.AllowedUser = allowedUsers
 		}
 		entries := make([]types.Child, len(tracks))
 		for i, t := range tracks {
@@ -251,16 +304,26 @@ func (s *Server) createPlaylistHandler(w http.ResponseWriter, r *http.Request) {
 			s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
 			return
 		}
-		if model.OwnerID != user.ID {
+		canEdit, cErr := s.canEditPlaylist(ctx, user, model)
+		if cErr != nil {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+			return
+		}
+		if !canEdit {
 			s.respondError(w, r, subsonic.NewError(subsonic.ErrUnauthorized))
 			return
 		}
-		newName := model.Name
-		if name != "" {
-			newName = name
-		}
-		if err := s.store.Playlists.UpdatePlaylistMetadata(ctx, plID, newName, model.Comment, model.Public); err != nil {
-			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+		if isPlaylistOwnerOrAdmin(user, model) {
+			newName := model.Name
+			if name != "" {
+				newName = name
+			}
+			if err := s.store.Playlists.UpdatePlaylistMetadata(ctx, plID, newName, model.Comment, model.Public); err != nil {
+				s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+				return
+			}
+		} else if name != "" && name != model.Name {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrUnauthorized))
 			return
 		}
 		ids, err = s.filterAccessibleTrackIDs(ctx, user.ID, ids)
@@ -373,10 +436,19 @@ func (s *Server) updatePlaylistHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if model.OwnerID != user.ID && !user.AdminRole {
+	canEdit, cErr := s.canEditPlaylist(ctx, user, model)
+	if cErr != nil {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+		return
+	}
+	if !canEdit {
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrUnauthorized))
 		return
 	}
+
+	isOwnerOrAdmin := isPlaylistOwnerOrAdmin(user, model)
+	allowedToAdd := splitCommaValues(q["allowedUserToAdd"])
+	allowedToRemove := splitCommaValues(q["allowedUserToRemove"])
 
 	name := q.Get("name")
 	if name == "" {
@@ -396,9 +468,17 @@ func (s *Server) updatePlaylistHandler(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if err := s.store.Playlists.UpdatePlaylistMetadata(ctx, id, name, comment, public); err != nil {
-		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
-		return
+	if !isOwnerOrAdmin {
+		if len(allowedToAdd) > 0 || len(allowedToRemove) > 0 ||
+			name != model.Name || comment != model.Comment || public != model.Public {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrUnauthorized))
+			return
+		}
+	} else {
+		if err := s.store.Playlists.UpdatePlaylistMetadata(ctx, id, name, comment, public); err != nil {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+			return
+		}
 	}
 
 	toAdd, err := s.filterAccessibleTrackIDs(ctx, user.ID, q["songIdToAdd"])
@@ -455,9 +535,18 @@ func (s *Server) updatePlaylistHandler(w http.ResponseWriter, r *http.Request) {
 		s.invalidatePlaylistCoverCache(id)
 	}
 
-	if code := s.applyPlaylistAllowedUserDeltas(ctx, model, splitCommaValues(q["allowedUserToAdd"]), splitCommaValues(q["allowedUserToRemove"])); code != 0 {
-		s.respondError(w, r, subsonic.NewError(code))
-		return
+	if isOwnerOrAdmin && (len(allowedToAdd) > 0 || len(allowedToRemove) > 0) {
+		rawRole := strings.TrimSpace(q.Get("role"))
+		if rawRole != "" {
+			if _, rErr := db.NormalizePlaylistRole(rawRole); rErr != nil {
+				s.respondError(w, r, subsonic.NewError(subsonic.ErrMissingParameter))
+				return
+			}
+		}
+		if code := s.applyPlaylistAllowedUserDeltasWithRole(ctx, model, allowedToAdd, allowedToRemove, rawRole); code != 0 {
+			s.respondError(w, r, subsonic.NewError(code))
+			return
+		}
 	}
 
 	s.respondOK(w, r)
@@ -601,7 +690,12 @@ func (s *Server) onzokuPlaylistExportM3U8Handler(w http.ResponseWriter, r *http.
 			writeOnzokuError(w, http.StatusNotFound, "playlist not found")
 			return
 		}
-		if !user.AdminRole && !sp.Public && sp.UserID != user.ID {
+		canRead, rErr := s.canReadSmartPlaylist(ctx, user, sp)
+		if rErr != nil {
+			writeOnzokuError(w, http.StatusInternalServerError, "failed to verify smart playlist access")
+			return
+		}
+		if !canRead {
 			writeOnzokuError(w, http.StatusForbidden, "forbidden")
 			return
 		}
@@ -1308,6 +1402,19 @@ func splitCommaValues(vals []string) []string {
 }
 
 func (s *Server) applyPlaylistAllowedUserDeltas(ctx context.Context, pl *db.PlaylistModel, toAdd, toRemove []string) int {
+	return s.applyPlaylistAllowedUserDeltasWithRole(ctx, pl, toAdd, toRemove, "")
+}
+
+func (s *Server) applyPlaylistAllowedUserDeltasWithRole(ctx context.Context, pl *db.PlaylistModel, toAdd, toRemove []string, rawRole string) int {
+	explicitRole := strings.TrimSpace(rawRole)
+	var normRole string
+	if explicitRole != "" {
+		var err error
+		normRole, err = db.NormalizePlaylistRole(explicitRole)
+		if err != nil {
+			return subsonic.ErrMissingParameter
+		}
+	}
 	for _, uname := range toAdd {
 		u, err := s.store.Users.GetUserByUsername(ctx, uname)
 		if err != nil {
@@ -1319,8 +1426,14 @@ func (s *Server) applyPlaylistAllowedUserDeltas(ctx context.Context, pl *db.Play
 		if u.ID == pl.OwnerID {
 			continue
 		}
-		if err := s.store.Playlists.AddAllowedUser(ctx, pl.ID, u.ID); err != nil {
-			return subsonic.ErrGeneric
+		if explicitRole != "" {
+			if err := s.store.Playlists.AddAllowedUserWithRole(ctx, pl.ID, u.ID, normRole); err != nil {
+				return subsonic.ErrGeneric
+			}
+		} else {
+			if err := s.store.Playlists.AddAllowedUser(ctx, pl.ID, u.ID); err != nil {
+				return subsonic.ErrGeneric
+			}
 		}
 	}
 	for _, uname := range toRemove {
@@ -1338,18 +1451,38 @@ func (s *Server) applyPlaylistAllowedUserDeltas(ctx context.Context, pl *db.Play
 	return 0
 }
 
-type playlistAccessRequest struct {
-	PlaylistID          string   `json:"playlistId"`
-	ID                  string   `json:"id"`
-	AllowedUserToAdd    []string `json:"allowedUserToAdd"`
-	Add                 []string `json:"add"`
-	AllowedUserToRemove []string `json:"allowedUserToRemove"`
-	Remove              []string `json:"remove"`
-	AllowedUsers        *[]string `json:"allowedUsers"`
+type playlistCollaboratorInput struct {
+	Username string `json:"username"`
+	Role     string `json:"role"`
 }
 
-// onzokuPlaylistAccessHandler manages per-user shared access for a playlist via
-// /rest/onzokuPlaylistAccess.view and /api/playlists/access.
+type playlistAccessRequest struct {
+	PlaylistID          string                       `json:"playlistId"`
+	ID                  string                       `json:"id"`
+	Role                string                       `json:"role"`
+	AllowedUserToAdd    []string                     `json:"allowedUserToAdd"`
+	Add                 []string                     `json:"add"`
+	AllowedUserToRemove []string                     `json:"allowedUserToRemove"`
+	Remove              []string                     `json:"remove"`
+	AllowedUsers        *[]string                    `json:"allowedUsers"`
+	Collaborators       *[]playlistCollaboratorInput `json:"collaborators"`
+}
+
+func (s *Server) resolveCallerPlaylistRole(ctx context.Context, user *types.User, pl *db.PlaylistModel) string {
+	if isPlaylistOwnerOrAdmin(user, pl) {
+		return "owner"
+	}
+	if role, ok, err := s.store.Playlists.GetAllowedUserRole(ctx, pl.ID, user.ID); err == nil && ok {
+		return role
+	}
+	if pl.Public {
+		return db.PlaylistRoleViewer
+	}
+	return ""
+}
+
+// onzokuPlaylistAccessHandler manages per-user shared access (with viewer/editor roles)
+// for a playlist or smart playlist via /rest/onzokuPlaylistAccess.view and /api/playlists/access.
 func (s *Server) onzokuPlaylistAccessHandler(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	user := subsonic.UserFromContext(ctx)
@@ -1381,6 +1514,11 @@ func (s *Server) onzokuPlaylistAccessHandler(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
+	if strings.HasPrefix(plID, db.SmartPlaylistIDPrefix) {
+		s.handleSmartPlaylistAccess(w, r, ctx, user, plID, &req)
+		return
+	}
+
 	pl, err := s.store.Playlists.GetPlaylist(ctx, plID)
 	if err != nil {
 		writeOnzokuError(w, http.StatusInternalServerError, "failed to load playlist")
@@ -1401,17 +1539,23 @@ func (s *Server) onzokuPlaylistAccessHandler(w http.ResponseWriter, r *http.Requ
 			writeOnzokuError(w, http.StatusForbidden, "forbidden")
 			return
 		}
-		allowed, err := s.store.Playlists.GetAllowedUsers(ctx, pl.ID)
+		collabs, err := s.store.Playlists.GetCollaborators(ctx, pl.ID)
 		if err != nil {
-			writeOnzokuError(w, http.StatusInternalServerError, "failed to load allowed users")
+			writeOnzokuError(w, http.StatusInternalServerError, "failed to load collaborators")
 			return
 		}
-		if allowed == nil {
-			allowed = []string{}
+		if collabs == nil {
+			collabs = []db.PlaylistCollaborator{}
+		}
+		allowed := make([]string, len(collabs))
+		for i, c := range collabs {
+			allowed[i] = c.Username
 		}
 		writeOnzokuJSON(w, http.StatusOK, map[string]any{
-			"playlistId":  pl.ID,
-			"allowedUser": allowed,
+			"playlistId":    pl.ID,
+			"allowedUser":   allowed,
+			"collaborators": collabs,
+			"role":          s.resolveCallerPlaylistRole(ctx, user, pl),
 		})
 		return
 	}
@@ -1421,13 +1565,57 @@ func (s *Server) onzokuPlaylistAccessHandler(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	if pl.OwnerID != user.ID && !user.AdminRole {
+	if !isPlaylistOwnerOrAdmin(user, pl) {
 		writeOnzokuError(w, http.StatusForbidden, "only the playlist owner or an admin can manage access")
 		return
 	}
 
-	if req.AllowedUsers != nil {
-		userIDs := make([]string, 0, len(*req.AllowedUsers))
+	rawRole := strings.TrimSpace(req.Role)
+	if rawRole == "" {
+		rawRole = strings.TrimSpace(r.FormValue("role"))
+	}
+	defaultRole, rErr := db.NormalizePlaylistRole(rawRole)
+	if rErr != nil {
+		writeOnzokuError(w, http.StatusBadRequest, rErr.Error())
+		return
+	}
+
+	switch {
+	case req.Collaborators != nil:
+		collabs := make([]db.PlaylistCollaborator, 0, len(*req.Collaborators))
+		for _, item := range *req.Collaborators {
+			uname := strings.TrimSpace(item.Username)
+			if uname == "" {
+				continue
+			}
+			role, err := db.NormalizePlaylistRole(item.Role)
+			if err != nil {
+				writeOnzokuError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			u, uerr := s.store.Users.GetUserByUsername(ctx, uname)
+			if uerr != nil {
+				writeOnzokuError(w, http.StatusInternalServerError, "failed to look up user")
+				return
+			}
+			if u == nil {
+				writeOnzokuError(w, http.StatusNotFound, fmt.Sprintf("user %q not found", uname))
+				return
+			}
+			if u.ID != pl.OwnerID {
+				collabs = append(collabs, db.PlaylistCollaborator{
+					UserID:   u.ID,
+					Username: u.UserName,
+					Role:     role,
+				})
+			}
+		}
+		if err := s.store.Playlists.SetCollaborators(ctx, pl.ID, collabs); err != nil {
+			writeOnzokuError(w, http.StatusInternalServerError, "failed to update collaborators")
+			return
+		}
+	case req.AllowedUsers != nil:
+		collabs := make([]db.PlaylistCollaborator, 0, len(*req.AllowedUsers))
 		for _, uname := range *req.AllowedUsers {
 			uname = strings.TrimSpace(uname)
 			if uname == "" {
@@ -1443,14 +1631,18 @@ func (s *Server) onzokuPlaylistAccessHandler(w http.ResponseWriter, r *http.Requ
 				return
 			}
 			if u.ID != pl.OwnerID {
-				userIDs = append(userIDs, u.ID)
+				collabs = append(collabs, db.PlaylistCollaborator{
+					UserID:   u.ID,
+					Username: u.UserName,
+					Role:     defaultRole,
+				})
 			}
 		}
-		if err := s.store.Playlists.SetAllowedUsers(ctx, pl.ID, userIDs); err != nil {
+		if err := s.store.Playlists.SetCollaborators(ctx, pl.ID, collabs); err != nil {
 			writeOnzokuError(w, http.StatusInternalServerError, "failed to update allowed users")
 			return
 		}
-	} else {
+	default:
 		toAdd := append(append([]string(nil), req.AllowedUserToAdd...), req.Add...)
 		toAdd = append(toAdd, splitCommaValues(r.Form["allowedUserToAdd"])...)
 		toAdd = append(toAdd, splitCommaValues(r.Form["add"])...)
@@ -1459,7 +1651,7 @@ func (s *Server) onzokuPlaylistAccessHandler(w http.ResponseWriter, r *http.Requ
 		toRemove = append(toRemove, splitCommaValues(r.Form["allowedUserToRemove"])...)
 		toRemove = append(toRemove, splitCommaValues(r.Form["remove"])...)
 
-		if code := s.applyPlaylistAllowedUserDeltas(ctx, pl, toAdd, toRemove); code != 0 {
+		if code := s.applyPlaylistAllowedUserDeltasWithRole(ctx, pl, toAdd, toRemove, rawRole); code != 0 {
 			if code == subsonic.ErrDataNotFound {
 				writeOnzokuError(w, http.StatusNotFound, "user not found")
 				return
@@ -1469,19 +1661,223 @@ func (s *Server) onzokuPlaylistAccessHandler(w http.ResponseWriter, r *http.Requ
 		}
 	}
 
-	allowed, err := s.store.Playlists.GetAllowedUsers(ctx, pl.ID)
+	collabs, err := s.store.Playlists.GetCollaborators(ctx, pl.ID)
 	if err != nil {
-		writeOnzokuError(w, http.StatusInternalServerError, "failed to load allowed users")
+		writeOnzokuError(w, http.StatusInternalServerError, "failed to load collaborators")
 		return
 	}
-	if allowed == nil {
-		allowed = []string{}
+	if collabs == nil {
+		collabs = []db.PlaylistCollaborator{}
+	}
+	allowed := make([]string, len(collabs))
+	for i, c := range collabs {
+		allowed[i] = c.Username
 	}
 	pl.AllowedUsers = allowed
 
 	writeOnzokuJSON(w, http.StatusOK, map[string]any{
-		"playlistId":  pl.ID,
-		"allowedUser": allowed,
-		"playlist":    s.playlistToAPI(pl),
+		"playlistId":    pl.ID,
+		"allowedUser":   allowed,
+		"collaborators": collabs,
+		"role":          s.resolveCallerPlaylistRole(ctx, user, pl),
+		"playlist":      s.playlistToAPI(pl),
 	})
+}
+
+func (s *Server) handleSmartPlaylistAccess(w http.ResponseWriter, r *http.Request, ctx context.Context, user *types.User, plID string, req *playlistAccessRequest) {
+	rawID := strings.TrimPrefix(plID, db.SmartPlaylistIDPrefix)
+	sp, err := s.store.SmartPlaylists.Get(ctx, rawID)
+	if err != nil {
+		writeOnzokuError(w, http.StatusInternalServerError, "failed to load smart playlist")
+		return
+	}
+	if sp == nil {
+		writeOnzokuError(w, http.StatusNotFound, "smart playlist not found")
+		return
+	}
+
+	if r.Method == http.MethodGet {
+		canRead, err := s.canReadSmartPlaylist(ctx, user, sp)
+		if err != nil {
+			writeOnzokuError(w, http.StatusInternalServerError, "failed to check smart playlist access")
+			return
+		}
+		if !canRead {
+			writeOnzokuError(w, http.StatusForbidden, "forbidden")
+			return
+		}
+		collabs, err := s.store.Playlists.GetSmartPlaylistCollaborators(ctx, sp.ID)
+		if err != nil {
+			writeOnzokuError(w, http.StatusInternalServerError, "failed to load collaborators")
+			return
+		}
+		if collabs == nil {
+			collabs = []db.PlaylistCollaborator{}
+		}
+		allowed := make([]string, len(collabs))
+		for i, c := range collabs {
+			allowed[i] = c.Username
+		}
+		callerRole := db.PlaylistRoleViewer
+		if user.AdminRole || sp.UserID == user.ID {
+			callerRole = "owner"
+		}
+		writeOnzokuJSON(w, http.StatusOK, map[string]any{
+			"playlistId":    plID,
+			"allowedUser":   allowed,
+			"collaborators": collabs,
+			"role":          callerRole,
+		})
+		return
+	}
+
+	if r.Method != http.MethodPost && r.Method != http.MethodPut {
+		writeOnzokuError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+
+	if sp.UserID != user.ID && !user.AdminRole {
+		writeOnzokuError(w, http.StatusForbidden, "only the playlist owner or an admin can manage access")
+		return
+	}
+
+	rawRole := strings.TrimSpace(req.Role)
+	if rawRole == "" {
+		rawRole = strings.TrimSpace(r.FormValue("role"))
+	}
+	defaultRole, rErr := db.NormalizePlaylistRole(rawRole)
+	if rErr != nil {
+		writeOnzokuError(w, http.StatusBadRequest, rErr.Error())
+		return
+	}
+
+	switch {
+	case req.Collaborators != nil:
+		collabs := make([]db.PlaylistCollaborator, 0, len(*req.Collaborators))
+		for _, item := range *req.Collaborators {
+			uname := strings.TrimSpace(item.Username)
+			if uname == "" {
+				continue
+			}
+			role, err := db.NormalizePlaylistRole(item.Role)
+			if err != nil {
+				writeOnzokuError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			u, uerr := s.store.Users.GetUserByUsername(ctx, uname)
+			if uerr != nil {
+				writeOnzokuError(w, http.StatusInternalServerError, "failed to look up user")
+				return
+			}
+			if u == nil {
+				writeOnzokuError(w, http.StatusNotFound, fmt.Sprintf("user %q not found", uname))
+				return
+			}
+			if u.ID != sp.UserID {
+				collabs = append(collabs, db.PlaylistCollaborator{
+					UserID:   u.ID,
+					Username: u.UserName,
+					Role:     role,
+				})
+			}
+		}
+		if err := s.store.Playlists.SetSmartPlaylistCollaborators(ctx, sp.ID, collabs); err != nil {
+			writeOnzokuError(w, http.StatusInternalServerError, "failed to update collaborators")
+			return
+		}
+	case req.AllowedUsers != nil:
+		collabs := make([]db.PlaylistCollaborator, 0, len(*req.AllowedUsers))
+		for _, uname := range *req.AllowedUsers {
+			uname = strings.TrimSpace(uname)
+			if uname == "" {
+				continue
+			}
+			u, uerr := s.store.Users.GetUserByUsername(ctx, uname)
+			if uerr != nil {
+				writeOnzokuError(w, http.StatusInternalServerError, "failed to look up user")
+				return
+			}
+			if u == nil {
+				writeOnzokuError(w, http.StatusNotFound, fmt.Sprintf("user %q not found", uname))
+				return
+			}
+			if u.ID != sp.UserID {
+				collabs = append(collabs, db.PlaylistCollaborator{
+					UserID:   u.ID,
+					Username: u.UserName,
+					Role:     defaultRole,
+				})
+			}
+		}
+		if err := s.store.Playlists.SetSmartPlaylistCollaborators(ctx, sp.ID, collabs); err != nil {
+			writeOnzokuError(w, http.StatusInternalServerError, "failed to update allowed users")
+			return
+		}
+	default:
+		toAdd := append(append([]string(nil), req.AllowedUserToAdd...), req.Add...)
+		toAdd = append(toAdd, splitCommaValues(r.Form["allowedUserToAdd"])...)
+		toAdd = append(toAdd, splitCommaValues(r.Form["add"])...)
+
+		toRemove := append(append([]string(nil), req.AllowedUserToRemove...), req.Remove...)
+		toRemove = append(toRemove, splitCommaValues(r.Form["allowedUserToRemove"])...)
+		toRemove = append(toRemove, splitCommaValues(r.Form["remove"])...)
+
+		for _, uname := range toAdd {
+			u, uerr := s.store.Users.GetUserByUsername(ctx, uname)
+			if uerr != nil {
+				writeOnzokuError(w, http.StatusInternalServerError, "failed to look up user")
+				return
+			}
+			if u == nil {
+				writeOnzokuError(w, http.StatusNotFound, fmt.Sprintf("user %q not found", uname))
+				return
+			}
+			if u.ID == sp.UserID {
+				continue
+			}
+			if err := s.store.Playlists.AddSmartPlaylistAllowedUserWithRole(ctx, sp.ID, u.ID, defaultRole); err != nil {
+				writeOnzokuError(w, http.StatusInternalServerError, "failed to update allowed users")
+				return
+			}
+		}
+		for _, uname := range toRemove {
+			u, uerr := s.store.Users.GetUserByUsername(ctx, uname)
+			if uerr != nil {
+				writeOnzokuError(w, http.StatusInternalServerError, "failed to look up user")
+				return
+			}
+			if u == nil {
+				continue
+			}
+			if err := s.store.Playlists.RemoveSmartPlaylistAllowedUser(ctx, sp.ID, u.ID); err != nil {
+				writeOnzokuError(w, http.StatusInternalServerError, "failed to update allowed users")
+				return
+			}
+		}
+	}
+
+	collabs, err := s.store.Playlists.GetSmartPlaylistCollaborators(ctx, sp.ID)
+	if err != nil {
+		writeOnzokuError(w, http.StatusInternalServerError, "failed to load collaborators")
+		return
+	}
+	if collabs == nil {
+		collabs = []db.PlaylistCollaborator{}
+	}
+	allowed := make([]string, len(collabs))
+	for i, c := range collabs {
+		allowed[i] = c.Username
+	}
+
+	respBody := map[string]any{
+		"playlistId":    plID,
+		"allowedUser":   allowed,
+		"collaborators": collabs,
+		"role":          "owner",
+	}
+	if plAPI, evalErr := s.smartPlaylistSummaryToAPI(ctx, user.ID, sp); evalErr == nil {
+		plAPI.AllowedUser = allowed
+		respBody["playlist"] = plAPI
+	}
+	writeOnzokuJSON(w, http.StatusOK, respBody)
 }

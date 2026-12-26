@@ -292,3 +292,198 @@ func TestSmartPlaylistRequiresPlaylistPermission(t *testing.T) {
 		t.Fatalf("expected unauthorized error (code 50), got status=%q code=%d", resp.SubsonicResponse.Status, resp.SubsonicResponse.Error.Code)
 	}
 }
+
+func TestSmartPlaylistFreezeHandlerAndMaxPerArtistPreview(t *testing.T) {
+	srv := newTestServer(t)
+	defer srv.Shutdown()
+
+	ctx := context.Background()
+	adminUser, err := srv.store.Users.GetUserByUsername(ctx, "admin")
+	if err != nil || adminUser == nil {
+		t.Fatalf("get admin: %v", err)
+	}
+	aliceUser, err := srv.store.Users.GetUserByUsername(ctx, "alice")
+	if err != nil || aliceUser == nil {
+		t.Fatalf("get alice: %v", err)
+	}
+	aliceUser.RolePlaylist = true
+	if err := srv.store.Users.UpdateUser(ctx, aliceUser); err != nil {
+		t.Fatalf("update alice: %v", err)
+	}
+	srv.clearAuthCache()
+
+	libID, err := srv.store.Scanner.UpsertLibrary(ctx, "FreezeLib", "/music/freeze")
+	if err != nil {
+		t.Fatalf("upsert library: %v", err)
+	}
+	for _, uid := range []string{adminUser.ID, aliceUser.ID} {
+		if err := srv.store.Users.GrantLibraryAccess(ctx, uid, libID); err != nil {
+			t.Fatalf("grant access: %v", err)
+		}
+	}
+
+	now := time.Now().UTC()
+	for _, tr := range []*db.TrackModel{
+		{
+			ID: "fr-1", LibraryID: sql.NullInt64{Int64: int64(libID), Valid: true},
+			Path: "/music/freeze/1.flac", Title: "Song 1", Artist: "Artist X",
+			Album: "A", Genre: "Synth", Year: 1994, BitRate: 1000, Suffix: "flac", Duration: 200,
+			MoodsJSON: db.JSONSlice[string]{"Chill"}, CreatedAt: sql.NullTime{Time: now, Valid: true}, Lyrics: []byte("[]"),
+		},
+		{
+			ID: "fr-2", LibraryID: sql.NullInt64{Int64: int64(libID), Valid: true},
+			Path: "/music/freeze/2.flac", Title: "Song 2", Artist: "Artist X",
+			Album: "A", Genre: "Synth", Year: 1995, BitRate: 1000, Suffix: "flac", Duration: 210,
+			MoodsJSON: db.JSONSlice[string]{"Chill"}, CreatedAt: sql.NullTime{Time: now, Valid: true}, Lyrics: []byte("[]"),
+		},
+		{
+			ID: "fr-3", LibraryID: sql.NullInt64{Int64: int64(libID), Valid: true},
+			Path: "/music/freeze/3.flac", Title: "Song 3", Artist: "Artist Y",
+			Album: "B", Genre: "Synth", Year: 1998, BitRate: 320, Suffix: "mp3", Duration: 190,
+			MoodsJSON: db.JSONSlice[string]{"Chill"}, CreatedAt: sql.NullTime{Time: now, Valid: true}, Lyrics: []byte("[]"),
+		},
+		{
+			ID: "fr-4", LibraryID: sql.NullInt64{Int64: int64(libID), Valid: true},
+			Path: "/music/freeze/4.flac", Title: "Song 4", Artist: "Artist Z",
+			Album: "C", Genre: "Synth", Year: 2010, BitRate: 320, Suffix: "mp3", Duration: 190,
+			MoodsJSON: db.JSONSlice[string]{"Chill"}, CreatedAt: sql.NullTime{Time: now, Valid: true}, Lyrics: []byte("[]"),
+		},
+	} {
+		if err := srv.store.Tracks.CreateTrack(ctx, tr); err != nil {
+			t.Fatalf("create track %s: %v", tr.ID, err)
+		}
+	}
+
+	adminAuth := "u=admin&p=password&v=1.16.1&c=test"
+	aliceAuth := "u=alice&p=wonderland&v=1.16.1&c=test"
+
+	// 1. Preview with between + mood (from moods_json) + maxPerArtist=1 + bitrate_desc.
+	var previewBuf bytes.Buffer
+	_ = json.NewEncoder(&previewBuf).Encode(map[string]any{
+		"sortBy":       "bitrate_desc",
+		"maxItems":     10,
+		"maxPerArtist": 1,
+		"rules": map[string]any{
+			"match": "all",
+			"conditions": []map[string]any{
+				{"field": "year", "op": "between", "value": []int{1990, 1999}},
+				{"field": "mood", "op": "is", "value": "chill"},
+			},
+		},
+	})
+	prevReq := httptest.NewRequest(http.MethodPost, "http://localhost/rest/onzoku/smartPlaylist/preview?"+adminAuth, &previewBuf)
+	prevReq.Header.Set("Content-Type", "application/json")
+	prevW := httptest.NewRecorder()
+	srv.authenticated(subsonic.PermPlaylist, srv.onzokuSmartPlaylistPreviewHandler).ServeHTTP(prevW, prevReq)
+	if prevW.Code != http.StatusOK {
+		t.Fatalf("preview status = %d, body = %s", prevW.Code, prevW.Body.String())
+	}
+	var prevResp struct {
+		TotalCount   int `json:"totalCount"`
+		SampleTracks []struct {
+			ID string `json:"id"`
+		} `json:"sampleTracks"`
+	}
+	if err := json.Unmarshal(prevW.Body.Bytes(), &prevResp); err != nil {
+		t.Fatalf("decode preview: %v", err)
+	}
+	if prevResp.TotalCount != 2 || len(prevResp.SampleTracks) != 2 || prevResp.SampleTracks[0].ID != "fr-1" || prevResp.SampleTracks[1].ID != "fr-3" {
+		t.Fatalf("preview = %+v, want count=2 [fr-1, fr-3]", prevResp)
+	}
+
+	// 2. Create private smart playlist with maxPerArtist=1.
+	var createBuf bytes.Buffer
+	_ = json.NewEncoder(&createBuf).Encode(map[string]any{
+		"name":         "90s Chill",
+		"comment":      "Dynamic 90s",
+		"public":       false,
+		"sortBy":       "bitrate_desc",
+		"maxItems":     10,
+		"maxPerArtist": 1,
+		"rules": map[string]any{
+			"match": "all",
+			"conditions": []map[string]any{
+				{"field": "year", "op": "between", "value": []int{1990, 1999}},
+				{"field": "mood", "op": "is", "value": "chill"},
+			},
+		},
+	})
+	createReq := httptest.NewRequest(http.MethodPost, "http://localhost/rest/onzoku/smartPlaylist?"+adminAuth, &createBuf)
+	createReq.Header.Set("Content-Type", "application/json")
+	createW := httptest.NewRecorder()
+	srv.authenticated(subsonic.PermPlaylist, srv.onzokuSmartPlaylistHandler).ServeHTTP(createW, createReq)
+	if createW.Code != http.StatusCreated {
+		t.Fatalf("create status = %d, body = %s", createW.Code, createW.Body.String())
+	}
+	var created struct {
+		SmartPlaylist db.SmartPlaylistModel `json:"smartPlaylist"`
+	}
+	if err := json.Unmarshal(createW.Body.Bytes(), &created); err != nil {
+		t.Fatalf("decode create: %v", err)
+	}
+	spID := created.SmartPlaylist.ID
+	if created.SmartPlaylist.MaxPerArtist != 1 {
+		t.Fatalf("created MaxPerArtist = %d, want 1", created.SmartPlaylist.MaxPerArtist)
+	}
+
+	// 3. Alice cannot freeze admin's private smart playlist (403).
+	var aliceFreezeBuf bytes.Buffer
+	_ = json.NewEncoder(&aliceFreezeBuf).Encode(map[string]any{"id": db.SmartPlaylistIDPrefix + spID})
+	aliceReq := httptest.NewRequest(http.MethodPost, "http://localhost/rest/onzoku/smartPlaylist/freeze?"+aliceAuth, &aliceFreezeBuf)
+	aliceReq.Header.Set("Content-Type", "application/json")
+	aliceW := httptest.NewRecorder()
+	srv.authenticated(subsonic.PermPlaylist, srv.onzokuSmartPlaylistFreezeHandler).ServeHTTP(aliceW, aliceReq)
+	if aliceW.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for alice freezing private smart playlist, got %d", aliceW.Code)
+	}
+
+	// 4. Admin freezes smart playlist via dedicated freeze handler with custom name.
+	var freezeBuf bytes.Buffer
+	_ = json.NewEncoder(&freezeBuf).Encode(map[string]any{
+		"id":   db.SmartPlaylistIDPrefix + spID,
+		"name": "90s Chill Snapshot",
+	})
+	freezeReq := httptest.NewRequest(http.MethodPost, "http://localhost/rest/onzoku/smartPlaylist/freeze?"+adminAuth, &freezeBuf)
+	freezeReq.Header.Set("Content-Type", "application/json")
+	freezeW := httptest.NewRecorder()
+	srv.authenticated(subsonic.PermPlaylist, srv.onzokuSmartPlaylistFreezeHandler).ServeHTTP(freezeW, freezeReq)
+	if freezeW.Code != http.StatusCreated {
+		t.Fatalf("freeze status = %d, body = %s", freezeW.Code, freezeW.Body.String())
+	}
+	var freezeResp struct {
+		Playlist struct {
+			ID        string `json:"id"`
+			Name      string `json:"name"`
+			Comment   string `json:"comment"`
+			SongCount int    `json:"songCount"`
+		} `json:"playlist"`
+		SongCount int    `json:"songCount"`
+		SourceID  string `json:"sourceId"`
+	}
+	if err := json.Unmarshal(freezeW.Body.Bytes(), &freezeResp); err != nil {
+		t.Fatalf("decode freeze: %v", err)
+	}
+	if freezeResp.Playlist.ID == "" || strings.HasPrefix(freezeResp.Playlist.ID, db.SmartPlaylistIDPrefix) {
+		t.Fatalf("expected static playlist ID, got %q", freezeResp.Playlist.ID)
+	}
+	if freezeResp.Playlist.Name != "90s Chill Snapshot" || freezeResp.Playlist.Comment != "Dynamic 90s" || freezeResp.SongCount != 2 || freezeResp.SourceID != spID {
+		t.Fatalf("unexpected freeze response: %+v", freezeResp)
+	}
+
+	// Verify frozen static playlist tracks in DB.
+	staticTracks, err := srv.store.Playlists.GetPlaylistTracks(ctx, adminUser.ID, freezeResp.Playlist.ID)
+	if err != nil {
+		t.Fatalf("GetPlaylistTracks: %v", err)
+	}
+	if len(staticTracks) != 2 || staticTracks[0].ID != "fr-1" || staticTracks[1].ID != "fr-3" {
+		t.Fatalf("frozen static tracks = %+v, want [fr-1, fr-3]", staticTracks)
+	}
+
+	// 5. Also verify action=freeze on onzokuSmartPlaylistHandler works with query id.
+	actionReq := httptest.NewRequest(http.MethodPost, "http://localhost/rest/onzoku/smartPlaylist?"+adminAuth+"&action=freeze&id="+spID, nil)
+	actionW := httptest.NewRecorder()
+	srv.authenticated(subsonic.PermPlaylist, srv.onzokuSmartPlaylistHandler).ServeHTTP(actionW, actionReq)
+	if actionW.Code != http.StatusCreated {
+		t.Fatalf("action=freeze status = %d, body = %s", actionW.Code, actionW.Body.String())
+	}
+}

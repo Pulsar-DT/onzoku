@@ -426,6 +426,32 @@ func (r *PlaylistRepo) DeleteSyncedPlaylistsMissing(ctx context.Context, rootDir
 	return deleted, nil
 }
 
+// Playlist collaborator role constants.
+const (
+	PlaylistRoleViewer = "viewer"
+	PlaylistRoleEditor = "editor"
+)
+
+// NormalizePlaylistRole validates and normalizes a collaborator role.
+// An empty string defaults to PlaylistRoleViewer.
+func NormalizePlaylistRole(role string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(role)) {
+	case "", PlaylistRoleViewer:
+		return PlaylistRoleViewer, nil
+	case PlaylistRoleEditor:
+		return PlaylistRoleEditor, nil
+	default:
+		return "", fmt.Errorf("invalid playlist role %q (want %q or %q)", role, PlaylistRoleViewer, PlaylistRoleEditor)
+	}
+}
+
+// PlaylistCollaborator represents a user explicitly granted access to a playlist along with their role.
+type PlaylistCollaborator struct {
+	UserID   string `json:"userId,omitempty"`
+	Username string `json:"username"`
+	Role     string `json:"role"`
+}
+
 // GetAllowedUsers returns the sorted usernames explicitly granted access to playlistID.
 func (r *PlaylistRepo) GetAllowedUsers(ctx context.Context, playlistID string) ([]string, error) {
 	rows, err := r.db.QueryContext(ctx,
@@ -561,10 +587,293 @@ func (r *PlaylistRepo) SetAllowedUsers(ctx context.Context, playlistID string, u
 		}
 		for _, uid := range userIDs {
 			if _, err := exec.ExecContext(ctx,
-				`INSERT INTO playlist_allowed_user (playlist_id, user_id)
-				 VALUES (?, ?)
+				`INSERT INTO playlist_allowed_user (playlist_id, user_id, role)
+				 VALUES (?, ?, ?)
 				 ON CONFLICT (playlist_id, user_id) DO NOTHING`,
-				playlistID, uid,
+				playlistID, uid, PlaylistRoleViewer,
+			); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// GetAllowedUserRole returns the explicit collaborator role ("viewer" or "editor")
+// for userID on playlistID. Returns ("", false, nil) if userID is not in playlist_allowed_user.
+func (r *PlaylistRepo) GetAllowedUserRole(ctx context.Context, playlistID, userID string) (string, bool, error) {
+	var role string
+	err := r.db.QueryRowContext(ctx,
+		`SELECT role FROM playlist_allowed_user WHERE playlist_id = ? AND user_id = ?`,
+		playlistID, userID,
+	).Scan(&role)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	if role == "" {
+		role = PlaylistRoleViewer
+	}
+	return role, true, nil
+}
+
+// GetCollaborators returns all explicitly shared users for playlistID with their roles,
+// ordered by username ascending.
+func (r *PlaylistRepo) GetCollaborators(ctx context.Context, playlistID string) ([]PlaylistCollaborator, error) {
+	rows, err := r.db.QueryContext(ctx,
+		`SELECT pau.user_id, u.user_name, pau.role
+		 FROM playlist_allowed_user pau
+		 JOIN user u ON u.id = pau.user_id
+		 WHERE pau.playlist_id = ?
+		 ORDER BY u.user_name ASC`,
+		playlistID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	var out []PlaylistCollaborator
+	for rows.Next() {
+		var c PlaylistCollaborator
+		if err := rows.Scan(&c.UserID, &c.Username, &c.Role); err != nil {
+			return nil, err
+		}
+		if c.Role == "" {
+			c.Role = PlaylistRoleViewer
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// AddAllowedUserWithRole grants userID access to playlistID with the given role ("viewer" or "editor").
+// If userID already has access, their role is updated to role.
+func (r *PlaylistRepo) AddAllowedUserWithRole(ctx context.Context, playlistID, userID, role string) error {
+	normRole, err := NormalizePlaylistRole(role)
+	if err != nil {
+		return err
+	}
+	_, err = r.db.ExecContext(ctx,
+		`INSERT INTO playlist_allowed_user (playlist_id, user_id, role)
+		 VALUES (?, ?, ?)
+		 ON CONFLICT (playlist_id, user_id) DO UPDATE SET role = excluded.role`,
+		playlistID, userID, normRole,
+	)
+	return err
+}
+
+// SetCollaborators replaces the entire collaborator list (with roles) for playlistID.
+func (r *PlaylistRepo) SetCollaborators(ctx context.Context, playlistID string, collaborators []PlaylistCollaborator) error {
+	normalized := make([]PlaylistCollaborator, 0, len(collaborators))
+	for _, c := range collaborators {
+		if c.UserID == "" {
+			continue
+		}
+		normRole, err := NormalizePlaylistRole(c.Role)
+		if err != nil {
+			return err
+		}
+		normalized = append(normalized, PlaylistCollaborator{
+			UserID: c.UserID,
+			Role:   normRole,
+		})
+	}
+	return r.withTx(ctx, func(exec DBExecutor) error {
+		if _, err := exec.ExecContext(ctx, `DELETE FROM playlist_allowed_user WHERE playlist_id = ?`, playlistID); err != nil {
+			return err
+		}
+		for _, c := range normalized {
+			if _, err := exec.ExecContext(ctx,
+				`INSERT INTO playlist_allowed_user (playlist_id, user_id, role)
+				 VALUES (?, ?, ?)
+				 ON CONFLICT (playlist_id, user_id) DO UPDATE SET role = excluded.role`,
+				playlistID, c.UserID, c.Role,
+			); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// CanEditPlaylist reports whether userID is allowed to modify tracks in playlistID:
+// true if userID is the playlist's owner or has an explicit "editor" role in playlist_allowed_user.
+func (r *PlaylistRepo) CanEditPlaylist(ctx context.Context, playlistID, userID string) (bool, error) {
+	if playlistID == "" || userID == "" {
+		return false, nil
+	}
+	var one int
+	err := r.db.QueryRowContext(ctx,
+		`SELECT 1
+		 FROM playlist p
+		 WHERE p.id = ?
+		   AND (
+		     p.owner_id = ?
+		     OR EXISTS (
+		       SELECT 1
+		       FROM playlist_allowed_user pau
+		       WHERE pau.playlist_id = p.id
+		         AND pau.user_id = ?
+		         AND pau.role = ?
+		     )
+		   )`,
+		playlistID, userID, userID, PlaylistRoleEditor,
+	).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// IsSmartPlaylistAllowedUser reports whether userID has been explicitly shared smartPlaylistID.
+func (r *PlaylistRepo) IsSmartPlaylistAllowedUser(ctx context.Context, smartPlaylistID, userID string) (bool, error) {
+	var one int
+	err := r.db.QueryRowContext(ctx,
+		`SELECT 1 FROM smart_playlist_allowed_user WHERE smart_playlist_id = ? AND user_id = ?`,
+		smartPlaylistID, userID,
+	).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// GetAllowedSmartPlaylistIDsForUser returns the set of smart playlist IDs explicitly shared with userID.
+func (r *PlaylistRepo) GetAllowedSmartPlaylistIDsForUser(ctx context.Context, userID string) (map[string]bool, error) {
+	rows, err := r.db.QueryContext(ctx,
+		`SELECT smart_playlist_id FROM smart_playlist_allowed_user WHERE user_id = ?`,
+		userID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	out := make(map[string]bool)
+	for rows.Next() {
+		var spID string
+		if err := rows.Scan(&spID); err != nil {
+			return nil, err
+		}
+		out[spID] = true
+	}
+	return out, rows.Err()
+}
+
+// GetSmartPlaylistAllowedUsers returns the sorted usernames explicitly granted access to smartPlaylistID.
+func (r *PlaylistRepo) GetSmartPlaylistAllowedUsers(ctx context.Context, smartPlaylistID string) ([]string, error) {
+	rows, err := r.db.QueryContext(ctx,
+		`SELECT u.user_name
+		 FROM smart_playlist_allowed_user spau
+		 JOIN user u ON u.id = spau.user_id
+		 WHERE spau.smart_playlist_id = ?
+		 ORDER BY u.user_name ASC`,
+		smartPlaylistID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	var users []string
+	for rows.Next() {
+		var uname string
+		if err := rows.Scan(&uname); err != nil {
+			return nil, err
+		}
+		users = append(users, uname)
+	}
+	return users, rows.Err()
+}
+
+// GetSmartPlaylistCollaborators returns all explicitly shared users for smartPlaylistID with their roles.
+func (r *PlaylistRepo) GetSmartPlaylistCollaborators(ctx context.Context, smartPlaylistID string) ([]PlaylistCollaborator, error) {
+	rows, err := r.db.QueryContext(ctx,
+		`SELECT spau.user_id, u.user_name, spau.role
+		 FROM smart_playlist_allowed_user spau
+		 JOIN user u ON u.id = spau.user_id
+		 WHERE spau.smart_playlist_id = ?
+		 ORDER BY u.user_name ASC`,
+		smartPlaylistID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	var out []PlaylistCollaborator
+	for rows.Next() {
+		var c PlaylistCollaborator
+		if err := rows.Scan(&c.UserID, &c.Username, &c.Role); err != nil {
+			return nil, err
+		}
+		if c.Role == "" {
+			c.Role = PlaylistRoleViewer
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// AddSmartPlaylistAllowedUserWithRole grants userID access to smartPlaylistID with the given role.
+func (r *PlaylistRepo) AddSmartPlaylistAllowedUserWithRole(ctx context.Context, smartPlaylistID, userID, role string) error {
+	normRole, err := NormalizePlaylistRole(role)
+	if err != nil {
+		return err
+	}
+	_, err = r.db.ExecContext(ctx,
+		`INSERT INTO smart_playlist_allowed_user (smart_playlist_id, user_id, role)
+		 VALUES (?, ?, ?)
+		 ON CONFLICT (smart_playlist_id, user_id) DO UPDATE SET role = excluded.role`,
+		smartPlaylistID, userID, normRole,
+	)
+	return err
+}
+
+// RemoveSmartPlaylistAllowedUser revokes userID's explicit access to smartPlaylistID.
+func (r *PlaylistRepo) RemoveSmartPlaylistAllowedUser(ctx context.Context, smartPlaylistID, userID string) error {
+	_, err := r.db.ExecContext(ctx,
+		`DELETE FROM smart_playlist_allowed_user WHERE smart_playlist_id = ? AND user_id = ?`,
+		smartPlaylistID, userID,
+	)
+	return err
+}
+
+// SetSmartPlaylistCollaborators replaces the entire collaborator list for smartPlaylistID.
+func (r *PlaylistRepo) SetSmartPlaylistCollaborators(ctx context.Context, smartPlaylistID string, collaborators []PlaylistCollaborator) error {
+	normalized := make([]PlaylistCollaborator, 0, len(collaborators))
+	for _, c := range collaborators {
+		if c.UserID == "" {
+			continue
+		}
+		normRole, err := NormalizePlaylistRole(c.Role)
+		if err != nil {
+			return err
+		}
+		normalized = append(normalized, PlaylistCollaborator{
+			UserID: c.UserID,
+			Role:   normRole,
+		})
+	}
+	return r.withTx(ctx, func(exec DBExecutor) error {
+		if _, err := exec.ExecContext(ctx, `DELETE FROM smart_playlist_allowed_user WHERE smart_playlist_id = ?`, smartPlaylistID); err != nil {
+			return err
+		}
+		for _, c := range normalized {
+			if _, err := exec.ExecContext(ctx,
+				`INSERT INTO smart_playlist_allowed_user (smart_playlist_id, user_id, role)
+				 VALUES (?, ?, ?)
+				 ON CONFLICT (smart_playlist_id, user_id) DO UPDATE SET role = excluded.role`,
+				smartPlaylistID, c.UserID, c.Role,
 			); err != nil {
 				return err
 			}

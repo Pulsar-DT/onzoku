@@ -211,6 +211,7 @@ func (s *Server) applyCORSOrigin(w http.ResponseWriter, r *http.Request) {
 		trimmed := strings.TrimRight(strings.TrimSpace(entry), "/")
 		if trimmed != "" && strings.EqualFold(trimmed, normOrigin) {
 			h.Set("Access-Control-Allow-Origin", origin)
+			h.Set("Access-Control-Allow-Credentials", "true")
 			return
 		}
 	}
@@ -734,7 +735,14 @@ func (s *Server) authenticated(requiredRole subsonic.Permission, next http.Handl
 		}
 
 		allowProxyAuth := s.config != nil && s.config.ProxyAuthEnabled && s.isTrustedProxyRequest(r)
-		params, err := subsonic.ParseParamsWithOptions(r, allowProxyAuth)
+		bearerToken, hasBearerAuth := extractBearerToken(r)
+		sessionCookieVal := ""
+		if c, cerr := r.Cookie(sessionCookieName); cerr == nil && strings.TrimSpace(c.Value) != "" {
+			sessionCookieVal = strings.TrimSpace(c.Value)
+		}
+		hasSessionCookie := sessionCookieVal != ""
+
+		params, err := subsonic.ParseParamsWithOptions(r, allowProxyAuth || hasBearerAuth || hasSessionCookie)
 		if err != nil {
 			if isUploadPath {
 				authLimiter.recordFailure(failKey, time.Now())
@@ -750,10 +758,25 @@ func (s *Server) authenticated(requiredRole subsonic.Permission, next http.Handl
 		ctx = subsonic.NewContext(ctx, nil, params)
 		r = r.WithContext(ctx)
 
+		if hasBearerAuth {
+			if params.Username != "" {
+				s.respondError(w, r, subsonic.NewError(subsonic.ErrConflictingAuth))
+				return
+			}
+			if params.ApiKey != "" && params.ApiKey != bearerToken {
+				s.respondError(w, r, subsonic.NewError(subsonic.ErrConflictingAuth))
+				return
+			}
+			if params.ApiKey == "" {
+				params.ApiKey = bearerToken
+			}
+		}
+
 		var user *db.UserModel
 		var apiKeyID string
 		var apiKeyScopes []string
 		proxyAuthenticated := false
+		cookieAuthenticated := false
 
 		if params.ApiKey != "" {
 			hashed := subsonic.HashAPIKey(params.ApiKey)
@@ -805,6 +828,35 @@ func (s *Server) authenticated(requiredRole subsonic.Permission, next http.Handl
 				}
 				s.cache.Auth.Set(cacheKey, entry)
 			}
+		} else if params.Username == "" && hasSessionCookie {
+			payload, verr := verifySessionCookie(sessionCookieVal, sessionCookieNow())
+			if verr != nil {
+				authLimiter.recordFailure(failKey, time.Now())
+				s.respondError(w, r, subsonic.NewError(subsonic.ErrUnauthorized))
+				return
+			}
+			cacheKey := "auth:uid:" + payload.UserID
+			if s.cache != nil {
+				if val, ok := s.cache.Auth.Get(cacheKey); ok {
+					if u, ok := val.(*db.UserModel); ok && u != nil {
+						user = u
+					}
+				}
+			}
+			if user == nil {
+				u, dbErr := s.store.Users.GetUser(ctx, payload.UserID)
+				if dbErr != nil || u == nil {
+					authLimiter.recordFailure(failKey, time.Now())
+					s.respondError(w, r, subsonic.NewError(subsonic.ErrUnauthorized))
+					return
+				}
+				user = u
+				if s.cache != nil {
+					s.cache.Auth.Set(cacheKey, user)
+				}
+			}
+			params.Username = user.UserName
+			cookieAuthenticated = true
 		} else if params.Username == "" {
 			u, perr := s.authenticateProxyUser(ctx, r)
 			if perr != nil {
@@ -844,13 +896,13 @@ func (s *Server) authenticated(requiredRole subsonic.Permission, next http.Handl
 			return
 		}
 
-		if params.ApiKey == "" && !proxyAuthenticated && !subsonic.ValidateCredentials(user.Password, params) {
+		if params.ApiKey == "" && !proxyAuthenticated && !cookieAuthenticated && !subsonic.ValidateCredentials(user.Password, params) {
 			authLimiter.recordFailure(failKey, time.Now())
 			s.respondError(w, r, subsonic.NewError(subsonic.ErrWrongCredentials))
 			return
 		}
 
-		if proxyAuthenticated && isStateChangingRequest(r) && s.isCrossSiteProxyRequest(r) {
+		if (proxyAuthenticated || cookieAuthenticated) && isStateChangingRequest(r) && s.isCrossSiteProxyRequest(r) {
 			s.respondForbiddenCSRF(w, r)
 			return
 		}
@@ -923,7 +975,7 @@ func (s *Server) cors(next http.Handler) http.Handler {
 		}
 		s.applyCORSOrigin(w, r)
 		h.Set("Access-Control-Allow-Methods", "GET, HEAD, POST, PUT, DELETE, OPTIONS")
-		h.Set("Access-Control-Allow-Headers", "Range, Content-Type, X-Onzoku-Session-Token, X-Request-Id, traceparent")
+		h.Set("Access-Control-Allow-Headers", "Authorization, Range, Content-Type, X-Onzoku-Session-Token, X-Request-Id, traceparent")
 		h.Set("Access-Control-Expose-Headers", "Accept-Ranges, Content-Range, Content-Length, X-Request-Id")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
@@ -1075,6 +1127,12 @@ func accessLogUser(r *http.Request) string {
 	}
 	if r.URL.Query().Get("apiKey") != "" {
 		return "api-key"
+	}
+	if _, ok := extractBearerToken(r); ok {
+		return "bearer"
+	}
+	if c, err := r.Cookie(sessionCookieName); err == nil && strings.TrimSpace(c.Value) != "" {
+		return "session"
 	}
 	return "-"
 }

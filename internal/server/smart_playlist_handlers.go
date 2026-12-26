@@ -32,13 +32,14 @@ func (s *Server) evictSmartPlaylistSummary(spID string) {
 }
 
 type smartPlaylistUpsertReq struct {
-	ID       string                `json:"id"`
-	Name     string                `json:"name"`
-	Comment  string                `json:"comment"`
-	Public   bool                  `json:"public"`
-	Rules    db.SmartPlaylistRules `json:"rules"`
-	SortBy   string                `json:"sortBy"`
-	MaxItems int                   `json:"maxItems"`
+	ID           string                `json:"id"`
+	Name         string                `json:"name"`
+	Comment      string                `json:"comment"`
+	Public       bool                  `json:"public"`
+	Rules        db.SmartPlaylistRules `json:"rules"`
+	SortBy       string                `json:"sortBy"`
+	MaxItems     int                   `json:"maxItems"`
+	MaxPerArtist int                   `json:"maxPerArtist"`
 }
 
 type smartPlaylistDeleteReq struct {
@@ -46,11 +47,19 @@ type smartPlaylistDeleteReq struct {
 }
 
 type smartPlaylistPreviewReq struct {
-	Rules       db.SmartPlaylistRules `json:"rules"`
-	SortBy      string                `json:"sortBy"`
-	MaxItems    int                   `json:"maxItems"`
-	SampleLimit int                   `json:"sampleLimit"`
-	Limit       int                   `json:"limit"`
+	Rules        db.SmartPlaylistRules `json:"rules"`
+	SortBy       string                `json:"sortBy"`
+	MaxItems     int                   `json:"maxItems"`
+	MaxPerArtist int                   `json:"maxPerArtist"`
+	SampleLimit  int                   `json:"sampleLimit"`
+	Limit        int                   `json:"limit"`
+}
+
+type smartPlaylistFreezeReq struct {
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	Comment string `json:"comment"`
+	Public  *bool  `json:"public"`
 }
 
 func (s *Server) onzokuSmartPlaylistPreviewHandler(w http.ResponseWriter, r *http.Request) {
@@ -69,6 +78,10 @@ func (s *Server) onzokuSmartPlaylistPreviewHandler(w http.ResponseWriter, r *htt
 	if err := decodeJSONBody(r, &req); err != nil {
 		writeOnzokuError(w, http.StatusBadRequest, "invalid JSON body")
 		return
+	}
+
+	if req.MaxPerArtist != 0 {
+		req.Rules.MaxPerArtist = req.MaxPerArtist
 	}
 
 	sortBy, maxItems, err := db.ValidateSmartPlaylist(&req.Rules, req.SortBy, req.MaxItems)
@@ -92,9 +105,10 @@ func (s *Server) onzokuSmartPlaylistPreviewHandler(w http.ResponseWriter, r *htt
 	}
 
 	totalCount, tracks, err := s.store.SmartPlaylists.EvaluatePreview(ctx, user.ID, &db.SmartPlaylistModel{
-		Rules:    req.Rules,
-		SortBy:   sortBy,
-		MaxItems: maxItems,
+		Rules:        req.Rules,
+		SortBy:       sortBy,
+		MaxItems:     maxItems,
+		MaxPerArtist: req.Rules.MaxPerArtist,
 	}, sampleLimit, time.Now().UTC())
 	if err != nil {
 		writeOnzokuError(w, http.StatusInternalServerError, "failed to evaluate smart playlist preview")
@@ -124,12 +138,115 @@ func (s *Server) onzokuSmartPlaylistHandler(w http.ResponseWriter, r *http.Reque
 	case http.MethodGet:
 		s.onzokuSmartPlaylistGet(w, r, ctx, user)
 	case http.MethodPost, http.MethodPut:
+		if strings.EqualFold(strings.TrimSpace(r.Form.Get("action")), "freeze") {
+			s.onzokuSmartPlaylistFreezeHandler(w, r)
+			return
+		}
 		s.onzokuSmartPlaylistUpsert(w, r, ctx, user)
 	case http.MethodDelete:
 		s.onzokuSmartPlaylistDelete(w, r, ctx, user)
 	default:
 		writeOnzokuError(w, http.StatusMethodNotAllowed, "method not allowed")
 	}
+}
+
+// onzokuSmartPlaylistFreezeHandler evaluates a smart playlist and materializes
+// the currently matching tracks as a new static playlist owned by the caller.
+func (s *Server) onzokuSmartPlaylistFreezeHandler(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	user := subsonic.UserFromContext(ctx)
+	if user == nil {
+		writeOnzokuError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	if r.Method != http.MethodPost && r.Method != http.MethodPut {
+		writeOnzokuError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+
+	var req smartPlaylistFreezeReq
+	if r.Body != nil && r.ContentLength != 0 {
+		if err := decodeJSONBody(r, &req); err != nil {
+			writeOnzokuError(w, http.StatusBadRequest, "invalid JSON body")
+			return
+		}
+	}
+	id := strings.TrimSpace(req.ID)
+	if id == "" {
+		id = strings.TrimSpace(r.Form.Get("id"))
+	}
+	rawID := strings.TrimPrefix(id, db.SmartPlaylistIDPrefix)
+	if rawID == "" {
+		writeOnzokuError(w, http.StatusBadRequest, "id is required")
+		return
+	}
+
+	sp, err := s.store.SmartPlaylists.Get(ctx, rawID)
+	if err != nil {
+		writeOnzokuError(w, http.StatusInternalServerError, "failed to load smart playlist")
+		return
+	}
+	if sp == nil {
+		writeOnzokuError(w, http.StatusNotFound, "smart playlist not found")
+		return
+	}
+	if !user.AdminRole && !sp.Public && sp.UserID != user.ID {
+		writeOnzokuError(w, http.StatusForbidden, "forbidden")
+		return
+	}
+
+	tracks, err := s.store.SmartPlaylists.Evaluate(ctx, user.ID, sp, time.Now().UTC())
+	if err != nil {
+		writeOnzokuError(w, http.StatusInternalServerError, "failed to evaluate smart playlist")
+		return
+	}
+	trackIDs := make([]string, len(tracks))
+	for i, t := range tracks {
+		trackIDs[i] = t.ID
+	}
+
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		name = sp.Name
+	}
+	comment := req.Comment
+	if comment == "" {
+		comment = sp.Comment
+	}
+	isPublic := sp.Public
+	if req.Public != nil {
+		isPublic = *req.Public
+	}
+
+	plModel := &db.PlaylistModel{
+		ID:      subsonic.GenerateID(),
+		OwnerID: user.ID,
+		Name:    name,
+		Comment: comment,
+		Public:  isPublic,
+	}
+	if err := s.store.Playlists.CreatePlaylist(ctx, plModel, trackIDs); err != nil {
+		writeOnzokuError(w, http.StatusInternalServerError, "failed to create static playlist")
+		return
+	}
+	s.invalidatePlaylistCoverCache(plModel.ID)
+
+	created, err := s.store.Playlists.GetPlaylist(ctx, plModel.ID)
+	if err != nil || created == nil {
+		plModel.OwnerName = user.Username
+		plModel.SongCount = len(trackIDs)
+		created = plModel
+	}
+	plAPI := created.ToAPI()
+	if len(trackIDs) > 0 {
+		plAPI.CoverArt = "pl-" + plAPI.ID
+	}
+
+	writeOnzokuJSON(w, http.StatusCreated, map[string]any{
+		"playlist":  plAPI,
+		"songCount": len(trackIDs),
+		"sourceId":  sp.ID,
+	})
 }
 
 func (s *Server) onzokuSmartPlaylistGet(w http.ResponseWriter, r *http.Request, ctx context.Context, user *types.User) {
@@ -177,6 +294,10 @@ func (s *Server) onzokuSmartPlaylistUpsert(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	if req.MaxPerArtist != 0 {
+		req.Rules.MaxPerArtist = req.MaxPerArtist
+	}
+
 	sortBy, maxItems, err := db.ValidateSmartPlaylist(&req.Rules, req.SortBy, req.MaxItems)
 	if err != nil {
 		writeOnzokuError(w, http.StatusBadRequest, err.Error())
@@ -204,6 +325,7 @@ func (s *Server) onzokuSmartPlaylistUpsert(w http.ResponseWriter, r *http.Reques
 		existing.Rules = req.Rules
 		existing.SortBy = sortBy
 		existing.MaxItems = maxItems
+		existing.MaxPerArtist = req.Rules.MaxPerArtist
 
 		if err := s.store.SmartPlaylists.Update(ctx, existing); err != nil {
 			writeOnzokuError(w, http.StatusInternalServerError, "failed to update smart playlist")
@@ -221,14 +343,15 @@ func (s *Server) onzokuSmartPlaylistUpsert(w http.ResponseWriter, r *http.Reques
 	}
 
 	model := &db.SmartPlaylistModel{
-		ID:       subsonic.GenerateID(),
-		UserID:   user.ID,
-		Name:     req.Name,
-		Comment:  req.Comment,
-		Public:   req.Public,
-		Rules:    req.Rules,
-		SortBy:   sortBy,
-		MaxItems: maxItems,
+		ID:           subsonic.GenerateID(),
+		UserID:       user.ID,
+		Name:         req.Name,
+		Comment:      req.Comment,
+		Public:       req.Public,
+		Rules:        req.Rules,
+		SortBy:       sortBy,
+		MaxItems:     maxItems,
+		MaxPerArtist: req.Rules.MaxPerArtist,
 	}
 	if err := s.store.SmartPlaylists.Create(ctx, model); err != nil {
 		writeOnzokuError(w, http.StatusInternalServerError, "failed to create smart playlist")

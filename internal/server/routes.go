@@ -192,6 +192,8 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	view(mux, "/rest/onzoku/stats", s.authenticated(subsonic.PermNone, s.onzokuStatsHandler))
 	view(mux, "/rest/onzoku/smartPlaylist", s.authenticated(subsonic.PermPlaylist, s.onzokuSmartPlaylistHandler))
 	view(mux, "/rest/onzoku/smartPlaylist/preview", s.authenticated(subsonic.PermPlaylist, s.onzokuSmartPlaylistPreviewHandler))
+	view(mux, "/rest/onzoku/smartPlaylist/freeze", s.authenticated(subsonic.PermPlaylist, s.onzokuSmartPlaylistFreezeHandler))
+	view(mux, "/rest/onzoku/playlists/patch", s.authenticated(subsonic.PermPlaylist, s.onzokuPlaylistPatchHandler))
 	view(mux, "/rest/onzoku/playlist/export.m3u8", s.authenticated(subsonic.PermPlaylist, s.onzokuPlaylistExportM3U8Handler))
 	view(mux, "/rest/onzoku/playlist/import.m3u8", s.authenticated(subsonic.PermPlaylist, s.onzokuPlaylistImportM3U8Handler))
 
@@ -252,6 +254,12 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	view(mux, "/rest/onzoku/sonic/analyze", s.authenticated(subsonic.PermNone, s.sonicAnalyzeHandler))
 	view(mux, "/rest/onzoku/sonic/stop", s.authenticated(subsonic.PermAdmin, s.sonicStopHandler))
 	view(mux, "/rest/onzoku/sonic/radio", s.authenticated(subsonic.PermNone, s.sonicRadioHandler))
+	view(mux, "/rest/onzoku/sonic/mix", s.authenticated(subsonic.PermNone, s.sonicMixHandler))
+	view(mux, "/rest/onzoku/events", s.authenticated(subsonic.PermNone, s.onzokuUserEventsHandler))
+	view(mux, "/rest/onzoku/auth/login", http.HandlerFunc(s.onzokuSessionLoginHandler))
+	view(mux, "/rest/onzoku/auth/logout", http.HandlerFunc(s.onzokuSessionLogoutHandler))
+	mux.Handle("/api/auth/login", http.HandlerFunc(s.onzokuSessionLoginHandler))
+	mux.Handle("/api/auth/logout", http.HandlerFunc(s.onzokuSessionLogoutHandler))
 
 	// Wave 2B: Webhooks
 	view(mux, "/rest/onzokuWebhooks", s.authenticated(subsonic.PermAdmin, s.onzokuWebhooksHandler))
