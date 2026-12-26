@@ -298,7 +298,7 @@ func extractAndVerify(ctx context.Context, bundlePath, tmpDir string, opts Verif
 
 		// Reject symlinks, hardlinks, and special device/FIFO entries immediately.
 		switch hdr.Typeflag {
-		case tar.TypeReg, tar.TypeRegA:
+		case tar.TypeReg:
 			// allowed
 		case tar.TypeDir:
 			if _, err := sanitizeArchivePath(hdr.Name); err != nil {

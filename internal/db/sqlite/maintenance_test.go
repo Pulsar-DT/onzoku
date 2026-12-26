@@ -96,10 +96,9 @@ func TestApplyCreatesPreMigrationSnapshotOnExistingDB(t *testing.T) {
 
 	// Simulate a pending migration by removing the latest migration record
 	// (029_scrobbles_track_index.sql uses CREATE INDEX IF NOT EXISTS, so re-running is safe).
-	var latest string
 	// Pick an idempotent migration (CREATE INDEX IF NOT EXISTS) to re-apply so
 	// future non-idempotent ALTER TABLE migrations never break this test.
-	latest = "029_scrobbles_track_index.sql"
+	latest := "029_scrobbles_track_index.sql"
 	if _, err := db.Exec(`DELETE FROM schema_migrations WHERE filename = ?`, latest); err != nil {
 		t.Fatalf("delete migration record %s: %v", latest, err)
 	}

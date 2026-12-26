@@ -58,17 +58,6 @@ func (s *Server) emitUserEvent(userID, eventType string, payload any) {
 	}
 }
 
-// emitBroadcastUserEvent publishes a server-wide event (e.g. scan.completed)
-// to all active user event streams.
-func (s *Server) emitBroadcastUserEvent(eventType string, payload any) {
-	if s == nil || eventType == "" {
-		return
-	}
-	if hub := s.userEvents(); hub != nil {
-		hub.Broadcast(eventType, payload)
-	}
-}
-
 func parseLastEventID(r *http.Request) uint64 {
 	raw := strings.TrimSpace(r.Header.Get("Last-Event-ID"))
 	if raw == "" {

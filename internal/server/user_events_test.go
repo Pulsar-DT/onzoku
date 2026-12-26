@@ -286,7 +286,7 @@ func TestUserEventsSSEHTTPStreaming(t *testing.T) {
 	if err != nil {
 		t.Fatalf("POST request failed: %v", err)
 	}
-	postResp.Body.Close()
+	_ = postResp.Body.Close()
 	if postResp.StatusCode != http.StatusMethodNotAllowed {
 		t.Fatalf("expected 405 on POST, got %d", postResp.StatusCode)
 	}
@@ -301,7 +301,7 @@ func TestUserEventsSSEHTTPStreaming(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SSE request failed: %v", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 OK, got %d", resp.StatusCode)
@@ -362,7 +362,7 @@ func TestUserEventsSSEHTTPStreaming(t *testing.T) {
 
 	// Cancel client context and verify clean disconnect unsubscribes.
 	cancel()
-	resp.Body.Close()
+	_ = resp.Body.Close()
 
 	waitUntil := time.Now().Add(2 * time.Second)
 	for srv.userEvents().SubscriberCount(userAID) != 0 && time.Now().Before(waitUntil) {
@@ -386,7 +386,7 @@ func TestUserEventsSSEHTTPStreaming(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SSE reconnect failed: %v", err)
 	}
-	defer resp2.Body.Close()
+	defer func() { _ = resp2.Body.Close() }()
 
 	reader2 := bufio.NewReader(resp2.Body)
 	if f := readSSEFrame(t, reader2); f.Comment != "connected" {

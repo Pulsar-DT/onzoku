@@ -346,10 +346,6 @@ func (w *Watcher) libraryIDForPath(path string) (int, bool) {
 	return bestID, bestLen >= 0
 }
 
-func (w *Watcher) schedule(libraryID int) {
-	w.scheduleDir(libraryID, "")
-}
-
 func (w *Watcher) recordDirtyDirLocked(wt *watchTimer, dir string) {
 	if wt.overflow {
 		return

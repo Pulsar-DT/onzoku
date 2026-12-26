@@ -1401,10 +1401,6 @@ func splitCommaValues(vals []string) []string {
 	return out
 }
 
-func (s *Server) applyPlaylistAllowedUserDeltas(ctx context.Context, pl *db.PlaylistModel, toAdd, toRemove []string) int {
-	return s.applyPlaylistAllowedUserDeltasWithRole(ctx, pl, toAdd, toRemove, "")
-}
-
 func (s *Server) applyPlaylistAllowedUserDeltasWithRole(ctx context.Context, pl *db.PlaylistModel, toAdd, toRemove []string, rawRole string) int {
 	explicitRole := strings.TrimSpace(rawRole)
 	var normRole string

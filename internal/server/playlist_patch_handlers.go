@@ -143,7 +143,7 @@ func applyPlaylistPatchOps(current []string, ops []playlistPatchOp) ([]string, e
 			result = slices.Insert(result, insertIdx, trackID)
 
 		case "remove":
-			removeIdx := -1
+			var removeIdx int
 			if rawOp.Index != nil && *rawOp.Index >= 0 && *rawOp.Index < len(result) && result[*rawOp.Index] == trackID {
 				removeIdx = *rawOp.Index
 			} else {
@@ -326,10 +326,7 @@ func (s *Server) onzokuPlaylistPatchHandler(w http.ResponseWriter, r *http.Reque
 		currentRevision := computePlaylistRevision(pl.UpdatedAt, currentTrackIDs)
 
 		// Optimistic concurrency checks.
-		conflict := false
-		if expectedRev != "" && expectedRev != currentRevision {
-			conflict = true
-		}
+		conflict := expectedRev != "" && expectedRev != currentRevision
 		if !conflict && expectedUpdatedAt != "" {
 			matched, valid := matchesExpectedUpdatedAt(expectedUpdatedAt, pl.UpdatedAt)
 			if !valid {

@@ -528,7 +528,7 @@ func (s *Server) serveShareSPAWithOG(w http.ResponseWriter, r *http.Request, sha
 
 	sh, err := s.store.Interactions.GetShare(r.Context(), shareID)
 	var tracks []*db.TrackModel
-	if err == nil && sh != nil && !(sh.Expires.Valid && sh.Expires.Time.Before(time.Now())) && sh.Password == "" {
+	if err == nil && sh != nil && (!sh.Expires.Valid || !sh.Expires.Time.Before(time.Now())) && sh.Password == "" {
 		tracks = s.loadShareTracks(r.Context(), sh)
 	}
 	var activeShare *db.ShareModel

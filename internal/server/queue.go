@@ -199,7 +199,7 @@ func hydratePlayQueueFromDB(store *db.Store, userID string) (*types.PlayQueue, b
 
 	currentID := row.CurrentID
 	currentIndex := remappedIndex
-	if !(currentIndex >= 0 && currentIndex < len(entries) && (currentID == "" || entries[currentIndex].ID == currentID)) {
+	if currentIndex < 0 || currentIndex >= len(entries) || (currentID != "" && entries[currentIndex].ID != currentID) {
 		found := false
 		if currentID != "" {
 			for i, entry := range entries {

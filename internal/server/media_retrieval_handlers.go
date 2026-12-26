@@ -635,10 +635,6 @@ func coverFileFingerprint(path string) (string, error) {
 	return fmt.Sprintf("%d:%d", fi.ModTime().UnixNano(), fi.Size()), nil
 }
 
-func writeCoverBytes(w http.ResponseWriter, r *http.Request, data []byte, cacheStatus string) {
-	writeCoverBytesWithETag(w, r, data, cacheStatus, "")
-}
-
 func writeCoverBytesWithETag(w http.ResponseWriter, r *http.Request, data []byte, cacheStatus, etag string) {
 	if etag == "" && len(data) > 0 {
 		etag = coverBytesETag(data)
