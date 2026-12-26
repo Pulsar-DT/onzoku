@@ -2,6 +2,10 @@ package server
 
 import (
 	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -10,6 +14,7 @@ import (
 	"time"
 
 	"github.com/pulsar-dt/onzoku/internal/db"
+	"github.com/pulsar-dt/onzoku/internal/integrations"
 	"github.com/pulsar-dt/onzoku/internal/subsonic"
 	"github.com/pulsar-dt/onzoku/internal/types"
 )
@@ -472,4 +477,486 @@ func (s *Server) listenBrainzUnlinkHandler(w http.ResponseWriter, r *http.Reques
 	dropped, _ := s.store.Integrations.DropOutboxService(ctx, target.ID, db.OutboxServiceListenBrainz)
 	s.log.Info("listenbrainz unlink", "user", target.ID, "pendingDropped", dropped)
 	s.respondOK(w, r)
+}
+
+type scrobbleTargetAPIView struct {
+	ID                string    `json:"id"`
+	Name              string    `json:"name"`
+	BaseURL           string    `json:"baseUrl"`
+	Username          string    `json:"username,omitempty"`
+	HasToken          bool      `json:"hasToken"`
+	Enabled           bool      `json:"enabled"`
+	ScrobbleEnabled   bool      `json:"scrobbleEnabled"`
+	NowPlayingEnabled bool      `json:"nowPlayingEnabled"`
+	LoveEnabled       bool      `json:"loveEnabled"`
+	CreatedAt         time.Time `json:"createdAt"`
+	UpdatedAt         time.Time `json:"updatedAt"`
+}
+
+func toScrobbleTargetAPIView(t *db.ScrobbleTarget) scrobbleTargetAPIView {
+	return scrobbleTargetAPIView{
+		ID:                t.ID,
+		Name:              t.Name,
+		BaseURL:           t.BaseURL,
+		Username:          t.Username,
+		HasToken:          t.Token != "",
+		Enabled:           t.Enabled,
+		ScrobbleEnabled:   t.ScrobbleEnabled,
+		NowPlayingEnabled: t.NowPlayingEnabled,
+		LoveEnabled:       t.LoveEnabled,
+		CreatedAt:         t.CreatedAt,
+		UpdatedAt:         t.UpdatedAt,
+	}
+}
+
+type scrobbleTargetPayload struct {
+	ID                string  `json:"id"`
+	Action            string  `json:"action"`
+	Name              *string `json:"name"`
+	BaseURL           string  `json:"baseUrl"`
+	Token             *string `json:"token"`
+	Enabled           *bool   `json:"enabled"`
+	ScrobbleEnabled   *bool   `json:"scrobbleEnabled"`
+	NowPlayingEnabled *bool   `json:"nowPlayingEnabled"`
+	LoveEnabled       *bool   `json:"loveEnabled"`
+	Verify            *bool   `json:"verify"`
+}
+
+func parseScrobbleTargetPayload(r *http.Request) (scrobbleTargetPayload, error) {
+	var p scrobbleTargetPayload
+	ct := strings.ToLower(r.Header.Get("Content-Type"))
+	if strings.Contains(ct, "application/json") && r.Body != nil {
+		dec := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 1<<20))
+		if err := dec.Decode(&p); err != nil && !errors.Is(err, io.EOF) {
+			return p, err
+		}
+	}
+	if p.ID == "" {
+		p.ID = strings.TrimSpace(r.FormValue("id"))
+	}
+	if p.Action == "" {
+		p.Action = strings.TrimSpace(r.FormValue("action"))
+	}
+	if p.Name == nil {
+		if _, ok := r.Form["name"]; ok {
+			v := strings.TrimSpace(r.FormValue("name"))
+			p.Name = &v
+		}
+	}
+	if p.BaseURL == "" {
+		p.BaseURL = strings.TrimSpace(r.FormValue("baseUrl"))
+	}
+	if p.Token == nil {
+		if _, ok := r.Form["token"]; ok {
+			v := strings.TrimSpace(r.FormValue("token"))
+			p.Token = &v
+		}
+	}
+	parseOptBool := func(key string, dst **bool) error {
+		if *dst != nil {
+			return nil
+		}
+		if raw := strings.TrimSpace(r.FormValue(key)); raw != "" {
+			b, err := strconv.ParseBool(raw)
+			if err != nil {
+				return err
+			}
+			*dst = &b
+		}
+		return nil
+	}
+	if err := parseOptBool("enabled", &p.Enabled); err != nil {
+		return p, err
+	}
+	if err := parseOptBool("scrobbleEnabled", &p.ScrobbleEnabled); err != nil {
+		return p, err
+	}
+	if err := parseOptBool("nowPlayingEnabled", &p.NowPlayingEnabled); err != nil {
+		return p, err
+	}
+	if err := parseOptBool("loveEnabled", &p.LoveEnabled); err != nil {
+		return p, err
+	}
+	if err := parseOptBool("verify", &p.Verify); err != nil {
+		return p, err
+	}
+	return p, nil
+}
+
+func newScrobbleTargetID() string {
+	var b [6]byte
+	_, _ = rand.Read(b[:])
+	return "st-" + hex.EncodeToString(b[:])
+}
+
+func (s *Server) scrobbleTargetsRepo() *db.ScrobbleTargetsRepo {
+	repo, _ := db.NewScrobbleTargetsRepo(s.store.DB())
+	return repo
+}
+
+func (s *Server) scrobbleTargetsAllowPrivate() bool {
+	return s.config != nil && s.config.WebhooksAllowPrivate
+}
+
+// onzokuScrobbleTargetsHandler manages per-user ListenBrainz-compatible scrobble targets
+// (official ListenBrainz, Maloja, Koito, Libre.fm LB-compat, self-hosted LB instances, etc.).
+// Supports RESTful routes (/rest/onzoku/integrations/scrobbleTargets[/{id}[/test]]) and
+// action-parameter Subsonic-style calls (action=list|add|update|delete|test).
+func (s *Server) onzokuScrobbleTargetsHandler(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	targetUser, code := s.onzokuResolveUser(ctx, r.Form.Get("user"))
+	if code != 0 {
+		s.respondError(w, r, subsonic.NewError(code))
+		return
+	}
+
+	pathID := ""
+	isTestSubroute := false
+	const prefix = "/rest/onzoku/integrations/scrobbleTargets/"
+	if strings.HasPrefix(r.URL.Path, prefix) {
+		rest := strings.Trim(strings.TrimPrefix(r.URL.Path, prefix), "/")
+		if rest != "" {
+			parts := strings.Split(rest, "/")
+			pathID = parts[0]
+			if len(parts) > 1 && parts[1] == "test" {
+				isTestSubroute = true
+			}
+		}
+	}
+
+	if isTestSubroute {
+		s.handleScrobbleTargetTest(w, r, targetUser.ID, pathID)
+		return
+	}
+
+	action := strings.ToLower(strings.TrimSpace(r.FormValue("action")))
+	switch {
+	case (r.Method == http.MethodGet && action == "") || action == "list":
+		s.handleScrobbleTargetListOrGet(w, r, targetUser.ID, pathID)
+	case r.Method == http.MethodDelete || action == "delete":
+		s.handleScrobbleTargetDelete(w, r, targetUser.ID, pathID)
+	case action == "test":
+		s.handleScrobbleTargetTest(w, r, targetUser.ID, pathID)
+	case r.Method == http.MethodPut || r.Method == http.MethodPatch || action == "update":
+		s.handleScrobbleTargetUpdate(w, r, targetUser.ID, pathID)
+	case r.Method == http.MethodPost || action == "add" || action == "create":
+		s.handleScrobbleTargetCreate(w, r, targetUser.ID)
+	default:
+		writeOnzokuError(w, http.StatusMethodNotAllowed, "method not allowed")
+	}
+}
+
+func (s *Server) handleScrobbleTargetListOrGet(w http.ResponseWriter, r *http.Request, userID, pathID string) {
+	ctx := r.Context()
+	repo := s.scrobbleTargetsRepo()
+	id := pathID
+	if id == "" {
+		id = strings.TrimSpace(r.FormValue("id"))
+	}
+	if id != "" {
+		t, err := repo.Get(ctx, userID, id)
+		if err != nil {
+			writeOnzokuError(w, http.StatusInternalServerError, "failed to load scrobble target")
+			return
+		}
+		if t == nil {
+			writeOnzokuError(w, http.StatusNotFound, "scrobble target not found")
+			return
+		}
+		writeOnzokuJSON(w, http.StatusOK, map[string]any{
+			"target": toScrobbleTargetAPIView(t),
+		})
+		return
+	}
+	list, err := repo.ListByUser(ctx, userID)
+	if err != nil {
+		writeOnzokuError(w, http.StatusInternalServerError, "failed to list scrobble targets")
+		return
+	}
+	views := make([]scrobbleTargetAPIView, 0, len(list))
+	for _, t := range list {
+		views = append(views, toScrobbleTargetAPIView(t))
+	}
+	writeOnzokuJSON(w, http.StatusOK, map[string]any{
+		"targets": views,
+	})
+}
+
+func (s *Server) handleScrobbleTargetCreate(w http.ResponseWriter, r *http.Request, userID string) {
+	ctx := r.Context()
+	p, err := parseScrobbleTargetPayload(r)
+	if err != nil {
+		writeOnzokuError(w, http.StatusBadRequest, "invalid request payload")
+		return
+	}
+	allowPrivate := s.scrobbleTargetsAllowPrivate()
+	normalizedURL, err := integrations.ValidateScrobbleTargetURL(p.BaseURL, allowPrivate)
+	if err != nil {
+		writeOnzokuError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	rawToken := ""
+	if p.Token != nil {
+		rawToken = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(*p.Token), "Token "))
+	}
+	if rawToken == "" {
+		writeOnzokuError(w, http.StatusBadRequest, "scrobble target token is required")
+		return
+	}
+
+	verify := true
+	if p.Verify != nil {
+		verify = *p.Verify
+	}
+	username := ""
+	if verify {
+		res, err := integrations.TestScrobbleTarget(ctx, normalizedURL, rawToken, allowPrivate)
+		if err != nil {
+			writeOnzokuError(w, http.StatusBadRequest, "scrobble target verification failed: "+err.Error())
+			return
+		}
+		username = res.Username
+	}
+
+	encToken, err := integrations.EncryptScrobbleToken(rawToken)
+	if err != nil {
+		writeOnzokuError(w, http.StatusInternalServerError, "failed to encrypt scrobble target token")
+		return
+	}
+
+	name := ""
+	if p.Name != nil {
+		name = strings.TrimSpace(*p.Name)
+	}
+	if name == "" {
+		name = normalizedURL
+	}
+	enabled := true
+	if p.Enabled != nil {
+		enabled = *p.Enabled
+	}
+	scrobbleEnabled := true
+	if p.ScrobbleEnabled != nil {
+		scrobbleEnabled = *p.ScrobbleEnabled
+	}
+	nowPlayingEnabled := true
+	if p.NowPlayingEnabled != nil {
+		nowPlayingEnabled = *p.NowPlayingEnabled
+	}
+	loveEnabled := true
+	if p.LoveEnabled != nil {
+		loveEnabled = *p.LoveEnabled
+	}
+
+	target := &db.ScrobbleTarget{
+		ID:                newScrobbleTargetID(),
+		UserID:            userID,
+		Name:              name,
+		BaseURL:           normalizedURL,
+		Token:             encToken,
+		Username:          username,
+		Enabled:           enabled,
+		ScrobbleEnabled:   scrobbleEnabled,
+		NowPlayingEnabled: nowPlayingEnabled,
+		LoveEnabled:       loveEnabled,
+	}
+	if err := s.scrobbleTargetsRepo().Create(ctx, target); err != nil {
+		writeOnzokuError(w, http.StatusInternalServerError, "failed to create scrobble target")
+		return
+	}
+	s.log.Info("scrobble target added", "user", userID, "target", target.ID, "baseUrl", target.BaseURL)
+	writeOnzokuJSON(w, http.StatusCreated, map[string]any{
+		"target": toScrobbleTargetAPIView(target),
+	})
+}
+
+func (s *Server) handleScrobbleTargetUpdate(w http.ResponseWriter, r *http.Request, userID, pathID string) {
+	ctx := r.Context()
+	p, err := parseScrobbleTargetPayload(r)
+	if err != nil {
+		writeOnzokuError(w, http.StatusBadRequest, "invalid request payload")
+		return
+	}
+	id := pathID
+	if id == "" {
+		id = p.ID
+	}
+	if id == "" {
+		writeOnzokuError(w, http.StatusBadRequest, "scrobble target id is required")
+		return
+	}
+
+	repo := s.scrobbleTargetsRepo()
+	existing, err := repo.Get(ctx, userID, id)
+	if err != nil {
+		writeOnzokuError(w, http.StatusInternalServerError, "failed to load scrobble target")
+		return
+	}
+	if existing == nil {
+		writeOnzokuError(w, http.StatusNotFound, "scrobble target not found")
+		return
+	}
+
+	allowPrivate := s.scrobbleTargetsAllowPrivate()
+	endpointChanged := false
+	rawToken := ""
+
+	if p.BaseURL != "" {
+		normalizedURL, err := integrations.ValidateScrobbleTargetURL(p.BaseURL, allowPrivate)
+		if err != nil {
+			writeOnzokuError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if normalizedURL != existing.BaseURL {
+			existing.BaseURL = normalizedURL
+			endpointChanged = true
+		}
+	}
+	if p.Name != nil {
+		existing.Name = strings.TrimSpace(*p.Name)
+	}
+	if p.Token != nil {
+		tok := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(*p.Token), "Token "))
+		if tok != "" {
+			rawToken = tok
+			endpointChanged = true
+		}
+	}
+	if p.Enabled != nil {
+		existing.Enabled = *p.Enabled
+	}
+	if p.ScrobbleEnabled != nil {
+		existing.ScrobbleEnabled = *p.ScrobbleEnabled
+	}
+	if p.NowPlayingEnabled != nil {
+		existing.NowPlayingEnabled = *p.NowPlayingEnabled
+	}
+	if p.LoveEnabled != nil {
+		existing.LoveEnabled = *p.LoveEnabled
+	}
+
+	shouldVerify := (p.Verify != nil && *p.Verify) || (endpointChanged && (p.Verify == nil || *p.Verify))
+	if shouldVerify {
+		verifyTok := rawToken
+		if verifyTok == "" {
+			dec, err := integrations.DecryptScrobbleToken(existing.Token)
+			if err != nil {
+				writeOnzokuError(w, http.StatusInternalServerError, "failed to decrypt stored scrobble target token")
+				return
+			}
+			verifyTok = dec
+		}
+		res, err := integrations.TestScrobbleTarget(ctx, existing.BaseURL, verifyTok, allowPrivate)
+		if err != nil {
+			writeOnzokuError(w, http.StatusBadRequest, "scrobble target verification failed: "+err.Error())
+			return
+		}
+		existing.Username = res.Username
+	}
+
+	if rawToken != "" {
+		enc, err := integrations.EncryptScrobbleToken(rawToken)
+		if err != nil {
+			writeOnzokuError(w, http.StatusInternalServerError, "failed to encrypt scrobble target token")
+			return
+		}
+		existing.Token = enc
+	}
+
+	if err := repo.Update(ctx, existing); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeOnzokuError(w, http.StatusNotFound, "scrobble target not found")
+			return
+		}
+		writeOnzokuError(w, http.StatusInternalServerError, "failed to update scrobble target")
+		return
+	}
+	writeOnzokuJSON(w, http.StatusOK, map[string]any{
+		"target": toScrobbleTargetAPIView(existing),
+	})
+}
+
+func (s *Server) handleScrobbleTargetDelete(w http.ResponseWriter, r *http.Request, userID, pathID string) {
+	ctx := r.Context()
+	p, _ := parseScrobbleTargetPayload(r)
+	id := pathID
+	if id == "" {
+		id = p.ID
+	}
+	if id == "" {
+		writeOnzokuError(w, http.StatusBadRequest, "scrobble target id is required")
+		return
+	}
+	if err := s.scrobbleTargetsRepo().Delete(ctx, userID, id); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeOnzokuError(w, http.StatusNotFound, "scrobble target not found")
+			return
+		}
+		writeOnzokuError(w, http.StatusInternalServerError, "failed to delete scrobble target")
+		return
+	}
+	dropped, _ := s.store.Integrations.DropOutboxService(ctx, userID, db.OutboxServiceForTarget(id))
+	s.log.Info("scrobble target deleted", "user", userID, "target", id, "pendingDropped", dropped)
+	writeOnzokuJSON(w, http.StatusOK, map[string]any{
+		"deleted":        true,
+		"id":             id,
+		"pendingDropped": dropped,
+	})
+}
+
+func (s *Server) handleScrobbleTargetTest(w http.ResponseWriter, r *http.Request, userID, pathID string) {
+	ctx := r.Context()
+	p, err := parseScrobbleTargetPayload(r)
+	if err != nil {
+		writeOnzokuError(w, http.StatusBadRequest, "invalid request payload")
+		return
+	}
+	id := pathID
+	if id == "" {
+		id = p.ID
+	}
+
+	baseURL := p.BaseURL
+	token := ""
+	if p.Token != nil {
+		token = strings.TrimSpace(*p.Token)
+	}
+
+	if id != "" {
+		existing, err := s.scrobbleTargetsRepo().Get(ctx, userID, id)
+		if err != nil {
+			writeOnzokuError(w, http.StatusInternalServerError, "failed to load scrobble target")
+			return
+		}
+		if existing == nil {
+			writeOnzokuError(w, http.StatusNotFound, "scrobble target not found")
+			return
+		}
+		if baseURL == "" {
+			baseURL = existing.BaseURL
+		}
+		if token == "" {
+			dec, err := integrations.DecryptScrobbleToken(existing.Token)
+			if err != nil {
+				writeOnzokuError(w, http.StatusInternalServerError, "failed to decrypt scrobble target token")
+				return
+			}
+			token = dec
+		}
+	}
+
+	res, err := integrations.TestScrobbleTarget(ctx, baseURL, token, s.scrobbleTargetsAllowPrivate())
+	if err != nil {
+		status := http.StatusBadGateway
+		if errors.Is(err, integrations.ErrScrobbleTargetSSRFBlocked) || strings.Contains(err.Error(), "baseUrl") || strings.Contains(err.Error(), "token is required") {
+			status = http.StatusBadRequest
+		}
+		writeOnzokuError(w, status, err.Error())
+		return
+	}
+	writeOnzokuJSON(w, http.StatusOK, map[string]any{
+		"ok":        true,
+		"username":  res.Username,
+		"latencyMs": res.LatencyMS,
+	})
 }

@@ -93,6 +93,8 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	view(mux, "/rest/onzoku/integrations/listenBrainz/link", s.authenticated(subsonic.PermNone, s.listenBrainzLinkHandler))
 	view(mux, "/rest/onzoku/integrations/listenBrainz/unlink", s.authenticated(subsonic.PermNone, s.listenBrainzUnlinkHandler))
 	view(mux, "/rest/onzoku/integrations/listenBrainz/sync", s.authenticated(subsonic.PermNone, s.listenBrainzSyncHandler))
+	view(mux, "/rest/onzoku/integrations/scrobbleTargets", s.authenticated(subsonic.PermNone, s.onzokuScrobbleTargetsHandler))
+	mux.Handle("/rest/onzoku/integrations/scrobbleTargets/", s.authenticated(subsonic.PermNone, s.onzokuScrobbleTargetsHandler))
 	view(mux, "/rest/onzoku/integrations/musicBrainz/artistInfo", s.authenticated(subsonic.PermNone, s.musicBrainzArtistInfoHandler))
 	view(mux, "/rest/onzoku/integrations/musicBrainz/albumInfo", s.authenticated(subsonic.PermNone, s.musicBrainzAlbumInfoHandler))
 
@@ -115,6 +117,9 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	view(mux, "/rest/deletePodcastChannel.view", s.authenticated(subsonic.PermPodcast, s.deletePodcastChannelHandler))
 	view(mux, "/rest/deletePodcastEpisode.view", s.authenticated(subsonic.PermPodcast, s.deletePodcastEpisodeHandler))
 	view(mux, "/rest/downloadPodcastEpisode.view", s.authenticated(subsonic.PermPodcast, s.downloadPodcastEpisodeHandler))
+	view(mux, "/rest/onzoku/podcasts/opml/export", s.authenticated(subsonic.PermPodcast, s.onzokuPodcastOPMLExportHandler))
+	view(mux, "/rest/onzoku/podcasts/opml/import", s.authenticated(subsonic.PermPodcast, s.onzokuPodcastOPMLImportHandler))
+	view(mux, "/rest/onzoku/podcasts/channel/config", s.authenticated(subsonic.PermPodcast, s.onzokuPodcastChannelConfigHandler))
 
 	view(mux, "/rest/jukeboxControl.view", s.authenticated(subsonic.PermJukebox, s.jukeboxControlHandler))
 
@@ -172,6 +177,8 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	view(mux, "/rest/onzoku/admin/users/reset-link", s.authenticated(subsonic.PermAdmin, s.onzokuAdminUserResetLinkHandler))
 	view(mux, "/rest/onzokuAdminBackup", s.authenticated(subsonic.PermAdmin, s.onzokuAdminBackupHandler))
 	mux.Handle("/api/admin/backup", s.authenticated(subsonic.PermAdmin, s.onzokuAdminBackupHandler))
+	view(mux, "/rest/onzoku/admin/backup/bundle", s.authenticated(subsonic.PermAdmin, s.onzokuAdminBackupBundleHandler))
+	mux.Handle("/api/admin/backup/bundle", s.authenticated(subsonic.PermAdmin, s.onzokuAdminBackupBundleHandler))
 	view(mux, "/rest/onzoku/invite/info", http.HandlerFunc(s.onzokuInviteInfoHandler))
 	view(mux, "/rest/onzoku/invite/accept", http.HandlerFunc(s.onzokuInviteAcceptHandler))
 	mux.Handle("/invite/", http.HandlerFunc(s.invitePageHandler))
@@ -244,6 +251,7 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	view(mux, "/rest/onzoku/sonic/config", s.authenticated(subsonic.PermAdmin, s.sonicConfigHandler))
 	view(mux, "/rest/onzoku/sonic/analyze", s.authenticated(subsonic.PermNone, s.sonicAnalyzeHandler))
 	view(mux, "/rest/onzoku/sonic/stop", s.authenticated(subsonic.PermAdmin, s.sonicStopHandler))
+	view(mux, "/rest/onzoku/sonic/radio", s.authenticated(subsonic.PermNone, s.sonicRadioHandler))
 
 	// Wave 2B: Webhooks
 	view(mux, "/rest/onzokuWebhooks", s.authenticated(subsonic.PermAdmin, s.onzokuWebhooksHandler))

@@ -1005,6 +1005,7 @@ func (s *Server) onzokuSessionsGuestLyricsHandler(w http.ResponseWriter, r *http
 		writeSessionError(w, errSessionNotFound)
 		return
 	}
+	s.ensureTrackLyrics(ctx, ownerModel.ID, track)
 
 	enhanced := strings.EqualFold(strings.TrimSpace(q.Get("enhanced")), "true")
 	structured := make([]types.StructuredLyrics, 0)
@@ -1162,10 +1163,11 @@ func (s *Server) onzokuSessionsPeerLyricsHandler(w http.ResponseWriter, r *http.
 		writeOnzokuError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	_, _, _, track, ok := s.validatePeerTrackRequest(w, r)
+	_, _, ownerModel, track, ok := s.validatePeerTrackRequest(w, r)
 	if !ok {
 		return
 	}
+	s.ensureTrackLyrics(r.Context(), ownerModel.ID, track)
 	enhanced := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("enhanced")), "true")
 	structured := make([]types.StructuredLyrics, 0)
 	if text, file, ttml, src := s.resolveLyrics(r.Context(), track.Artist, track.Title, track.Album, track, enhanced, false); text != "" {

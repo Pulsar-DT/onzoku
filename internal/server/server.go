@@ -2,7 +2,9 @@ package server
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -310,21 +312,49 @@ func (s *Server) Init() (err error) {
 		return err
 	}
 	if len(users) == 0 {
-		pass, err := subsonic.EncryptPassword("password")
+		adminUser := ""
+		adminPass := ""
+		if s.config != nil {
+			adminUser = strings.TrimSpace(s.config.AdminUser)
+			adminPass = s.config.AdminPassword
+		}
+		if adminUser == "" {
+			adminUser = strings.TrimSpace(os.Getenv("ONZOKU_ADMIN_USER"))
+		}
+		if adminUser == "" {
+			adminUser = "admin"
+		}
+		if !isValidNewUsername(adminUser) {
+			return fmt.Errorf("invalid initial admin username %q", adminUser)
+		}
+		if adminPass == "" {
+			adminPass = os.Getenv("ONZOKU_ADMIN_PASSWORD")
+		}
+		generated := false
+		if adminPass == "" {
+			var genErr error
+			adminPass, genErr = generateInitialAdminPassword()
+			if genErr != nil {
+				return fmt.Errorf("generate initial admin password: %w", genErr)
+			}
+			generated = true
+		}
+		pass, err := subsonic.EncryptPassword(adminPass)
 		if err != nil {
 			return err
 		}
+		now := time.Now()
 		err = s.store.Users.CreateUser(
 			context.Background(),
 			&db.UserModel{
 				ID:                  subsonic.GenerateID(),
-				UserName:            "admin",
-				Name:                "admin",
+				UserName:            adminUser,
+				Name:                adminUser,
 				Email:               "",
 				Password:            pass,
 				LdapAuthenticated:   false,
-				LastLoginAt:         sql.NullTime{Time: time.Now(), Valid: true},
-				LastAccessAt:        sql.NullTime{Time: time.Now(), Valid: true},
+				LastLoginAt:         sql.NullTime{Time: now, Valid: true},
+				LastAccessAt:        sql.NullTime{Time: now, Valid: true},
 				RoleAdmin:           true,
 				RoleSettings:        true,
 				RoleStream:          true,
@@ -338,15 +368,26 @@ func (s *Server) Init() (err error) {
 				RoleShare:           true,
 				RoleVideoConversion: true,
 				MaxBitRate:          0,
-				AvatarLastChanged:   sql.NullTime{Time: time.Now(), Valid: true},
-				CreatedAt:           time.Now(),
-				UpdatedAt:           time.Now(),
+				AvatarLastChanged:   sql.NullTime{Time: now, Valid: true},
+				CreatedAt:           now,
+				UpdatedAt:           now,
 			},
 		)
 		if err != nil {
 			return err
 		}
-		s.log.Warn("no users found; created default admin user \"admin\" (password \"password\") — change it before exposing the server")
+		if generated {
+			s.log.Warn(
+				"no users found; created initial admin user with one-time generated password — save it now and change it after first login (it will not be logged again)",
+				"username", adminUser,
+				"password", adminPass,
+			)
+		} else {
+			s.log.Info(
+				"no users found; created initial admin user from configuration",
+				"username", adminUser,
+			)
+		}
 	}
 
 	if n, err := s.store.NormalizeRelativeLibraryPaths(context.Background()); err != nil {
@@ -469,6 +510,8 @@ func (s *Server) startIntegrations() {
 
 	s.outbox = integrations.NewOutboxWorker(
 		s.store.Integrations, s.listenBz, s.resolveTrackMeta, s.log.With("scope", "outbox"))
+	s.outbox.SetScrobbleTargets(s.store.ScrobbleTargets)
+	s.outbox.SetAllowPrivateTargets(s.config.WebhooksAllowPrivate)
 	s.outboxStop = make(chan struct{})
 	s.outboxWait.Add(1)
 	go func() {
@@ -494,6 +537,9 @@ func (s *Server) startIntegrations() {
 	s.podcastWorker = podcast.NewWorker(
 		s.store, s.scanner, s.config.DataDir, s.config.PodcastMaxMB, s.log.With("scope", "podcast"))
 	s.podcastWorker.SetRefreshInterval(s.config.PodcastRefreshInterval)
+	s.podcastWorker.OnEpisodesPruned = func(ids []string) {
+		s.finalizePodcastMediaCleanup(s.bgCtx, ids)
+	}
 	s.podcastWorker.OnEpisodeDownloaded = func(ep *db.PodcastEpisodeModel, trackID string) {
 		if s.webhooks != nil && ep != nil {
 			s.webhooks.Emit(webhooks.EventPodcastDownloaded, map[string]any{
@@ -600,6 +646,14 @@ func (s *Server) reconfigureWatcher(enabled bool, debounce time.Duration) {
 		}
 		if _, _, err := s.scanner.Trigger(s.bgCtx, libraryID); err != nil {
 			s.log.Debug("watch-triggered rescan", "libraryId", libraryID, "err", err)
+		}
+	})
+	w.SetOnTriggerDirs(func(libraryID int, dirs []string) {
+		if s.scanner == nil {
+			return
+		}
+		if _, _, err := s.scanner.TriggerDirs(s.bgCtx, libraryID, dirs); err != nil {
+			s.log.Debug("watch-triggered scoped rescan", "libraryId", libraryID, "dirs", len(dirs), "err", err)
 		}
 	})
 	if err := w.Start(); err != nil {
@@ -849,8 +903,16 @@ func (s *Server) Shutdown() {
 	})
 }
 
+func generateInitialAdminPassword() (string, error) {
+	var raw [18]byte // 144 bits -> 24 URL-safe base64 characters without padding
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(raw[:]), nil
+}
+
 func (s *Server) Router() http.Handler {
 	mux := http.NewServeMux()
 	s.registerRoutes(mux)
-	return s.accessLog(s.cors(mux))
+	return s.requestID(s.accessLog(s.recoverPanic(s.cors(mux))))
 }

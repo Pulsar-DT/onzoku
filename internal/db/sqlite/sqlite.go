@@ -3,8 +3,10 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"runtime"
 	"strings"
 	"sync"
@@ -18,6 +20,14 @@ const BatchDefault = 200
 
 // DefaultMaintenanceInterval is how often background WAL checkpoint + PRAGMA optimize runs.
 const DefaultMaintenanceInterval = 30 * time.Minute
+
+// DefaultWALTruncateThresholdBytes is the WAL file size (128 MiB) at which
+// periodic maintenance escalates from PASSIVE to TRUNCATE checkpointing.
+const DefaultWALTruncateThresholdBytes int64 = 128 * 1024 * 1024
+
+// DefaultQuickCheckInterval is how often periodic PRAGMA quick_check(1) runs
+// after the initial startup check.
+const DefaultQuickCheckInterval = 24 * time.Hour
 
 const onzokuDriverName = "sqlite3_onzoku"
 
@@ -122,51 +132,193 @@ func isMemoryPath(path string) bool {
 		strings.Contains(lower, "mode=memory")
 }
 
-// RunMaintenance performs a non-blocking passive WAL checkpoint and query planner optimization.
-func RunMaintenance(ctx context.Context, db *sql.DB) error {
+// mainDBPath returns the filesystem path of the "main" SQLite database, or ""
+// for in-memory / temporary databases.
+func mainDBPath(db *sql.DB) (string, error) {
+	rows, err := db.Query("PRAGMA database_list;")
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = rows.Close() }()
+
+	for rows.Next() {
+		var (
+			seq  int
+			name string
+			file string
+		)
+		if err := rows.Scan(&seq, &name, &file); err != nil {
+			return "", err
+		}
+		if name == "main" {
+			return strings.TrimSpace(file), nil
+		}
+	}
+	return "", rows.Err()
+}
+
+// WALSizeBytes returns the current size in bytes of the SQLite WAL file
+// associated with db, or 0 for in-memory databases or when no WAL file exists.
+func WALSizeBytes(db *sql.DB) (int64, error) {
+	if db == nil {
+		return 0, nil
+	}
+	dbPath, err := mainDBPath(db)
+	if err != nil {
+		return 0, err
+	}
+	if dbPath == "" || isMemoryPath(dbPath) {
+		return 0, nil
+	}
+	fi, err := os.Stat(dbPath + "-wal")
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	return fi.Size(), nil
+}
+
+// QuickCheck runs PRAGMA quick_check(1) to verify database structural integrity.
+// Returns nil when SQLite reports "ok", or an error describing any detected corruption.
+func QuickCheck(ctx context.Context, db *sql.DB) error {
 	if db == nil {
 		return nil
 	}
-	if _, err := db.ExecContext(ctx, "PRAGMA wal_checkpoint(PASSIVE);"); err != nil {
-		return fmt.Errorf("sqlite wal_checkpoint: %w", err)
+	var result string
+	if err := db.QueryRowContext(ctx, "PRAGMA quick_check(1);").Scan(&result); err != nil {
+		return fmt.Errorf("sqlite quick_check: %w", err)
 	}
-	if _, err := db.ExecContext(ctx, "PRAGMA optimize;"); err != nil {
-		return fmt.Errorf("sqlite optimize: %w", err)
+	if !strings.EqualFold(strings.TrimSpace(result), "ok") {
+		return fmt.Errorf("sqlite quick_check failed: %s", result)
 	}
 	return nil
 }
 
-// StartMaintenance launches a periodic background ticker that runs RunMaintenance on db
-// until the returned stop function is called. Safe to call stop multiple times.
+// CheckpointTruncate runs PRAGMA wal_checkpoint(TRUNCATE) to fold WAL frames
+// back into the main database file and truncate the WAL file to 0 bytes.
+func CheckpointTruncate(ctx context.Context, db *sql.DB) error {
+	if db == nil {
+		return nil
+	}
+	var busy, logFrames, checkpointed int
+	if err := db.QueryRowContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE);").Scan(&busy, &logFrames, &checkpointed); err != nil {
+		return fmt.Errorf("sqlite wal_checkpoint(TRUNCATE): %w", err)
+	}
+	return nil
+}
+
+// RunMaintenance performs a WAL checkpoint (escalating to TRUNCATE when the WAL
+// file exceeds DefaultWALTruncateThresholdBytes, otherwise PASSIVE) followed by
+// PRAGMA optimize.
+func RunMaintenance(ctx context.Context, db *sql.DB) error {
+	return runMaintenanceWithThreshold(ctx, db, DefaultWALTruncateThresholdBytes)
+}
+
+func runMaintenanceWithThreshold(ctx context.Context, db *sql.DB, walTruncateThreshold int64) error {
+	if db == nil {
+		return nil
+	}
+	if _, err := db.ExecContext(ctx, "PRAGMA optimize;"); err != nil {
+		return fmt.Errorf("sqlite optimize: %w", err)
+	}
+	walSize, _ := WALSizeBytes(db)
+	if walTruncateThreshold > 0 && walSize >= walTruncateThreshold {
+		if err := CheckpointTruncate(ctx, db); err != nil {
+			return err
+		}
+	} else {
+		if _, err := db.ExecContext(ctx, "PRAGMA wal_checkpoint(PASSIVE);"); err != nil {
+			return fmt.Errorf("sqlite wal_checkpoint: %w", err)
+		}
+	}
+	return nil
+}
+
+// RunShutdownMaintenance performs PRAGMA optimize followed by a clean TRUNCATE
+// WAL checkpoint before closing the database.
+func RunShutdownMaintenance(ctx context.Context, db *sql.DB) error {
+	if db == nil {
+		return nil
+	}
+	if _, err := db.ExecContext(ctx, "PRAGMA optimize;"); err != nil {
+		return fmt.Errorf("sqlite optimize: %w", err)
+	}
+	if err := CheckpointTruncate(ctx, db); err != nil {
+		return err
+	}
+	return nil
+}
+
+// StartMaintenance runs an immediate startup PRAGMA quick_check(1), then launches
+// a periodic background ticker that runs RunMaintenance (and daily quick_check)
+// until the returned stop function is called. Calling stop waits for the
+// background goroutine to exit and runs a final TRUNCATE WAL checkpoint and
+// PRAGMA optimize. Safe to call stop multiple times.
 func StartMaintenance(db *sql.DB, interval time.Duration, log *slog.Logger) func() {
-	if db == nil || interval <= 0 {
+	if db == nil {
 		return func() {}
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		ticker := time.NewTicker(interval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				mCtx, mCancel := context.WithTimeout(ctx, 30*time.Second)
-				err := RunMaintenance(mCtx, db)
-				mCancel()
-				if err != nil && ctx.Err() == nil && log != nil {
-					log.Warn("sqlite maintenance failed", "err", err)
+
+	// Startup integrity check.
+	startupCtx, startupCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	if err := QuickCheck(startupCtx, db); err != nil {
+		if log != nil {
+			log.Error("sqlite startup integrity check failed", "err", err)
+		}
+	} else if log != nil {
+		log.Debug("sqlite startup integrity check passed")
+	}
+	startupCancel()
+
+	var (
+		ctx    context.Context
+		cancel context.CancelFunc
+		done   chan struct{}
+	)
+	if interval > 0 {
+		ctx, cancel = context.WithCancel(context.Background())
+		done = make(chan struct{})
+		go func() {
+			defer close(done)
+			ticker := time.NewTicker(interval)
+			defer ticker.Stop()
+			lastQuickCheck := time.Now()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					mCtx, mCancel := context.WithTimeout(ctx, 30*time.Second)
+					err := RunMaintenance(mCtx, db)
+					if err != nil && ctx.Err() == nil && log != nil {
+						log.Warn("sqlite maintenance failed", "err", err)
+					}
+					if ctx.Err() == nil && time.Since(lastQuickCheck) >= DefaultQuickCheckInterval {
+						if qcErr := QuickCheck(mCtx, db); qcErr != nil && ctx.Err() == nil && log != nil {
+							log.Error("sqlite periodic integrity check failed", "err", qcErr)
+						}
+						lastQuickCheck = time.Now()
+					}
+					mCancel()
 				}
 			}
-		}
-	}()
+		}()
+	}
+
 	var once sync.Once
 	return func() {
 		once.Do(func() {
-			cancel()
-			<-done
+			if cancel != nil {
+				cancel()
+				<-done
+			}
+			sCtx, sCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer sCancel()
+			if err := RunShutdownMaintenance(sCtx, db); err != nil && !errors.Is(err, sql.ErrConnDone) && log != nil {
+				log.Warn("sqlite shutdown maintenance failed", "err", err)
+			}
 		})
 	}
 }

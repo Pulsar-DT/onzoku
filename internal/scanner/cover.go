@@ -66,7 +66,7 @@ func fileExists(path string) bool {
 	return err == nil && fi.Mode().IsRegular()
 }
 
-func (e *Engine) coversPhase(ctx context.Context, scanID int, dirtyAlbums map[string]bool) bool {
+func (e *Engine) coversPhase(ctx context.Context, scanID int, dirtyAlbums map[string]bool, hasDeletes bool) bool {
 	var ids []string
 	if dirtyAlbums == nil {
 		var err error
@@ -90,9 +90,18 @@ func (e *Engine) coversPhase(ctx context.Context, scanID int, dirtyAlbums map[st
 			e.log.Warn("covers: album", "album", id, "err", err)
 		}
 	}
-	if dirtyAlbums == nil || len(ids) > 0 {
+	if dirtyAlbums == nil {
 		e.cleanupOrphans(ctx)
 		e.setArtistCovers(ctx)
+	} else if len(ids) > 0 || hasDeletes {
+		if hasDeletes || len(ids) > dirtyAlbumFinalizeThreshold {
+			e.cleanupOrphans(ctx)
+		}
+		if len(ids) <= dirtyAlbumFinalizeThreshold {
+			e.setArtistCoversForAlbums(ctx, ids)
+		} else {
+			e.setArtistCovers(ctx)
+		}
 	}
 	return false
 }
@@ -511,6 +520,49 @@ func (e *Engine) setArtistCovers(ctx context.Context) {
 	for _, r := range rows {
 		if _, ok := best[r.ArtistID]; !ok {
 			best[r.ArtistID] = r.Cover
+		}
+	}
+	type coverUpdate struct {
+		id    string
+		cover string
+	}
+	var updates []coverUpdate
+	for id, cover := range best {
+		if fileExists(cover) {
+			updates = append(updates, coverUpdate{id: id, cover: cover})
+		}
+	}
+	if len(updates) == 0 {
+		return
+	}
+	for start := 0; start < len(updates); start += finalizeBatchSize {
+		end := start + finalizeBatchSize
+		if end > len(updates) {
+			end = len(updates)
+		}
+		chunk := updates[start:end]
+		e.writeMu.Lock()
+		_ = e.store.ExecTx(ctx, func(ts *db.Store) error {
+			for _, u := range chunk {
+				_ = ts.Scanner.SetArtistCover(ctx, u.id, u.cover)
+			}
+			return nil
+		})
+		e.writeMu.Unlock()
+	}
+}
+
+func (e *Engine) setArtistCoversForAlbums(ctx context.Context, albumIDs []string) {
+	best := map[string]string{}
+	for _, albumID := range albumIDs {
+		rows, err := e.store.Scanner.ArtistCoverModesForAlbum(ctx, albumID)
+		if err != nil {
+			continue
+		}
+		for _, r := range rows {
+			if _, ok := best[r.ArtistID]; !ok {
+				best[r.ArtistID] = r.Cover
+			}
 		}
 	}
 	type coverUpdate struct {

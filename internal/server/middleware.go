@@ -24,6 +24,8 @@ import (
 )
 
 type cachedAPIKeyAuth struct {
+	keyID     string
+	scopes    []string
 	user      *db.UserModel
 	expiresAt *time.Time
 }
@@ -749,6 +751,8 @@ func (s *Server) authenticated(requiredRole subsonic.Permission, next http.Handl
 		r = r.WithContext(ctx)
 
 		var user *db.UserModel
+		var apiKeyID string
+		var apiKeyScopes []string
 		proxyAuthenticated := false
 
 		if params.ApiKey != "" {
@@ -764,6 +768,8 @@ func (s *Server) authenticated(requiredRole subsonic.Permission, next http.Handl
 						return
 					}
 					user = entry.user
+					apiKeyID = entry.keyID
+					apiKeyScopes = entry.scopes
 				}
 			}
 
@@ -786,7 +792,13 @@ func (s *Server) authenticated(requiredRole subsonic.Permission, next http.Handl
 					return
 				}
 				user = u
-				entry := &cachedAPIKeyAuth{user: user}
+				apiKeyID = apiKey.ID
+				apiKeyScopes = parseStoredAPIKeyScopes(apiKey.Scopes)
+				entry := &cachedAPIKeyAuth{
+					keyID:  apiKeyID,
+					scopes: apiKeyScopes,
+					user:   user,
+				}
 				if apiKey.ExpiresAt.Valid {
 					exp := apiKey.ExpiresAt.Time
 					entry.expiresAt = &exp
@@ -860,6 +872,19 @@ func (s *Server) authenticated(requiredRole subsonic.Permission, next http.Handl
 			return
 		}
 
+		if params.ApiKey != "" {
+			allowedScopes := requiredScopesForRequest(r, requiredRole)
+			if !apiKeyHasAnyScope(apiKeyScopes, allowedScopes) {
+				s.respondError(w, r, &types.Error{
+					Code:    subsonic.ErrForbidden,
+					Message: "API key lacks required scope",
+					HelpURL: subsonic.HelpURL,
+				})
+				return
+			}
+			s.maybeUpdateAPIKeyLastUsed(apiKeyID, s.authClientIP(r))
+		}
+
 		if isMultipartUpload && r.Body != nil {
 			uploadMB := 0
 			if s.config != nil {
@@ -898,8 +923,8 @@ func (s *Server) cors(next http.Handler) http.Handler {
 		}
 		s.applyCORSOrigin(w, r)
 		h.Set("Access-Control-Allow-Methods", "GET, HEAD, POST, PUT, DELETE, OPTIONS")
-		h.Set("Access-Control-Allow-Headers", "Range, Content-Type, X-Onzoku-Session-Token")
-		h.Set("Access-Control-Expose-Headers", "Accept-Ranges, Content-Range, Content-Length")
+		h.Set("Access-Control-Allow-Headers", "Range, Content-Type, X-Onzoku-Session-Token, X-Request-Id, traceparent")
+		h.Set("Access-Control-Expose-Headers", "Accept-Ranges, Content-Range, Content-Length, X-Request-Id")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -931,6 +956,7 @@ type httpMetrics struct {
 	requests3xx      atomic.Int64
 	requests4xx      atomic.Int64
 	requests5xx      atomic.Int64
+	panicsTotal      atomic.Int64
 	durationNanosSum atomic.Int64
 	bucket10ms       atomic.Int64
 	bucket50ms       atomic.Int64
@@ -990,6 +1016,7 @@ func (s *Server) accessLog(next http.Handler) http.Handler {
 		dur := time.Since(start)
 		s.httpMetrics.record(status, dur)
 		s.log.Debug("request",
+			"reqId", RequestIDFromContext(r.Context()),
 			"method", r.Method,
 			"path", accessLogPath(r.URL.Path),
 			"query", accessLogQuery(r),

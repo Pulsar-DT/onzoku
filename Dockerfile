@@ -42,6 +42,8 @@ WORKDIR /data
 ENV ONZOKU_DATA=/data
 EXPOSE 4100
 VOLUME ["/data"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+    CMD wget -q -O /dev/null "http://127.0.0.1:${ONZOKU_PORT:-4100}/healthz" || exit 1
 ENTRYPOINT ["/usr/local/bin/onzoku"]
 
 FROM alpine:3.22 AS tagger-venv
@@ -64,4 +66,6 @@ ENV ONZOKU_DATA=/data \
     ONZOKU_TAGGER_PYTHON=/opt/tagger-venv/bin/python
 EXPOSE 4100
 VOLUME ["/data"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+    CMD wget -q -O /dev/null "http://127.0.0.1:${ONZOKU_PORT:-4100}/healthz" || exit 1
 ENTRYPOINT ["/usr/local/bin/onzoku"]

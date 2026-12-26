@@ -53,14 +53,20 @@ func (s *Server) onzokuAPIKeyHandler(w http.ResponseWriter, r *http.Request) {
 			items := make([]types.OnzokuAPIKey, 0, len(keys))
 			for _, k := range keys {
 				item := types.OnzokuAPIKey{
-					ID:        k.ID,
-					UserID:    k.UserID,
-					User:      caller.Username,
-					Name:      k.Name,
-					CreatedAt: k.CreatedAt.UTC().Format(time.RFC3339),
+					ID:         k.ID,
+					UserID:     k.UserID,
+					User:       caller.Username,
+					Name:       k.Name,
+					KeyPrefix:  k.KeyPrefix,
+					Scopes:     parseStoredAPIKeyScopes(k.Scopes),
+					CreatedAt:  k.CreatedAt.UTC().Format(time.RFC3339),
+					LastUsedIP: k.LastUsedIP,
 				}
 				if k.ExpiresAt.Valid {
 					item.ExpiresAt = k.ExpiresAt.Time.UTC().Format(time.RFC3339)
+				}
+				if k.LastUsedAt.Valid {
+					item.LastUsedAt = k.LastUsedAt.Time.UTC().Format(time.RFC3339)
 				}
 				items = append(items, item)
 			}
@@ -80,14 +86,20 @@ func (s *Server) onzokuAPIKeyHandler(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			item := types.OnzokuAPIKey{
-				ID:        k.ID,
-				UserID:    k.UserID,
-				User:      k.UserName,
-				Name:      k.Name,
-				CreatedAt: k.CreatedAt.UTC().Format(time.RFC3339),
+				ID:         k.ID,
+				UserID:     k.UserID,
+				User:       k.UserName,
+				Name:       k.Name,
+				KeyPrefix:  k.KeyPrefix,
+				Scopes:     parseStoredAPIKeyScopes(k.Scopes),
+				CreatedAt:  k.CreatedAt.UTC().Format(time.RFC3339),
+				LastUsedIP: k.LastUsedIP,
 			}
 			if k.ExpiresAt.Valid {
 				item.ExpiresAt = k.ExpiresAt.Time.UTC().Format(time.RFC3339)
+			}
+			if k.LastUsedAt.Valid {
+				item.LastUsedAt = k.LastUsedAt.Time.UTC().Format(time.RFC3339)
 			}
 			items = append(items, item)
 		}
@@ -170,17 +182,37 @@ func (s *Server) onzokuAPIKeyCreate(w http.ResponseWriter, r *http.Request, ctx 
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrMissingParameter))
 		return
 	}
+	scopes, err := parseAPIKeyScopesInput(q)
+	if err != nil {
+		s.respondError(w, r, &types.Error{
+			Code:    subsonic.ErrMissingParameter,
+			Message: err.Error(),
+			HelpURL: subsonic.HelpURL,
+		})
+		return
+	}
+	if !caller.AdminRole {
+		for _, sc := range scopes {
+			if sc == ScopeAdmin {
+				s.respondError(w, r, subsonic.NewError(subsonic.ErrForbidden))
+				return
+			}
+		}
+	}
 	plain, err := admin.GenerateKey()
 	if err != nil {
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 		return
 	}
+	prefix := apiKeyDisplayPrefix(plain)
 	now := time.Now()
 	key := &db.APIKeyModel{
 		ID:         subsonic.GenerateID(),
 		UserID:     user.ID,
 		Name:       name,
 		APIKeyHash: subsonic.HashAPIKey(plain),
+		KeyPrefix:  prefix,
+		Scopes:     formatStoredAPIKeyScopes(scopes),
 		CreatedAt:  now,
 	}
 	if hasExpiry {
@@ -197,6 +229,8 @@ func (s *Server) onzokuAPIKeyCreate(w http.ResponseWriter, r *http.Request, ctx 
 		User:      username,
 		Name:      name,
 		Key:       plain,
+		KeyPrefix: prefix,
+		Scopes:    scopes,
 		CreatedAt: now.UTC().Format(time.RFC3339),
 	}
 	if hasExpiry {
@@ -861,6 +895,7 @@ func (s *Server) lyricsTraceHandler(w http.ResponseWriter, r *http.Request) {
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrForbidden))
 		return
 	}
+	s.ensureTrackLyrics(ctx, user.ID, track)
 	enhanced := r.Form.Get("enhanced") == "true"
 	skipStored := r.Form.Get("enhancedSource") == "provider"
 	live := r.Form.Get("live") == "true"

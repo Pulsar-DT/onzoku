@@ -89,13 +89,107 @@ _FEAT_INLINE_RE = re.compile(
 _CJK_SLASH_PIPE_RE = re.compile(r"\s*[⧸／｜]\s*|\s+[|/]\s+")
 _DASH_SPLIT_RE = re.compile(r"\s+[-–—]\s+")
 
-_VARIOUS_ARTISTS_SET = {
+VARIOUS_ARTISTS_MBID = "89ad4ac3-39f7-470e-963a-56509c546377"
+LENGTH_SCORE_THRESHOLD_MS = 30000
+
+_VARIOUS_ARTISTS_NAMES = {
+    # English
     "various artists",
+    "various artist",
     "various",
+    "various performers",
     "va",
     "v.a.",
+    "v.a",
     "v/a",
     "compilation",
+    # German
+    "verschiedene interpreten",
+    "verschiedene kunstler",
+    "verschiedene künstler",
+    "diverse",
+    "diverse interpreten",
+    # French
+    "artistes varies",
+    "artistes variés",
+    "artistes divers",
+    "multi-interpretes",
+    "multi-interprètes",
+    "multi-artistes",
+    # Spanish
+    "varios artistas",
+    "artistas varios",
+    "interpretes varios",
+    "intérpretes varios",
+    "varios interpretes",
+    "varios intérpretes",
+    # Portuguese
+    "varios artistas",
+    "vários artistas",
+    "artistas varios",
+    "artistas vários",
+    "varios interpretes",
+    "vários intérpretes",
+    # Italian
+    "artisti vari",
+    "autori vari",
+    "vari",
+    # Dutch
+    "diverse artiesten",
+    "verschillende artiesten",
+    # Polish
+    "rozni wykonawcy",
+    "różni wykonawcy",
+    # Russian
+    "разные исполнители",
+    "сборник",
+    # Nordic
+    "blandade artister",
+    "diverse kunstnere",
+    "forskellige kunstnere",
+    "eri esittajia",
+    "eri esittäjiä",
+    # Czech / Slovak
+    "ruzni interpreti",
+    "různí interpreti",
+    # Turkish
+    "cesitli sanatcilar",
+    "çeşitli sanatçılar",
+    # Japanese
+    "オムニバス",
+    "ヴァリアス・アーティスト",
+    "ヴァリアス・アーティスツ",
+    "様々なアーティスト",
+    # Chinese
+    "群星",
+    "群星合唱",
+    "合辑",
+    "合輯",
+    "羣星",
+    # Korean
+    "여러 아티스트",
+    "옴니버스",
+    "각종 아티스트",
+}
+_VARIOUS_ARTISTS_SET = _VARIOUS_ARTISTS_NAMES
+
+_GENERIC_ALBUM_NAMES = {
+    "",
+    "unknown",
+    "unknown album",
+    "untitled",
+    "single",
+    "singles",
+    "misc",
+    "miscellaneous",
+    "none",
+    "n/a",
+    "downloads",
+    "music",
+    "tracks",
+    "various",
+    "various artists",
+    "va",
 }
 
 _PENALIZED_SECONDARY_TYPES = {
@@ -108,6 +202,53 @@ _PENALIZED_SECONDARY_TYPES = {
     "audio drama",
     "spokenword",
     "demo",
+}
+
+_COMPILATION_SECONDARY_TYPES = {
+    "compilation",
+    "soundtrack",
+    "dj-mix",
+    "mixtape/street",
+}
+
+_QUALIFIER_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("instrumental", re.compile(r"\b(?:instrumental|inst\.?|karaoke|off\s*vocal|minus\s*one|backing\s*track)\b", re.IGNORECASE)),
+    ("a_cappella", re.compile(r"\b(?:a\s*capp?ella|acapella)\b", re.IGNORECASE)),
+    ("remix", re.compile(r"\b(?:remix|rmx|club\s*mix|dub\s*mix|rework|vip\s*mix|bootleg\s*mix|megamix|\w+\s+mix)\b", re.IGNORECASE)),
+    ("live", re.compile(r"\b(?:live|in\s+concert|bbc\s+session|live\s+session)\b", re.IGNORECASE)),
+    ("acoustic", re.compile(r"\b(?:acoustic|unplugged|stripped)\b", re.IGNORECASE)),
+    ("demo", re.compile(r"\b(?:demo|rough\s*mix|early\s*version)\b", re.IGNORECASE)),
+    ("sped_up", re.compile(r"\b(?:sped\s*up|speed\s*up|nightcore|slowed(?:\s*(?:\+|&|and)\s*reverb)?)\b", re.IGNORECASE)),
+    ("cover", re.compile(r"\b(?:cover|tribute)\b", re.IGNORECASE)),
+]
+
+_QUALIFIER_SEGMENT_RE = re.compile(r"[\(\[【]([^\)\]】]+)[\)\]】]|(?:\s+[-–—]\s+([^-\–—]+))$")
+
+_MEDIA_FORMAT_SCORES: dict[str, float] = {
+    "digital media": 8.0,
+    "cd": 8.0,
+    "enhanced cd": 7.5,
+    "shm-cd": 7.5,
+    "blu-spec cd": 7.5,
+    "blu-spec cd2": 7.5,
+    "hdcd": 7.0,
+    "sacd": 7.0,
+    "hybrid sacd": 7.0,
+    "cd-r": 5.0,
+    '12" vinyl': 3.0,
+    "vinyl": 3.0,
+    '7" vinyl': 2.5,
+    '10" vinyl': 2.5,
+    "cassette": 1.5,
+    "minidisc": 1.5,
+}
+
+_PREFERRED_COUNTRY_SCORES: dict[str, float] = {
+    "XW": 3.0,
+    "US": 2.2,
+    "GB": 2.0,
+    "XE": 1.8,
+    "JP": 1.8,
 }
 
 
@@ -334,11 +475,87 @@ def parse_filename_hints(filename: str) -> list[dict[str, str]]:
     return hints
 
 
-def _is_various_artists(value: str) -> bool:
-    return _normalize_text(value) in _VARIOUS_ARTISTS_SET
+def _strip_diacritics(value: str) -> str:
+    decomposed = unicodedata.normalize("NFD", value or "")
+    return "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn")
 
 
-def _string_similarity(a: str, b: str) -> float:
+def _is_various_artists(value: str, mbid: str = "") -> bool:
+    if mbid and mbid.strip().lower() == VARIOUS_ARTISTS_MBID:
+        return True
+    norm = _normalize_text(value)
+    if not norm:
+        return False
+    if norm in _VARIOUS_ARTISTS_NAMES:
+        return True
+    folded = _strip_diacritics(norm)
+    return folded in _VARIOUS_ARTISTS_NAMES
+
+
+def _is_generic_album_name(value: str) -> bool:
+    norm = _normalize_text(value)
+    return norm in _GENERIC_ALBUM_NAMES or _is_various_artists(norm)
+
+
+def _input_is_compilation(before: dict[str, Any] | None) -> bool:
+    if not isinstance(before, dict):
+        return False
+    if _is_various_artists(_str_or_empty(before.get("albumArtist"))):
+        return True
+    if _is_various_artists(_str_or_empty(before.get("artist"))):
+        return True
+    for a in before.get("albumArtists") or []:
+        if _is_various_artists(_str_or_empty(a)):
+            return True
+    return False
+
+
+def _extract_version_qualifiers(text: str) -> set[str]:
+    """Extract meaningful version qualifiers (Live, Remix, Acoustic, Instrumental, etc.) from title/album."""
+    raw = unicodedata.normalize("NFKC", text or "")
+    if not raw:
+        return set()
+    qualifiers: set[str] = set()
+    segments: list[str] = []
+    for m in _QUALIFIER_SEGMENT_RE.finditer(raw):
+        seg = (m.group(1) or m.group(2) or "").strip()
+        if seg:
+            segments.append(seg)
+    if not segments:
+        return qualifiers
+    combined = " ".join(segments)
+    for name, pat in _QUALIFIER_PATTERNS:
+        if pat.search(combined):
+            qualifiers.add(name)
+    return qualifiers
+
+
+def _qualifier_penalty(query_text: str, cand_text: str) -> float:
+    """Return a multiplier in (0, 1] penalizing version qualifier mismatches (e.g. Studio vs Remix/Live)."""
+    if not query_text or not cand_text:
+        return 1.0
+    q_quals = _extract_version_qualifiers(query_text)
+    c_quals = _extract_version_qualifiers(cand_text)
+    diff = q_quals ^ c_quals
+    if not diff:
+        return 1.0
+    if diff & {"instrumental", "a_cappella"}:
+        return 0.62
+    if diff & {"remix", "sped_up", "cover"}:
+        return 0.72
+    if diff & {"live", "acoustic", "demo"}:
+        return 0.78
+    return 0.85
+
+
+def _tokenize_for_similarity(value: str) -> list[str]:
+    folded = _strip_diacritics(_normalize_text(value))
+    cleaned = re.sub(r"[^\w]+", " ", folded, flags=re.UNICODE)
+    return [tok for tok in cleaned.split() if tok]
+
+
+def _similarity2(a: str, b: str) -> float:
+    """Picard-inspired multi-token + sequence similarity in [0.0, 1.0]."""
     na = _normalize_text(a)
     nb = _normalize_text(b)
     if not na or not nb:
@@ -346,15 +563,52 @@ def _string_similarity(a: str, b: str) -> float:
     if na == nb:
         return 1.0
 
-    ratio = SequenceMatcher(None, na, nb).ratio()
+    fa = _strip_diacritics(na)
+    fb = _strip_diacritics(nb)
+    if fa == fb:
+        return 0.99
 
-    # Also compare compact forms without spaces/punctuation when non-empty.
-    ca = re.sub(r"[\s\-_.'\"!?,:;()\[\]{}]+", "", na)
-    cb = re.sub(r"[\s\-_.'\"!?,:;()\[\]{}]+", "", nb)
+    seq_ratio = max(
+        SequenceMatcher(None, na, nb).ratio(),
+        SequenceMatcher(None, fa, fb).ratio(),
+    )
+
+    # Compact form without spaces/punctuation (handles punctuation variants like "Love. Angel. Music. Baby.").
+    ca = re.sub(r"[\s\-_.'\"!?,:;()\[\]{}]+", "", fa)
+    cb = re.sub(r"[\s\-_.'\"!?,:;()\[\]{}]+", "", fb)
     if ca and cb:
         if ca == cb:
             return 0.98
-        ratio = max(ratio, SequenceMatcher(None, ca, cb).ratio())
+        seq_ratio = max(seq_ratio, SequenceMatcher(None, ca, cb).ratio())
+
+    # Picard similarity2: greedy best token-to-token matching across word lists.
+    alist = _tokenize_for_similarity(a)
+    blist = _tokenize_for_similarity(b)
+    token_ratio = 0.0
+    if alist and blist:
+        if len(alist) > len(blist):
+            alist, blist = blist, alist
+        remaining = list(blist)
+        score_sum = 0.0
+        for tok in alist:
+            best_s = 0.0
+            best_i = -1
+            for idx, btok in enumerate(remaining):
+                s = 1.0 if tok == btok else SequenceMatcher(None, tok, btok).ratio()
+                if s > best_s:
+                    best_s = s
+                    best_i = idx
+                    if s == 1.0:
+                        break
+            if best_i >= 0 and best_s >= 0.6:
+                score_sum += best_s
+                remaining.pop(best_i)
+        denom = float(len(alist) + len(remaining) * 0.4)
+        if denom > 0:
+            token_ratio = min(1.0, score_sum / denom)
+
+    # Blend sequence and token similarity, keeping strong sequence matches high.
+    ratio = max(seq_ratio, 0.55 * token_ratio + 0.45 * seq_ratio)
 
     # Prefix / substring boost (critical for short stylized names like "¿?" vs "¿?shimon").
     short, long_s = (na, nb) if len(na) <= len(nb) else (nb, na)
@@ -366,6 +620,18 @@ def _string_similarity(a: str, b: str) -> float:
         ratio = max(ratio, sub_score)
 
     return min(1.0, max(0.0, ratio))
+
+
+def _string_similarity(a: str, b: str) -> float:
+    return _similarity2(a, b)
+
+
+def _title_similarity(query_title: str, cand_title: str) -> float:
+    """Compare track titles while penalizing studio vs remix/live/instrumental mismatches."""
+    base = _similarity2(query_title, cand_title)
+    if base <= 0.0:
+        return 0.0
+    return min(1.0, max(0.0, base * _qualifier_penalty(query_title, cand_title)))
 
 
 def _artist_similarity(
@@ -419,20 +685,178 @@ def _artist_similarity(
 
 
 def _duration_score(actual_sec: float, target_sec: float) -> float:
+    """Picard-grade duration similarity using LENGTH_SCORE_THRESHOLD_MS = 30000."""
     if not actual_sec or not target_sec or actual_sec <= 0 or target_sec <= 0:
         return 0.5
-    diff = abs(float(actual_sec) - float(target_sec))
-    if diff <= 2.0:
+    diff_ms = abs(float(actual_sec) - float(target_sec)) * 1000.0
+    if diff_ms <= 2000.0:
         return 1.0
-    if diff <= 5.0:
-        return 0.95 - (diff - 2.0) * 0.03
-    if diff <= 10.0:
-        return 0.86 - (diff - 5.0) * 0.05
-    if diff <= 20.0:
-        return 0.61 - (diff - 10.0) * 0.035
-    if diff <= 35.0:
-        return 0.26 - (diff - 20.0) * 0.015
-    return 0.0
+    if diff_ms >= float(LENGTH_SCORE_THRESHOLD_MS):
+        return 0.0
+    return max(0.0, min(1.0, 1.0 - (diff_ms / float(LENGTH_SCORE_THRESHOLD_MS))))
+
+
+def _gross_length_mismatch_multiplier(actual_sec: float, target_sec: float) -> float:
+    """Picard gross length mismatch discriminator: ramps 1.0 -> 0.3 from 60s to 600s diff."""
+    if not actual_sec or not target_sec or actual_sec <= 0 or target_sec <= 0:
+        return 1.0
+    diff = abs(float(actual_sec) - float(target_sec))
+    if diff <= 60.0:
+        return 1.0
+    if diff >= 600.0:
+        return 0.3
+    return 1.0 - 0.7 * ((diff - 60.0) / 540.0)
+
+
+def _normalize_identifier(value: Any) -> str:
+    s = _str_or_empty(value)
+    if not s:
+        return ""
+    return re.sub(r"[\s\-_]+", "", s).upper()
+
+
+def _normalize_barcode(value: Any) -> str:
+    s = re.sub(r"\D+", "", _str_or_empty(value))
+    # Strip leading zeros so 12-digit UPC and 13-digit EAN match.
+    return s.lstrip("0") if s else ""
+
+
+def _extract_release_identifiers(
+    release: dict[str, Any] | None,
+    recording: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    rel = release if isinstance(release, dict) else {}
+    rec = recording if isinstance(recording, dict) else {}
+    rg = rel.get("release-group") or rel.get("release_group") or {}
+
+    catnums: set[str] = set()
+    raw_cat = _normalize_identifier(rel.get("catalognum") or rel.get("catalog-number"))
+    if raw_cat:
+        catnums.add(raw_cat)
+    for li in rel.get("label-info") or []:
+        if isinstance(li, dict):
+            cn = _normalize_identifier(li.get("catalog-number"))
+            if cn:
+                catnums.add(cn)
+
+    isrcs: set[str] = set()
+    for raw_isrc in rec.get("isrcs") or []:
+        ni = _normalize_identifier(raw_isrc)
+        if ni:
+            isrcs.add(ni)
+    for medium in rel.get("media") or rel.get("mediums") or []:
+        if not isinstance(medium, dict):
+            continue
+        for trk in medium.get("tracks") or medium.get("track") or []:
+            if not isinstance(trk, dict):
+                continue
+            trec = trk.get("recording") if isinstance(trk.get("recording"), dict) else {}
+            for raw_isrc in trec.get("isrcs") or []:
+                ni = _normalize_identifier(raw_isrc)
+                if ni:
+                    isrcs.add(ni)
+
+    return {
+        "mb_release_id": _str_or_empty(rel.get("id")).lower(),
+        "mb_release_group_id": _str_or_empty(rg.get("id") if isinstance(rg, dict) else "").lower(),
+        "mb_recording_id": _str_or_empty(rec.get("id")).lower(),
+        "barcode": _normalize_barcode(rel.get("barcode")),
+        "catalognums": catnums,
+        "isrcs": isrcs,
+    }
+
+
+def _score_tier1_identifiers(
+    before: dict[str, Any] | None,
+    release: dict[str, Any] | None,
+    recording_id: str = "",
+    recording: dict[str, Any] | None = None,
+) -> tuple[float, float, float, bool]:
+    """Tier-1 Identifier scoring: ISRC, Barcode, Catalog Number, MusicBrainz IDs.
+
+    Returns (rank_bonus, conf_bonus, conf_multiplier, has_exact_match).
+    """
+    if not isinstance(before, dict):
+        return (0.0, 0.0, 1.0, False)
+
+    ids = _extract_release_identifiers(release, recording)
+    rank_bonus = 0.0
+    conf_bonus = 0.0
+    conf_mult = 1.0
+    has_exact = False
+
+    b_rel_id = _str_or_empty(before.get("mbReleaseId")).lower()
+    if b_rel_id and ids["mb_release_id"]:
+        if b_rel_id == ids["mb_release_id"]:
+            rank_bonus += 60.0
+            conf_bonus += 12.0
+            has_exact = True
+
+    b_rg_id = _str_or_empty(before.get("mbReleaseGroupId")).lower()
+    if b_rg_id and ids["mb_release_group_id"]:
+        if b_rg_id == ids["mb_release_group_id"]:
+            rank_bonus += 35.0
+            conf_bonus += 6.0
+            has_exact = True
+
+    eff_rec_id = _str_or_empty(recording_id).lower() or ids["mb_recording_id"]
+    b_rec_id = _str_or_empty(before.get("mbRecordingId")).lower()
+    if b_rec_id and eff_rec_id:
+        if b_rec_id == eff_rec_id:
+            rank_bonus += 25.0
+            conf_bonus += 8.0
+            has_exact = True
+
+    b_isrc = _normalize_identifier(before.get("isrc"))
+    if b_isrc and ids["isrcs"]:
+        if b_isrc in ids["isrcs"]:
+            rank_bonus += 55.0
+            conf_bonus += 14.0
+            has_exact = True
+        else:
+            rank_bonus -= 20.0
+            conf_mult = min(conf_mult, 0.78)
+
+    b_barcode = _normalize_barcode(before.get("barcode"))
+    if b_barcode and ids["barcode"]:
+        if b_barcode == ids["barcode"]:
+            rank_bonus += 50.0
+            conf_bonus += 10.0
+            has_exact = True
+        else:
+            rank_bonus -= 6.0
+            conf_mult = min(conf_mult, 0.94)
+
+    b_cat = _normalize_identifier(before.get("catalognum") or before.get("catalogNumber"))
+    if b_cat and ids["catalognums"]:
+        if b_cat in ids["catalognums"]:
+            rank_bonus += 40.0
+            conf_bonus += 8.0
+            has_exact = True
+
+    return (rank_bonus, conf_bonus, conf_mult, has_exact)
+
+
+def _date_match_score(target_date: Any, release_date: Any) -> float:
+    """Picard-style date matching factor in [0.10, 1.0]."""
+    ty, tm, td = _parse_date_tuple(target_date)
+    ry, rm, rd = _parse_date_tuple(release_date)
+    has_target = ty < 9999
+    has_rel = ry < 9999
+    if not has_rel:
+        return 0.10
+    if not has_target:
+        return 0.50
+    if ty == ry:
+        if tm < 12 and rm < 12 and td < 31 and rd < 31 and tm == rm and td == rd:
+            return 1.0
+        return 0.95
+    diff = abs(ty - ry)
+    if diff == 1:
+        return 0.80
+    if diff == 2:
+        return 0.65
+    return 0.25
 
 
 def score_acoustid_confidence(
@@ -440,11 +864,20 @@ def score_acoustid_confidence(
     actual_dur: float,
     matched_dur: float,
     has_release: bool = True,
+    *,
+    before: dict[str, Any] | None = None,
+    release_data: dict[str, Any] | None = None,
+    rec_title: str = "",
+    rec_artists: list[str] | None = None,
+    recording_id: str = "",
+    recording: dict[str, Any] | None = None,
+    input_is_compilation: bool = False,
 ) -> float:
-    """Compute honest confidence (0..100) for an AcoustID fingerprint match.
+    """Compute honest Picard-grade confidence (0..100) for an AcoustID fingerprint match.
 
     A 0.95+ fingerprint match with matching duration (<= 5s diff) scores ~92-99%
-    even when embedded tags are completely empty or romanized.
+    even when embedded tags are completely empty or romanized, while VA compilations,
+    bootlegs, gross duration mismatches, and artist/album contradictions are penalized.
     """
     score = max(0.0, min(1.0, float(acoustid_score or 0.0)))
     conf = score * 100.0
@@ -463,9 +896,81 @@ def score_acoustid_confidence(
             conf -= 22.0
         else:
             conf -= 35.0
+        conf *= _gross_length_mismatch_multiplier(actual_dur, matched_dur)
 
     if not has_release:
         conf -= 3.0
+
+    # Tier 1: Identifier boost / mismatch cap.
+    _, id_conf_bonus, id_conf_mult, has_exact_id = _score_tier1_identifiers(
+        before, release_data, recording_id=recording_id, recording=recording
+    )
+    conf = conf * id_conf_mult + id_conf_bonus
+
+    # Tier 2 & 3: Release quality, VA/compilation discipline, and contradiction discriminators.
+    if isinstance(release_data, dict):
+        rel_title = _str_or_empty(release_data.get("title"))
+        rel_artists = _extract_mb_artists(
+            release_data.get("artist-credit") or release_data.get("artists") or []
+        )
+        rel_is_va = _release_has_various_artists(release_data)
+        rel_is_comp = _release_is_compilation(release_data)
+        primary, sec = _release_types(release_data)
+        status = _str_or_empty(release_data.get("status")).casefold()
+
+        before_album = _str_or_empty((before or {}).get("album"))
+        has_real_before_album = bool(before_album) and not _is_generic_album_name(before_album)
+        album_sim = _similarity2(before_album, rel_title) if (has_real_before_album and rel_title) else 0.0
+
+        before_artist = _str_or_empty(
+            (before or {}).get("albumArtist") or (before or {}).get("artist")
+        )
+        has_real_before_artist = bool(before_artist) and not _is_various_artists(before_artist)
+        before_title = _str_or_empty((before or {}).get("title"))
+
+        # Title version qualifier mismatch (e.g. Studio vs Remix / Live / Instrumental).
+        if before_title and rec_title:
+            conf *= _qualifier_penalty(before_title, rec_title)
+
+        # Penalize Bootleg / Pseudo-Release unless exact MBID/barcode matched.
+        if status in ("bootleg", "pseudo-release") and not has_exact_id:
+            conf = min(conf * 0.78, 76.0)
+
+        # VA & Compilation discipline when input is not a compilation.
+        if not input_is_compilation and not has_exact_id:
+            if rel_is_va:
+                conf = min(conf * 0.78, 78.0)
+            elif rel_is_comp and album_sim < 0.70:
+                conf = min(conf * 0.85, 83.0)
+            elif (sec & {"live", "remix", "demo"}) and not (
+                _extract_version_qualifiers(before_title) | _extract_version_qualifiers(before_album)
+            ):
+                conf = min(conf * 0.84, 82.0)
+
+        # Artist contradiction discriminator.
+        if has_real_before_artist and not has_exact_id:
+            if rel_is_va and not input_is_compilation:
+                conf *= 0.90  # Additional contradiction penalty on top of VA cap
+            elif rel_artists:
+                rel_art_sim = _artist_similarity(before_artist, rel_artists)
+                rec_art_sim = _artist_similarity(before_artist, rec_artists or []) if rec_artists else 0.0
+                if max(rel_art_sim, rec_art_sim) < 0.40:
+                    conf *= 0.72
+
+        # Album contradiction discriminator.
+        if has_real_before_album and rel_title and not has_exact_id:
+            if album_sim >= 0.85:
+                conf += 1.5
+            elif album_sim < 0.35:
+                if rel_is_va or rel_is_comp:
+                    conf -= 8.0
+                elif primary == "single" and (
+                    (before_title and _similarity2(before_title, rel_title) >= 0.75)
+                    or (rec_title and _similarity2(rec_title, rel_title) >= 0.75)
+                ):
+                    conf -= 4.0
+                else:
+                    conf -= 7.0
 
     return round(max(0.0, min(99.5, conf)), 2)
 
@@ -482,9 +987,20 @@ def score_metadata_confidence(
     mb_search_score: int = 0,
     input_is_compilation: bool = False,
     raw_query_artist: str = "",
+    *,
+    query_album: str = "",
+    cand_album: str = "",
+    query_year: int = 0,
+    cand_year: int = 0,
+    cand_primary_type: str = "",
+    cand_status: str = "",
+    before: dict[str, Any] | None = None,
+    release_data: dict[str, Any] | None = None,
+    recording_id: str = "",
+    recording: dict[str, Any] | None = None,
 ) -> float:
-    """Compute honest confidence (0..100) from title, artist, duration, and release quality."""
-    title_sim = _string_similarity(query_title, cand_title) if query_title else 0.0
+    """Compute honest Picard-grade confidence (0..100) from identifiers, similarity, discriminators, and release quality."""
+    title_sim = _title_similarity(query_title, cand_title) if query_title else 0.0
     artist_sim = (
         _artist_similarity(query_artist, cand_artists, raw_query_artist=raw_query_artist)
         if (query_artist or raw_query_artist)
@@ -511,22 +1027,71 @@ def score_metadata_confidence(
     else:
         return 0.0
 
-    # Strong duration mismatch penalty.
+    # Tier 2: Duration mismatch + Picard gross length mismatch discriminator.
     if has_dur:
         diff = abs(float(actual_dur) - float(cand_dur))
         if diff > 30.0:
             base -= 0.25
         elif diff > 15.0:
             base -= 0.10
+        base *= _gross_length_mismatch_multiplier(actual_dur, cand_dur)
 
-    # Avoid random Various Artists / Compilation releases unless input is a compilation.
-    if not input_is_compilation:
+    # Tier 1: Identifier boosts / caps (ISRC, Barcode, Catalog Number, MBIDs).
+    _, id_conf_bonus, id_conf_mult, has_exact_id = _score_tier1_identifiers(
+        before, release_data, recording_id=recording_id, recording=recording
+    )
+    base = base * id_conf_mult + (id_conf_bonus / 100.0)
+
+    # Existing Album tag matching & contradiction discriminator.
+    eff_query_album = _str_or_empty(query_album or (before or {}).get("album"))
+    eff_cand_album = _str_or_empty(
+        cand_album or (release_data.get("title") if isinstance(release_data, dict) else "")
+    )
+    has_real_album = bool(eff_query_album) and not _is_generic_album_name(eff_query_album)
+    album_sim = _similarity2(eff_query_album, eff_cand_album) if (has_real_album and eff_cand_album) else 0.0
+
+    if has_real_album and eff_cand_album and not has_exact_id:
+        if album_sim >= 0.85:
+            base += 0.07
+        elif album_sim >= 0.65:
+            base += 0.03
+        elif album_sim < 0.35:
+            if is_various_artists or is_compilation:
+                base -= 0.12
+            elif cand_primary_type.casefold() == "single":
+                base -= 0.04
+            else:
+                base -= 0.08
+
+    # Artist contradiction discriminator (non-VA query replaced by VA or totally different artist).
+    if has_artist and not input_is_compilation and not has_exact_id:
         if is_various_artists:
-            base -= 0.15
-        elif is_compilation:
-            base -= 0.08
+            base *= 0.82
+        elif artist_sim < 0.40 and cand_artists:
+            base *= 0.72
+
+    # Release status & compilation penalties.
+    eff_status = _str_or_empty(
+        cand_status or (release_data.get("status") if isinstance(release_data, dict) else "")
+    ).casefold()
+    if eff_status in ("bootleg", "pseudo-release") and not has_exact_id:
+        base -= 0.15
+
+    if not input_is_compilation and not has_exact_id:
+        if is_various_artists:
+            base -= 0.14
+        elif is_compilation and album_sim < 0.70:
+            base -= 0.09
         else:
             base += 0.02
+
+    # Mild date tiebreaker (Picard _DATE_MATCH_FACTORS).
+    if query_year and cand_year:
+        d_factor = _date_match_score(str(query_year), str(cand_year))
+        if d_factor >= 0.95:
+            base += 0.015
+        elif d_factor >= 0.80:
+            base += 0.008
 
     if mb_search_score >= 95 and title_sim >= 0.8:
         base += 0.02
@@ -588,6 +1153,38 @@ def _extract_mb_artists(raw_artists: Any) -> list[str]:
     return out
 
 
+def _extract_mb_artist_ids(raw_artists: Any) -> list[str]:
+    """Extract MusicBrainz artist MBIDs from MB WS/2 artist-credit or AcoustID artists lists."""
+    out: list[str] = []
+    seen: set[str] = set()
+    if isinstance(raw_artists, list):
+        for entry in raw_artists:
+            if not isinstance(entry, dict):
+                continue
+            aid = ""
+            if isinstance(entry.get("artist"), dict):
+                aid = _str_or_empty(entry["artist"].get("id"))
+            if not aid:
+                aid = _str_or_empty(entry.get("id"))
+            if aid:
+                low = aid.lower()
+                if low not in seen:
+                    seen.add(low)
+                    out.append(low)
+    return out
+
+
+def _release_has_various_artists(release: dict[str, Any]) -> bool:
+    raw = release.get("artist-credit") or release.get("artists") or []
+    for aid in _extract_mb_artist_ids(raw):
+        if _is_various_artists("", mbid=aid):
+            return True
+    for name in _extract_mb_artists(raw):
+        if _is_various_artists(name):
+            return True
+    return False
+
+
 def _release_types(release: dict[str, Any]) -> tuple[str, set[str]]:
     rg = release.get("release-group") or release.get("release_group") or {}
     primary = _str_or_empty(
@@ -617,14 +1214,11 @@ def _release_types(release: dict[str, Any]) -> tuple[str, set[str]]:
 
 def _release_is_compilation(release: dict[str, Any]) -> bool:
     primary, sec = _release_types(release)
-    if sec & _PENALIZED_SECONDARY_TYPES or "soundtrack" in sec:
+    if sec & _COMPILATION_SECONDARY_TYPES:
         return True
     if primary in ("compilation", "soundtrack"):
         return True
-    artists = _extract_mb_artists(
-        release.get("artist-credit") or release.get("artists") or []
-    )
-    if any(_is_various_artists(a) for a in artists):
+    if _release_has_various_artists(release):
         return True
     return False
 
@@ -649,44 +1243,144 @@ def _release_track_duration_sec(release: dict[str, Any]) -> float:
     return 0.0
 
 
+def _release_media_format_score(release: dict[str, Any]) -> float:
+    best = 0.0
+    for medium in release.get("media") or release.get("mediums") or []:
+        if not isinstance(medium, dict):
+            continue
+        fmt = _str_or_empty(medium.get("format")).casefold()
+        if not fmt:
+            continue
+        sc = _MEDIA_FORMAT_SCORES.get(fmt, 0.0)
+        if sc == 0.0:
+            if "cd" in fmt:
+                sc = 6.5
+            elif "digital" in fmt:
+                sc = 7.5
+            elif "vinyl" in fmt:
+                sc = 2.5
+        if sc > best:
+            best = sc
+    return best
+
+
+def _release_group_dedup_key(release: dict[str, Any]) -> str:
+    rg = release.get("release-group") or release.get("release_group") or {}
+    if isinstance(rg, dict):
+        rg_id = _str_or_empty(rg.get("id")).lower()
+        if rg_id:
+            return f"rg:{rg_id}"
+    title = _normalize_text(_str_or_empty(release.get("title")))
+    primary, _ = _release_types(release)
+    if title:
+        return f"title:{title}|{primary}"
+    return f"rel:{_str_or_empty(release.get('id')).lower()}"
+
+
 def _rank_mb_release(
     release: dict[str, Any],
     target_duration_sec: float = 0.0,
     prefer_compilation: bool = False,
+    *,
+    hint_album: str = "",
+    hint_artist: str = "",
+    hint_title: str = "",
+    hint_year: int = 0,
+    before: dict[str, Any] | None = None,
 ) -> tuple[float, int, tuple[int, int, int]]:
-    """Compute sort key for ranking candidate MusicBrainz releases (higher is better)."""
+    """Compute Picard-grade sort key for ranking candidate MusicBrainz releases (higher is better)."""
     score = 0.0
+
+    # Tier 1: Exact identifier matches (MBIDs, Barcode, Catalog Number, ISRC).
+    id_rank_bonus, _, _, _ = _score_tier1_identifiers(before, release)
+    score += id_rank_bonus
+
+    # Tier 3: Release status preference.
     status = _str_or_empty(release.get("status")).casefold()
     if status == "official":
-        score += 30.0
+        score += 35.0
     elif status == "promotion":
-        score += 10.0
+        score += 8.0
     elif status in ("bootleg", "pseudo-release"):
-        score -= 25.0
+        score -= 40.0
     elif not status:
         # AcoustID release objects omit status; treat neutrally (+15).
         score += 15.0
 
+    # Tier 3: Primary type preference (Album > EP > Single > Broadcast > Other).
     primary, sec = _release_types(release)
-    if primary == "single":
-        score += 25.0
-    elif primary == "album":
-        score += 24.0
+    if primary == "album":
+        score += 30.0
     elif primary == "ep":
-        score += 22.0
+        score += 26.0
+    elif primary == "single":
+        score += 24.0
+    elif primary == "broadcast":
+        score += 10.0
+    elif primary == "other":
+        score += 5.0
 
+    eff_hint_album = _str_or_empty(hint_album or (before or {}).get("album"))
+    eff_hint_artist = _str_or_empty(
+        hint_artist or (before or {}).get("albumArtist") or (before or {}).get("artist")
+    )
+    eff_hint_title = _str_or_empty(hint_title or (before or {}).get("title"))
+    eff_hint_year = hint_year or _int_or_zero((before or {}).get("year"))
+
+    has_real_album = bool(eff_hint_album) and not _is_generic_album_name(eff_hint_album)
+    rel_title = _str_or_empty(release.get("title"))
+    album_sim = _similarity2(eff_hint_album, rel_title) if (has_real_album and rel_title) else 0.0
+
+    input_quals = _extract_version_qualifiers(eff_hint_title) | _extract_version_qualifiers(eff_hint_album)
+    input_mentions_ost = bool(
+        re.search(r"\b(?:soundtrack|ost|original\s+motion\s+picture)\b", eff_hint_album, re.IGNORECASE)
+    )
+
+    # Tier 3: Secondary type penalties (unless existing tags indicate them).
     if not prefer_compilation:
-        if sec & _PENALIZED_SECONDARY_TYPES:
-            score -= 40.0
-        elif "soundtrack" in sec:
-            score -= 22.0
+        if sec & {"compilation", "dj-mix", "mixtape/street"}:
+            score -= 55.0
+        elif "soundtrack" in sec and not input_mentions_ost:
+            score -= 35.0
+        if sec & {"spokenword", "interview", "audio drama"}:
+            score -= 50.0
+        if "live" in sec and "live" not in input_quals:
+            score -= 35.0
+        if "remix" in sec and "remix" not in input_quals:
+            score -= 35.0
+        if "demo" in sec and "demo" not in input_quals:
+            score -= 35.0
 
-    artists = _extract_mb_artists(
+    # Various Artists penalty (multilingual + canonical MBID).
+    rel_is_va = _release_has_various_artists(release)
+    if rel_is_va and not prefer_compilation:
+        score -= 45.0
+
+    # Tier 2: Hint album & hint artist matching + contradiction discriminators.
+    if has_real_album and rel_title:
+        if album_sim >= 0.85:
+            score += 50.0
+        elif album_sim >= 0.65:
+            score += 25.0
+        elif album_sim < 0.35:
+            if primary == "single" and (
+                eff_hint_title and _similarity2(eff_hint_title, rel_title) >= 0.75
+            ):
+                score -= 8.0
+            else:
+                score -= 18.0
+
+    rel_artists = _extract_mb_artists(
         release.get("artist-credit") or release.get("artists") or []
     )
-    if any(_is_various_artists(a) for a in artists) and not prefer_compilation:
-        score -= 35.0
+    if eff_hint_artist and not _is_various_artists(eff_hint_artist) and rel_artists and not rel_is_va:
+        art_sim = _artist_similarity(eff_hint_artist, rel_artists)
+        if art_sim >= 0.80:
+            score += 18.0
+        elif art_sim < 0.40:
+            score -= 30.0
 
+    # Track count sanity (large VA box sets / compilations).
     track_count = _int_or_zero(release.get("track-count") or release.get("track_count"))
     if track_count == 0:
         for medium in release.get("media") or release.get("mediums") or []:
@@ -694,9 +1388,10 @@ def _rank_mb_release(
                 track_count += _int_or_zero(
                     medium.get("track-count") or medium.get("track_count")
                 )
-    if not prefer_compilation and track_count >= 30:
-        score -= 15.0
+    if not prefer_compilation and track_count >= 30 and album_sim < 0.70:
+        score -= 18.0
 
+    # Duration proximity.
     rel_dur = _release_track_duration_sec(release)
     if target_duration_sec > 0 and rel_dur > 0:
         diff = abs(target_duration_sec - rel_dur)
@@ -704,13 +1399,28 @@ def _rank_mb_release(
             score += 15.0
         elif diff <= 8.0:
             score += 8.0
+        elif diff > 60.0:
+            score -= 35.0
         elif diff > 20.0:
-            score -= 15.0
+            score -= 18.0
 
+    # Tier 3: Media format & country tiebreakers.
+    score += _release_media_format_score(release)
+    country = _str_or_empty(release.get("country")).upper()
+    if country:
+        score += _PREFERRED_COUNTRY_SCORES.get(country, 0.5)
+
+    # Date presence + mild year match tiebreaker.
     date_tuple = _parse_date_tuple(release.get("date"))
     has_date = 1 if date_tuple[0] < 9999 else 0
     if has_date:
         score += 5.0
+        if eff_hint_year > 0 and (prefer_compilation or (not rel_is_va and not (sec & _COMPILATION_SECONDARY_TYPES))):
+            d_factor = _date_match_score(str(eff_hint_year), release.get("date"))
+            if d_factor >= 0.95:
+                score += 4.0
+            elif d_factor >= 0.80:
+                score += 2.0
 
     caa = release.get("cover-art-archive")
     if isinstance(caa, dict):
@@ -724,24 +1434,77 @@ def _rank_mb_release(
     return (score, has_date, neg_date)
 
 
-def select_best_release(
+def select_top_releases(
     releases: list[dict[str, Any]],
+    *,
+    limit: int = 3,
     target_duration_sec: float = 0.0,
     prefer_compilation: bool = False,
-) -> dict[str, Any] | None:
-    """Pick the best official MusicBrainz release for a recording."""
+    hint_album: str = "",
+    hint_artist: str = "",
+    hint_title: str = "",
+    hint_year: int = 0,
+    before: dict[str, Any] | None = None,
+    dedup_by_rg: bool = True,
+) -> list[dict[str, Any]]:
+    """Rank and return top diverse MusicBrainz releases for a recording."""
     valid = [r for r in (releases or []) if isinstance(r, dict) and _str_or_empty(r.get("id"))]
     if not valid:
-        return None
+        return []
     valid.sort(
         key=lambda r: _rank_mb_release(
             r,
             target_duration_sec=target_duration_sec,
             prefer_compilation=prefer_compilation,
+            hint_album=hint_album,
+            hint_artist=hint_artist,
+            hint_title=hint_title,
+            hint_year=hint_year,
+            before=before,
         ),
         reverse=True,
     )
-    return valid[0]
+    if not dedup_by_rg or limit <= 1:
+        return valid[: max(1, limit)]
+
+    out: list[dict[str, Any]] = []
+    seen_rg: set[str] = set()
+    for rel in valid:
+        rg_key = _release_group_dedup_key(rel)
+        if rg_key in seen_rg:
+            continue
+        seen_rg.add(rg_key)
+        out.append(rel)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def select_best_release(
+    releases: list[dict[str, Any]],
+    target_duration_sec: float = 0.0,
+    prefer_compilation: bool = False,
+    *,
+    hint_album: str = "",
+    hint_artist: str = "",
+    hint_title: str = "",
+    hint_year: int = 0,
+    before: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Pick the best official MusicBrainz release for a recording."""
+    top = select_top_releases(
+        releases,
+        limit=1,
+        target_duration_sec=target_duration_sec,
+        prefer_compilation=prefer_compilation,
+        hint_album=hint_album,
+        hint_artist=hint_artist,
+        hint_title=hint_title,
+        hint_year=hint_year,
+        before=before,
+        dedup_by_rg=False,
+    )
+    return top[0] if top else None
 
 
 def filter_candidates(
@@ -893,7 +1656,7 @@ def read_mediafile_tags(path: str) -> dict[str, Any]:
     artists = _read_mediafile_artists(mf, "artists", "artist")
     album_artists = _read_mediafile_artists(mf, "albumartists", "albumartist")
 
-    return {
+    tags = {
         "path": path,
         "filename": filename,
         "title": _str_or_empty(getattr(mf, "title", "")),
@@ -913,6 +1676,17 @@ def read_mediafile_tags(path: str) -> dict[str, Any]:
         "mbRecordingId": _str_or_empty(getattr(mf, "mb_trackid", "")),
         "mbReleaseId": _str_or_empty(getattr(mf, "mb_albumid", "")),
     }
+    # Optional Tier-1 identifiers used during Picard-grade matching.
+    for tag_key, mf_attr in (
+        ("mbReleaseGroupId", "mb_releasegroupid"),
+        ("isrc", "isrc"),
+        ("barcode", "barcode"),
+        ("catalognum", "catalognum"),
+    ):
+        val = _str_or_empty(getattr(mf, mf_attr, ""))
+        if val:
+            tags[tag_key] = val
+    return tags
 
 
 def _configure_beets(use_acoustid: bool, acoustid_key: str) -> None:
@@ -1247,18 +2021,25 @@ def _has_alnum_or_cjk(text: str) -> bool:
     return False
 
 
-def _search_mb_recordings(title: str, artist: str) -> list[dict[str, Any]]:
-    """Search MusicBrainz WS/2 recordings using Lucene queries with fallback for stylized artists."""
+def _search_mb_recordings(
+    title: str,
+    artist: str,
+    album: str = "",
+    isrc: str = "",
+) -> list[dict[str, Any]]:
+    """Search MusicBrainz WS/2 recordings using ISRC, album-targeted, and fallback Lucene queries."""
     clean_title = _escape_lucene_phrase(title)
     clean_artist = _escape_lucene_phrase(unicodedata.normalize("NFKC", artist or ""))
-    if not clean_title:
+    clean_album = _escape_lucene_phrase(album) if album and not _is_generic_album_name(album) else ""
+    clean_isrc = _normalize_identifier(isrc)
+    if not clean_title and not clean_isrc:
         return []
 
     recordings: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
 
-    def run_query(q: str) -> None:
-        data = _mb_get_json("recording", params={"query": q, "limit": 10})
+    def run_query(q: str, limit: int = 10) -> None:
+        data = _mb_get_json("recording", params={"query": q, "limit": limit})
         if not data:
             return
         for rec in data.get("recordings") or []:
@@ -1267,26 +2048,51 @@ def _search_mb_recordings(title: str, artist: str) -> list[dict[str, Any]]:
                 seen_ids.add(rid)
                 recordings.append(rec)
 
-    if clean_artist and _has_alnum_or_cjk(clean_artist):
-        run_query(f'recording:"{clean_title}" AND artist:"{clean_artist}"')
+    # 1. Tier-1 ISRC query when present in existing tags.
+    if clean_isrc:
+        run_query(f"isrc:{clean_isrc}", limit=10)
 
-    # If artist is punctuation-only (e.g. "¿?" for "¿?shimon") or the strict query
+    # 2. Album-targeted query when existing Album tag is non-empty and non-generic.
+    if clean_title and clean_album:
+        if clean_artist and _has_alnum_or_cjk(clean_artist):
+            run_query(
+                f'recording:"{clean_title}" AND artist:"{clean_artist}" AND release:"{clean_album}"',
+                limit=10,
+            )
+        else:
+            run_query(f'recording:"{clean_title}" AND release:"{clean_album}"', limit=10)
+
+    # 3. Standard recording + artist query.
+    if clean_title and clean_artist and _has_alnum_or_cjk(clean_artist) and len(recordings) < 5:
+        run_query(f'recording:"{clean_title}" AND artist:"{clean_artist}"', limit=10)
+
+    # 4. If artist is punctuation-only (e.g. "¿?" for "¿?shimon") or strict queries
     # yielded too few results, also query by recording title alone.
-    if len(recordings) < 2:
-        run_query(f'recording:"{clean_title}"')
+    if clean_title and len(recordings) < 2:
+        run_query(f'recording:"{clean_title}"', limit=10)
 
     return recordings
 
 
 def _extract_acoustid_releases(rec: dict[str, Any]) -> list[dict[str, Any]]:
-    """Flatten AcoustID releasegroups -> releases into uniform release dicts for ranking."""
+    """Flatten AcoustID releasegroups -> releases into uniform release dicts for ranking.
+
+    Preserves compilation / VA signals: never copies rec['artists'] onto releases
+    belonging to Compilation / Soundtrack / DJ-mix / Mixtape release groups or when
+    the release-group artist is unknown.
+    """
     releases_out: list[dict[str, Any]] = []
     for rg in rec.get("releasegroups") or []:
         if not isinstance(rg, dict):
             continue
+        rg_id = _str_or_empty(rg.get("id"))
         rg_type = _str_or_empty(rg.get("type"))
         rg_sec = list(rg.get("secondarytypes") or [])
-        rg_artists = rg.get("artists") or rec.get("artists") or []
+        rg_sec_lower = {_str_or_empty(s).casefold() for s in rg_sec if _str_or_empty(s)}
+        is_comp_rg = bool(rg_sec_lower & _COMPILATION_SECONDARY_TYPES) or (
+            rg_type.casefold() in ("compilation", "soundtrack")
+        )
+        rg_artists = rg.get("artists") or ([] if is_comp_rg else (rec.get("artists") or []))
         rg_title = _str_or_empty(rg.get("title"))
 
         for rel in rg.get("releases") or []:
@@ -1297,11 +2103,15 @@ def _extract_acoustid_releases(rec: dict[str, Any]) -> list[dict[str, Any]]:
                 continue
             entry = dict(rel)
             entry.setdefault("title", rg_title)
-            entry.setdefault("artists", rg_artists)
-            entry["release-group"] = {
+            if not entry.get("artists") and rg_artists:
+                entry["artists"] = rg_artists
+            rg_dict: dict[str, Any] = {
                 "primary-type": rg_type,
                 "secondary-types": rg_sec,
             }
+            if rg_id:
+                rg_dict["id"] = rg_id
+            entry["release-group"] = rg_dict
             if rec.get("duration") and not entry.get("track_duration_sec"):
                 entry["track_duration_sec"] = float(rec["duration"])
             releases_out.append(entry)
@@ -1488,13 +2298,19 @@ def _resolve_acoustid_singleton_candidates(
         return []
 
     actual_dur = float(before.get("duration") or lookup_result.get("duration") or 0.0)
+    input_is_comp = _input_is_compilation(before)
+    hint_album = _str_or_empty(before.get("album"))
+    hint_artist = _str_or_empty(before.get("albumArtist") or before.get("artist"))
+    hint_title = _str_or_empty(before.get("title"))
+    hint_year = _int_or_zero(before.get("year"))
+
     results = sorted(
         lookup_result.get("results") or [],
         key=lambda r: float(r.get("score", 0.0) or 0.0),
         reverse=True,
     )
 
-    # Collect distinct top recordings with score >= ACOUSTID_MIN_SCORE.
+    # Collect up to 40 distinct recordings with score >= ACOUSTID_MIN_SCORE (in-memory, zero extra HTTP).
     rec_entries: list[tuple[float, dict[str, Any]]] = []
     seen_recs: set[str] = set()
     for res in results:
@@ -1509,38 +2325,125 @@ def _resolve_acoustid_singleton_candidates(
                 continue
             seen_recs.add(rid)
             rec_entries.append((score, rec))
-            if len(rec_entries) >= 5:
+            if len(rec_entries) >= 40:
                 break
-        if len(rec_entries) >= 5:
+        if len(rec_entries) >= 40:
+            break
+
+    if not rec_entries:
+        return []
+
+    # Expand ALL (recording, release) pairs in memory and pre-rank them with Picard-grade scoring.
+    expanded_pairs: list[
+        tuple[
+            tuple[float, int, tuple[int, int, int]],
+            float,
+            dict[str, Any],
+            dict[str, Any] | None,
+        ]
+    ] = []
+    no_rel_recs: list[tuple[float, dict[str, Any]]] = []
+
+    for score, rec in rec_entries:
+        rec_title = _str_or_empty(rec.get("title"))
+        rec_artists = _extract_mb_artists(rec.get("artists") or [])
+        rel_pool = _extract_acoustid_releases(rec)
+        if not rel_pool:
+            no_rel_recs.append((score, rec))
+            continue
+
+        # Recording-level bonuses/penalties (title qualifier & artist alignment).
+        rec_adj = score * 60.0
+        if hint_title and rec_title:
+            rec_adj += (_qualifier_penalty(hint_title, rec_title) - 1.0) * 60.0
+        if hint_artist and not _is_various_artists(hint_artist) and rec_artists:
+            art_sim = _artist_similarity(hint_artist, rec_artists)
+            if art_sim >= 0.80:
+                rec_adj += 10.0
+            elif art_sim < 0.40:
+                rec_adj -= 20.0
+
+        for rel in rel_pool:
+            r_score, has_date, neg_date = _rank_mb_release(
+                rel,
+                target_duration_sec=actual_dur,
+                prefer_compilation=input_is_comp,
+                hint_album=hint_album,
+                hint_artist=hint_artist,
+                hint_title=hint_title or rec_title,
+                hint_year=hint_year,
+                before=before,
+            )
+            expanded_pairs.append(((r_score + rec_adj, has_date, neg_date), score, rec, rel))
+
+    # If AcoustID omitted releases on top recordings and we have very few pairs, fetch MB recordings
+    # for up to 3 top release-less recordings.
+    if len(expanded_pairs) < 6 and no_rel_recs:
+        for score, rec in no_rel_recs[:3]:
+            rec_id = _str_or_empty(rec.get("id"))
+            mb_rec = _fetch_mb_recording(rec_id)
+            merged_rec = dict(rec)
+            rel_pool: list[dict[str, Any]] = []
+            if mb_rec:
+                if not merged_rec.get("title"):
+                    merged_rec["title"] = _str_or_empty(mb_rec.get("title"))
+                if not merged_rec.get("artists"):
+                    merged_rec["artists"] = mb_rec.get("artist-credit") or []
+                if not merged_rec.get("duration") and mb_rec.get("length"):
+                    merged_rec["duration"] = float(mb_rec["length"]) / 1000.0
+                rel_pool = list(mb_rec.get("releases") or [])
+            if rel_pool:
+                for rel in rel_pool:
+                    r_score, has_date, neg_date = _rank_mb_release(
+                        rel,
+                        target_duration_sec=actual_dur,
+                        prefer_compilation=input_is_comp,
+                        hint_album=hint_album,
+                        hint_artist=hint_artist,
+                        hint_title=hint_title or _str_or_empty(merged_rec.get("title")),
+                        hint_year=hint_year,
+                        before=before,
+                    )
+                    expanded_pairs.append(
+                        ((r_score + score * 60.0, has_date, neg_date), score, merged_rec, rel)
+                    )
+            else:
+                expanded_pairs.append(
+                    ((score * 60.0 - 20.0, 0, (-9999, -12, -31)), score, merged_rec, None)
+                )
+
+    expanded_pairs.sort(key=lambda x: x[0], reverse=True)
+
+    # Deduplicate by release-group so we surface diverse top candidates (e.g. Studio Album #1, Single #2)
+    # and only call _fetch_mb_release on the top 6 ranked pairs.
+    top_pairs: list[tuple[float, dict[str, Any], dict[str, Any] | None]] = []
+    seen_rg: set[str] = set()
+    for _, score, rec, rel in expanded_pairs:
+        if rel is not None:
+            rg_key = _release_group_dedup_key(rel)
+            if rg_key in seen_rg:
+                continue
+            seen_rg.add(rg_key)
+        else:
+            rg_key = f"rec:{_str_or_empty(rec.get('id')).lower()}"
+            if rg_key in seen_rg:
+                continue
+            seen_rg.add(rg_key)
+        top_pairs.append((score, rec, rel))
+        if len(top_pairs) >= 6:
             break
 
     candidates: list[dict[str, Any]] = []
-    for score, rec in rec_entries:
+    for score, rec, best_rel in top_pairs:
         rec_id = _str_or_empty(rec.get("id"))
         rec_title = _str_or_empty(rec.get("title"))
-        rec_artists = _extract_mb_artists(rec.get("artists") or [])
+        rec_artists = _extract_mb_artists(rec.get("artists") or rec.get("artist-credit") or [])
         rec_dur = float(rec.get("duration") or 0.0)
 
-        rel_pool = _extract_acoustid_releases(rec)
-        # If AcoustID omitted releases/title, fetch the recording directly from MusicBrainz.
-        if not rel_pool or not rec_title:
-            mb_rec = _fetch_mb_recording(rec_id)
-            if mb_rec:
-                if not rec_title:
-                    rec_title = _str_or_empty(mb_rec.get("title"))
-                if not rec_artists:
-                    rec_artists = _extract_mb_artists(mb_rec.get("artist-credit") or [])
-                if not rec_dur and mb_rec.get("length"):
-                    rec_dur = float(mb_rec["length"]) / 1000.0
-                if not rel_pool:
-                    rel_pool = list(mb_rec.get("releases") or [])
-
-        best_rel = select_best_release(rel_pool, target_duration_sec=actual_dur)
         enriched_rel = best_rel
         if best_rel and _str_or_empty(best_rel.get("id")):
             mb_full = _fetch_mb_release(best_rel["id"], release_cache)
             if mb_full:
-                # Preserve release-group metadata if full response omits it.
                 if not mb_full.get("release-group") and best_rel.get("release-group"):
                     mb_full["release-group"] = best_rel["release-group"]
                 enriched_rel = mb_full
@@ -1558,6 +2461,13 @@ def _resolve_acoustid_singleton_candidates(
             actual_dur=actual_dur,
             matched_dur=matched_dur,
             has_release=bool(enriched_rel),
+            before=before,
+            release_data=enriched_rel,
+            rec_title=rec_title,
+            rec_artists=rec_artists,
+            recording_id=rec_id,
+            recording=rec,
+            input_is_compilation=input_is_comp,
         )
         candidates.append(
             _build_candidate_from_mb_release(
@@ -1573,6 +2483,7 @@ def _resolve_acoustid_singleton_candidates(
             )
         )
 
+    candidates.sort(key=lambda c: float(c.get("confidence", 0.0) or 0.0), reverse=True)
     return candidates
 
 
@@ -1586,21 +2497,25 @@ def _identify_singleton_from_metadata(
     """Identify a singleton using embedded tags or filename hints via MusicBrainz WS/2 and beets."""
     candidates: list[dict[str, Any]] = []
     actual_dur = float(before.get("duration") or 0.0)
-    input_is_comp = _is_various_artists(before.get("albumArtist", "")) or _is_various_artists(
-        before.get("artist", "")
-    )
+    input_is_comp = _input_is_compilation(before)
+    hint_album = _str_or_empty(before.get("album"))
+    hint_artist_tag = _str_or_empty(before.get("albumArtist") or before.get("artist"))
+    hint_year = _int_or_zero(before.get("year"))
+    hint_isrc = _str_or_empty(before.get("isrc"))
 
     # Build ordered query hints: embedded tags first (if present), then filename hints.
     hints: list[dict[str, str]] = []
     tag_title = _str_or_empty(before.get("title", ""))
     tag_artist = _str_or_empty(before.get("artist", ""))
-    if tag_title:
+    if tag_title or hint_isrc:
         base_a, _ = _strip_feat(tag_artist)
         hints.append(
             {
                 "artist": base_a or tag_artist,
                 "title": tag_title,
                 "raw_artist": tag_artist,
+                "album": hint_album,
+                "isrc": hint_isrc,
                 "source": "tags",
             }
         )
@@ -1614,20 +2529,31 @@ def _identify_singleton_from_metadata(
 
     # Deduplicate hints by normalized (artist, title).
     unique_hints: list[dict[str, str]] = []
-    seen_h: set[tuple[str, str]] = set()
+    seen_h: set[tuple[str, str, str]] = set()
     for h in hints:
-        key = (_normalize_text(h.get("artist", "")), _normalize_text(h.get("title", "")))
-        if not key[1] or key in seen_h:
+        key = (
+            _normalize_text(h.get("artist", "")),
+            _normalize_text(h.get("title", "")),
+            _normalize_identifier(h.get("isrc", "")),
+        )
+        if not key[1] and not key[2]:
+            continue
+        if key in seen_h:
             continue
         seen_h.add(key)
         unique_hints.append(h)
 
     # 1. Direct MusicBrainz WS/2 recording search + release enrichment.
-    scored_recordings: list[tuple[float, dict[str, Any], dict[str, Any] | None, dict[str, str]]] = []
+    scored_pairs: list[tuple[float, dict[str, Any], dict[str, Any] | None, dict[str, str]]] = []
     seen_rec_ids: set[str] = set()
 
     for hint in unique_hints[:2]:
-        recs = _search_mb_recordings(hint.get("title", ""), hint.get("artist", ""))
+        recs = _search_mb_recordings(
+            hint.get("title", ""),
+            hint.get("artist", ""),
+            album=hint.get("album", ""),
+            isrc=hint.get("isrc", ""),
+        )
         for rec in recs:
             rid = _str_or_empty(rec.get("id"))
             if not rid or rid in seen_rec_ids:
@@ -1638,42 +2564,76 @@ def _identify_singleton_from_metadata(
             rec_artists = _extract_mb_artists(rec.get("artist-credit") or [])
             rec_dur = float(rec.get("length") or 0.0) / 1000.0 if rec.get("length") else 0.0
             releases = list(rec.get("releases") or [])
-            best_rel = select_best_release(
+            top_rels = select_top_releases(
                 releases,
+                limit=2,
                 target_duration_sec=actual_dur,
                 prefer_compilation=input_is_comp,
+                hint_album=hint_album,
+                hint_artist=hint_artist_tag or hint.get("artist", ""),
+                hint_title=hint.get("title", "") or rec_title,
+                hint_year=hint_year,
+                before=before,
             )
+            rel_list: list[dict[str, Any] | None] = list(top_rels) if top_rels else [None]
 
-            rel_is_comp = _release_is_compilation(best_rel) if best_rel else False
-            rel_artists = (
-                _extract_mb_artists(best_rel.get("artist-credit") or [])
-                if best_rel
-                else []
-            )
-            rel_is_va = any(_is_various_artists(a) for a in rel_artists)
+            for best_rel in rel_list:
+                rel_is_comp = _release_is_compilation(best_rel) if best_rel else False
+                rel_is_va = _release_has_various_artists(best_rel) if best_rel else False
+                rel_primary, _ = _release_types(best_rel) if best_rel else ("", set())
+                rel_status = _str_or_empty(best_rel.get("status")) if best_rel else ""
+                rel_title = _str_or_empty(best_rel.get("title")) if best_rel else ""
+                rel_year = _parse_year_from_date(best_rel.get("date")) if best_rel else 0
 
-            conf = score_metadata_confidence(
-                query_title=hint.get("title", ""),
-                query_artist=hint.get("artist", ""),
-                cand_title=rec_title,
-                cand_artists=rec_artists,
-                actual_dur=actual_dur,
-                cand_dur=rec_dur,
-                is_compilation=rel_is_comp,
-                is_various_artists=rel_is_va,
-                mb_search_score=_int_or_zero(rec.get("score")),
-                input_is_compilation=input_is_comp,
-                raw_query_artist=hint.get("raw_artist", ""),
-            )
-            if conf >= GARBAGE_CONFIDENCE_FLOOR:
-                scored_recordings.append((conf, rec, best_rel, hint))
+                conf = score_metadata_confidence(
+                    query_title=hint.get("title", ""),
+                    query_artist=hint.get("artist", ""),
+                    cand_title=rec_title,
+                    cand_artists=rec_artists,
+                    actual_dur=actual_dur,
+                    cand_dur=rec_dur,
+                    is_compilation=rel_is_comp,
+                    is_various_artists=rel_is_va,
+                    mb_search_score=_int_or_zero(rec.get("score")),
+                    input_is_compilation=input_is_comp,
+                    raw_query_artist=hint.get("raw_artist", ""),
+                    query_album=hint_album,
+                    cand_album=rel_title,
+                    query_year=hint_year,
+                    cand_year=rel_year,
+                    cand_primary_type=rel_primary,
+                    cand_status=rel_status,
+                    before=before,
+                    release_data=best_rel,
+                    recording_id=rid,
+                    recording=rec,
+                )
+                if conf >= GARBAGE_CONFIDENCE_FLOOR:
+                    scored_pairs.append((conf, rec, best_rel, hint))
 
-        # Stop querying swapped/secondary hints once we already have a strong match.
-        if any(s[0] >= 80.0 for s in scored_recordings):
+        # Stop querying swapped/secondary hints once we already have a strong non-compilation match.
+        if any(
+            s[0] >= 80.0 and (input_is_comp or not (s[2] and _release_is_compilation(s[2])))
+            for s in scored_pairs
+        ):
             break
 
-    scored_recordings.sort(key=lambda x: x[0], reverse=True)
-    for conf, rec, best_rel, _hint in scored_recordings[:3]:
+    scored_pairs.sort(key=lambda x: x[0], reverse=True)
+    seen_out_rg: set[str] = set()
+    fetched_count = 0
+    for conf, rec, best_rel, hint in scored_pairs:
+        if fetched_count >= 4:
+            break
+        rg_key = (
+            _release_group_dedup_key(best_rel)
+            if best_rel is not None
+            else f"rec:{_str_or_empty(rec.get('id')).lower()}"
+        )
+        if rg_key in seen_out_rg:
+            continue
+        seen_out_rg.add(rg_key)
+        fetched_count += 1
+
         rid = _str_or_empty(rec.get("id"))
         rec_title = _str_or_empty(rec.get("title"))
         rec_artists = _extract_mb_artists(rec.get("artist-credit") or [])
@@ -1683,6 +2643,8 @@ def _identify_singleton_from_metadata(
         if best_rel and _str_or_empty(best_rel.get("id")):
             full_rel = _fetch_mb_release(best_rel["id"], release_cache)
             if full_rel:
+                if not full_rel.get("release-group") and best_rel.get("release-group"):
+                    full_rel["release-group"] = best_rel["release-group"]
                 enriched_rel = full_rel
 
         candidates.append(
@@ -1706,7 +2668,7 @@ def _identify_singleton_from_metadata(
     orig_item_artist = getattr(item, "artist", "")
     used_temp_hints = False
     try:
-        if primary_hint and not _str_or_empty(orig_item_title):
+        if primary_hint and not _str_or_empty(orig_item_title) and primary_hint.get("title"):
             item.title = primary_hint.get("title", "")
             used_temp_hints = True
         if primary_hint and not _str_or_empty(orig_item_artist) and primary_hint.get("artist"):
@@ -1747,6 +2709,11 @@ def _identify_singleton_from_metadata(
                     list(mb_rec.get("releases") or []),
                     target_duration_sec=actual_dur,
                     prefer_compilation=input_is_comp,
+                    hint_album=hint_album,
+                    hint_artist=hint_artist_tag,
+                    hint_title=after.get("title", ""),
+                    hint_year=hint_year,
+                    before=before,
                 )
                 if best_rel and _str_or_empty(best_rel.get("id")):
                     full_rel = _fetch_mb_release(best_rel["id"], release_cache) or best_rel
@@ -1776,6 +2743,11 @@ def _identify_singleton_from_metadata(
                 cand_dur=cand_dur,
                 input_is_compilation=input_is_comp,
                 raw_query_artist=primary_hint.get("raw_artist", ""),
+                query_album=hint_album,
+                cand_album=after.get("album", ""),
+                query_year=hint_year,
+                cand_year=after.get("year", 0),
+                before=before,
             )
             conf = min(conf, honest_conf) if conf > 0 else honest_conf
             dist = round(max(0.0, min(1.0, 1.0 - conf / 100.0)), 4)
@@ -1943,7 +2915,7 @@ def _compute_track_distance(
     weights = 0.0
     sim_sum = 0.0
     if b_title and a_title:
-        sim_sum += 0.45 * _string_similarity(b_title, a_title)
+        sim_sum += 0.45 * _title_similarity(b_title, a_title)
         weights += 0.45
     if b_artist and a_artists:
         sim_sum += 0.30 * _artist_similarity(b_artist, a_artists)
@@ -1955,7 +2927,8 @@ def _compute_track_distance(
     if weights <= 0:
         return round(album_dist, 4)
 
-    track_dist = max(0.0, min(1.0, 1.0 - (sim_sum / weights)))
+    sim = (sim_sum / weights) * _gross_length_mismatch_multiplier(b_dur, a_dur)
+    track_dist = max(0.0, min(1.0, 1.0 - sim))
     return round(track_dist, 4)
 
 
@@ -2045,11 +3018,33 @@ def cmd_identify(payload: dict[str, Any]) -> dict[str, Any]:
         )
         candidates_out.extend(acoustid_cands)
 
-        # If AcoustID didn't yield a strong (>= 85%) match with release info, also run
-        # filename/tag MusicBrainz search + beets tag_item fallback.
-        has_strong_acoustid = any(
-            c.get("confidence", 0.0) >= 85.0 and c.get("album") for c in acoustid_cands
-        )
+        # Never suppress metadata fallback when all strong AcoustID candidates are compilations/VA,
+        # OR when before["album"] is non-empty (and non-generic) and no strong AcoustID candidate
+        # matches before["album"].
+        input_is_comp = _input_is_compilation(before)
+        before_album = _str_or_empty(before.get("album"))
+        has_real_album = bool(before_album) and not _is_generic_album_name(before_album)
+
+        def _is_acceptable_strong_acoustid(cand: dict[str, Any]) -> bool:
+            if float(cand.get("confidence", 0.0) or 0.0) < 85.0 or not cand.get("album"):
+                return False
+            tracks = cand.get("tracks") or []
+            after = tracks[0].get("after") if (tracks and isinstance(tracks[0], dict)) else {}
+            if not input_is_comp:
+                if _is_various_artists(_str_or_empty(cand.get("artist"))):
+                    return False
+                if isinstance(after, dict) and _is_various_artists(_str_or_empty(after.get("albumArtist"))):
+                    return False
+                rel_id = _str_or_empty(cand.get("id"))
+                cached_rel = release_cache.get(rel_id)
+                if isinstance(cached_rel, dict) and _release_is_compilation(cached_rel):
+                    return False
+            if has_real_album:
+                if _similarity2(before_album, _str_or_empty(cand.get("album"))) < 0.65:
+                    return False
+            return True
+
+        has_strong_acoustid = any(_is_acceptable_strong_acoustid(c) for c in acoustid_cands)
         if not has_strong_acoustid:
             meta_cands = _identify_singleton_from_metadata(
                 before=before,
@@ -2064,6 +3059,36 @@ def cmd_identify(payload: dict[str, Any]) -> dict[str, Any]:
         raw_candidates = _extract_candidates(res)
         total_items = len(items)
 
+        # Compute cluster-level input consensus for Picard-grade album discipline.
+        input_is_comp = any(_input_is_compilation(t) for t in current_tags)
+        album_counts: dict[str, tuple[int, str]] = {}
+        artist_counts: dict[str, tuple[int, str]] = {}
+        input_barcode = ""
+        input_catalognum = ""
+        input_mb_release_id = ""
+        for t in current_tags:
+            alb = _str_or_empty(t.get("album"))
+            if alb and not _is_generic_album_name(alb):
+                k = _normalize_text(alb)
+                cnt, orig = album_counts.get(k, (0, alb))
+                album_counts[k] = (cnt + 1, orig)
+            aa = _str_or_empty(t.get("albumArtist") or t.get("artist"))
+            if aa and not _is_various_artists(aa):
+                k = _normalize_text(aa)
+                cnt, orig = artist_counts.get(k, (0, aa))
+                artist_counts[k] = (cnt + 1, orig)
+            if not input_barcode and t.get("barcode"):
+                input_barcode = _normalize_barcode(t.get("barcode"))
+            if not input_catalognum and t.get("catalognum"):
+                input_catalognum = _normalize_identifier(t.get("catalognum"))
+            if not input_mb_release_id and t.get("mbReleaseId"):
+                input_mb_release_id = _str_or_empty(t.get("mbReleaseId")).lower()
+
+        input_album = max(album_counts.values(), key=lambda x: x[0])[1] if album_counts else ""
+        input_album_artist = (
+            max(artist_counts.values(), key=lambda x: x[0])[1] if artist_counts else ""
+        )
+
         for idx, match in enumerate(raw_candidates):
             raw_dist = getattr(match, "distance", 1.0)
             dist = _distance_to_float(raw_dist)
@@ -2076,6 +3101,73 @@ def cmd_identify(payload: dict[str, Any]) -> dict[str, Any]:
             if total_items > 0 and len(mapping) < total_items:
                 missing_ratio = float(total_items - len(mapping)) / float(total_items)
                 dist = min(1.0, dist + missing_ratio * 0.45)
+
+            # Picard-grade album scoring: Tier-1 identifiers, VA/compilation/bootleg discipline,
+            # artist/album contradiction discriminators, and track-count sanity.
+            if info is not None:
+                cand_album = _str_or_empty(getattr(info, "album", ""))
+                cand_artists = _extract_info_artists(info)
+                cand_artist_id = _str_or_empty(getattr(info, "artist_id", ""))
+                cand_is_va = _is_various_artists("", mbid=cand_artist_id) or any(
+                    _is_various_artists(a) for a in cand_artists
+                )
+                cand_types_raw = [
+                    _str_or_empty(getattr(info, "albumtype", "")).casefold()
+                ] + [
+                    _str_or_empty(t).casefold()
+                    for t in (getattr(info, "albumtypes", None) or [])
+                ]
+                cand_types = {t for t in cand_types_raw if t}
+                cand_is_comp = bool(cand_types & _COMPILATION_SECONDARY_TYPES)
+                cand_status = _str_or_empty(getattr(info, "albumstatus", "")).casefold()
+
+                # Tier 1: Exact MB release ID / barcode / catalognum match boost.
+                has_exact_id = False
+                if input_mb_release_id and album_id.lower() == input_mb_release_id:
+                    has_exact_id = True
+                cand_barcode = _normalize_barcode(getattr(info, "barcode", ""))
+                if input_barcode and cand_barcode and input_barcode == cand_barcode:
+                    has_exact_id = True
+                cand_cat = _normalize_identifier(getattr(info, "catalognum", ""))
+                if input_catalognum and cand_cat and input_catalognum == cand_cat:
+                    has_exact_id = True
+
+                if has_exact_id:
+                    dist = max(0.0, dist * 0.65)
+                else:
+                    if not input_is_comp:
+                        if cand_is_va:
+                            dist = min(1.0, dist + 0.22)
+                        elif cand_is_comp:
+                            dist = min(1.0, dist + 0.14)
+                    if cand_status in ("bootleg", "pseudo-release"):
+                        dist = min(1.0, dist + 0.18)
+
+                    # Artist & album contradiction discriminators.
+                    if (
+                        input_album_artist
+                        and cand_artists
+                        and not cand_is_va
+                        and _artist_similarity(input_album_artist, cand_artists) < 0.40
+                    ):
+                        dist = min(1.0, dist + 0.18)
+                    if (
+                        input_album
+                        and cand_album
+                        and _similarity2(input_album, cand_album) < 0.35
+                    ):
+                        dist = min(1.0, dist + 0.12)
+
+                # Track-count sanity (avoid 40-track compilation matching a 10-track studio album).
+                cand_track_count = len(getattr(info, "tracks", []) or [])
+                if (
+                    total_items > 0
+                    and cand_track_count > total_items + 5
+                    and not input_is_comp
+                    and not has_exact_id
+                ):
+                    extra_ratio = float(cand_track_count - total_items) / float(total_items)
+                    dist = min(1.0, dist + min(0.15, extra_ratio * 0.05))
 
             track_matches: list[dict[str, Any]] = []
             for item, track_info in mapping.items():
@@ -2781,7 +3873,14 @@ def _score_release_search_hit(
 
     status = _str_or_empty(rel.get("status")).casefold()
     if status in ("bootleg", "pseudo-release"):
-        conf -= 10.0
+        conf -= 12.0
+
+    input_is_va = _is_various_artists(query_artist)
+    if not input_is_va:
+        if _release_has_various_artists(rel):
+            conf -= 15.0
+        elif _release_is_compilation(rel):
+            conf -= 8.0
 
     return round(max(0.0, min(99.0, conf)), 2)
 

@@ -10,6 +10,7 @@ import (
 	_ "embed"
 	"encoding/hex"
 	"fmt"
+	"html"
 	"html/template"
 	"image"
 	"net/http"
@@ -130,6 +131,458 @@ type sharePageEntry struct {
 	Cover    string
 }
 
+type shareOGMeta struct {
+	Title       string
+	Description string
+	Type        string
+	Image       string
+	URL         string
+	SiteName    string
+	TwitterCard string
+}
+
+type bufferedResponseWriter struct {
+	header http.Header
+	body   bytes.Buffer
+	status int
+}
+
+func (b *bufferedResponseWriter) Header() http.Header {
+	if b.header == nil {
+		b.header = make(http.Header)
+	}
+	return b.header
+}
+
+func (b *bufferedResponseWriter) WriteHeader(code int) {
+	if b.status == 0 {
+		b.status = code
+	}
+}
+
+func (b *bufferedResponseWriter) Write(p []byte) (int, error) {
+	if b.status == 0 {
+		b.status = http.StatusOK
+	}
+	return b.body.Write(p)
+}
+
+func sanitizeMetaValue(v string) string {
+	v = strings.ReplaceAll(v, "\r", " ")
+	v = strings.ReplaceAll(v, "\n", " ")
+	v = strings.ReplaceAll(v, "\x00", "")
+	return strings.TrimSpace(v)
+}
+
+func firstNonEmptyMeta(vals ...string) string {
+	for _, v := range vals {
+		if s := strings.TrimSpace(v); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+func formatShareDuration(seconds float64) string {
+	total := int(seconds + 0.5)
+	if total <= 0 {
+		return ""
+	}
+	hours := total / 3600
+	mins := (total % 3600) / 60
+	secs := total % 60
+	if hours > 0 {
+		return fmt.Sprintf("%d:%02d:%02d", hours, mins, secs)
+	}
+	return fmt.Sprintf("%d:%02d", mins, secs)
+}
+
+func isAlbumShare(tracks []*db.TrackModel, kind string) bool {
+	if len(tracks) == 0 {
+		return false
+	}
+	if kind == "playlist" {
+		return false
+	}
+	if kind == "album" {
+		return true
+	}
+	if len(tracks) < 2 {
+		return false
+	}
+	firstAlbumID := ""
+	if tracks[0].AlbumID.Valid {
+		firstAlbumID = strings.TrimSpace(tracks[0].AlbumID.String)
+	}
+	if firstAlbumID != "" {
+		for _, t := range tracks[1:] {
+			if !t.AlbumID.Valid || strings.TrimSpace(t.AlbumID.String) != firstAlbumID {
+				return false
+			}
+		}
+		return true
+	}
+	firstAlbum := strings.TrimSpace(tracks[0].Album)
+	if firstAlbum == "" {
+		return false
+	}
+	for _, t := range tracks[1:] {
+		if strings.TrimSpace(t.Album) != firstAlbum {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Server) pickShareCoverID(ctx context.Context, userID string, tracks []*db.TrackModel, preferAlbum bool) string {
+	if preferAlbum && len(tracks) > 0 && tracks[0].AlbumID.Valid && strings.TrimSpace(tracks[0].AlbumID.String) != "" {
+		alID := "al-" + tracks[0].AlbumID.String
+		if s.resolveCoverPath(ctx, userID, alID, "600") != "" {
+			return alID
+		}
+	}
+	for _, t := range tracks {
+		if t == nil {
+			continue
+		}
+		if t.EmbedArtPath != "" {
+			return "mf-" + t.ID
+		}
+		if t.AlbumID.Valid && strings.TrimSpace(t.AlbumID.String) != "" {
+			alID := "al-" + t.AlbumID.String
+			if s.resolveCoverPath(ctx, userID, alID, "600") != "" {
+				return alID
+			}
+		}
+	}
+	return ""
+}
+
+func (s *Server) loadShareTracks(ctx context.Context, sh *db.ShareModel) []*db.TrackModel {
+	if sh == nil {
+		return nil
+	}
+	fIDs, _ := s.store.Interactions.GetShareFiles(ctx, sh.ID)
+	tracks := make([]*db.TrackModel, 0, len(fIDs))
+	for _, id := range fIDs {
+		if t, _ := s.store.Tracks.GetTrack(ctx, sh.UserID, id); t != nil {
+			tracks = append(tracks, t)
+		}
+	}
+	return tracks
+}
+
+func (s *Server) buildShareOGMeta(r *http.Request, shareID string, sh *db.ShareModel, tracks []*db.TrackModel) shareOGMeta {
+	siteName := firstNonEmptyMeta(subsonic.ServerName, "Onzoku")
+	baseURL := s.requestPublicBase(r)
+	shareURL := baseURL + "/share/" + url.PathEscape(shareID)
+
+	if sh == nil || (sh.Expires.Valid && sh.Expires.Time.Before(time.Now())) {
+		return shareOGMeta{
+			Title:       siteName + " Share",
+			Description: "This share link is unavailable or has expired.",
+			Type:        "website",
+			URL:         shareURL,
+			SiteName:    siteName,
+			TwitterCard: "summary",
+		}
+	}
+
+	if sh.Password != "" {
+		return shareOGMeta{
+			Title:       "Protected " + siteName + " Share",
+			Description: "Enter the password to listen on " + siteName + ".",
+			Type:        "website",
+			URL:         shareURL,
+			SiteName:    siteName,
+			TwitterCard: "summary",
+		}
+	}
+
+	kind := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("kind")))
+	sharedBy := "Listen on " + siteName
+	if owner := strings.TrimSpace(sh.UserName); owner != "" {
+		sharedBy = "Shared by " + owner + " on " + siteName
+	}
+
+	meta := shareOGMeta{
+		Type:     "website",
+		URL:      shareURL,
+		SiteName: siteName,
+	}
+
+	if len(tracks) == 0 {
+		meta.Title = firstNonEmptyMeta(sh.Description, siteName+" Share")
+		meta.Description = sharedBy
+		meta.TwitterCard = "summary"
+		return meta
+	}
+
+	var totalDuration float64
+	for _, t := range tracks {
+		if t != nil && t.Duration > 0 {
+			totalDuration += t.Duration
+		}
+	}
+	trackCountLabel := fmt.Sprintf("%d tracks", len(tracks))
+	if len(tracks) == 1 {
+		trackCountLabel = "1 track"
+	}
+
+	albumShare := isAlbumShare(tracks, kind)
+
+	switch {
+	case len(tracks) == 1 && !albumShare && kind != "playlist":
+		t := tracks[0]
+		artist := firstNonEmptyMeta(t.DisplayArtist, t.Artist, t.DisplayAlbumArtist, t.AlbumArtist)
+		switch {
+		case strings.TrimSpace(t.Title) != "" && artist != "":
+			meta.Title = strings.TrimSpace(t.Title) + " — " + artist
+		case strings.TrimSpace(t.Title) != "":
+			meta.Title = strings.TrimSpace(t.Title)
+		default:
+			meta.Title = firstNonEmptyMeta(sh.Description, siteName+" Share")
+		}
+		meta.Type = "music.song"
+		var parts []string
+		if d := strings.TrimSpace(sh.Description); d != "" && d != strings.TrimSpace(t.Title) {
+			parts = append(parts, d)
+		}
+		if al := strings.TrimSpace(t.Album); al != "" {
+			parts = append(parts, al)
+		}
+		if dur := formatShareDuration(t.Duration); dur != "" {
+			parts = append(parts, dur)
+		}
+		parts = append(parts, sharedBy)
+		meta.Description = strings.Join(parts, " · ")
+
+	case albumShare:
+		t0 := tracks[0]
+		albumName := strings.TrimSpace(t0.Album)
+		albumArtist := firstNonEmptyMeta(t0.DisplayAlbumArtist, t0.AlbumArtist, t0.DisplayArtist, t0.Artist)
+		switch {
+		case albumName != "" && albumArtist != "":
+			meta.Title = albumName + " — " + albumArtist
+		case albumName != "":
+			meta.Title = albumName
+		default:
+			meta.Title = firstNonEmptyMeta(sh.Description, siteName+" Share")
+		}
+		meta.Type = "music.album"
+		var parts []string
+		if d := strings.TrimSpace(sh.Description); d != "" && d != albumName {
+			parts = append(parts, d)
+		}
+		parts = append(parts, trackCountLabel)
+		if dur := formatShareDuration(totalDuration); dur != "" {
+			parts = append(parts, dur)
+		}
+		if t0.Year > 0 {
+			parts = append(parts, strconv.Itoa(t0.Year))
+		}
+		parts = append(parts, sharedBy)
+		meta.Description = strings.Join(parts, " · ")
+
+	default:
+		if d := strings.TrimSpace(sh.Description); d != "" {
+			meta.Title = d
+		} else if owner := strings.TrimSpace(sh.UserName); owner != "" {
+			meta.Title = "Playlist by " + owner
+		} else {
+			meta.Title = fmt.Sprintf("Shared Playlist (%s)", trackCountLabel)
+		}
+		meta.Type = "music.playlist"
+		var parts []string
+		parts = append(parts, trackCountLabel)
+		if dur := formatShareDuration(totalDuration); dur != "" {
+			parts = append(parts, dur)
+		}
+		seenArtists := make(map[string]struct{}, 3)
+		var artists []string
+		for _, t := range tracks {
+			a := firstNonEmptyMeta(t.DisplayArtist, t.Artist)
+			if a == "" {
+				continue
+			}
+			key := strings.ToLower(a)
+			if _, ok := seenArtists[key]; ok {
+				continue
+			}
+			seenArtists[key] = struct{}{}
+			artists = append(artists, a)
+			if len(artists) == 3 {
+				break
+			}
+		}
+		if len(artists) > 0 {
+			parts = append(parts, "Featuring "+strings.Join(artists, ", "))
+		}
+		parts = append(parts, sharedBy)
+		meta.Description = strings.Join(parts, " · ")
+	}
+
+	if coverID := s.pickShareCoverID(r.Context(), sh.UserID, tracks, albumShare); coverID != "" {
+		meta.Image = baseURL + "/rest/publicCover.view?share=" + url.QueryEscape(sh.ID) + "&id=" + url.QueryEscape(coverID) + "&size=600"
+		meta.TwitterCard = "summary_large_image"
+	} else {
+		meta.TwitterCard = "summary"
+	}
+
+	return meta
+}
+
+func renderShareMetaTags(m shareOGMeta) string {
+	var b strings.Builder
+	writeProp := func(prop, val string) {
+		val = sanitizeMetaValue(val)
+		if val == "" {
+			return
+		}
+		b.WriteString(`<meta property="`)
+		b.WriteString(prop)
+		b.WriteString(`" content="`)
+		b.WriteString(html.EscapeString(val))
+		b.WriteString("\">\n")
+	}
+	writeName := func(name, val string) {
+		val = sanitizeMetaValue(val)
+		if val == "" {
+			return
+		}
+		b.WriteString(`<meta name="`)
+		b.WriteString(name)
+		b.WriteString(`" content="`)
+		b.WriteString(html.EscapeString(val))
+		b.WriteString("\">\n")
+	}
+
+	card := m.TwitterCard
+	if card == "" {
+		if m.Image != "" {
+			card = "summary_large_image"
+		} else {
+			card = "summary"
+		}
+	}
+
+	writeProp("og:title", m.Title)
+	writeProp("og:description", m.Description)
+	writeProp("og:type", m.Type)
+	writeProp("og:image", m.Image)
+	writeProp("og:url", m.URL)
+	writeProp("og:site_name", m.SiteName)
+	writeName("twitter:card", card)
+	writeName("twitter:title", m.Title)
+	writeName("twitter:description", m.Description)
+	writeName("twitter:image", m.Image)
+	return b.String()
+}
+
+func injectShareMetaTags(rawHTML []byte, metaBlock string) []byte {
+	if metaBlock == "" {
+		return rawHTML
+	}
+	lower := bytes.ToLower(rawHTML)
+	if idx := bytes.Index(lower, []byte("</head>")); idx != -1 {
+		var out bytes.Buffer
+		out.Grow(len(rawHTML) + len(metaBlock))
+		out.Write(rawHTML[:idx])
+		out.WriteString(metaBlock)
+		out.Write(rawHTML[idx:])
+		return out.Bytes()
+	}
+	if idx := bytes.Index(lower, []byte("<html")); idx != -1 {
+		if gt := bytes.IndexByte(rawHTML[idx:], '>'); gt != -1 {
+			insertAt := idx + gt + 1
+			var out bytes.Buffer
+			out.Grow(len(rawHTML) + len(metaBlock) + len("<head>\n</head>"))
+			out.Write(rawHTML[:insertAt])
+			out.WriteString("<head>\n")
+			out.WriteString(metaBlock)
+			out.WriteString("</head>")
+			out.Write(rawHTML[insertAt:])
+			return out.Bytes()
+		}
+	}
+	var out bytes.Buffer
+	out.Grow(len(rawHTML) + len(metaBlock))
+	out.WriteString(metaBlock)
+	out.Write(rawHTML)
+	return out.Bytes()
+}
+
+func (s *Server) serveShareSPAWithOG(w http.ResponseWriter, r *http.Request, shareID string) bool {
+	spaReq := r.Clone(r.Context())
+	spaReq.Method = http.MethodGet
+	spaReq.Header = r.Header.Clone()
+	spaReq.Header.Del("Accept-Encoding")
+	spaReq.Header.Del("If-None-Match")
+	spaReq.Header.Del("If-Modified-Since")
+	spaReq.Header.Del("Range")
+
+	bufW := &bufferedResponseWriter{}
+	if !webclient.ServeShareSPA(bufW, spaReq, s.config.WebDir) {
+		return false
+	}
+
+	sh, err := s.store.Interactions.GetShare(r.Context(), shareID)
+	var tracks []*db.TrackModel
+	if err == nil && sh != nil && !(sh.Expires.Valid && sh.Expires.Time.Before(time.Now())) && sh.Password == "" {
+		tracks = s.loadShareTracks(r.Context(), sh)
+	}
+	var activeShare *db.ShareModel
+	if err == nil {
+		activeShare = sh
+	}
+
+	meta := s.buildShareOGMeta(r, shareID, activeShare, tracks)
+	body := injectShareMetaTags(bufW.body.Bytes(), renderShareMetaTags(meta))
+
+	for k, vals := range bufW.header {
+		switch http.CanonicalHeaderKey(k) {
+		case "Content-Length", "Etag", "Content-Encoding":
+			continue
+		}
+		for _, v := range vals {
+			w.Header().Add(k, v)
+		}
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if activeShare != nil && activeShare.Password != "" {
+		w.Header().Set("Cache-Control", "private, no-store")
+	}
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+
+	status := bufW.status
+	if status == 0 {
+		status = http.StatusOK
+	}
+	w.WriteHeader(status)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(body)
+	}
+	return true
+}
+
+func (s *Server) writeShareNotFoundHTML(w http.ResponseWriter, r *http.Request, shareID string) {
+	meta := s.buildShareOGMeta(r, shareID, nil, nil)
+	metaTags := renderShareMetaTags(meta)
+	var body bytes.Buffer
+	body.WriteString("<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>")
+	body.WriteString(html.EscapeString(meta.Title))
+	body.WriteString("</title>\n")
+	body.WriteString(metaTags)
+	body.WriteString("</head>\n<body>\n<p>share not found or expired</p>\n</body>\n</html>\n")
+
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Content-Length", strconv.Itoa(body.Len()))
+	w.WriteHeader(http.StatusNotFound)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(body.Bytes())
+	}
+}
+
 func (s *Server) sharePageHandler(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Referrer-Policy", "no-referrer")
 
@@ -143,7 +596,7 @@ func (s *Server) sharePageHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
-		webclient.ServeShareSPA(w, r, s.config.WebDir) {
+		s.serveShareSPAWithOG(w, r, shareID) {
 		return
 	}
 
@@ -151,9 +604,7 @@ func (s *Server) sharePageHandler(w http.ResponseWriter, r *http.Request) {
 
 	sh, err := s.store.Interactions.GetShare(r.Context(), shareID)
 	if err != nil || sh == nil || (sh.Expires.Valid && sh.Expires.Time.Before(time.Now())) {
-		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		w.WriteHeader(http.StatusNotFound)
-		_, _ = w.Write([]byte("share not found or expired\n"))
+		s.writeShareNotFoundHTML(w, r, shareID)
 		return
 	}
 
@@ -216,28 +667,36 @@ func (s *Server) sharePageHandler(w http.ResponseWriter, r *http.Request) {
 		data.Expires = sh.Expires.Time.Format(time.RFC3339)
 	}
 
+	var tracks []*db.TrackModel
 	if unlocked {
-		fIDs, _ := s.store.Interactions.GetShareFiles(r.Context(), sh.ID)
-		data.Entries = make([]sharePageEntry, 0, len(fIDs))
-		for _, id := range fIDs {
-			if t, _ := s.store.Tracks.GetTrack(r.Context(), sh.UserID, id); t != nil {
-				cover := ""
-				if t.EmbedArtPath != "" {
-					cover = data.CoverBase + "&id=mf-" + url.QueryEscape(id)
-				}
-				data.Entries = append(data.Entries, sharePageEntry{
-					Title:    t.Title,
-					Duration: int(t.Duration),
-					Stream:   data.StreamBase + "&id=" + url.QueryEscape(id),
-					Cover:    cover,
-				})
+		tracks = s.loadShareTracks(r.Context(), sh)
+		data.Entries = make([]sharePageEntry, 0, len(tracks))
+		for _, t := range tracks {
+			cover := ""
+			if t.EmbedArtPath != "" {
+				cover = data.CoverBase + "&id=mf-" + url.QueryEscape(t.ID)
 			}
+			data.Entries = append(data.Entries, sharePageEntry{
+				Title:    t.Title,
+				Duration: int(t.Duration),
+				Stream:   data.StreamBase + "&id=" + url.QueryEscape(t.ID),
+				Cover:    cover,
+			})
 		}
 	}
 
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	if err := sharePageTmpl.Execute(w, data); err != nil {
+	var pageBuf bytes.Buffer
+	if err := sharePageTmpl.Execute(&pageBuf, data); err != nil {
 		s.log.Debug("share page render", "share", sh.ID, "err", err)
+		return
+	}
+	meta := s.buildShareOGMeta(r, sh.ID, sh, tracks)
+	body := injectShareMetaTags(pageBuf.Bytes(), renderShareMetaTags(meta))
+
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(body)
 	}
 }
 
@@ -394,6 +853,7 @@ func (s *Server) shareLyricsViewHandler(w http.ResponseWriter, r *http.Request) 
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
 		return
 	}
+	s.ensureTrackLyrics(ctx, sh.UserID, track)
 
 	response := subsonic.NewResponse(nil)
 	response.LyricsList = &types.LyricsList{}

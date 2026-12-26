@@ -36,6 +36,7 @@ type SearchRepo struct {
 
 	stmtSearch       *sql.Stmt
 	stmtSearchByType *sql.Stmt
+	hasTrigram       bool
 }
 
 func NewSearchRepo(db DBExecutor) (*SearchRepo, error) {
@@ -56,6 +57,14 @@ func NewSearchRepo(db DBExecutor) (*SearchRepo, error) {
 		}
 	}
 
+	// Probe whether the SQLite FTS5 trigram virtual table is available.
+	// On Postgres (which uses pg_trgm GIN indexes on search_index directly)
+	// or pre-030 SQLite DBs, this safely leaves hasTrigram=false.
+	if probe, pErr := db.PrepareContext(context.Background(), `SELECT item_id, item_type FROM search_trigram WHERE text_content MATCH ? LIMIT ? OFFSET ?`); pErr == nil {
+		_ = probe.Close()
+		r.hasTrigram = true
+	}
+
 	return r, nil
 }
 
@@ -64,6 +73,7 @@ func (r *SearchRepo) Copy(db DBExecutor) *SearchRepo {
 		db:               db,
 		stmtSearch:       r.stmtSearch,
 		stmtSearchByType: r.stmtSearchByType,
+		hasTrigram:       r.hasTrigram,
 	}
 }
 
@@ -143,30 +153,113 @@ func tokenCaseVariants(tok string) []string {
 }
 
 func searchAccessFilter(itemType, userID string, libraryID int) (string, []any) {
+	return searchAccessFilterForTable("search_index", itemType, userID, libraryID)
+}
+
+func searchAccessFilterForTable(table, itemType, userID string, libraryID int) (string, []any) {
 	if userID == "" {
 		return "", nil
 	}
+	col := table + ".item_id"
 	switch itemType {
 	case "track":
 		if libraryID > 0 {
-			return `EXISTS (SELECT 1 FROM media_file mf JOIN user_library_access ula ON ula.library_id = mf.library_id WHERE mf.id = search_index.item_id AND ula.user_id = ? AND mf.library_id = ?)`, []any{userID, libraryID}
+			return `EXISTS (SELECT 1 FROM media_file mf JOIN user_library_access ula ON ula.library_id = mf.library_id WHERE mf.id = ` + col + ` AND ula.user_id = ? AND mf.library_id = ?)`, []any{userID, libraryID}
 		}
-		return `EXISTS (SELECT 1 FROM media_file mf WHERE mf.id = search_index.item_id AND mf.library_id` + userLibAccess + `)`, []any{userID}
+		return `EXISTS (SELECT 1 FROM media_file mf WHERE mf.id = ` + col + ` AND mf.library_id` + userLibAccess + `)`, []any{userID}
 	case "album":
 		if libraryID > 0 {
-			return `EXISTS (SELECT 1 FROM album al JOIN user_library_access ula ON ula.library_id = al.library_id WHERE al.id = search_index.item_id AND ula.user_id = ? AND al.library_id = ?)`, []any{userID, libraryID}
+			return `EXISTS (SELECT 1 FROM album al JOIN user_library_access ula ON ula.library_id = al.library_id WHERE al.id = ` + col + ` AND ula.user_id = ? AND al.library_id = ?)`, []any{userID, libraryID}
 		}
-		return `EXISTS (SELECT 1 FROM album al WHERE al.id = search_index.item_id AND al.library_id` + userLibAccess + `)`, []any{userID}
+		return `EXISTS (SELECT 1 FROM album al WHERE al.id = ` + col + ` AND al.library_id` + userLibAccess + `)`, []any{userID}
 	case "artist":
 		if libraryID > 0 {
-			return `(EXISTS (SELECT 1 FROM user_library_access ula WHERE ula.user_id = ? AND ula.library_id = ?) AND (EXISTS (SELECT 1 FROM library_artist la WHERE la.artist_id = search_index.item_id AND la.library_id = ?) OR EXISTS (SELECT 1 FROM album al WHERE al.album_artist_id = search_index.item_id AND al.library_id = ?) OR EXISTS (SELECT 1 FROM media_file_artists mfa JOIN media_file mf ON mf.id = mfa.media_file_id WHERE mfa.artist_id = search_index.item_id AND mf.library_id = ?)))`,
+			return `(EXISTS (SELECT 1 FROM user_library_access ula WHERE ula.user_id = ? AND ula.library_id = ?) AND (EXISTS (SELECT 1 FROM library_artist la WHERE la.artist_id = ` + col + ` AND la.library_id = ?) OR EXISTS (SELECT 1 FROM album al WHERE al.album_artist_id = ` + col + ` AND al.library_id = ?) OR EXISTS (SELECT 1 FROM media_file_artists mfa JOIN media_file mf ON mf.id = mfa.media_file_id WHERE mfa.artist_id = ` + col + ` AND mf.library_id = ?)))`,
 				[]any{userID, libraryID, libraryID, libraryID, libraryID}
 		}
-		return `(EXISTS (SELECT 1 FROM library_artist la WHERE la.artist_id = search_index.item_id AND la.library_id` + userLibAccess + `) OR EXISTS (SELECT 1 FROM album al WHERE al.album_artist_id = search_index.item_id AND al.library_id` + userLibAccess + `) OR EXISTS (SELECT 1 FROM media_file_artists mfa JOIN media_file mf ON mf.id = mfa.media_file_id WHERE mfa.artist_id = search_index.item_id AND mf.library_id` + userLibAccess + `))`,
+		return `(EXISTS (SELECT 1 FROM library_artist la WHERE la.artist_id = ` + col + ` AND la.library_id` + userLibAccess + `) OR EXISTS (SELECT 1 FROM album al WHERE al.album_artist_id = ` + col + ` AND al.library_id` + userLibAccess + `) OR EXISTS (SELECT 1 FROM media_file_artists mfa JOIN media_file mf ON mf.id = mfa.media_file_id WHERE mfa.artist_id = ` + col + ` AND mf.library_id` + userLibAccess + `))`,
 			[]any{userID, userID, userID}
 	default:
 		return "", nil
 	}
+}
+
+func splitTrigramTokens(tokens []string) (trigram, short []string) {
+	for _, tok := range tokens {
+		if utf8.RuneCountInString(tok) >= 3 {
+			trigram = append(trigram, tok)
+		} else if tok != "" {
+			short = append(short, tok)
+		}
+	}
+	return trigram, short
+}
+
+func formatTrigramFTSQuery(tokens []string) string {
+	if len(tokens) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(tokens))
+	for _, tok := range tokens {
+		parts = append(parts, `"`+tok+`"`)
+	}
+	return strings.Join(parts, " ")
+}
+
+// buildTrigramSearchQuery builds a parameterized FTS5 trigram query over
+// search_trigram for tokens with >= 3 runes, applying LIKE filters for any
+// remaining 1-2 rune tokens in the same query.
+func buildTrigramSearchQuery(trigramTokens, shortTokens []string, itemType, accessSQL string, accessArgs []any, limit, offset int) (string, []any) {
+	var b strings.Builder
+	args := make([]any, 0, 1+len(shortTokens)*3+len(accessArgs)+3)
+	b.WriteString("SELECT item_id, item_type FROM search_trigram WHERE text_content MATCH ?")
+	args = append(args, formatTrigramFTSQuery(trigramTokens))
+	if itemType != "" {
+		b.WriteString(" AND item_type = ?")
+		args = append(args, itemType)
+	}
+	if accessSQL != "" {
+		b.WriteString(" AND (")
+		b.WriteString(accessSQL)
+		b.WriteByte(')')
+		args = append(args, accessArgs...)
+	}
+	for _, tok := range shortTokens {
+		b.WriteString(" AND ")
+		variants := tokenCaseVariants(tok)
+		if len(variants) == 1 {
+			b.WriteString(`LOWER(text_content) LIKE LOWER(?) ESCAPE '\'`)
+			args = append(args, "%"+escapeLikePattern(variants[0])+"%")
+		} else {
+			b.WriteByte('(')
+			for i, v := range variants {
+				if i > 0 {
+					b.WriteString(" OR ")
+				}
+				b.WriteString(`LOWER(text_content) LIKE LOWER(?) ESCAPE '\'`)
+				args = append(args, "%"+escapeLikePattern(v)+"%")
+			}
+			b.WriteByte(')')
+		}
+	}
+	b.WriteString(" ORDER BY rank LIMIT ? OFFSET ?")
+	args = append(args, limit, offset)
+	return b.String(), args
+}
+
+// querySubstring runs the tier-2 substring search using the FTS5 trigram index
+// when available and at least one token has >= 3 runes, otherwise falling back
+// to parameterized LIKE on search_index (which Postgres accelerates via pg_trgm).
+func (r *SearchRepo) querySubstring(ctx context.Context, tokens []string, itemType, userID string, libraryID int, accessSQL string, accessArgs []any, limit, offset int) (*sql.Rows, error) {
+	if r.hasTrigram {
+		if tri, short := splitTrigramTokens(tokens); len(tri) > 0 {
+			triAccessSQL, triAccessArgs := searchAccessFilterForTable("search_trigram", itemType, userID, libraryID)
+			q, args := buildTrigramSearchQuery(tri, short, itemType, triAccessSQL, triAccessArgs, limit, offset)
+			return r.db.QueryContext(ctx, q, args...)
+		}
+	}
+	subSQL, subArgs := buildSubstringSearchQuery(tokens, itemType, accessSQL, accessArgs, limit, offset)
+	return r.db.QueryContext(ctx, subSQL, subArgs...)
 }
 
 // buildSubstringSearchQuery builds a parameterized LIKE fallback query over
@@ -305,8 +398,7 @@ func (r *SearchRepo) Search(ctx context.Context, query string, limit, offset int
 
 	if len(all) < target {
 		fetchLimit := target + len(all)
-		subSQL, subArgs := buildSubstringSearchQuery(tokens, "", "", nil, fetchLimit, 0)
-		subRows, subErr := r.db.QueryContext(ctx, subSQL, subArgs...)
+		subRows, subErr := r.querySubstring(ctx, tokens, "", "", 0, "", nil, fetchLimit, 0)
 		if subErr == nil {
 			for subRows.Next() && len(all) < target {
 				var res SearchResultModel
@@ -465,8 +557,7 @@ func (r *SearchRepo) searchByType(ctx context.Context, query string, itemType st
 
 	if len(all) < target {
 		fetchLimit := target + len(all)
-		subSQL, subArgs := buildSubstringSearchQuery(tokens, itemType, accessSQL, accessArgs, fetchLimit, 0)
-		subRows, subErr := r.db.QueryContext(ctx, subSQL, subArgs...)
+		subRows, subErr := r.querySubstring(ctx, tokens, itemType, userID, libraryID, accessSQL, accessArgs, fetchLimit, 0)
 		if subErr == nil {
 			for subRows.Next() && len(all) < target {
 				var id string

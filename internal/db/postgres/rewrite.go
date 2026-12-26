@@ -37,9 +37,10 @@ func rewriteFTS(q string) string {
 	n := countPlaceholders(q[:i]) + 1
 	// Strip FTS5 quotes/prefix stars and surrounding spaces.
 	term := `btrim(translate(` + dollar(n) + `, '"*', ''), ' ')`
-	// Per-token prefix tsquery (tok1:* & tok2:*) so Postgres uses the idx_search_tv GIN index;
-	// tier-2 substring fallback in SearchRepo handles non-FTS substring/stopword matches.
-	tsq := `COALESCE(to_tsquery('english', (SELECT string_agg(tok || ':*', ' & ') FROM regexp_split_to_table(` + term + `, '[^[:alnum:]]+') AS tok WHERE tok <> '')), ''::tsquery)`
+	// Per-token prefix tsquery (tok1:* & tok2:*) using language-agnostic 'simple'
+	// + onzoku_unaccent so Postgres uses the idx_search_tv GIN index for multilingual/CJK queries;
+	// tier-2 pg_trgm substring fallback in SearchRepo handles mid-word/substring matches.
+	tsq := `COALESCE(to_tsquery('simple', (SELECT string_agg(tok || ':*', ' & ') FROM regexp_split_to_table(onzoku_unaccent(` + term + `), '[^[:alnum:]]+') AS tok WHERE tok <> '')), ''::tsquery)`
 	q = strings.Replace(q, match, "WHERE tv @@ "+tsq, 1)
 	q = strings.Replace(q, "ORDER BY rank", "ORDER BY ts_rank(tv, "+tsq+") DESC", 1)
 	return q

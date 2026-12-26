@@ -22,7 +22,7 @@ const (
 		t.title, t.album, t.artist, t.artist_id, t.album_artist, t.album_id, t.genre, t.year,
 		t.release_date, t.original_release_date, t.version, t.mbz_release_group_id, t.label, t.release_type,
 		t.genres_json, t.artists_json, t.album_artists_json, t.contributors_json, t.moods_json, t.isrc_json,
-		t.track_number, t.disc_number, t.order_title, t.sort_title, t.sort_name, t.lyrics, t.comment,
+		t.track_number, t.disc_number, t.order_title, t.sort_title, t.sort_name, t.comment,
 		t.mbz_recording_id, t.mbz_track_id, t.explicit_status,
 		t.display_artist, t.display_album_artist, t.display_composer,
 		t.groupings_json, t.work, t.mbz_work_id, t.movement_name, t.movement_number, t.movement_count,
@@ -43,6 +43,7 @@ const (
 		ORDER BY genre`
 
 	queryGetTrackByID      = queryGetTrackBase + ` WHERE t.id = ? AND t.library_id` + userLibAccess
+	queryGetTrackLyrics    = `SELECT t.lyrics FROM media_file t WHERE t.id = ? AND t.library_id` + userLibAccess
 	queryGetTracksByAlbum  = queryGetTrackBase + ` WHERE t.album_id = ? AND t.library_id` + userLibAccess + ` ORDER BY t.disc_number ASC, t.track_number ASC`
 	queryGetTracksByFolder = queryGetTrackBase + ` WHERE t.folder_id = ? AND t.library_id` + userLibAccess + ` ORDER BY t.path ASC`
 
@@ -82,6 +83,7 @@ type TrackRepo struct {
 
 	stmtGetGenreStats     *sql.Stmt
 	stmtGetTrackByID      *sql.Stmt
+	stmtGetTrackLyrics    *sql.Stmt
 	stmtGetTracksByAlbum  *sql.Stmt
 	stmtGetTracksByFolder *sql.Stmt
 	stmtCreateTrack       *sql.Stmt
@@ -97,6 +99,9 @@ func NewTrackRepo(db DBExecutor) (*TrackRepo, error) {
 	}
 	if r.stmtGetTrackByID, err = db.PrepareContext(context.Background(), queryGetTrackByID); err != nil {
 		return nil, fmt.Errorf("prepare get track by id: %w", err)
+	}
+	if r.stmtGetTrackLyrics, err = db.PrepareContext(context.Background(), queryGetTrackLyrics); err != nil {
+		return nil, fmt.Errorf("prepare get track lyrics: %w", err)
 	}
 	if r.stmtGetTracksByAlbum, err = db.PrepareContext(context.Background(), queryGetTracksByAlbum); err != nil {
 		return nil, fmt.Errorf("prepare get tracks by album: %w", err)
@@ -119,6 +124,7 @@ func (r *TrackRepo) Copy(db DBExecutor) *TrackRepo {
 		db:                    db,
 		stmtGetGenreStats:     r.stmtGetGenreStats,
 		stmtGetTrackByID:      r.stmtGetTrackByID,
+		stmtGetTrackLyrics:    r.stmtGetTrackLyrics,
 		stmtGetTracksByAlbum:  r.stmtGetTracksByAlbum,
 		stmtGetTracksByFolder: r.stmtGetTracksByFolder,
 		stmtCreateTrack:       r.stmtCreateTrack,
@@ -217,7 +223,7 @@ func (r *TrackRepo) scanTrack(row Scannable) (*TrackModel, error) {
 		&t.Title, &t.Album, &t.Artist, &t.ArtistID, &t.AlbumArtist, &t.AlbumID, &t.Genre, &t.Year,
 		&t.ReleaseDate, &t.OriginalReleaseDate, &t.Version, &t.MBZReleaseGroupID, &t.Label, &t.ReleaseType,
 		&t.GenresJSON, &t.ArtistsJSON, &t.AlbumArtistsJSON, &t.ContributorsJSON, &t.MoodsJSON, &t.ISRCJSON,
-		&t.TrackNumber, &t.DiscNumber, &t.OrderTitle, &t.SortTitle, &t.SortName, &t.Lyrics, &t.Comment,
+		&t.TrackNumber, &t.DiscNumber, &t.OrderTitle, &t.SortTitle, &t.SortName, &t.Comment,
 		&t.MusicBrainzRecordingID, &t.MusicBrainzTrackID, &t.ExplicitStatus,
 		&t.DisplayArtist, &t.DisplayAlbumArtist, &t.DisplayComposer,
 		&t.GroupingsJSON, &t.Work, &t.MBZWorkID, &t.MovementName, &t.MovementNumber, &t.MovementCount,
@@ -236,6 +242,18 @@ func (r *TrackRepo) GetTrack(ctx context.Context, userID, id string) (*TrackMode
 		return nil, nil
 	}
 	return t, err
+}
+
+// GetTrackLyrics fetches the stored lyrics JSON blob for a single track visible to userID.
+// List and general lookup queries omit t.lyrics to avoid reading large blobs from disk.
+func (r *TrackRepo) GetTrackLyrics(ctx context.Context, userID, trackID string) ([]byte, error) {
+	stmt := ResolveStmt(r.db, r.stmtGetTrackLyrics)
+	var lyrics []byte
+	err := stmt.QueryRowContext(ctx, trackID, userID).Scan(&lyrics)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return lyrics, err
 }
 
 // GetTracksByIDs fetches tracks visible to userID in chunked IN (...) batches of 500.

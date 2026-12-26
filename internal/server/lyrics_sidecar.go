@@ -469,7 +469,13 @@ func (s *Server) syncTrackSidecarLyricsInDB(ctx context.Context, track *db.Track
 	if s.store == nil || s.store.Scanner == nil || track == nil || track.ID == "" {
 		return
 	}
-	entries := stripSidecarEntries(track.Lyrics)
+	existing := track.Lyrics
+	if len(existing) == 0 {
+		if raw, err := s.store.Scanner.GetLyrics(ctx, track.ID); err == nil {
+			existing = raw
+		}
+	}
+	entries := stripSidecarEntries(existing)
 	if strings.TrimSpace(lrcText) != "" && lrcPath != "" {
 		entries = append([]storedLyricEntry{{
 			Text:   lrcText,
@@ -664,6 +670,7 @@ func (s *Server) onzokuLyricsRawHandler(w http.ResponseWriter, r *http.Request) 
 	}
 
 	ctx = s.ctxWithUserLyricPrefs(ctx)
+	s.ensureTrackLyrics(ctx, user.ID, track)
 	writeLyricsEditorJSON(w, http.StatusOK, s.buildRawLyricsPayload(ctx, track))
 }
 
@@ -727,6 +734,7 @@ func (s *Server) onzokuLyricsSaveHandler(w http.ResponseWriter, r *http.Request)
 	}
 
 	ctx = s.ctxWithUserLyricPrefs(ctx)
+	s.ensureTrackLyrics(ctx, user.ID, track)
 	lrcPath := sidecarLRCPath(track.Path)
 	yamlPath := sidecarLyricFilePath(track.Path)
 	trimmedLRC := strings.TrimSpace(req.LRC)
@@ -838,6 +846,7 @@ func (s *Server) onzokuLyricsRefetchHandler(w http.ResponseWriter, r *http.Reque
 	}
 
 	ctx = s.ctxWithUserLyricPrefs(ctx)
+	s.ensureTrackLyrics(ctx, user.ID, track)
 
 	var prevSidecar sidecarLyrics
 	if track.Path != "" {

@@ -40,3 +40,6 @@ config.json
 docker-compose.yml
 /data/
 .DS_Store
+
+__pycache__/
+*.pyc

@@ -33,6 +33,26 @@ func localLyrics(b []byte) (string, string) {
 	return "", ""
 }
 
+// ensureTrackLyrics populates track.Lyrics from the database when it has not
+// been loaded yet (general track list/lookup queries omit t.lyrics).
+func (s *Server) ensureTrackLyrics(ctx context.Context, userID string, track *db.TrackModel) {
+	if track == nil || len(track.Lyrics) > 0 || track.ID == "" || s.store == nil {
+		return
+	}
+	var (
+		raw []byte
+		err error
+	)
+	if userID != "" && s.store.Tracks != nil {
+		raw, err = s.store.Tracks.GetTrackLyrics(ctx, userID, track.ID)
+	} else if s.store.Scanner != nil {
+		raw, err = s.store.Scanner.GetLyrics(ctx, track.ID)
+	}
+	if err == nil && len(raw) > 0 {
+		track.Lyrics = raw
+	}
+}
+
 func (s *Server) resolveLyrics(ctx context.Context, artist, title, album string, track *db.TrackModel, enhanced, skipStored bool) (string, string, string, lyricsSource) {
 	if lyricPrefFrom(ctx) == nil {
 		ctx = s.ctxWithUserLyricPrefs(ctx)
@@ -379,6 +399,7 @@ func (s *Server) getLyricsBySongIdHandler(w http.ResponseWriter, r *http.Request
 			return
 		}
 		if localTrack, _, isLocal := s.resolveLocalContributedTrack(ctx, localSessionID, remoteTrackID); isLocal {
+			s.ensureTrackLyrics(ctx, "", localTrack)
 			response := subsonic.NewResponse(nil)
 			response.LyricsList = &types.LyricsList{}
 			if text, file, ttml, src := s.resolveLyrics(ctx, localTrack.Artist, localTrack.Title, localTrack.Album, localTrack, enhanced, false); text != "" {
@@ -410,10 +431,13 @@ func (s *Server) getLyricsBySongIdHandler(w http.ResponseWriter, r *http.Request
 	if err != nil || track == nil {
 		if fallbackTrack, _ := s.resolveSessionTrackFallback(ctx, user.Username, id); fallbackTrack != nil {
 			track = fallbackTrack
+			s.ensureTrackLyrics(ctx, "", track)
 		} else {
 			s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
 			return
 		}
+	} else {
+		s.ensureTrackLyrics(ctx, user.ID, track)
 	}
 
 	response := subsonic.NewResponse(nil)
@@ -456,9 +480,12 @@ func (s *Server) respondLyricsByArtist(w http.ResponseWriter, r *http.Request, a
 		return
 	}
 	for _, t := range tracks {
-		if lt, _ := localLyrics(t.Lyrics); lt != "" {
-			track = t
-			break
+		if raw, lerr := s.store.Tracks.GetTrackLyrics(ctx, user.ID, t.ID); lerr == nil && len(raw) > 0 {
+			if lt, _ := localLyrics(raw); lt != "" {
+				t.Lyrics = raw
+				track = t
+				break
+			}
 		}
 	}
 	if track == nil && len(tracks) > 0 {

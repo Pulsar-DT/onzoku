@@ -492,7 +492,10 @@ func (s *Server) enqueueOutboxForUser(ctx context.Context, userID string, rows [
 		s.log.Warn("scrobble: get listenbrainz link", "err", err)
 	}
 	if lb == nil {
-		return
+		hasTargets, _ := s.store.ScrobbleTargets.HasEnabledForUser(ctx, userID)
+		if !hasTargets {
+			return
+		}
 	}
 	out := make([]db.OutboxRow, 0, len(rows))
 	for _, r := range rows {
@@ -518,7 +521,10 @@ func (s *Server) enqueueTrackLove(ctx context.Context, userID, trackID, kind str
 		return
 	}
 	if link == nil {
-		return
+		hasTargets, _ := s.store.ScrobbleTargets.HasEnabledForUser(ctx, userID)
+		if !hasTargets {
+			return
+		}
 	}
 	row := db.OutboxRow{
 		UserID:    userID,

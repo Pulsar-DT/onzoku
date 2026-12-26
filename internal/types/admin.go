@@ -2,13 +2,17 @@ package types
 
 // OnzokuAPIKey is one API key (hashed, optionally expiring).
 type OnzokuAPIKey struct {
-	ID        string `json:"id" xml:"id,attr"`
-	UserID    string `json:"userId" xml:"userId,attr"`
-	User      string `json:"user,omitempty" xml:"user,attr,omitempty"`
-	Name      string `json:"name" xml:"name,attr"`
-	Key       string `json:"key,omitempty" xml:"key,attr,omitempty"`
-	CreatedAt string `json:"createdAt" xml:"createdAt,attr"`
-	ExpiresAt string `json:"expiresAt,omitempty" xml:"expiresAt,attr,omitempty"`
+	ID         string   `json:"id" xml:"id,attr"`
+	UserID     string   `json:"userId" xml:"userId,attr"`
+	User       string   `json:"user,omitempty" xml:"user,attr,omitempty"`
+	Name       string   `json:"name" xml:"name,attr"`
+	Key        string   `json:"key,omitempty" xml:"key,attr,omitempty"`
+	KeyPrefix  string   `json:"keyPrefix,omitempty" xml:"keyPrefix,attr,omitempty"`
+	Scopes     []string `json:"scopes,omitempty" xml:"scopes,omitempty"`
+	CreatedAt  string   `json:"createdAt" xml:"createdAt,attr"`
+	ExpiresAt  string   `json:"expiresAt,omitempty" xml:"expiresAt,attr,omitempty"`
+	LastUsedAt string   `json:"lastUsedAt,omitempty" xml:"lastUsedAt,attr,omitempty"`
+	LastUsedIP string   `json:"lastUsedIp,omitempty" xml:"lastUsedIp,attr,omitempty"`
 }
 
 // OnzokuAPIKeys is the onzoku/apiKey list payload.

@@ -737,6 +737,9 @@ func runScenario(t *testing.T, ctx context.Context, s *Store) []string {
 	lyr, err = s.Scanner.GetLyrics(ctx, t1)
 	f.op("m2.lyrics.get", err)
 	f.line("m2.lyrics.get", "%s", canonBytes(lyr))
+	trackLyr, err := s.Tracks.GetTrackLyrics(ctx, u1, t1)
+	f.op("m2.tracks.lyrics.get", err)
+	f.line("m2.tracks.lyrics.get", "%s", canonBytes(trackLyr))
 
 	f.op("m2.move", s.Scanner.MoveTrack(ctx, t2, "/lib/album1/track-b.moved.flac", f2))
 	paths, err = s.Scanner.ListTrackPaths(ctx)

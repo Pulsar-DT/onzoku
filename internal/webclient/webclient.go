@@ -2,6 +2,9 @@
 package webclient
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -10,8 +13,12 @@ import (
 	"net/http"
 	"os"
 	"path"
+	"strconv"
 	"strings"
+	"sync"
 )
+
+var embeddedETagCache sync.Map // map[string]string (actualPath -> quoted ETag)
 
 // Handler serves Kikite Web assets from webDir (when present on disk) or the
 // embedded build (-tags embed_web), injecting dynamic /settings.js config.
@@ -36,7 +43,7 @@ func Handler(webDir, serverName string) http.Handler {
 			return
 		}
 
-		assetFS := resolveAssetFS(webDir)
+		assetFS, isEmbedded := resolveAssetFS(webDir)
 		if assetFS == nil {
 			serveFallbackStatus(w, r, serverName)
 			return
@@ -46,32 +53,32 @@ func Handler(webDir, serverName string) http.Handler {
 		if rel == "" {
 			rel = "index.html"
 		}
-		if serveFromFS(w, r, assetFS, rel) {
+		if serveFromFS(w, r, assetFS, rel, isEmbedded) {
 			return
 		}
 		// SPA fallback for deep client routes (no file extension).
-		if path.Ext(rel) == "" && serveFromFS(w, r, assetFS, "index.html") {
+		if path.Ext(rel) == "" && serveFromFS(w, r, assetFS, "index.html", isEmbedded) {
 			return
 		}
 		http.NotFound(w, r)
 	})
 }
 
-func resolveAssetFS(webDir string) fs.FS {
+func resolveAssetFS(webDir string) (fs.FS, bool) {
 	if dir := strings.TrimSpace(webDir); dir != "" {
 		candidate := os.DirFS(dir)
 		if f, err := candidate.Open("index.html"); err == nil {
 			_ = f.Close()
-			return candidate
+			return candidate, false
 		}
 	}
 	if embeddedFS != nil {
 		if f, err := embeddedFS.Open("index.html"); err == nil {
 			_ = f.Close()
-			return embeddedFS
+			return embeddedFS, true
 		}
 	}
-	return nil
+	return nil, false
 }
 
 func serveSettingsJS(w http.ResponseWriter, r *http.Request, serverName string) {
@@ -91,51 +98,223 @@ func serveSettingsJS(w http.ResponseWriter, r *http.Request, serverName string) 
 // HasWebUI reports whether a Kikite Web UI bundle is available
 // (via webDir or embedded assets).
 func HasWebUI(webDir string) bool {
-	return resolveAssetFS(webDir) != nil
+	assetFS, _ := resolveAssetFS(webDir)
+	return assetFS != nil
 }
 
 // ServeShareSPA writes the Kikite Web index.html for public /share/<id> URLs
 // when a Web UI bundle is available (via webDir or embedded assets).
 func ServeShareSPA(w http.ResponseWriter, r *http.Request, webDir string) bool {
-	assetFS := resolveAssetFS(webDir)
+	assetFS, isEmbedded := resolveAssetFS(webDir)
 	if assetFS == nil {
 		return false
 	}
-	return serveFromFS(w, r, assetFS, "index.html")
+	return serveFromFS(w, r, assetFS, "index.html", isEmbedded)
 }
 
-func serveFromFS(w http.ResponseWriter, r *http.Request, fsys fs.FS, rel string) bool {
+type encodedCandidate struct {
+	encoding string
+	ext      string
+	etagTag  string
+}
+
+var (
+	brotliCandidate = encodedCandidate{encoding: "br", ext: ".br", etagTag: "-br"}
+	gzipCandidate   = encodedCandidate{encoding: "gzip", ext: ".gz", etagTag: "-gz"}
+)
+
+func preferredEncodings(acceptEncoding string) []encodedCandidate {
+	if strings.TrimSpace(acceptEncoding) == "" {
+		return nil
+	}
+	brQ := -1.0
+	gzipQ := -1.0
+	for _, part := range strings.Split(acceptEncoding, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		segs := strings.Split(part, ";")
+		enc := strings.ToLower(strings.TrimSpace(segs[0]))
+		if enc != "br" && enc != "gzip" {
+			continue
+		}
+		q := 1.0
+		for _, param := range segs[1:] {
+			param = strings.TrimSpace(param)
+			if len(param) >= 2 && (param[0] == 'q' || param[0] == 'Q') && param[1] == '=' {
+				parsed, err := strconv.ParseFloat(strings.TrimSpace(param[2:]), 64)
+				if err != nil || parsed < 0 || parsed > 1 {
+					q = 0
+				} else {
+					q = parsed
+				}
+				break
+			}
+		}
+		if enc == "br" {
+			brQ = q
+		} else {
+			gzipQ = q
+		}
+	}
+	switch {
+	case brQ > 0 && gzipQ > 0:
+		if gzipQ > brQ {
+			return []encodedCandidate{gzipCandidate, brotliCandidate}
+		}
+		return []encodedCandidate{brotliCandidate, gzipCandidate}
+	case brQ > 0:
+		return []encodedCandidate{brotliCandidate}
+	case gzipQ > 0:
+		return []encodedCandidate{gzipCandidate}
+	default:
+		return nil
+	}
+}
+
+func openAssetWithNegotiation(fsys fs.FS, rel, acceptEncoding string) (fs.File, fs.FileInfo, string, string, string) {
+	lowerRel := strings.ToLower(rel)
+	if !strings.HasSuffix(lowerRel, ".br") && !strings.HasSuffix(lowerRel, ".gz") {
+		for _, cand := range preferredEncodings(acceptEncoding) {
+			sidecar := rel + cand.ext
+			if f, err := fsys.Open(sidecar); err == nil {
+				if info, statErr := f.Stat(); statErr == nil && !info.IsDir() {
+					return f, info, sidecar, cand.encoding, cand.etagTag
+				}
+				_ = f.Close()
+			}
+		}
+	}
 	f, err := fsys.Open(rel)
 	if err != nil {
+		return nil, nil, "", "", ""
+	}
+	info, err := f.Stat()
+	if err != nil || info.IsDir() {
+		_ = f.Close()
+		return nil, nil, "", "", ""
+	}
+	return f, info, rel, "", ""
+}
+
+func serveFromFS(w http.ResponseWriter, r *http.Request, fsys fs.FS, rel string, isEmbedded bool) bool {
+	f, info, actualPath, encoding, etagTag := openAssetWithNegotiation(fsys, rel, r.Header.Get("Accept-Encoding"))
+	if f == nil {
 		return false
 	}
 	defer func() { _ = f.Close() }()
 
-	info, err := f.Stat()
-	if err != nil || info.IsDir() {
-		return false
+	var rs io.ReadSeeker
+	size := info.Size()
+	if seeker, ok := f.(io.ReadSeeker); ok {
+		rs = seeker
+	} else {
+		data, err := io.ReadAll(f)
+		if err != nil {
+			return false
+		}
+		size = int64(len(data))
+		rs = bytes.NewReader(data)
+	}
+
+	etag := ""
+	if isEmbedded {
+		if cached, ok := embeddedETagCache.Load(actualPath); ok {
+			etag = cached.(string)
+		}
+	}
+	if etag == "" {
+		computed, err := computeETag(rs, etagTag)
+		if err == nil {
+			etag = computed
+			if isEmbedded {
+				embeddedETagCache.Store(actualPath, etag)
+			}
+		}
 	}
 
 	w.Header().Set("Content-Type", contentTypeFor(rel))
-	if isNoCacheFile(rel) {
-		w.Header().Set("Cache-Control", "no-store, must-revalidate")
-	} else {
-		w.Header().Set("Cache-Control", "public, max-age=86400")
+	w.Header().Set("Cache-Control", cacheControlFor(rel))
+	w.Header().Set("Vary", "Accept-Encoding")
+	if encoding != "" {
+		w.Header().Set("Content-Encoding", encoding)
+		// http.ServeContent skips Content-Length when Content-Encoding is set;
+		// for pre-compressed sidecars, size is already the exact encoded length.
+		if r.Header.Get("Range") == "" && size >= 0 {
+			w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
+		}
 	}
-	if r.Method == http.MethodHead {
-		return true
+	if etag != "" {
+		w.Header().Set("ETag", etag)
 	}
-	_, _ = io.Copy(w, f)
+
+	http.ServeContent(w, r, rel, info.ModTime(), rs)
 	return true
 }
 
-func isNoCacheFile(rel string) bool {
-	switch strings.ToLower(path.Ext(rel)) {
-	case ".html", ".js", ".mjs", ".json":
+func computeETag(rs io.ReadSeeker, etagTag string) (string, error) {
+	h := sha256.New()
+	if _, err := io.Copy(h, rs); err != nil {
+		return "", err
+	}
+	if _, err := rs.Seek(0, io.SeekStart); err != nil {
+		return "", err
+	}
+	sum := hex.EncodeToString(h.Sum(nil)[:16])
+	return fmt.Sprintf(`"%s%s"`, sum, etagTag), nil
+}
+
+func cacheControlFor(rel string) string {
+	if isEntrypointFile(rel) {
+		return "no-cache"
+	}
+	if isContentHashedAsset(rel) {
+		return "public, max-age=31536000, immutable"
+	}
+	return "public, max-age=86400"
+}
+
+func isEntrypointFile(rel string) bool {
+	base := strings.ToLower(path.Base(rel))
+	if strings.HasSuffix(base, ".html") {
+		return true
+	}
+	switch base {
+	case "flutter_bootstrap.js", "flutter_service_worker.js", "version.json", "manifest.json":
 		return true
 	default:
 		return false
 	}
+}
+
+func isContentHashedAsset(rel string) bool {
+	base := path.Base(rel)
+	ext := path.Ext(base)
+	stem := strings.TrimSuffix(base, ext)
+	parts := strings.FieldsFunc(stem, func(r rune) bool {
+		return r == '.' || r == '-' || r == '_'
+	})
+	if len(parts) < 2 {
+		return false
+	}
+	for _, seg := range parts[1:] {
+		if len(seg) >= 8 && len(seg) <= 64 && isHexString(seg) {
+			return true
+		}
+	}
+	return false
+}
+
+func isHexString(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isHex := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+		if !isHex {
+			return false
+		}
+	}
+	return len(s) > 0
 }
 
 func contentTypeFor(rel string) string {

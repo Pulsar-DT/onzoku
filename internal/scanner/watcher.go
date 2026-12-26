@@ -14,8 +14,9 @@ import (
 )
 
 const (
-	defaultWatchDebounce = 5 * time.Second
-	watchDirQueueSize    = 256
+	defaultWatchDebounce     = 5 * time.Second
+	defaultWatchDirThreshold = 64
+	watchDirQueueSize        = 256
 )
 
 // LibraryWatchTarget associates a library ID with its filesystem root path.
@@ -25,17 +26,22 @@ type LibraryWatchTarget struct {
 }
 
 type watchTimer struct {
-	timer  *time.Timer
-	active int
+	timer     *time.Timer
+	active    int
+	dirtyDirs map[string]struct{}
+	overflow  bool
 }
 
 // Watcher monitors configured library roots recursively, ignores hidden and
-// temporary files, debounces events per library ID, and invokes onTrigger.
+// temporary files, debounces events per library ID, and invokes onTrigger or
+// onTriggerDirs.
 type Watcher struct {
-	targets   []LibraryWatchTarget
-	debounce  time.Duration
-	log       *slog.Logger
-	onTrigger func(libraryID int)
+	targets       []LibraryWatchTarget
+	debounce      time.Duration
+	log           *slog.Logger
+	onTrigger     func(libraryID int)
+	onTriggerDirs func(libraryID int, dirs []string)
+	maxDirtyDirs  int
 
 	mu           sync.Mutex
 	w            *fsnotify.Watcher
@@ -59,12 +65,36 @@ func NewWatcher(targets []LibraryWatchTarget, debounce time.Duration, log *slog.
 	copied := make([]LibraryWatchTarget, len(targets))
 	copy(copied, targets)
 	return &Watcher{
-		targets:   copied,
-		debounce:  debounce,
-		log:       log,
-		onTrigger: onTrigger,
-		timers:    make(map[int]*watchTimer),
+		targets:      copied,
+		debounce:     debounce,
+		log:          log,
+		onTrigger:    onTrigger,
+		maxDirtyDirs: defaultWatchDirThreshold,
+		timers:       make(map[int]*watchTimer),
 	}
+}
+
+// SetOnTriggerDirs registers a directory-scoped trigger callback.
+// When set, debounced events invoke fn(libraryID, dirs) with the deduplicated
+// affected directories, or dirs == nil when the dirty-directory threshold was
+// exceeded and a full-library scan should be run instead.
+func (w *Watcher) SetOnTriggerDirs(fn func(libraryID int, dirs []string)) {
+	w.mu.Lock()
+	w.onTriggerDirs = fn
+	w.mu.Unlock()
+}
+
+// SetMaxDirtyDirs overrides the maximum number of distinct dirty directories
+// accumulated per library in a debounce window before falling back to a full
+// library scan (dirs == nil).
+func (w *Watcher) SetMaxDirtyDirs(n int) {
+	w.mu.Lock()
+	if n <= 0 {
+		w.maxDirtyDirs = defaultWatchDirThreshold
+	} else {
+		w.maxDirtyDirs = n
+	}
+	w.mu.Unlock()
 }
 
 // Start opens the underlying fsnotify watcher, walks every configured root,
@@ -259,9 +289,11 @@ func (w *Watcher) handle(ev fsnotify.Event) {
 		return
 	}
 
+	isDir := false
 	switch {
 	case ev.Op&fsnotify.Create != 0:
 		if fi, err := os.Stat(ev.Name); err == nil && fi.IsDir() {
+			isDir = true
 			if watchDirCh != nil {
 				select {
 				case watchDirCh <- ev.Name:
@@ -274,7 +306,9 @@ func (w *Watcher) handle(ev fsnotify.Event) {
 		}
 	case ev.Op&fsnotify.Remove != 0 || ev.Op&fsnotify.Rename != 0:
 		wasWatchedDir := fsw.Remove(ev.Name) == nil
-		if !wasWatchedDir && !isRelevantWatchFile(ev.Name) {
+		if wasWatchedDir {
+			isDir = true
+		} else if !isRelevantWatchFile(ev.Name) {
 			return
 		}
 	default:
@@ -287,7 +321,11 @@ func (w *Watcher) handle(ev fsnotify.Event) {
 	if !ok {
 		return
 	}
-	w.schedule(libID)
+	dirtyDir := filepath.Clean(ev.Name)
+	if !isDir {
+		dirtyDir = filepath.Clean(filepath.Dir(ev.Name))
+	}
+	w.scheduleDir(libID, dirtyDir)
 }
 
 func (w *Watcher) libraryIDForPath(path string) (int, bool) {
@@ -309,12 +347,48 @@ func (w *Watcher) libraryIDForPath(path string) (int, bool) {
 }
 
 func (w *Watcher) schedule(libraryID int) {
+	w.scheduleDir(libraryID, "")
+}
+
+func (w *Watcher) recordDirtyDirLocked(wt *watchTimer, dir string) {
+	if wt.overflow {
+		return
+	}
+	if dir == "" {
+		wt.overflow = true
+		wt.dirtyDirs = nil
+		return
+	}
+	if wt.dirtyDirs == nil {
+		wt.dirtyDirs = make(map[string]struct{})
+	}
+	wt.dirtyDirs[dir] = struct{}{}
+	limit := w.maxDirtyDirs
+	if limit <= 0 {
+		limit = defaultWatchDirThreshold
+	}
+	if len(wt.dirtyDirs) > limit {
+		collapsed := collapseDirSet(wt.dirtyDirs)
+		if len(collapsed) > limit {
+			wt.overflow = true
+			wt.dirtyDirs = nil
+			return
+		}
+		wt.dirtyDirs = make(map[string]struct{}, len(collapsed))
+		for _, d := range collapsed {
+			wt.dirtyDirs[d] = struct{}{}
+		}
+	}
+}
+
+func (w *Watcher) scheduleDir(libraryID int, dir string) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.stopped {
 		return
 	}
 	if existing, ok := w.timers[libraryID]; ok {
+		w.recordDirtyDirLocked(existing, dir)
 		if !existing.timer.Reset(w.debounce) {
 			existing.active++
 			w.wg.Add(1)
@@ -323,25 +397,96 @@ func (w *Watcher) schedule(libraryID int) {
 	}
 	w.wg.Add(1)
 	wt := &watchTimer{active: 1}
+	w.recordDirtyDirLocked(wt, dir)
 	wt.timer = time.AfterFunc(w.debounce, func() {
 		defer w.wg.Done()
 		w.mu.Lock()
 		wt.active--
+		overflow := wt.overflow
+		var dirs []string
+		if !overflow && len(wt.dirtyDirs) > 0 {
+			dirs = collapseDirSet(wt.dirtyDirs)
+		}
+		wt.dirtyDirs = nil
+		wt.overflow = false
 		if wt.active == 0 && w.timers[libraryID] == wt {
 			delete(w.timers, libraryID)
 		}
 		stopped := w.stopped
+		onTriggerDirs := w.onTriggerDirs
+		onTrigger := w.onTrigger
 		w.mu.Unlock()
 		if stopped {
 			return
 		}
 
+		if onTriggerDirs != nil {
+			if overflow {
+				w.log.Debug("watcher: dirty directory threshold exceeded; triggering full rescan", "libraryId", libraryID)
+				onTriggerDirs(libraryID, nil)
+			} else {
+				w.log.Debug("watcher: filesystem change detected; triggering scoped rescan", "libraryId", libraryID, "dirs", len(dirs))
+				onTriggerDirs(libraryID, dirs)
+			}
+			return
+		}
 		w.log.Debug("watcher: filesystem change detected; triggering rescan", "libraryId", libraryID)
-		if w.onTrigger != nil {
-			w.onTrigger(libraryID)
+		if onTrigger != nil {
+			onTrigger(libraryID)
 		}
 	})
 	w.timers[libraryID] = wt
+}
+
+func collapseDirSet(set map[string]struct{}) []string {
+	if len(set) == 0 {
+		return nil
+	}
+	all := make([]string, 0, len(set))
+	for d := range set {
+		all = append(all, filepath.Clean(d))
+	}
+	return collapseDirs(all)
+}
+
+func collapseDirs(dirs []string) []string {
+	if len(dirs) <= 1 {
+		return dirs
+	}
+	// Sort shorter paths first so ancestors are always considered before descendants.
+	for i := 1; i < len(dirs); i++ {
+		cur := dirs[i]
+		j := i - 1
+		for j >= 0 && (len(dirs[j]) > len(cur) || (len(dirs[j]) == len(cur) && dirs[j] > cur)) {
+			dirs[j+1] = dirs[j]
+			j--
+		}
+		dirs[j+1] = cur
+	}
+	kept := make([]string, 0, len(dirs))
+	for _, d := range dirs {
+		covered := false
+		for _, k := range kept {
+			if underRoot(d, k) {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			kept = append(kept, d)
+		}
+	}
+	// Sort lexicographically for deterministic output.
+	for i := 1; i < len(kept); i++ {
+		cur := kept[i]
+		j := i - 1
+		for j >= 0 && kept[j] > cur {
+			kept[j+1] = kept[j]
+			j--
+		}
+		kept[j+1] = cur
+	}
+	return kept
 }
 
 func isRelevantWatchFile(path string) bool {

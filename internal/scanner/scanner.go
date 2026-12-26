@@ -26,11 +26,13 @@ import (
 )
 
 const (
-	manifestBatch     = 500
-	finalizeBatchSize = 250
-	maxScanErrors     = 100
-	artDirName        = "art"
-	variousArtists    = "Various Artists"
+	manifestBatch               = 500
+	finalizeBatchSize           = 250
+	maxScanErrors               = 100
+	defaultScopedDirThreshold   = 64
+	dirtyAlbumFinalizeThreshold = 64
+	artDirName                  = "art"
+	variousArtists              = "Various Artists"
 )
 
 // Engine drives independent per-library scans over the configured library paths.
@@ -86,6 +88,10 @@ type Engine struct {
 	ffmpegPath        string
 	computeRGFn       func(ctx context.Context, ffmpegBin, filePath string) (float64, float64, bool)
 	rgSem             chan struct{}
+
+	// Unexported test hooks for verifying scoped walks and incremental finalization.
+	onWalkDir       func(dir string)
+	onFinalizeAlbum func(albumID string)
 }
 
 // SetListenBrainzSyncHook registers (nil = clear) the post-scan ListenBrainz loved-sync callback.
@@ -328,10 +334,21 @@ func (e *Engine) triggerRoots(ctx context.Context, libraryID int) ([]string, err
 
 // Trigger starts scans for the target libraries.
 func (e *Engine) Trigger(ctx context.Context, libraryID int) (started, resumed []int, err error) {
-	return e.trigger(ctx, libraryID, false)
+	return e.trigger(ctx, libraryID, false, nil)
 }
 
-func (e *Engine) trigger(ctx context.Context, libraryID int, forced bool) (started, resumed []int, err error) {
+// TriggerDirs starts a directory-scoped incremental scan for the affected
+// directories under the target library (or libraries when libraryID == 0).
+// If dirs is empty, contains a library root itself, or exceeds the dirty
+// directory threshold, it transparently falls back to a full-library scan.
+func (e *Engine) TriggerDirs(ctx context.Context, libraryID int, dirs []string) (started, resumed []int, err error) {
+	if len(dirs) == 0 {
+		return e.trigger(ctx, libraryID, false, nil)
+	}
+	return e.trigger(ctx, libraryID, false, dirs)
+}
+
+func (e *Engine) trigger(ctx context.Context, libraryID int, forced bool, dirs []string) (started, resumed []int, err error) {
 	roots, err := e.triggerRoots(ctx, libraryID)
 	if err != nil {
 		return nil, nil, err
@@ -344,6 +361,16 @@ func (e *Engine) trigger(ctx context.Context, libraryID int, forced bool) (start
 		abs, err := filepath.Abs(p)
 		if err != nil {
 			return started, resumed, fmt.Errorf("abs %q: %w", p, err)
+		}
+		abs = filepath.Clean(abs)
+		var scopedDirs []string
+		if !forced && len(dirs) > 0 {
+			var fullFallback bool
+			scopedDirs, fullFallback = normalizeScopedDirs(abs, dirs, defaultScopedDirThreshold)
+			if !fullFallback && len(scopedDirs) == 0 {
+				// None of the requested directories belong to this library root.
+				continue
+			}
 		}
 		info, err := os.Stat(abs)
 		if err != nil {
@@ -373,9 +400,13 @@ func (e *Engine) trigger(ctx context.Context, libraryID int, forced bool) (start
 			if err != nil {
 				return started, resumed, fmt.Errorf("insert scan row: %w", err)
 			}
-			e.beginLocked(rowID, libID, abs, forced)
+			e.beginLocked(rowID, libID, abs, forced, scopedDirs)
 			started = append(started, rowID)
-			e.log.Info("scan started", "id", rowID, "library", abs)
+			if len(scopedDirs) > 0 {
+				e.log.Info("scoped scan started", "id", rowID, "library", abs, "dirs", len(scopedDirs))
+			} else {
+				e.log.Info("scan started", "id", rowID, "library", abs)
+			}
 		case id > 0:
 			if e.active[id] {
 				continue
@@ -396,7 +427,8 @@ func (e *Engine) trigger(ctx context.Context, libraryID int, forced bool) (start
 				return started, resumed, fmt.Errorf("resume scan %d: %w", id, err)
 			}
 			delete(e.pauseReq, id)
-			e.beginLocked(id, libID, abs, forced)
+			// Resuming a previously paused scan always runs full-library to finish any skipped work.
+			e.beginLocked(id, libID, abs, forced, nil)
 			resumed = append(resumed, id)
 			e.log.Info("scan resumed", "id", id, "library", abs)
 		}
@@ -424,7 +456,7 @@ func (e *Engine) Pause(ctx context.Context, libraryID int) (int, error) {
 
 // Force clears the target libraries' manifest rows, so the scan diffs every file as new, then triggers.
 func (e *Engine) Force(ctx context.Context, libraryID int) (started, resumed []int, err error) {
-	return e.trigger(ctx, libraryID, true)
+	return e.trigger(ctx, libraryID, true, nil)
 }
 
 func (e *Engine) pauseTripped(scanID int) bool {
@@ -461,10 +493,10 @@ func (e *Engine) Running() bool {
 func (e *Engine) begin(id, libID int, root string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.beginLocked(id, libID, root, false)
+	e.beginLocked(id, libID, root, false, nil)
 }
 
-func (e *Engine) beginLocked(id, libID int, root string, forced bool) {
+func (e *Engine) beginLocked(id, libID int, root string, forced bool, scopedDirs []string) {
 	e.active[id] = true
 	e.libOf[id] = libID
 	if e.ingestedFiles == nil {
@@ -478,7 +510,7 @@ func (e *Engine) beginLocked(id, libID int, root string, forced bool) {
 	if e.waitCh == nil {
 		e.waitCh = make(chan struct{})
 	}
-	go e.run(id, root, forced)
+	go e.run(id, root, forced, scopedDirs)
 }
 
 func (e *Engine) end(id int) {
@@ -583,11 +615,18 @@ func parseErrors(b []byte) []string {
 	return out
 }
 
-func (e *Engine) run(scanID int, root string, forced bool) {
+func (e *Engine) run(scanID int, root string, forced bool, scopedDirs []string) {
 	ctx := context.Background()
 	defer e.end(scanID)
 
 	start := time.Now()
+	isScoped := len(scopedDirs) > 0 && !forced
+	inScope := func(p string) bool {
+		if isScoped {
+			return underAnyDir(p, scopedDirs)
+		}
+		return underRoot(p, root)
+	}
 
 	oldAll, err := e.store.Scanner.ListScanFiles(ctx)
 	if err != nil {
@@ -597,7 +636,7 @@ func (e *Engine) run(scanID int, root string, forced bool) {
 	}
 	oldMine := make([]db.ScanFileRow, 0, len(oldAll))
 	for _, r := range oldAll {
-		if underRoot(r.Path, root) {
+		if inScope(r.Path) {
 			oldMine = append(oldMine, r)
 		}
 	}
@@ -610,7 +649,7 @@ func (e *Engine) run(scanID int, root string, forced bool) {
 	tracksMine := make(map[string]string, len(tracksAll))
 	albumByTrackID := make(map[string]string, len(tracksAll))
 	for p, t := range tracksAll {
-		if underRoot(p, root) {
+		if inScope(p) {
 			tracksMine[p] = t.ID
 			if t.AlbumID.Valid && t.AlbumID.String != "" {
 				albumByTrackID[t.ID] = t.AlbumID.String
@@ -618,7 +657,12 @@ func (e *Engine) run(scanID int, root string, forced bool) {
 		}
 	}
 
-	walk, err := e.walk(ctx, root)
+	var walk *walkResult
+	if isScoped {
+		walk, err = e.walkScoped(ctx, root, scopedDirs)
+	} else {
+		walk, err = e.walk(ctx, root)
+	}
 	if err != nil {
 		e.log.Error("scan walk failed", "id", scanID, "err", err)
 		e.failScan(ctx, scanID, "walk: "+err.Error())
@@ -666,32 +710,56 @@ func (e *Engine) run(scanID int, root string, forced bool) {
 	}
 	e.writeMu.Lock()
 	e.mergeIngestedIntoKeep(scanID, root, keepFiles, keepDirs)
-	if removed, err := e.store.Scanner.DeleteScanFilesNotIn(ctx, root, keepFiles); err == nil && removed > 0 {
-		e.log.Info("stale manifest rows deleted", "files", removed)
-	} else if err != nil {
-		e.log.Error("delete stale manifest rows", "err", err)
+	if isScoped {
+		var totalRemoved int64
+		for _, sd := range scopedDirs {
+			if removed, err := e.store.Scanner.DeleteScanFilesNotIn(ctx, sd, keepFiles); err == nil {
+				totalRemoved += removed
+			} else {
+				e.log.Error("delete stale manifest rows", "dir", sd, "err", err)
+			}
+			if _, err := e.store.Scanner.DeleteFoldersNotIn(ctx, sd, keepDirs); err != nil {
+				e.log.Error("delete stale folders", "dir", sd, "err", err)
+			}
+			if !keepDirs[sd] && sd != root {
+				if _, err := e.store.DB().ExecContext(ctx, `DELETE FROM folder WHERE id = ?`, sd); err != nil {
+					e.log.Error("delete removed scoped folder", "dir", sd, "err", err)
+				}
+			}
+		}
+		if totalRemoved > 0 {
+			e.log.Info("stale manifest rows deleted", "files", totalRemoved)
+		}
+	} else {
+		if removed, err := e.store.Scanner.DeleteScanFilesNotIn(ctx, root, keepFiles); err == nil && removed > 0 {
+			e.log.Info("stale manifest rows deleted", "files", removed)
+		} else if err != nil {
+			e.log.Error("delete stale manifest rows", "err", err)
+		}
+		if _, err := e.store.Scanner.DeleteFoldersNotIn(ctx, root, keepDirs); err != nil {
+			e.log.Error("delete stale folders", "err", err)
+		}
 	}
-	if _, err := e.store.Scanner.DeleteFoldersNotIn(ctx, root, keepDirs); err != nil {
-		e.log.Error("delete stale folders", "err", err)
-	}
-	if _, err := e.store.Scanner.DeleteOrphanAlbums(ctx); err != nil {
-		e.log.Error("delete orphan albums", "err", err)
-	}
-	if _, err := e.store.Scanner.DeleteOrphanArtists(ctx); err != nil {
-		e.log.Error("delete orphan artists", "err", err)
+	if !isScoped || len(plan.Delete) > 0 || len(plan.Reparse) > 0 || forced {
+		if _, err := e.store.Scanner.DeleteOrphanAlbums(ctx); err != nil {
+			e.log.Error("delete orphan albums", "err", err)
+		}
+		if _, err := e.store.Scanner.DeleteOrphanArtists(ctx); err != nil {
+			e.log.Error("delete orphan artists", "err", err)
+		}
 	}
 	e.writeMu.Unlock()
 
 	hasChanges := plan.total() > 0 || forced
 	if hasChanges {
-		if err := e.finalize(ctx, scanID, walk, errs, albums); err != nil {
-			e.log.Error("scan finalize failed", "id", scanID, "err", err)
-		}
 		var dirtyAlbums map[string]bool
 		if !forced {
 			dirtyAlbums = e.collectDirtyAlbums(ctx, plan, albums, tracksAll, albumByTrackID)
 		}
-		if tripped := e.coversPhase(ctx, scanID, dirtyAlbums); tripped {
+		if err := e.finalize(ctx, scanID, walk, errs, albums, dirtyAlbums); err != nil {
+			e.log.Error("scan finalize failed", "id", scanID, "err", err)
+		}
+		if tripped := e.coversPhase(ctx, scanID, dirtyAlbums, len(plan.Delete) > 0); tripped {
 			e.writeMu.Lock()
 			e.pauseScan(ctx, scanID)
 			e.writeMu.Unlock()
@@ -787,23 +855,75 @@ func underRoot(path, root string) bool {
 	return path == root || strings.HasPrefix(path, root+string(filepath.Separator))
 }
 
+func underAnyDir(path string, dirs []string) bool {
+	for _, d := range dirs {
+		if underRoot(path, d) {
+			return true
+		}
+	}
+	return false
+}
+
+// normalizeScopedDirs filters dirs to those under root, collapses redundant
+// descendant directories, and reports fullFallback=true if root itself is
+// targeted or more than maxDirs distinct directories remain.
+func normalizeScopedDirs(root string, dirs []string, maxDirs int) ([]string, bool) {
+	cleanRoot := filepath.Clean(root)
+	filtered := make([]string, 0, len(dirs))
+	for _, d := range dirs {
+		if strings.TrimSpace(d) == "" {
+			continue
+		}
+		cd := filepath.Clean(d)
+		if !filepath.IsAbs(cd) {
+			if abs, err := filepath.Abs(cd); err == nil {
+				cd = filepath.Clean(abs)
+			}
+		}
+		if !underRoot(cd, cleanRoot) {
+			continue
+		}
+		if cd == cleanRoot {
+			return nil, true
+		}
+		filtered = append(filtered, cd)
+	}
+	if len(filtered) == 0 {
+		return nil, false
+	}
+	kept := collapseDirs(filtered)
+	if maxDirs > 0 && len(kept) > maxDirs {
+		return nil, true
+	}
+	return kept, false
+}
+
 type walkResult struct {
-	root      string
-	audio     []string
-	rows      []db.ScanFileRow
-	fileCount int
-	files     map[string]bool
-	dirs      map[string]bool
-	dirCounts map[string]int
-	artByDir  map[string][]string
-	lrcFiles  map[string]string
-	m3uFiles  []string
-	cueFiles  []string
+	root       string
+	scopedDirs []string
+	audio      []string
+	rows       []db.ScanFileRow
+	fileCount  int
+	files      map[string]bool
+	dirs       map[string]bool
+	dirCounts  map[string]int
+	artByDir   map[string][]string
+	lrcFiles   map[string]string
+	m3uFiles   []string
+	cueFiles   []string
 }
 
 func (e *Engine) walk(ctx context.Context, root string) (*walkResult, error) {
+	return e.walkDirs(ctx, root, nil)
+}
+
+func (e *Engine) walkScoped(ctx context.Context, root string, scopedDirs []string) (*walkResult, error) {
+	return e.walkDirs(ctx, root, scopedDirs)
+}
+
+func (e *Engine) walkDirs(ctx context.Context, root string, scopedDirs []string) (*walkResult, error) {
 	res := &walkResult{
-		root: root, dirs: map[string]bool{}, dirCounts: map[string]int{},
+		root: root, scopedDirs: scopedDirs, dirs: map[string]bool{}, dirCounts: map[string]int{},
 		files: map[string]bool{}, artByDir: map[string][]string{},
 		lrcFiles: map[string]string{},
 	}
@@ -880,107 +1000,167 @@ func (e *Engine) walk(ctx context.Context, root string) (*walkResult, error) {
 		walkRoot = resolved
 	}
 
-	walkErr := filepath.WalkDir(walkRoot, func(walkPath string, d fs.DirEntry, err error) error {
-		path := walkPath
+	walkTarget := func(target string) error {
+		wt := target
 		if walkRoot != root {
-			rel, relErr := filepath.Rel(walkRoot, walkPath)
-			if relErr != nil {
-				return relErr
-			}
-			if rel == "." {
-				path = root
-			} else {
-				path = filepath.Join(root, rel)
+			if rel, relErr := filepath.Rel(root, target); relErr == nil {
+				if rel == "." {
+					wt = walkRoot
+				} else {
+					wt = filepath.Join(walkRoot, rel)
+				}
 			}
 		}
-		if err != nil {
-			if os.IsNotExist(err) {
-				return nil
+		if target != root {
+			if _, statErr := os.Lstat(wt); statErr != nil {
+				if os.IsNotExist(statErr) {
+					return nil
+				}
 			}
-			if os.IsPermission(err) || errors.Is(err, fs.ErrPermission) {
-				e.log.Warn("scan: skipping unreadable path", "path", path, "err", err)
-				if d != nil && d.IsDir() {
+		}
+		return filepath.WalkDir(wt, func(walkPath string, d fs.DirEntry, err error) error {
+			path := walkPath
+			if walkRoot != root {
+				rel, relErr := filepath.Rel(walkRoot, walkPath)
+				if relErr != nil {
+					return relErr
+				}
+				if rel == "." {
+					path = root
+				} else {
+					path = filepath.Join(root, rel)
+				}
+			}
+			if err != nil {
+				if os.IsNotExist(err) {
+					return nil
+				}
+				if os.IsPermission(err) || errors.Is(err, fs.ErrPermission) {
+					e.log.Warn("scan: skipping unreadable path", "path", path, "err", err)
+					if d != nil && d.IsDir() {
+						return filepath.SkipDir
+					}
+					return nil
+				}
+				return err
+			}
+			name := d.Name()
+			if path == root {
+				name = filepath.Base(root)
+			}
+			if path != root && strings.HasPrefix(name, ".") {
+				if d.IsDir() {
 					return filepath.SkipDir
 				}
 				return nil
 			}
-			return err
-		}
-		name := d.Name()
-		if path == root {
-			name = filepath.Base(root)
-		}
-		if path != root && strings.HasPrefix(name, ".") {
 			if d.IsDir() {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if d.IsDir() {
-			res.dirs[path] = true
-			parent := ""
-			if path != root {
-				parent = filepath.Dir(path)
-			}
-			folders = append(folders, folderRow{path: path, parent: parent, name: name})
-			if len(folders) >= manifestBatch {
-				if err := flushFolders(); err != nil {
-					return fmt.Errorf("upsert folders: %w", err)
+				if e.onWalkDir != nil {
+					e.onWalkDir(path)
 				}
-			}
-			return nil
-		}
-		var fi fs.FileInfo
-		if d.Type()&fs.ModeSymlink != 0 {
-			fi, err = os.Stat(path)
-			if err != nil {
-				if !os.IsNotExist(err) {
-					e.log.Warn("scan: skipping unreadable symlink", "path", path, "err", err)
+				res.dirs[path] = true
+				parent := ""
+				if path != root {
+					parent = filepath.Dir(path)
+				}
+				folders = append(folders, folderRow{path: path, parent: parent, name: name})
+				if len(folders) >= manifestBatch {
+					if err := flushFolders(); err != nil {
+						return fmt.Errorf("upsert folders: %w", err)
+					}
 				}
 				return nil
 			}
-			if fi.IsDir() {
-				return nil
+			var fi fs.FileInfo
+			if d.Type()&fs.ModeSymlink != 0 {
+				fi, err = os.Stat(path)
+				if err != nil {
+					if !os.IsNotExist(err) {
+						e.log.Warn("scan: skipping unreadable symlink", "path", path, "err", err)
+					}
+					return nil
+				}
+				if fi.IsDir() {
+					return nil
+				}
+			} else {
+				fi, err = d.Info()
+				if err != nil {
+					return nil
+				}
 			}
-		} else {
-			fi, err = d.Info()
-			if err != nil {
-				return nil
+			ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(path)), ".")
+			res.fileCount++
+			res.files[path] = true
+			row := db.ScanFileRow{
+				Path:  path,
+				Type:  Classify(ext),
+				Mtime: fi.ModTime().Unix(),
+				Size:  fi.Size(),
+			}
+			res.rows = append(res.rows, row)
+			manifest = append(manifest, row)
+			if len(manifest) >= manifestBatch {
+				if err := flush(); err != nil {
+					return fmt.Errorf("manifest flush: %w", err)
+				}
+			}
+			switch row.Type {
+			case "audio":
+				res.audio = append(res.audio, path)
+				res.dirCounts[filepath.Dir(path)]++
+			case "art":
+				res.artByDir[filepath.Dir(path)] = append(res.artByDir[filepath.Dir(path)], path)
+			case "lrc":
+				addLRCFile(res.lrcFiles, path)
+			case "playlist":
+				res.m3uFiles = append(res.m3uFiles, path)
+			case "cue":
+				res.cueFiles = append(res.cueFiles, path)
+			}
+			return nil
+		})
+	}
+
+	if len(scopedDirs) == 0 {
+		if walkErr := walkTarget(root); walkErr != nil {
+			return nil, fmt.Errorf("walk %q: %w", root, walkErr)
+		}
+	} else {
+		// Ensure missing ancestor folders between each scoped directory and root exist
+		// without resetting num_audio_files on already-indexed ancestor folders.
+		seenAncestors := map[string]bool{}
+		for _, sd := range scopedDirs {
+			for p := filepath.Dir(sd); underRoot(p, root); {
+				if seenAncestors[p] {
+					break
+				}
+				seenAncestors[p] = true
+				if fi, statErr := os.Stat(p); statErr == nil && fi.IsDir() {
+					var exists int
+					if err := e.store.DB().QueryRowContext(ctx, `SELECT 1 FROM folder WHERE id = ?`, p).Scan(&exists); err != nil {
+						parent := ""
+						if p != root {
+							parent = filepath.Dir(p)
+						}
+						folders = append(folders, folderRow{path: p, parent: parent, name: filepath.Base(p)})
+					}
+				}
+				if p == root {
+					break
+				}
+				next := filepath.Dir(p)
+				if next == p {
+					break
+				}
+				p = next
 			}
 		}
-		ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(path)), ".")
-		res.fileCount++
-		res.files[path] = true
-		row := db.ScanFileRow{
-			Path:  path,
-			Type:  Classify(ext),
-			Mtime: fi.ModTime().Unix(),
-			Size:  fi.Size(),
-		}
-		res.rows = append(res.rows, row)
-		manifest = append(manifest, row)
-		if len(manifest) >= manifestBatch {
-			if err := flush(); err != nil {
-				return fmt.Errorf("manifest flush: %w", err)
+		for _, sd := range scopedDirs {
+			if walkErr := walkTarget(sd); walkErr != nil {
+				return nil, fmt.Errorf("walk scoped %q: %w", sd, walkErr)
 			}
 		}
-		switch row.Type {
-		case "audio":
-			res.audio = append(res.audio, path)
-			res.dirCounts[filepath.Dir(path)]++
-		case "art":
-			res.artByDir[filepath.Dir(path)] = append(res.artByDir[filepath.Dir(path)], path)
-		case "lrc":
-			addLRCFile(res.lrcFiles, path)
-		case "playlist":
-			res.m3uFiles = append(res.m3uFiles, path)
-		case "cue":
-			res.cueFiles = append(res.cueFiles, path)
-		}
-		return nil
-	})
-	if walkErr != nil {
-		return nil, fmt.Errorf("walk %q: %w", root, walkErr)
 	}
 	if err := flushFolders(); err != nil {
 		return nil, err
@@ -988,7 +1168,11 @@ func (e *Engine) walk(ctx context.Context, root string) (*walkResult, error) {
 	if err := flush(); err != nil {
 		return nil, err
 	}
-	e.log.Info("scan walk complete", "library", root, "audio", len(res.audio), "files", res.fileCount)
+	if len(scopedDirs) > 0 {
+		e.log.Info("scoped scan walk complete", "library", root, "dirs", len(scopedDirs), "audio", len(res.audio), "files", res.fileCount)
+	} else {
+		e.log.Info("scan walk complete", "library", root, "audio", len(res.audio), "files", res.fileCount)
+	}
 	return res, nil
 }
 
@@ -1600,8 +1784,11 @@ func (e *Engine) resolveAmbiguous(ctx context.Context, scanID int, plan *Plan) (
 	return false, nil
 }
 
-func (e *Engine) finalize(ctx context.Context, scanID int, walk *walkResult, errs *scanErrors, albums map[string]AlbumRef) error {
+func (e *Engine) finalize(ctx context.Context, scanID int, walk *walkResult, errs *scanErrors, albums map[string]AlbumRef, dirtyAlbums map[string]bool) error {
 	now := time.Now()
+	if dirtyAlbums != nil && len(dirtyAlbums) <= dirtyAlbumFinalizeThreshold {
+		return e.finalizeDirtyAlbums(ctx, now, walk, albums, dirtyAlbums)
+	}
 
 	aggs, err := e.store.Scanner.AlbumAggRows(ctx)
 	if err != nil {
@@ -1805,6 +1992,9 @@ func (e *Engine) finalize(ctx context.Context, scanID int, walk *walkResult, err
 				if err := ts.Scanner.FinalizeAlbum(ctx, &batch[i].agg); err != nil {
 					return err
 				}
+				if e.onFinalizeAlbum != nil {
+					e.onFinalizeAlbum(batch[i].agg.ID)
+				}
 			}
 			return nil
 		})
@@ -1853,6 +2043,15 @@ func (e *Engine) finalize(ctx context.Context, scanID int, walk *walkResult, err
 		}
 	}
 
+	e.finalizeFolderCounts(ctx, walk)
+
+	e.writeMu.Lock()
+	err = e.updateLibraryStats(ctx, walk.root, now)
+	e.writeMu.Unlock()
+	return err
+}
+
+func (e *Engine) finalizeFolderCounts(ctx context.Context, walk *walkResult) {
 	type folderCount struct {
 		dir   string
 		count int
@@ -1884,9 +2083,254 @@ func (e *Engine) finalize(ctx context.Context, scanID int, walk *walkResult, err
 			e.log.Warn("finalize: folder count batch", "err", txErr)
 		}
 	}
+}
+
+func (e *Engine) finalizeDirtyAlbums(ctx context.Context, now time.Time, walk *walkResult, albums map[string]AlbumRef, dirtyAlbums map[string]bool) error {
+	ids := make([]string, 0, len(dirtyAlbums))
+	for id := range dirtyAlbums {
+		if id != "" {
+			ids = append(ids, id)
+		}
+	}
+	sort.Strings(ids)
+
+	type albumWrite struct {
+		parts []string
+		agg   db.AlbumAgg
+	}
+	type artistDisambig struct {
+		artistID string
+		value    string
+	}
+
+	writes := make([]albumWrite, 0, len(ids))
+	disambigSeen := map[string]bool{}
+	var disambigs []artistDisambig
+
+	for _, albumID := range ids {
+		aggs, err := e.store.Scanner.AlbumAggForAlbum(ctx, albumID)
+		if err != nil {
+			return err
+		}
+		if len(aggs) == 0 {
+			continue
+		}
+		a := aggs[0]
+		artistModes, _ := groupNames(e.store.Scanner.AlbumArtistModesForAlbum(ctx, albumID))
+		_, artistNames := groupNames(e.store.Scanner.AlbumMainArtistsForAlbum(ctx, albumID))
+		genreModes, genreNames := groupNames(e.store.Scanner.AlbumGenreModesForAlbum(ctx, albumID))
+		moods, err := e.store.Scanner.AlbumMoodsForAlbum(ctx, albumID)
+		if err != nil {
+			return err
+		}
+
+		dateRelease := map[string]string{}
+		if rows, err := e.store.Scanner.AlbumReleaseDateModesForAlbum(ctx, albumID); err == nil {
+			dateRelease, _ = pickDateMode(rows, nil)
+		}
+		dateOriginal := map[string]string{}
+		if rows, err := e.store.Scanner.AlbumOriginalDateModesForAlbum(ctx, albumID); err == nil {
+			dateOriginal, _ = pickDateMode(rows, nil)
+		}
+		versionModes := map[string]string{}
+		if rows, err := e.store.Scanner.AlbumVersionModesForAlbum(ctx, albumID); err == nil {
+			versionModes, _ = groupNames(rows, nil)
+		}
+		rgidModes := map[string]string{}
+		if rows, err := e.store.Scanner.AlbumReleaseGroupIDModesForAlbum(ctx, albumID); err == nil {
+			rgidModes, _ = groupNames(rows, nil)
+		}
+		explicitModes := map[string]string{}
+		if rows, err := e.store.Scanner.AlbumExplicitModesForAlbum(ctx, albumID); err == nil {
+			explicitModes = rollupAlbumExplicit(rows)
+		}
+
+		ref := albums[albumID]
+		names := artistNames[albumID]
+		sort.Strings(names)
+		albumArtist := artistModes[albumID]
+		if albumArtist == "" {
+			albumArtist = ref.AlbumArtist
+		}
+		compilation := isVariousArtists(albumArtist)
+		parts := splitAlbumArtistParts(albumArtist)
+		if len(parts) == 0 {
+			parts = []string{albumArtist}
+		}
+		displayArtist := albumArtist
+		listArtists := names
+		if len(parts) > 1 {
+			listArtists = parts
+			displayArtist = formatDisplayArtists(parts)
+		}
+		if ref.Name == "" {
+			ref.Name = a.Name
+		}
+		if ref.Name == "" {
+			ref = AlbumRef{ID: albumID, Name: albumID}
+		}
+		agg := db.AlbumAgg{
+			ID:              albumID,
+			Name:            ref.Name,
+			AlbumArtist:     albumArtist,
+			AlbumArtistID:   artistID(parts[0]),
+			DisplayArtist:   displayArtist,
+			Compilation:     compilation,
+			Genre:           genreModes[albumID],
+			SongCount:       a.Count,
+			Duration:        a.Duration,
+			Size:            a.Size,
+			MinYear:         a.MinYear,
+			MaxYear:         a.MaxYear,
+			OrderAlbumName:  ref.Name,
+			OrderArtistName: parts[0],
+			SortAlbumName:   stripLeadingArticle(ref.Name),
+			SortArtistName:  stripLeadingArticle(parts[0]),
+		}
+		for _, n := range listArtists {
+			agg.ArtistsJSON = append(agg.ArtistsJSON, types.ArtistID3{ID: artistID(n), Name: n, SortName: stripLeadingArticle(n)})
+		}
+		for _, gn := range genreNames[albumID] {
+			agg.GenresJSON = append(agg.GenresJSON, types.ItemGenre{Name: gn})
+		}
+		agg.MoodsJSON = dedupStrings(moods)
+		agg.ReleaseDate = dateRelease[albumID]
+		agg.OriginalReleaseDate = dateOriginal[albumID]
+		agg.Version = versionModes[albumID]
+		agg.MBZReleaseGroupID = rgidModes[albumID]
+		agg.ExplicitStatus = explicitModes[albumID]
+		if labels, err := e.store.Scanner.AlbumLabelRowsForAlbum(ctx, albumID); err == nil {
+			for _, l := range labels {
+				agg.LabelsJSON = append(agg.LabelsJSON, types.RecordLabel{Name: l})
+			}
+		}
+		if rts, err := e.store.Scanner.AlbumReleaseTypeRowsForAlbum(ctx, albumID); err == nil {
+			for _, rt := range rts {
+				agg.ReleaseTypesJSON = append(agg.ReleaseTypesJSON, rt)
+			}
+		}
+		if tracks, err := e.store.Scanner.AlbumArtTracksForAlbum(ctx, albumID); err == nil && len(tracks) > 0 {
+			agg.EmbedArtPath = tracks[0].EmbedArtPath
+		}
+		if rows, err := e.store.Scanner.AlbumReleaseIDModesForAlbum(ctx, albumID); err == nil && len(rows) > 0 {
+			agg.MBZAlbumID = rows[0].Name
+		}
+
+		discSubs := map[int]string{}
+		if rows, err := e.store.Scanner.AlbumDiscSubtitlesForAlbum(ctx, albumID); err != nil {
+			e.log.Warn("scanner: album disc subtitles for album", "album", albumID, "err", err)
+		} else {
+			for _, r := range rows {
+				if _, seen := discSubs[r.DiscNumber]; !seen {
+					discSubs[r.DiscNumber] = r.Value
+				}
+			}
+		}
+		discArt := map[int]string{}
+		if rows, err := e.store.Scanner.AlbumDiscArtForAlbum(ctx, albumID); err == nil {
+			for _, r := range rows {
+				if _, seen := discArt[r.DiscNumber]; !seen {
+					discArt[r.DiscNumber] = r.Value
+				}
+			}
+		}
+		if len(discSubs) > 0 || len(discArt) > 0 {
+			nums := map[int]bool{}
+			for n := range discSubs {
+				nums[n] = true
+			}
+			for n := range discArt {
+				nums[n] = true
+			}
+			ns := make([]int, 0, len(nums))
+			for n := range nums {
+				ns = append(ns, n)
+			}
+			sort.Ints(ns)
+			for _, n := range ns {
+				dt := types.DiscTitle{Disc: n, Title: discSubs[n]}
+				if p := discArt[n]; p != "" {
+					dt.CoverArt = "al-" + albumID + "-d" + strconv.Itoa(n)
+				}
+				if dt.Title != "" || dt.CoverArt != "" {
+					agg.DiscTitlesJSON = append(agg.DiscTitlesJSON, dt)
+				}
+			}
+		}
+		if rows, err := e.store.Scanner.ArtistDisambiguationModesForAlbum(ctx, albumID); err == nil {
+			for _, r := range rows {
+				if disambigSeen[r.ArtistID] {
+					continue
+				}
+				disambigSeen[r.ArtistID] = true
+				disambigs = append(disambigs, artistDisambig{artistID: r.ArtistID, value: r.Value})
+			}
+		}
+		writes = append(writes, albumWrite{parts: parts, agg: agg})
+	}
+
+	seenArtists := map[string]bool{}
+	for start := 0; start < len(writes); start += finalizeBatchSize {
+		end := start + finalizeBatchSize
+		if end > len(writes) {
+			end = len(writes)
+		}
+		batch := writes[start:end]
+		e.writeMu.Lock()
+		txErr := e.store.ExecTx(ctx, func(ts *db.Store) error {
+			for i := range batch {
+				for _, p := range batch[i].parts {
+					id := artistID(p)
+					if !seenArtists[id] {
+						if err := ts.Scanner.UpsertArtist(ctx, id, p, stripLeadingArticle(p)); err != nil {
+							return err
+						}
+						seenArtists[id] = true
+					}
+				}
+				if err := ts.Scanner.FinalizeAlbum(ctx, &batch[i].agg); err != nil {
+					return err
+				}
+				if e.onFinalizeAlbum != nil {
+					e.onFinalizeAlbum(batch[i].agg.ID)
+				}
+			}
+			return nil
+		})
+		e.writeMu.Unlock()
+		if txErr != nil {
+			return txErr
+		}
+		rgAlbumIDs := make([]string, len(batch))
+		for i := range batch {
+			rgAlbumIDs[i] = batch[i].agg.ID
+		}
+		e.fillAlbumReplayGainBatch(ctx, rgAlbumIDs)
+	}
+
+	for start := 0; start < len(disambigs); start += finalizeBatchSize {
+		end := start + finalizeBatchSize
+		if end > len(disambigs) {
+			end = len(disambigs)
+		}
+		chunk := disambigs[start:end]
+		e.writeMu.Lock()
+		txErr := e.store.ExecTx(ctx, func(ts *db.Store) error {
+			for _, d := range chunk {
+				_ = ts.Scanner.SetArtistDisambiguation(ctx, d.artistID, d.value)
+			}
+			return nil
+		})
+		e.writeMu.Unlock()
+		if txErr != nil {
+			e.log.Warn("finalize: artist disambiguation batch", "err", txErr)
+		}
+	}
+
+	e.finalizeFolderCounts(ctx, walk)
 
 	e.writeMu.Lock()
-	err = e.updateLibraryStats(ctx, walk.root, now)
+	err := e.updateLibraryStats(ctx, walk.root, now)
 	e.writeMu.Unlock()
 	return err
 }

@@ -227,7 +227,19 @@ func (e *Engine) syncM3UPlaylists(ctx context.Context, libID int, walk *walkResu
 	}
 
 	e.writeMu.Lock()
-	deleted, derr := e.store.Playlists.DeleteSyncedPlaylistsMissing(ctx, cleanRoot, keepPaths)
+	var deleted int
+	var derr error
+	if len(walk.scopedDirs) > 0 {
+		for _, sd := range walk.scopedDirs {
+			n, err := e.store.Playlists.DeleteSyncedPlaylistsMissing(ctx, sd, keepPaths)
+			deleted += n
+			if err != nil && derr == nil {
+				derr = err
+			}
+		}
+	} else {
+		deleted, derr = e.store.Playlists.DeleteSyncedPlaylistsMissing(ctx, cleanRoot, keepPaths)
+	}
 	e.writeMu.Unlock()
 	if derr != nil {
 		e.log.Warn("m3u sync: cleanup deleted playlists failed", "root", cleanRoot, "err", derr)

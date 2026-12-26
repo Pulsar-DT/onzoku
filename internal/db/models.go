@@ -582,8 +582,12 @@ type APIKeyModel struct {
 	UserID     string
 	Name       string
 	APIKeyHash string
+	KeyPrefix  string
+	Scopes     string
 	CreatedAt  time.Time
 	ExpiresAt  sql.NullTime
+	LastUsedAt sql.NullTime
+	LastUsedIP string
 }
 
 func (m *APIKeyModel) ToAPI(username string) types.TokenInfo {

@@ -31,6 +31,7 @@ func TestMain(m *testing.M) {
 func newTestServer(t *testing.T) *Server {
 	t.Helper()
 	t.Setenv("ONZOKU_DB", config.DBSQLite)
+	t.Setenv("ONZOKU_ADMIN_PASSWORD", "password")
 	dir := t.TempDir()
 	conf, err := config.Load(config.LoadOptions{DataDir: dir})
 	if err != nil {

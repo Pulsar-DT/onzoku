@@ -35,6 +35,7 @@ type Worker struct {
 	refreshInterval     time.Duration
 	fetchFeed           func(ctx context.Context, rawURL string) (*Feed, error)
 	OnEpisodeDownloaded func(ep *db.PodcastEpisodeModel, trackID string)
+	OnEpisodesPruned    func(deletedMediaIDs []string)
 
 	mu         sync.Mutex
 	runCtx     context.Context
@@ -243,8 +244,228 @@ func (w *Worker) RefreshAll(ctx context.Context) error {
 				w.log.Warn("podcast refresh: upsert episode", "channel", ch.ID, "err", err)
 			}
 		}
+		if _, aerr := w.ApplyAutoDownload(ctx, ch.ID); aerr != nil && ctx.Err() == nil {
+			w.log.Warn("podcast refresh: auto-download", "channel", ch.ID, "err", aerr)
+		}
+		if _, perr := w.PruneChannel(ctx, ch.ID); perr != nil && ctx.Err() == nil {
+			w.log.Warn("podcast refresh: prune", "channel", ch.ID, "err", perr)
+		}
 	}
 	return nil
+}
+
+// GetChannelPolicy returns the persisted auto-download and retention policy for channelID.
+func (w *Worker) GetChannelPolicy(channelID string) (ChannelPolicy, error) {
+	if w == nil {
+		return ChannelPolicy{}, nil
+	}
+	return LoadChannelPolicy(w.dataDir, channelID)
+}
+
+// GetAllChannelPolicies returns all persisted per-channel policies.
+func (w *Worker) GetAllChannelPolicies() (map[string]ChannelPolicy, error) {
+	if w == nil {
+		return map[string]ChannelPolicy{}, nil
+	}
+	return LoadChannelPolicies(w.dataDir)
+}
+
+// SetChannelPolicy persists the auto-download and retention policy for channelID.
+func (w *Worker) SetChannelPolicy(channelID string, p ChannelPolicy) error {
+	if w == nil {
+		return nil
+	}
+	return SaveChannelPolicy(w.dataDir, channelID, p)
+}
+
+// DeleteChannelPolicy removes any persisted policy for channelID.
+func (w *Worker) DeleteChannelPolicy(channelID string) error {
+	if w == nil {
+		return nil
+	}
+	return DeleteChannelPolicy(w.dataDir, channelID)
+}
+
+// ApplyAutoDownload queues newly discovered episodes for download according to the channel's policy.
+// When KeepLatest > 0, only episodes within the newest KeepLatest window are queued.
+func (w *Worker) ApplyAutoDownload(ctx context.Context, channelID string) (int, error) {
+	if w == nil || w.store == nil || w.store.Extras == nil || channelID == "" {
+		return 0, nil
+	}
+	policy, err := LoadChannelPolicy(w.dataDir, channelID)
+	if err != nil {
+		return 0, err
+	}
+	if !policy.AutoDownload {
+		return 0, nil
+	}
+	eps, err := w.store.Extras.GetEpisodesByChannel(ctx, channelID)
+	if err != nil {
+		return 0, err
+	}
+	limit := len(eps)
+	if policy.KeepLatest > 0 && policy.KeepLatest < limit {
+		limit = policy.KeepLatest
+	}
+	queued := 0
+	for _, ep := range eps[:limit] {
+		if ctx.Err() != nil {
+			return queued, ctx.Err()
+		}
+		if ep.Status == "new" {
+			if err := w.store.Extras.SetEpisodeStatus(ctx, ep.ID, "downloading"); err != nil {
+				return queued, err
+			}
+			queued++
+		}
+	}
+	return queued, nil
+}
+
+// PruneChannel enforces the channel's KeepLatest retention count by removing local audio files
+// and ingested media records for downloaded episodes older than the newest KeepLatest, and
+// resetting their episode status cleanly to "skipped".
+func (w *Worker) PruneChannel(ctx context.Context, channelID string) (PruneResult, error) {
+	res := PruneResult{
+		ChannelID:        channelID,
+		PrunedEpisodeIDs: []string{},
+		DeletedMediaIDs:  []string{},
+	}
+	if w == nil || w.store == nil || w.store.Extras == nil || channelID == "" {
+		return res, nil
+	}
+	policy, err := LoadChannelPolicy(w.dataDir, channelID)
+	if err != nil {
+		return res, err
+	}
+	if policy.KeepLatest <= 0 {
+		return res, nil
+	}
+	eps, err := w.store.Extras.GetEpisodesByChannel(ctx, channelID)
+	if err != nil {
+		return res, err
+	}
+	var completed []*db.PodcastEpisodeModel
+	for _, ep := range eps {
+		if ep.Status == "completed" {
+			completed = append(completed, ep)
+		}
+	}
+	if len(completed) <= policy.KeepLatest {
+		return res, nil
+	}
+
+	for _, ep := range completed[policy.KeepLatest:] {
+		if ctx.Err() != nil {
+			return res, ctx.Err()
+		}
+		mfID := w.removeEpisodeLocalFiles(ctx, ep)
+		if w.store.DB() != nil {
+			if _, err := w.store.DB().ExecContext(
+				ctx,
+				`UPDATE podcast_episode SET status = 'skipped', media_file_id = NULL, stream_id = '' WHERE id = ?`,
+				ep.ID,
+			); err != nil {
+				return res, fmt.Errorf("reset pruned episode %s: %w", ep.ID, err)
+			}
+		} else {
+			if err := w.store.Extras.SetEpisodeStatus(ctx, ep.ID, "skipped"); err != nil {
+				return res, err
+			}
+		}
+		res.PrunedEpisodeIDs = append(res.PrunedEpisodeIDs, ep.ID)
+		if mfID != "" {
+			res.DeletedMediaIDs = append(res.DeletedMediaIDs, mfID)
+		}
+	}
+
+	if len(res.DeletedMediaIDs) > 0 {
+		if w.store.Scanner != nil {
+			_, _ = w.store.Scanner.DeleteOrphanAlbums(ctx)
+			_, _ = w.store.Scanner.DeleteOrphanArtists(ctx)
+		}
+		if w.OnEpisodesPruned != nil {
+			w.OnEpisodesPruned(res.DeletedMediaIDs)
+		}
+	}
+	return res, nil
+}
+
+func (w *Worker) safePodcastChannelDir(channelID string) (string, string, bool) {
+	if w.dataDir == "" || channelID == "" {
+		return "", "", false
+	}
+	if strings.ContainsAny(channelID, `/\`) || channelID == "." || channelID == ".." {
+		return "", "", false
+	}
+	root := filepath.Clean(filepath.Join(w.dataDir, "podcasts"))
+	dir := filepath.Clean(filepath.Join(root, channelID))
+	rel, err := filepath.Rel(root, dir)
+	if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
+		return "", "", false
+	}
+	return root, dir, true
+}
+
+func isPathWithin(root, target string) bool {
+	if root == "" || target == "" {
+		return false
+	}
+	cleanRoot := filepath.Clean(root)
+	cleanTarget := filepath.Clean(target)
+	rel, err := filepath.Rel(cleanRoot, cleanTarget)
+	if err != nil || rel == "." || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {
+		return false
+	}
+	return true
+}
+
+func (w *Worker) removeEpisodeLocalFiles(ctx context.Context, ep *db.PodcastEpisodeModel) string {
+	if ep == nil {
+		return ""
+	}
+	root, chDir, dirOK := w.safePodcastChannelDir(ep.ChannelID)
+	if dirOK && ep.ID != "" && !strings.ContainsAny(ep.ID, `/\`) && ep.ID != "." && ep.ID != ".." {
+		if entries, err := os.ReadDir(chDir); err == nil {
+			prefix := ep.ID + "."
+			for _, ent := range entries {
+				if ent.IsDir() {
+					continue
+				}
+				name := ent.Name()
+				if name == ep.ID || strings.HasPrefix(name, prefix) {
+					p := filepath.Join(chDir, name)
+					if isPathWithin(chDir, p) {
+						if rerr := os.Remove(p); rerr != nil && !os.IsNotExist(rerr) {
+							w.log.Warn("podcast prune: remove episode file", "path", p, "err", rerr)
+						}
+						if w.store != nil && w.store.Scanner != nil {
+							_ = w.store.Scanner.DeleteScanFileByPath(ctx, p)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	mfID := ""
+	if ep.MediaFileID.Valid && ep.MediaFileID.String != "" {
+		mfID = ep.MediaFileID.String
+	}
+	if mfID != "" && w.store != nil && w.store.Scanner != nil {
+		if trackPath, err := w.store.Scanner.GetTrackPath(ctx, mfID); err == nil && trackPath != "" {
+			if dirOK && isPathWithin(root, trackPath) {
+				if rerr := os.Remove(trackPath); rerr != nil && !os.IsNotExist(rerr) {
+					w.log.Warn("podcast prune: remove ingested track file", "path", trackPath, "err", rerr)
+				}
+				_ = w.store.Scanner.DeleteScanFileByPath(ctx, trackPath)
+			}
+		}
+		if err := w.store.Scanner.DeleteTrack(ctx, mfID); err != nil {
+			w.log.Warn("podcast prune: delete media_file", "mediaFileId", mfID, "err", err)
+		}
+	}
+	return mfID
 }
 
 func (w *Worker) drain(ctx context.Context) {
@@ -308,6 +529,9 @@ func (w *Worker) processEpisode(ctx context.Context, ep *db.PodcastEpisodeModel)
 	}
 	if w.OnEpisodeDownloaded != nil {
 		w.OnEpisodeDownloaded(ep, pf.Track.ID)
+	}
+	if _, perr := w.PruneChannel(ctx, ch.ID); perr != nil && ctx.Err() == nil {
+		w.log.Warn("podcast post-download prune failed", "channel", ch.ID, "err", perr)
 	}
 	return nil
 }

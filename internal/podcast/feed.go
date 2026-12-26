@@ -220,6 +220,50 @@ type xmlEnclosure struct {
 	Type   string `xml:"type,attr"`
 }
 
+// ValidateFeedURL validates that rawURL is a well-formed http(s) URL whose host
+// does not resolve to a private, loopback, link-local, or otherwise SSRF-blocked IP.
+func ValidateFeedURL(ctx context.Context, rawURL string) error {
+	rawURL = strings.TrimSpace(rawURL)
+	u, err := url.Parse(rawURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("feed url must be http(s): %q", rawURL)
+	}
+	host := u.Hostname()
+	if host == "" {
+		return fmt.Errorf("feed url missing host: %q", rawURL)
+	}
+	if allowPrivateURLs {
+		return nil
+	}
+	lowerHost := strings.ToLower(host)
+	if lowerHost == "localhost" || strings.HasSuffix(lowerHost, ".localhost") {
+		return fmt.Errorf("ssrf: blocked localhost %q", host)
+	}
+	if ipAddr, err := netip.ParseAddr(host); err == nil {
+		if isPrivateOrBlockedAddr(ipAddr) {
+			return fmt.Errorf("ssrf: blocked private/local IP %s", ipAddr)
+		}
+		return nil
+	}
+	lookupCtx := ctx
+	if lookupCtx == nil {
+		lookupCtx = context.Background()
+	}
+	ips, err := net.DefaultResolver.LookupIPAddr(lookupCtx, host)
+	if err != nil {
+		return fmt.Errorf("ssrf: resolve host %q: %w", host, err)
+	}
+	if len(ips) == 0 {
+		return fmt.Errorf("ssrf: host %q resolved to no addresses", host)
+	}
+	for _, ipAddr := range ips {
+		if isPrivateOrBlockedIP(ipAddr.IP) {
+			return fmt.Errorf("ssrf: host %q resolved to blocked IP %s", host, ipAddr.IP)
+		}
+	}
+	return nil
+}
+
 // Fetch downloads and parses the feed at feedURL.
 func Fetch(ctx context.Context, feedURL string) (*Feed, error) {
 	u, err := url.Parse(feedURL)

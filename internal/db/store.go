@@ -33,8 +33,9 @@ type Store struct {
 	Integrations   *IntegrationsRepo
 	Stats          *StatsRepo
 	SmartPlaylists *SmartPlaylistRepo
-	Sonic          *SonicRepository
-	Webhooks       *WebhooksRepo
+	Sonic           *SonicRepository
+	Webhooks        *WebhooksRepo
+	ScrobbleTargets *ScrobbleTargetsRepo
 }
 
 // rwExecutor routes read-only SELECT statements to the read pool and all mutations
@@ -192,6 +193,9 @@ func newStoreWithExecutor(writeDB, readDB *sql.DB, exec DBExecutor) (*Store, err
 	if s.Webhooks, err = NewWebhooksRepo(exec); err != nil {
 		return nil, fmt.Errorf("failed to init WebhooksRepo: %w", err)
 	}
+	if s.ScrobbleTargets, err = NewScrobbleTargetsRepo(exec); err != nil {
+		return nil, fmt.Errorf("failed to init ScrobbleTargetsRepo: %w", err)
+	}
 
 	return s, nil
 }
@@ -246,8 +250,9 @@ func (s *Store) ExecTx(ctx context.Context, fn func(*Store) error) error {
 		Integrations:   base.Integrations.Copy(tx),
 		Stats:          base.Stats.Copy(tx),
 		SmartPlaylists: base.SmartPlaylists.Copy(tx),
-		Sonic:          base.Sonic.Copy(tx),
-		Webhooks:       base.Webhooks.Copy(tx),
+		Sonic:           base.Sonic.Copy(tx),
+		Webhooks:        base.Webhooks.Copy(tx),
+		ScrobbleTargets: base.ScrobbleTargets.Copy(tx),
 	}
 
 	if err = fn(txStore); err != nil {

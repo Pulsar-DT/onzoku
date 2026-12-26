@@ -576,6 +576,8 @@ func (s *Server) onzokuDevicePairApproveHandler(w http.ResponseWriter, r *http.R
 		UserID:     user.ID,
 		Name:       label,
 		APIKeyHash: subsonic.HashAPIKey(plain),
+		KeyPrefix:  apiKeyDisplayPrefix(plain),
+		Scopes:     DefaultDevicePairScopes,
 		CreatedAt:  time.Now(),
 	}
 	if err := s.store.Users.CreateAPIKey(ctx, key); err != nil {

@@ -48,11 +48,12 @@ const (
 	queryCountLibraryAccess        = `SELECT COUNT(*) FROM user_library_access WHERE library_id = ?`
 	queryGetUserLibraryAccess      = `SELECT library_id FROM user_library_access WHERE user_id = ?`
 
-	apiKeyCols              = `id, user_id, name, api_key_hash, created_at, expires_at`
-	queryCreateAPIKey       = `INSERT INTO user_api_key (id, user_id, name, api_key_hash, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)`
-	queryGetAPIKeyByHash    = `SELECT ` + apiKeyCols + ` FROM user_api_key WHERE api_key_hash = ?`
-	queryGetAPIKeysByUserID = `SELECT ` + apiKeyCols + ` FROM user_api_key WHERE user_id = ?`
-	queryDeleteAPIKey       = `DELETE FROM user_api_key WHERE id = ?`
+	apiKeyCols                = `id, user_id, name, api_key_hash, key_prefix, scopes, created_at, expires_at, last_used_at, last_used_ip`
+	queryCreateAPIKey         = `INSERT INTO user_api_key (id, user_id, name, api_key_hash, key_prefix, scopes, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+	queryGetAPIKeyByHash      = `SELECT ` + apiKeyCols + ` FROM user_api_key WHERE api_key_hash = ?`
+	queryGetAPIKeysByUserID   = `SELECT ` + apiKeyCols + ` FROM user_api_key WHERE user_id = ?`
+	queryDeleteAPIKey         = `DELETE FROM user_api_key WHERE id = ?`
+	queryUpdateAPIKeyLastUsed = `UPDATE user_api_key SET last_used_at = ?, last_used_ip = ? WHERE id = ?`
 )
 
 type UserRepo struct {
@@ -78,10 +79,11 @@ type UserRepo struct {
 	stmtRevokeLibraryAccess  *sql.Stmt
 	stmtGetUserLibraryAccess *sql.Stmt
 
-	stmtCreateAPIKey    *sql.Stmt
-	stmtGetAPIKeyByHash *sql.Stmt
-	stmtGetAPIKeysByUID *sql.Stmt
-	stmtDeleteAPIKey    *sql.Stmt
+	stmtCreateAPIKey         *sql.Stmt
+	stmtGetAPIKeyByHash      *sql.Stmt
+	stmtGetAPIKeysByUID      *sql.Stmt
+	stmtDeleteAPIKey         *sql.Stmt
+	stmtUpdateAPIKeyLastUsed *sql.Stmt
 }
 
 func NewUserRepo(db DBExecutor) (*UserRepo, error) {
@@ -111,6 +113,7 @@ func NewUserRepo(db DBExecutor) (*UserRepo, error) {
 		{&r.stmtGetAPIKeyByHash, queryGetAPIKeyByHash},
 		{&r.stmtGetAPIKeysByUID, queryGetAPIKeysByUserID},
 		{&r.stmtDeleteAPIKey, queryDeleteAPIKey},
+		{&r.stmtUpdateAPIKeyLastUsed, queryUpdateAPIKeyLastUsed},
 	}
 
 	for _, s := range stmts {
@@ -134,6 +137,7 @@ func (r *UserRepo) Copy(db DBExecutor) *UserRepo {
 		stmtGrantLibraryAccess: r.stmtGrantLibraryAccess, stmtRevokeLibraryAccess: r.stmtRevokeLibraryAccess,
 		stmtGetUserLibraryAccess: r.stmtGetUserLibraryAccess, stmtCreateAPIKey: r.stmtCreateAPIKey,
 		stmtGetAPIKeyByHash: r.stmtGetAPIKeyByHash, stmtGetAPIKeysByUID: r.stmtGetAPIKeysByUID, stmtDeleteAPIKey: r.stmtDeleteAPIKey,
+		stmtUpdateAPIKeyLastUsed: r.stmtUpdateAPIKeyLastUsed,
 	}
 }
 
@@ -319,10 +323,18 @@ func (r *UserRepo) SetUserLibraryAccess(ctx context.Context, userID string, libr
 	return err
 }
 
+func (r *UserRepo) scanAPIKey(row Scannable) (*APIKeyModel, error) {
+	k := &APIKeyModel{}
+	err := row.Scan(
+		&k.ID, &k.UserID, &k.Name, &k.APIKeyHash, &k.KeyPrefix, &k.Scopes,
+		&k.CreatedAt, &k.ExpiresAt, &k.LastUsedAt, &k.LastUsedIP,
+	)
+	return k, err
+}
+
 func (r *UserRepo) GetAPIKeyByHash(ctx context.Context, hash string) (*APIKeyModel, error) {
 	stmt := ResolveStmt(r.db, r.stmtGetAPIKeyByHash)
-	k := &APIKeyModel{}
-	err := stmt.QueryRowContext(ctx, hash).Scan(&k.ID, &k.UserID, &k.Name, &k.APIKeyHash, &k.CreatedAt, &k.ExpiresAt)
+	k, err := r.scanAPIKey(stmt.QueryRowContext(ctx, hash))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -331,7 +343,17 @@ func (r *UserRepo) GetAPIKeyByHash(ctx context.Context, hash string) (*APIKeyMod
 
 func (r *UserRepo) CreateAPIKey(ctx context.Context, k *APIKeyModel) error {
 	stmt := ResolveStmt(r.db, r.stmtCreateAPIKey)
-	_, err := stmt.ExecContext(ctx, k.ID, k.UserID, k.Name, k.APIKeyHash, time.Now(), k.ExpiresAt)
+	scopes := k.Scopes
+	if scopes == "" {
+		scopes = "*"
+	}
+	_, err := stmt.ExecContext(ctx, k.ID, k.UserID, k.Name, k.APIKeyHash, k.KeyPrefix, scopes, time.Now(), k.ExpiresAt)
+	return err
+}
+
+func (r *UserRepo) UpdateAPIKeyLastUsed(ctx context.Context, id string, usedAt time.Time, ip string) error {
+	stmt := ResolveStmt(r.db, r.stmtUpdateAPIKeyLastUsed)
+	_, err := stmt.ExecContext(ctx, usedAt, ip, id)
 	return err
 }
 
@@ -344,8 +366,8 @@ func (r *UserRepo) GetAPIKeysByUserID(ctx context.Context, userID string) ([]*AP
 	defer func() { _ = rows.Close() }()
 	var keys []*APIKeyModel
 	for rows.Next() {
-		k := &APIKeyModel{}
-		if err := rows.Scan(&k.ID, &k.UserID, &k.Name, &k.APIKeyHash, &k.CreatedAt, &k.ExpiresAt); err != nil {
+		k, err := r.scanAPIKey(rows)
+		if err != nil {
 			return nil, err
 		}
 		keys = append(keys, k)
@@ -355,11 +377,10 @@ func (r *UserRepo) GetAPIKeysByUserID(ctx context.Context, userID string) ([]*AP
 
 // GetAPIKeyByID fetches an API key row by its ID. Returns (nil, nil) if not found.
 func (r *UserRepo) GetAPIKeyByID(ctx context.Context, id string) (*APIKeyModel, error) {
-	k := &APIKeyModel{}
-	err := r.db.QueryRowContext(ctx,
-		`SELECT id, user_id, name, api_key_hash, created_at, expires_at FROM user_api_key WHERE id = ?`,
+	k, err := r.scanAPIKey(r.db.QueryRowContext(ctx,
+		`SELECT `+apiKeyCols+` FROM user_api_key WHERE id = ?`,
 		id,
-	).Scan(&k.ID, &k.UserID, &k.Name, &k.APIKeyHash, &k.CreatedAt, &k.ExpiresAt)
+	))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -393,7 +414,8 @@ type APIKeyRecord struct {
 func (r *UserRepo) ListAllAPIKeys(ctx context.Context) ([]APIKeyRecord, error) {
 	rows, err := r.db.QueryContext(ctx, `
 		SELECT k.id, k.user_id, COALESCE(u.user_name, ''), k.name,
-		       k.api_key_hash, k.created_at, k.expires_at
+		       k.api_key_hash, k.key_prefix, k.scopes,
+		       k.created_at, k.expires_at, k.last_used_at, k.last_used_ip
 		FROM user_api_key k
 		LEFT JOIN user u ON u.id = k.user_id
 		ORDER BY k.created_at, k.id`)
@@ -404,7 +426,11 @@ func (r *UserRepo) ListAllAPIKeys(ctx context.Context) ([]APIKeyRecord, error) {
 	var keys []APIKeyRecord
 	for rows.Next() {
 		var k APIKeyRecord
-		if err := rows.Scan(&k.ID, &k.UserID, &k.UserName, &k.Name, &k.APIKeyHash, &k.CreatedAt, &k.ExpiresAt); err != nil {
+		if err := rows.Scan(
+			&k.ID, &k.UserID, &k.UserName, &k.Name,
+			&k.APIKeyHash, &k.KeyPrefix, &k.Scopes,
+			&k.CreatedAt, &k.ExpiresAt, &k.LastUsedAt, &k.LastUsedIP,
+		); err != nil {
 			return nil, err
 		}
 		keys = append(keys, k)

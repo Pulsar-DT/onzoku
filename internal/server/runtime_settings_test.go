@@ -155,6 +155,7 @@ func TestRuntimeSettingsGetAndLiveUpdate(t *testing.T) {
 
 func TestRuntimeSettingsPersistenceAcrossReload(t *testing.T) {
 	t.Setenv("ONZOKU_DB", config.DBSQLite)
+	t.Setenv("ONZOKU_ADMIN_PASSWORD", "password")
 	dir := t.TempDir()
 
 	startServer := func() (*Server, *logging.Logger) {

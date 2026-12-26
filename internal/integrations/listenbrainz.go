@@ -149,13 +149,22 @@ type ListenBrainzClient struct {
 }
 
 func NewListenBrainzClient(baseURL string) *ListenBrainzClient {
+	return NewListenBrainzClientWithHTTP(baseURL, &http.Client{Timeout: lbHTTPTimeout})
+}
+
+// NewListenBrainzClientWithHTTP creates a ListenBrainz-compatible client using a custom *http.Client
+// (for example, an SSRF-hardened client for user-configured custom targets).
+func NewListenBrainzClientWithHTTP(baseURL string, httpClient *http.Client) *ListenBrainzClient {
 	if baseURL == "" {
 		baseURL = DefaultListenBrainzBase
+	}
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: lbHTTPTimeout}
 	}
 	return &ListenBrainzClient{
 		BaseURL:        strings.TrimRight(baseURL, "/"),
 		LabsBaseURL:    DefaultListenBrainzLabsBase,
-		HTTP:           &http.Client{Timeout: lbHTTPTimeout},
+		HTTP:           httpClient,
 		RecTimeout:     lbRecTimeout,
 		topRecCache:    newLBTTLCache[[]LBTopRecording](lbRecCacheTTL, lbRecCacheMaxEntries),
 		simRecCache:    newLBTTLCache[[]LBSimilarRecording](lbRecCacheTTL, lbRecCacheMaxEntries),
@@ -173,6 +182,17 @@ func (c *ListenBrainzClient) recContext(ctx context.Context) (context.Context, c
 
 // VerifyToken validates a user token against ListenBrainz (/1/validate-token) and returns the ListenBrainz username.
 func (c *ListenBrainzClient) VerifyToken(ctx context.Context, token string) (string, error) {
+	username, err := c.verifyToken(ctx, token, true)
+	return username, err
+}
+
+// VerifyTargetToken validates a user token against a ListenBrainz-compatible endpoint (/1/validate-token).
+// Unlike VerifyToken, it accepts valid responses where user_name is omitted (common on some self-hosted servers).
+func (c *ListenBrainzClient) VerifyTargetToken(ctx context.Context, token string) (string, error) {
+	return c.verifyToken(ctx, token, false)
+}
+
+func (c *ListenBrainzClient) verifyToken(ctx context.Context, token string, requireUsername bool) (string, error) {
 	token = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(token), "Token "))
 	if token == "" {
 		return "", fmt.Errorf("listenbrainz: empty token")
@@ -192,6 +212,12 @@ func (c *ListenBrainzClient) VerifyToken(ctx context.Context, token string) (str
 	if err != nil {
 		return "", fmt.Errorf("listenbrainz: read: %w", err)
 	}
+	if res.StatusCode == http.StatusTooManyRequests {
+		return "", &LBRateLimitError{
+			RetryAfter: parseLBRateLimitDelay(res.Header, time.Now()),
+			Body:       truncate(string(data), 200),
+		}
+	}
 	if res.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("listenbrainz: validate-token http %d: %s", res.StatusCode, truncate(string(data), 200))
 	}
@@ -204,7 +230,7 @@ func (c *ListenBrainzClient) VerifyToken(ctx context.Context, token string) (str
 	if err := json.Unmarshal(data, &body); err != nil {
 		return "", fmt.Errorf("listenbrainz: validate-token: %w", err)
 	}
-	if !body.Valid || body.UserName == "" {
+	if !body.Valid || (requireUsername && body.UserName == "") {
 		msg := body.Message
 		if msg == "" {
 			msg = truncate(string(data), 200)
@@ -361,6 +387,9 @@ func (c *ListenBrainzClient) SubmitFeedback(ctx context.Context, token, recordin
 			RetryAfter: parseLBRateLimitDelay(res.Header, time.Now()),
 			Body:       truncate(string(data), 200),
 		}
+	}
+	if res.StatusCode == http.StatusNotFound || res.StatusCode == http.StatusMethodNotAllowed || res.StatusCode == http.StatusNotImplemented {
+		return fmt.Errorf("%w: http %d", ErrLBFeedbackUnsupported, res.StatusCode)
 	}
 	if res.StatusCode != http.StatusOK {
 		return fmt.Errorf("listenbrainz: feedback http %d: %s", res.StatusCode, truncate(string(data), 200))

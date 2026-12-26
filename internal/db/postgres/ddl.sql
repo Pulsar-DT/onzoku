@@ -356,6 +356,28 @@ CREATE INDEX IF NOT EXISTS idx_track_stats_played on track_stats(user_id, play_d
 CREATE INDEX IF NOT EXISTS idx_scrobbles_time ON scrobbles (submission_time);
 CREATE INDEX IF NOT EXISTS idx_chat_time ON chat_message(time);
 
+DO $$
+BEGIN
+    CREATE EXTENSION IF NOT EXISTS pg_trgm;
+EXCEPTION WHEN OTHERS THEN
+    NULL;
+END $$;
+
+DO $$
+BEGIN
+    CREATE EXTENSION IF NOT EXISTS unaccent;
+EXCEPTION WHEN OTHERS THEN
+    NULL;
+END $$;
+
+CREATE OR REPLACE FUNCTION onzoku_unaccent(text) RETURNS text
+    LANGUAGE plpgsql IMMUTABLE PARALLEL SAFE AS $$
+BEGIN
+    RETURN unaccent($1);
+EXCEPTION WHEN undefined_function THEN
+    RETURN $1;
+END $$;
+
 CREATE TABLE IF NOT EXISTS search_index (
     item_id text not null,
     item_type text not null,
@@ -369,8 +391,9 @@ CREATE INDEX IF NOT EXISTS idx_search_item_type ON search_index (item_type);
 CREATE OR REPLACE FUNCTION fts_sync_artist() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
     INSERT INTO search_index(item_id, item_type, text_content, tv)
-    VALUES (NEW.id, 'artist', NEW.name || ' ' || NEW.biography,
-            to_tsvector('english', NEW.name || ' ' || NEW.biography))
+    VALUES (NEW.id, 'artist', COALESCE(NEW.name, '') || ' ' || COALESCE(NEW.biography, ''),
+            setweight(to_tsvector('simple', onzoku_unaccent(COALESCE(NEW.name, ''))), 'A') ||
+            setweight(to_tsvector('simple', onzoku_unaccent(COALESCE(NEW.biography, ''))), 'C'))
     ON CONFLICT (item_id, item_type) DO UPDATE
         SET text_content = EXCLUDED.text_content,
             tv = EXCLUDED.tv;
@@ -389,8 +412,10 @@ CREATE OR REPLACE TRIGGER trg_search_artist_del AFTER DELETE ON artist
 CREATE OR REPLACE FUNCTION fts_sync_album() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
     INSERT INTO search_index(item_id, item_type, text_content, tv)
-    VALUES (NEW.id, 'album', NEW.name || ' ' || NEW.album_artist || ' ' || NEW.description,
-            to_tsvector('english', NEW.name || ' ' || NEW.album_artist || ' ' || NEW.description))
+    VALUES (NEW.id, 'album', COALESCE(NEW.name, '') || ' ' || COALESCE(NEW.album_artist, '') || ' ' || COALESCE(NEW.description, ''),
+            setweight(to_tsvector('simple', onzoku_unaccent(COALESCE(NEW.name, ''))), 'A') ||
+            setweight(to_tsvector('simple', onzoku_unaccent(COALESCE(NEW.album_artist, ''))), 'B') ||
+            setweight(to_tsvector('simple', onzoku_unaccent(COALESCE(NEW.description, ''))), 'C'))
     ON CONFLICT (item_id, item_type) DO UPDATE
         SET text_content = EXCLUDED.text_content,
             tv = EXCLUDED.tv;
@@ -409,8 +434,10 @@ CREATE OR REPLACE TRIGGER trg_search_album_del AFTER DELETE ON album
 CREATE OR REPLACE FUNCTION fts_sync_track() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
     INSERT INTO search_index(item_id, item_type, text_content, tv)
-    VALUES (NEW.id, 'track', NEW.title || ' ' || NEW.artist || ' ' || NEW.album || ' ' || NEW.genre,
-            to_tsvector('english', NEW.title || ' ' || NEW.artist || ' ' || NEW.album || ' ' || NEW.genre))
+    VALUES (NEW.id, 'track', COALESCE(NEW.title, '') || ' ' || COALESCE(NEW.artist, '') || ' ' || COALESCE(NEW.album, '') || ' ' || COALESCE(NEW.genre, ''),
+            setweight(to_tsvector('simple', onzoku_unaccent(COALESCE(NEW.title, ''))), 'A') ||
+            setweight(to_tsvector('simple', onzoku_unaccent(COALESCE(NEW.artist, '') || ' ' || COALESCE(NEW.album, ''))), 'B') ||
+            setweight(to_tsvector('simple', onzoku_unaccent(COALESCE(NEW.genre, ''))), 'C'))
     ON CONFLICT (item_id, item_type) DO UPDATE
         SET text_content = EXCLUDED.text_content,
             tv = EXCLUDED.tv;
@@ -713,3 +740,50 @@ CREATE INDEX IF NOT EXISTS idx_media_chapters_media
 -- 029 composite index for per-user per-track scrobble history queries
 CREATE INDEX IF NOT EXISTS idx_scrobbles_user_track_time
     ON scrobbles(user_id, media_file_id, submission_time DESC);
+
+-- 030 trigram GIN indexes (pg_trgm) for fast substring search on search_index and entity names
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_trgm') THEN
+        CREATE INDEX IF NOT EXISTS idx_search_index_text_trgm
+            ON search_index USING gin (LOWER(text_content) gin_trgm_ops);
+        CREATE INDEX IF NOT EXISTS idx_artist_name_trgm
+            ON artist USING gin (LOWER(name) gin_trgm_ops);
+        CREATE INDEX IF NOT EXISTS idx_album_name_trgm
+            ON album USING gin (LOWER(name) gin_trgm_ops);
+        CREATE INDEX IF NOT EXISTS idx_media_file_title_trgm
+            ON media_file USING gin (LOWER(title) gin_trgm_ops);
+    END IF;
+END $$;
+
+-- 032 API key scopes, display prefix, and last-used telemetry
+ALTER TABLE user_api_key ADD COLUMN IF NOT EXISTS scopes TEXT NOT NULL DEFAULT '*';
+ALTER TABLE user_api_key ADD COLUMN IF NOT EXISTS key_prefix TEXT NOT NULL DEFAULT '';
+ALTER TABLE user_api_key ADD COLUMN IF NOT EXISTS last_used_at TIMESTAMPTZ;
+ALTER TABLE user_api_key ADD COLUMN IF NOT EXISTS last_used_ip TEXT NOT NULL DEFAULT '';
+
+-- 031 Multi-target ListenBrainz-compatible scrobbling endpoints per user (Maloja, Koito, self-hosted LB, etc.)
+CREATE TABLE IF NOT EXISTS user_scrobble_targets (
+    id TEXT PRIMARY KEY,
+    user_id VARCHAR(255) NOT NULL REFERENCES "user"(id) ON DELETE CASCADE,
+    name TEXT NOT NULL DEFAULT '',
+    base_url TEXT NOT NULL,
+    token TEXT NOT NULL,
+    username TEXT NOT NULL DEFAULT '',
+    enabled BOOLEAN NOT NULL DEFAULT TRUE,
+    scrobble_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+    now_playing_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+    love_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_user_scrobble_targets_user
+    ON user_scrobble_targets(user_id);
+
+DO $$
+BEGIN
+    ALTER TABLE scrobble_outbox ALTER COLUMN service TYPE VARCHAR(128);
+EXCEPTION WHEN OTHERS THEN
+    NULL;
+END $$;

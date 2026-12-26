@@ -935,5 +935,534 @@ class TestExtractMBIDAndInteractiveSearch(unittest.TestCase):
         self.assertEqual(cand["tracks"], [])
 
 
+class TestPicardOverhaul(unittest.TestCase):
+    def test_multilingual_various_artists_and_mbid(self) -> None:
+        va_names = [
+            "Various Artists",
+            "VA",
+            "V/A",
+            "V.A.",
+            "Verschiedene Interpreten",
+            "Artistes variés",
+            "Artistes varies",
+            "Varios Artistas",
+            "Artisti Vari",
+            "群星",
+            "オムニバス",
+            "여러 아티스트",
+        ]
+        for name in va_names:
+            self.assertTrue(helper._is_various_artists(name), f"Expected VA for {name!r}")
+
+        # Canonical MusicBrainz Various Artists MBID
+        self.assertTrue(
+            helper._is_various_artists(
+                "Some Localized Name", mbid="89ad4ac3-39f7-470e-963a-56509c546377"
+            )
+        )
+        # Normal artists must not be treated as VA
+        for artist in ("Gwen Stefani", "Daft Punk", "なきそ", "¿?shimon"):
+            self.assertFalse(helper._is_various_artists(artist), f"Unexpected VA for {artist!r}")
+
+    def test_extract_acoustid_releases_preserves_compilation_without_artist_copy(self) -> None:
+        rec = {
+            "id": "rec-1",
+            "title": "What You Waiting For?",
+            "duration": 221,
+            "artists": [{"name": "Gwen Stefani"}],
+            "releasegroups": [
+                {
+                    "id": "rg-comp",
+                    "title": "Break Up Anthems",
+                    "type": "Album",
+                    "secondarytypes": ["Compilation"],
+                    # AcoustID often omits rg.artists on compilations
+                    "releases": [{"id": "rel-comp", "title": "Break Up Anthems"}],
+                },
+                {
+                    "id": "rg-studio",
+                    "title": "Love. Angel. Music. Baby.",
+                    "type": "Album",
+                    "secondarytypes": [],
+                    "releases": [{"id": "rel-studio", "title": "Love. Angel. Music. Baby."}],
+                },
+            ],
+        }
+        extracted = helper._extract_acoustid_releases(rec)
+        by_id = {r["id"]: r for r in extracted}
+        # Compilation must NOT inherit Gwen Stefani as release artist
+        self.assertEqual(by_id["rel-comp"].get("artists", []), [])
+        self.assertTrue(helper._release_is_compilation(by_id["rel-comp"]))
+        # Studio album keeps Gwen Stefani and preserves release-group ID
+        self.assertEqual(by_id["rel-studio"]["artists"], [{"name": "Gwen Stefani"}])
+        self.assertEqual(by_id["rel-studio"]["release-group"]["id"], "rg-studio")
+        self.assertFalse(helper._release_is_compilation(by_id["rel-studio"]))
+
+    def test_gwen_stefani_acoustid_ranks_studio_album_over_va_compilations_and_single(self) -> None:
+        before = {
+            "path": "/music/Gwen Stefani - What You Waiting For.flac",
+            "filename": "Gwen Stefani - What You Waiting For.flac",
+            "title": "What You Waiting For?",
+            "artist": "Gwen Stefani",
+            "artists": ["Gwen Stefani"],
+            "album": "Love. Angel. Music. Baby.",
+            "albumArtist": "Gwen Stefani",
+            "albumArtists": ["Gwen Stefani"],
+            "genre": "Pop",
+            "year": 2020,
+            "track": 1,
+            "trackTotal": 12,
+            "disc": 1,
+            "discTotal": 1,
+            "duration": 221,
+            "format": "flac",
+        }
+
+        rel_comp1 = "11111111-0000-0000-0000-000000000001"
+        rel_comp2 = "11111111-0000-0000-0000-000000000002"
+        rel_comp3 = "11111111-0000-0000-0000-000000000003"
+        rel_comp4 = "11111111-0000-0000-0000-000000000004"
+        rel_single = "22222222-0000-0000-0000-000000000005"
+        rel_studio = "33333333-0000-0000-0000-000000000006"
+
+        # AcoustID returns 4 VA compilations at 0.99, a Single at 0.97, and the Studio Album at #6 (0.96)
+        lookup_result = {
+            "duration": 221.0,
+            "fingerprint": "AQAAgwen",
+            "results": [
+                {
+                    "id": "aid-comp",
+                    "score": 0.99,
+                    "recordings": [
+                        {
+                            "id": "rec-c1",
+                            "title": "What You Waiting For?",
+                            "duration": 221,
+                            "artists": [{"name": "Gwen Stefani"}],
+                            "releasegroups": [
+                                {
+                                    "id": "rg-c1",
+                                    "title": "Break Up Anthems",
+                                    "type": "Album",
+                                    "secondarytypes": ["Compilation"],
+                                    "releases": [{"id": rel_comp1, "title": "Break Up Anthems", "date": {"year": 2020}}],
+                                }
+                            ],
+                        },
+                        {
+                            "id": "rec-c2",
+                            "title": "What You Waiting For?",
+                            "duration": 221,
+                            "artists": [{"name": "Gwen Stefani"}],
+                            "releasegroups": [
+                                {
+                                    "id": "rg-c2",
+                                    "title": "So Fresh: The #1 Hits",
+                                    "type": "Album",
+                                    "secondarytypes": ["Compilation"],
+                                    "releases": [{"id": rel_comp2, "title": "So Fresh: The #1 Hits", "date": {"year": 2005}}],
+                                }
+                            ],
+                        },
+                        {
+                            "id": "rec-c3",
+                            "title": "What You Waiting For?",
+                            "duration": 221,
+                            "artists": [{"name": "Gwen Stefani"}],
+                            "releasegroups": [
+                                {
+                                    "id": "rg-c3",
+                                    "title": "Now That's What I Call Music! 18",
+                                    "type": "Album",
+                                    "secondarytypes": ["Compilation"],
+                                    "releases": [{"id": rel_comp3, "title": "Now That's What I Call Music! 18", "date": {"year": 2005}}],
+                                }
+                            ],
+                        },
+                        {
+                            "id": "rec-c4",
+                            "title": "What You Waiting For?",
+                            "duration": 221,
+                            "artists": [{"name": "Gwen Stefani"}],
+                            "releasegroups": [
+                                {
+                                    "id": "rg-c4",
+                                    "title": "Pop Hits 2005",
+                                    "type": "Album",
+                                    "secondarytypes": ["Compilation"],
+                                    "releases": [{"id": rel_comp4, "title": "Pop Hits 2005", "date": {"year": 2005}}],
+                                }
+                            ],
+                        },
+                    ],
+                },
+                {
+                    "id": "aid-single",
+                    "score": 0.97,
+                    "recordings": [
+                        {
+                            "id": "rec-single",
+                            "title": "What You Waiting For?",
+                            "duration": 221,
+                            "artists": [{"name": "Gwen Stefani"}],
+                            "releasegroups": [
+                                {
+                                    "id": "rg-single",
+                                    "title": "What You Waiting For?",
+                                    "type": "Single",
+                                    "secondarytypes": [],
+                                    "artists": [{"name": "Gwen Stefani"}],
+                                    "releases": [{"id": rel_single, "title": "What You Waiting For?", "date": {"year": 2004}}],
+                                }
+                            ],
+                        }
+                    ],
+                },
+                {
+                    "id": "aid-studio",
+                    "score": 0.96,
+                    "recordings": [
+                        {
+                            "id": "rec-studio",
+                            "title": "What You Waiting For?",
+                            "duration": 221,
+                            "artists": [{"name": "Gwen Stefani"}],
+                            "releasegroups": [
+                                {
+                                    "id": "rg-studio",
+                                    "title": "Love. Angel. Music. Baby.",
+                                    "type": "Album",
+                                    "secondarytypes": [],
+                                    "artists": [{"name": "Gwen Stefani"}],
+                                    "releases": [{"id": rel_studio, "title": "Love. Angel. Music. Baby.", "date": {"year": 2004}}],
+                                }
+                            ],
+                        }
+                    ],
+                },
+            ],
+        }
+
+        mb_releases = {
+            rel_comp1: {
+                "id": rel_comp1,
+                "title": "Break Up Anthems",
+                "status": "Official",
+                "date": "2020-02-14",
+                "artist-credit": [{"artist": {"id": helper.VARIOUS_ARTISTS_MBID, "name": "Various Artists"}}],
+                "release-group": {"id": "rg-c1", "primary-type": "Album", "secondary-types": ["Compilation"]},
+                "media": [{"position": 1, "format": "Digital Media", "track-count": 40, "tracks": [{"position": 5, "title": "What You Waiting For?", "length": 221000, "recording": {"id": "rec-c1", "title": "What You Waiting For?"}}]}],
+            },
+            rel_comp2: {
+                "id": rel_comp2,
+                "title": "So Fresh: The #1 Hits",
+                "status": "Official",
+                "date": "2005-03-01",
+                "artist-credit": [{"artist": {"id": helper.VARIOUS_ARTISTS_MBID, "name": "Various Artists"}}],
+                "release-group": {"id": "rg-c2", "primary-type": "Album", "secondary-types": ["Compilation"]},
+                "media": [{"position": 1, "format": "CD", "track-count": 36, "tracks": [{"position": 12, "title": "What You Waiting For?", "length": 221000, "recording": {"id": "rec-c2", "title": "What You Waiting For?"}}]}],
+            },
+            rel_comp3: {
+                "id": rel_comp3,
+                "title": "Now That's What I Call Music! 18",
+                "status": "Official",
+                "date": "2005-03-22",
+                "artist-credit": [{"artist": {"id": helper.VARIOUS_ARTISTS_MBID, "name": "Various Artists"}}],
+                "release-group": {"id": "rg-c3", "primary-type": "Album", "secondary-types": ["Compilation"]},
+                "media": [{"position": 1, "format": "CD", "track-count": 20, "tracks": [{"position": 4, "title": "What You Waiting For?", "length": 221000, "recording": {"id": "rec-c3", "title": "What You Waiting For?"}}]}],
+            },
+            rel_comp4: {
+                "id": rel_comp4,
+                "title": "Pop Hits 2005",
+                "status": "Official",
+                "date": "2005-06-01",
+                "artist-credit": [{"artist": {"id": helper.VARIOUS_ARTISTS_MBID, "name": "Various Artists"}}],
+                "release-group": {"id": "rg-c4", "primary-type": "Album", "secondary-types": ["Compilation"]},
+                "media": [{"position": 1, "format": "CD", "track-count": 32, "tracks": [{"position": 8, "title": "What You Waiting For?", "length": 221000, "recording": {"id": "rec-c4", "title": "What You Waiting For?"}}]}],
+            },
+            rel_single: {
+                "id": rel_single,
+                "title": "What You Waiting For?",
+                "status": "Official",
+                "date": "2004-09-28",
+                "country": "US",
+                "artist-credit": [{"artist": {"name": "Gwen Stefani"}}],
+                "release-group": {"id": "rg-single", "primary-type": "Single", "secondary-types": []},
+                "media": [{"position": 1, "format": "CD", "track-count": 2, "tracks": [{"position": 1, "title": "What You Waiting For?", "length": 221000, "recording": {"id": "rec-single", "title": "What You Waiting For?"}}]}],
+            },
+            rel_studio: {
+                "id": rel_studio,
+                "title": "Love. Angel. Music. Baby.",
+                "status": "Official",
+                "date": "2004-11-23",
+                "country": "US",
+                "artist-credit": [{"artist": {"name": "Gwen Stefani"}}],
+                "release-group": {"id": "rg-studio", "primary-type": "Album", "secondary-types": []},
+                "media": [{"position": 1, "format": "CD", "track-count": 12, "tracks": [{"position": 1, "title": "What You Waiting For?", "length": 221000, "recording": {"id": "rec-studio", "title": "What You Waiting For?"}}]}],
+            },
+        }
+
+        with mock.patch.object(helper, "_fetch_mb_release", side_effect=lambda rid, _cache: mb_releases.get(rid)):
+            cands = helper._resolve_acoustid_singleton_candidates(
+                before=before,
+                lookup_result=lookup_result,
+                singleton_template="$artist/$title",
+                release_cache={},
+            )
+
+        self.assertGreaterEqual(len(cands), 3)
+        # Studio album (recording #6!) MUST rank #1
+        self.assertEqual(cands[0]["id"], rel_studio)
+        self.assertEqual(cands[0]["album"], "Love. Angel. Music. Baby.")
+        self.assertGreaterEqual(cands[0]["confidence"], 95.0)
+        # Official single ranks #2
+        self.assertEqual(cands[1]["id"], rel_single)
+        # Every VA compilation is heavily penalized well below 85%
+        for c in cands:
+            if c["id"] in (rel_comp1, rel_comp2, rel_comp3, rel_comp4):
+                self.assertLess(c["confidence"], 78.0, f"VA compilation {c['album']} scored too high: {c['confidence']}")
+
+    def test_cmd_identify_triggers_metadata_fallback_when_acoustid_only_returns_compilations(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fpath = os.path.join(tmpdir, "01 - What You Waiting For.flac")
+            with open(fpath, "wb") as f:
+                f.write(b"fake")
+
+            before = {
+                "path": fpath,
+                "filename": os.path.basename(fpath),
+                "title": "What You Waiting For?",
+                "artist": "Gwen Stefani",
+                "artists": ["Gwen Stefani"],
+                "album": "Love. Angel. Music. Baby.",
+                "albumArtist": "Gwen Stefani",
+                "albumArtists": ["Gwen Stefani"],
+                "genre": "Pop",
+                "year": 2020,
+                "track": 1,
+                "trackTotal": 12,
+                "disc": 1,
+                "discTotal": 1,
+                "duration": 221,
+                "format": "flac",
+            }
+            rel_comp = "11111111-1111-1111-1111-111111111199"
+            rel_studio = "33333333-3333-3333-3333-333333333399"
+            rec_studio = "44444444-4444-4444-4444-444444444499"
+
+            fake_lookup = {
+                "duration": 221.0,
+                "fingerprint": "fp",
+                "results": [
+                    {
+                        "id": "aid-only-comp",
+                        "score": 0.99,
+                        "recordings": [
+                            {
+                                "id": "rec-c1",
+                                "title": "What You Waiting For?",
+                                "duration": 221,
+                                "artists": [{"name": "Gwen Stefani"}],
+                                "releasegroups": [
+                                    {
+                                        "id": "rg-c1",
+                                        "title": "Break Up Anthems",
+                                        "type": "Album",
+                                        "secondarytypes": ["Compilation"],
+                                        "releases": [{"id": rel_comp, "title": "Break Up Anthems"}],
+                                    }
+                                ],
+                            }
+                        ],
+                    }
+                ],
+            }
+
+            mb_full_releases = {
+                rel_comp: {
+                    "id": rel_comp,
+                    "title": "Break Up Anthems",
+                    "status": "Official",
+                    "date": "2020-02-14",
+                    "artist-credit": [{"artist": {"id": helper.VARIOUS_ARTISTS_MBID, "name": "Various Artists"}}],
+                    "release-group": {"id": "rg-c1", "primary-type": "Album", "secondary-types": ["Compilation"]},
+                    "media": [{"position": 1, "format": "Digital Media", "track-count": 40, "tracks": [{"position": 5, "title": "What You Waiting For?", "length": 221000, "recording": {"id": "rec-c1", "title": "What You Waiting For?"}}]}],
+                },
+                rel_studio: {
+                    "id": rel_studio,
+                    "title": "Love. Angel. Music. Baby.",
+                    "status": "Official",
+                    "date": "2004-11-23",
+                    "country": "US",
+                    "artist-credit": [{"artist": {"name": "Gwen Stefani"}}],
+                    "release-group": {"id": "rg-studio", "primary-type": "Album", "secondary-types": []},
+                    "media": [{"position": 1, "format": "CD", "track-count": 12, "tracks": [{"position": 1, "title": "What You Waiting For?", "length": 221000, "recording": {"id": rec_studio, "title": "What You Waiting For?"}}]}],
+                },
+            }
+
+            seen_queries: list[str] = []
+
+            def fake_mb_get(endpoint: str, params: dict[str, object] | None = None) -> dict[str, object] | None:
+                if endpoint == "recording" and params:
+                    q = str(params.get("query", ""))
+                    seen_queries.append(q)
+                    if 'release:"Love. Angel. Music. Baby."' in q:
+                        return {
+                            "recordings": [
+                                {
+                                    "id": rec_studio,
+                                    "score": 100,
+                                    "title": "What You Waiting For?",
+                                    "length": 221000,
+                                    "artist-credit": [{"artist": {"name": "Gwen Stefani"}}],
+                                    "releases": [mb_full_releases[rel_studio]],
+                                }
+                            ]
+                        }
+                    return {"recordings": []}
+                if endpoint.startswith("release/"):
+                    return mb_full_releases.get(endpoint.split("/", 1)[1])
+                return None
+
+            fake_item = types.SimpleNamespace(path=fpath.encode("utf-8"), title=before["title"], artist=before["artist"])
+            beets_mod = types.ModuleType("beets")
+            beets_autotag = types.ModuleType("beets.autotag")
+            beets_autotag.tag_album = lambda _x: ("", "", [], None)
+            beets_autotag.tag_item = lambda _x: ([], None)
+            beets_library = types.ModuleType("beets.library")
+            beets_library.Item = types.SimpleNamespace(from_path=lambda _p: fake_item)
+            beets_mod.autotag = beets_autotag
+            beets_mod.library = beets_library
+
+            with (
+                mock.patch.dict(
+                    sys.modules,
+                    {"beets": beets_mod, "beets.autotag": beets_autotag, "beets.library": beets_library},
+                ),
+                mock.patch.object(helper, "_configure_beets"),
+                mock.patch.object(helper, "read_mediafile_tags", return_value=before),
+                mock.patch.object(helper.shutil, "which", return_value="/usr/bin/fpcalc"),
+                mock.patch.object(helper, "_acoustid_lookup_file", return_value=fake_lookup),
+                mock.patch.object(helper, "_mb_get_json", side_effect=fake_mb_get),
+            ):
+                out = helper.cmd_identify({"files": [fpath], "useAcoustID": True})
+
+            # Metadata fallback MUST have run with an album-targeted Lucene query
+            self.assertTrue(
+                any('release:"Love. Angel. Music. Baby."' in q for q in seen_queries),
+                f"Expected album-targeted query in {seen_queries!r}",
+            )
+            cands = out["candidates"]
+            self.assertGreaterEqual(len(cands), 2)
+            # Studio album found by metadata fallback MUST rank #1 over the VA compilation!
+            self.assertEqual(cands[0]["id"], rel_studio)
+            self.assertEqual(cands[0]["album"], "Love. Angel. Music. Baby.")
+            self.assertGreaterEqual(cands[0]["confidence"], 90.0)
+            comp_cands = [c for c in cands if c["id"] == rel_comp]
+            self.assertEqual(len(comp_cands), 1)
+            self.assertLess(comp_cands[0]["confidence"], 78.0)
+
+    def test_tier1_isrc_and_barcode_boosts(self) -> None:
+        # 1. ISRC query in _search_mb_recordings + Tier-1 confidence boost vs mismatch cap
+        queries: list[str] = []
+
+        def fake_mb(endpoint: str, params: dict[str, object] | None = None) -> dict[str, object] | None:
+            if endpoint == "recording" and params:
+                queries.append(str(params.get("query", "")))
+            return {"recordings": []}
+
+        with mock.patch.object(helper, "_mb_get_json", side_effect=fake_mb):
+            helper._search_mb_recordings("What You Waiting For?", "Gwen Stefani", isrc="US-IR1-04-00612")
+        self.assertTrue(any("isrc:USIR10400612" in q for q in queries))
+
+        before_isrc = {"title": "Track", "artist": "Artist", "isrc": "US-IR1-04-00612"}
+        conf_match = helper.score_metadata_confidence(
+            query_title="Track",
+            query_artist="Artist",
+            cand_title="Track",
+            cand_artists=["Artist"],
+            actual_dur=200.0,
+            cand_dur=200.0,
+            before=before_isrc,
+            recording={"id": "r1", "isrcs": ["USIR10400612"]},
+        )
+        conf_mismatch = helper.score_metadata_confidence(
+            query_title="Track",
+            query_artist="Artist",
+            cand_title="Track",
+            cand_artists=["Artist"],
+            actual_dur=200.0,
+            cand_dur=200.0,
+            before=before_isrc,
+            recording={"id": "r1", "isrcs": ["GBAYE0000999"]},
+        )
+        self.assertGreater(conf_match, conf_mismatch + 15.0)
+
+        # 2. Barcode (12-digit UPC vs 13-digit EAN) prefers exact reissue over earlier release
+        rel_early = {
+            "id": "rel-early",
+            "title": "Love. Angel. Music. Baby.",
+            "status": "Official",
+            "date": "2004-11-23",
+            "barcode": "0602498643105",
+            "artist-credit": [{"artist": {"name": "Gwen Stefani"}}],
+            "release-group": {"primary-type": "Album", "secondary-types": []},
+        }
+        rel_reissue = {
+            "id": "rel-reissue",
+            "title": "Love. Angel. Music. Baby.",
+            "status": "Official",
+            "date": "2019-11-22",
+            "barcode": "0602508123456",
+            "artist-credit": [{"artist": {"name": "Gwen Stefani"}}],
+            "release-group": {"primary-type": "Album", "secondary-types": []},
+        }
+        best = helper.select_best_release(
+            [rel_early, rel_reissue],
+            before={"barcode": "602508123456"},  # 12-digit UPC matching 13-digit EAN
+        )
+        self.assertIsNotNone(best)
+        assert best is not None
+        self.assertEqual(best["id"], "rel-reissue")
+
+    def test_gross_length_mismatch_discriminator(self) -> None:
+        self.assertEqual(helper._gross_length_mismatch_multiplier(200.0, 260.0), 1.0)
+        mid = helper._gross_length_mismatch_multiplier(200.0, 530.0)  # 330s diff -> halfway
+        self.assertAlmostEqual(mid, 0.65, places=2)
+        self.assertEqual(helper._gross_length_mismatch_multiplier(200.0, 900.0), 0.3)
+
+        # 30s snippet vs 12-minute live medley cannot ride an exact title/artist match
+        conf_medley = helper.score_metadata_confidence(
+            query_title="Bohemian Rhapsody",
+            query_artist="Queen",
+            cand_title="Bohemian Rhapsody",
+            cand_artists=["Queen"],
+            actual_dur=30.0,
+            cand_dur=720.0,
+            mb_search_score=100,
+        )
+        self.assertLess(conf_medley, 25.0)
+
+    def test_version_qualifier_studio_vs_remix_live_instrumental(self) -> None:
+        studio_sim = helper._title_similarity("What You Waiting For?", "What You Waiting For?")
+        remix_sim = helper._title_similarity(
+            "What You Waiting For?", "What You Waiting For? (Jacques Lu Cont's TWD Mix)"
+        )
+        live_sim = helper._title_similarity("What You Waiting For?", "What You Waiting For? (Live)")
+        inst_sim = helper._title_similarity(
+            "What You Waiting For?", "What You Waiting For? (Instrumental)"
+        )
+        self.assertEqual(studio_sim, 1.0)
+        self.assertLess(remix_sim, 0.72)
+        self.assertLess(live_sim, 0.78)
+        self.assertLess(inst_sim, 0.62)
+
+        # Matching qualifiers incur no penalty
+        live_to_live = helper._title_similarity(
+            "What You Waiting For? (Live)", "What You Waiting For? (Live)"
+        )
+        self.assertEqual(live_to_live, 1.0)
+
+
 if __name__ == "__main__":
     unittest.main()

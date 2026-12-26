@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/pulsar-dt/onzoku/internal/backup"
 	"github.com/pulsar-dt/onzoku/internal/config"
 	"github.com/pulsar-dt/onzoku/internal/subsonic"
 	"github.com/pulsar-dt/onzoku/internal/types"
@@ -260,6 +261,11 @@ func (s *Server) onzokuAdminBackupHandler(w http.ResponseWriter, r *http.Request
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	q := r.URL.Query()
+	if strings.EqualFold(q.Get("format"), "bundle") || strings.EqualFold(q.Get("bundle"), "true") || q.Get("bundle") == "1" {
+		s.onzokuAdminBackupBundleHandler(w, r)
+		return
+	}
 	if s == nil || s.store == nil || s.store.DB() == nil {
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 		return
@@ -310,6 +316,76 @@ func (s *Server) onzokuAdminBackupHandler(w http.ResponseWriter, r *http.Request
 	w.Header().Set("Content-Type", "application/x-sqlite3")
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename=%q`, filename))
 	w.Header().Set("Cache-Control", "no-store")
+	if info, err := f.Stat(); err == nil {
+		w.Header().Set("Content-Length", strconv.FormatInt(info.Size(), 10))
+	}
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.Copy(w, f)
+}
+
+// onzokuAdminBackupBundleHandler streams a verified master-key-aware .tar.gz
+// backup bundle containing a consistent VACUUM INTO SQLite snapshot and
+// manifest.json (with SHA-256 checksums and non-reversible master-key fingerprint).
+func (s *Server) onzokuAdminBackupBundleHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s == nil || s.store == nil || s.store.DB() == nil {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+		return
+	}
+	if s.config != nil && s.config.DBEngine == config.DBPostgres {
+		s.respondError(w, r, &types.Error{
+			Code:    subsonic.ErrGeneric,
+			Message: "Hot SQLite backup bundle is only available when running with the SQLite database engine.",
+			HelpURL: subsonic.HelpURL,
+		})
+		return
+	}
+
+	tmpDir, err := os.MkdirTemp("", "onzoku-backup-dl-*")
+	if err != nil {
+		s.log.Warn("admin backup bundle: create temp dir", "err", err)
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+		return
+	}
+	defer func() {
+		_ = os.RemoveAll(tmpDir)
+	}()
+	if err := os.Chmod(tmpDir, 0o700); err != nil {
+		s.log.Warn("admin backup bundle: chmod temp dir", "err", err)
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+		return
+	}
+
+	bundlePath := filepath.Join(tmpDir, "bundle.tar.gz")
+	res, err := backup.CreateBundleFile(r.Context(), s.store.DB(), bundlePath, backup.CreateOptions{
+		MasterKey: subsonic.MasterKey(),
+	})
+	if err != nil {
+		s.log.Warn("admin backup bundle: create failed", "err", err)
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+		return
+	}
+
+	f, err := os.Open(bundlePath)
+	if err != nil {
+		s.log.Warn("admin backup bundle: open archive", "err", err)
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+		return
+	}
+	defer func() { _ = f.Close() }()
+
+	filename := fmt.Sprintf("onzoku-backup-%s.tar.gz", time.Now().UTC().Format("20060102-150405"))
+	w.Header().Set("Content-Type", "application/gzip")
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename=%q`, filename))
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Onzoku-Backup-Format-Version", strconv.Itoa(res.Manifest.FormatVersion))
+	if res.Manifest.MasterKeyFingerprint != "" {
+		w.Header().Set("X-Onzoku-Master-Key-Fingerprint", res.Manifest.MasterKeyFingerprint)
+	}
 	if info, err := f.Stat(); err == nil {
 		w.Header().Set("Content-Length", strconv.FormatInt(info.Size(), 10))
 	}

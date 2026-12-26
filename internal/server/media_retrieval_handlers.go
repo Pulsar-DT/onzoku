@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -34,16 +35,20 @@ import (
 )
 
 const (
-	minCoverSize             = 16
-	maxCoverSize             = 2048
-	defaultPlaylistCoverSize = 384
-	maxCoverDecodeDim        = 8192
-	maxCoverDecodePixels     = 64_000_000
-	coverCacheControl        = "public, max-age=86400"
+	minCoverSize              = 16
+	maxCoverSize              = 2048
+	defaultPlaylistCoverSize  = 384
+	maxCoverDecodeDim         = 8192
+	maxCoverDecodePixels      = 64_000_000
+	coverThumbnailBiLinearMax = 300
+	coverCacheControl         = "public, max-age=86400"
 )
 
 // allowPrivateURLs is an internal test hook allowing loopback/private IPs in unit tests.
 var allowPrivateURLs = false
+
+// coverResizeTestHook is an optional test hook invoked while holding a cover resize semaphore slot.
+var coverResizeTestHook func()
 
 var (
 	discCoverID     = regexp.MustCompile(`^(al-.+)-d([0-9]+)$`)
@@ -88,7 +93,116 @@ var (
 	radioCoverHTTPClient     *http.Client
 
 	coverArtFlight singleflight.Group
+
+	coverResizeSemOnce sync.Once
+	coverResizeSem     chan struct{}
 )
+
+type cachedCoverMeta struct {
+	path         string
+	fp           string
+	libraryID    int
+	public       bool
+	scopedUserID string
+}
+
+func getCoverResizeSem() chan struct{} {
+	coverResizeSemOnce.Do(func() {
+		n := runtime.NumCPU()
+		if n > 4 {
+			n = 4
+		}
+		if n < 2 {
+			n = 2
+		}
+		coverResizeSem = make(chan struct{}, n)
+	})
+	return coverResizeSem
+}
+
+func acquireCoverResizeSlot() func() {
+	sem := getCoverResizeSem()
+	sem <- struct{}{}
+	return func() { <-sem }
+}
+
+func coverScaler(targetSize int) draw.Scaler {
+	if targetSize > 0 && targetSize <= coverThumbnailBiLinearMax {
+		return draw.BiLinear
+	}
+	return draw.CatmullRom
+}
+
+func userHasLibraryAccess(user *types.User, libraryID int) bool {
+	if user == nil || libraryID <= 0 {
+		return false
+	}
+	for _, fid := range user.Folder {
+		if fid == libraryID {
+			return true
+		}
+	}
+	return false
+}
+
+func coverMetaCacheKey(id, sizeKey string, libAccessGen uint64, userID string) string {
+	if strings.HasPrefix(id, "ar-") {
+		return fmt.Sprintf("covermeta:%s:%s:%d:u:%s", id, sizeKey, libAccessGen, userID)
+	}
+	return fmt.Sprintf("covermeta:%s:%s:%d", id, sizeKey, libAccessGen)
+}
+
+func coverETag(key string) string {
+	sum := sha256.Sum256([]byte(key))
+	return `"` + hex.EncodeToString(sum[:16]) + `"`
+}
+
+func coverBytesETag(data []byte) string {
+	sum := sha256.Sum256(data)
+	return `"` + hex.EncodeToString(sum[:16]) + `"`
+}
+
+// ifNoneMatchMatches implements RFC 9110 §13.1.2 weak entity-tag comparison for If-None-Match.
+func ifNoneMatchMatches(headerVal, etag string) bool {
+	headerVal = strings.TrimSpace(headerVal)
+	etag = strings.TrimSpace(etag)
+	if headerVal == "" || etag == "" {
+		return false
+	}
+	if headerVal == "*" {
+		return true
+	}
+	target := strings.TrimPrefix(etag, "W/")
+	for _, part := range strings.Split(headerVal, ",") {
+		cand := strings.TrimSpace(part)
+		if cand == "" {
+			continue
+		}
+		if cand == "*" {
+			return true
+		}
+		cand = strings.TrimPrefix(cand, "W/")
+		if cand == target {
+			return true
+		}
+	}
+	return false
+}
+
+func writeCoverNotModified(w http.ResponseWriter, etag, cacheControl, cacheStatus string) {
+	if etag != "" {
+		w.Header().Set("ETag", etag)
+	}
+	w.Header().Set("Content-Security-Policy", "sandbox")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if cacheControl != "" {
+		w.Header().Set("Cache-Control", cacheControl)
+	}
+	if cacheStatus != "" {
+		w.Header().Set("X-Cache", cacheStatus)
+	}
+	w.WriteHeader(http.StatusNotModified)
+}
 
 func isPrivateOrBlockedAddr(addr netip.Addr) bool {
 	if !addr.IsValid() {
@@ -415,6 +529,13 @@ func resizeCoverImage(data []byte, targetSize int) []byte {
 	if max(cfg.Width, cfg.Height) == targetSize {
 		return data
 	}
+
+	release := acquireCoverResizeSlot()
+	defer release()
+	if coverResizeTestHook != nil {
+		coverResizeTestHook()
+	}
+
 	img, _, err := image.Decode(bytes.NewReader(data))
 	if err != nil || img == nil {
 		return data
@@ -440,7 +561,7 @@ func resizeCoverImage(data []byte, targetSize int) []byte {
 		newW = max(1, (w*targetSize+h/2)/h)
 	}
 	dst := image.NewRGBA(image.Rect(0, 0, newW, newH))
-	draw.CatmullRom.Scale(dst, dst.Bounds(), img, b, draw.Src, nil)
+	coverScaler(targetSize).Scale(dst, dst.Bounds(), img, b, draw.Src, nil)
 
 	var buf bytes.Buffer
 	if imageHasAlpha(img) {
@@ -515,6 +636,21 @@ func coverFileFingerprint(path string) (string, error) {
 }
 
 func writeCoverBytes(w http.ResponseWriter, r *http.Request, data []byte, cacheStatus string) {
+	writeCoverBytesWithETag(w, r, data, cacheStatus, "")
+}
+
+func writeCoverBytesWithETag(w http.ResponseWriter, r *http.Request, data []byte, cacheStatus, etag string) {
+	if etag == "" && len(data) > 0 {
+		etag = coverBytesETag(data)
+	}
+	if etag != "" {
+		w.Header().Set("ETag", etag)
+		if r != nil && (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
+			ifNoneMatchMatches(r.Header.Get("If-None-Match"), etag) {
+			writeCoverNotModified(w, etag, coverCacheControl, cacheStatus)
+			return
+		}
+	}
 	w.Header().Set("Content-Type", safeCoverContentType(data))
 	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 	w.Header().Set("Content-Security-Policy", "sandbox")
@@ -550,6 +686,15 @@ func (s *Server) getCoverArtHandler(w http.ResponseWriter, r *http.Request) {
 				s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
 				return
 			}
+			var etag string
+			if fp, statErr := coverFileFingerprint(path); statErr == nil {
+				etag = coverETag(fmt.Sprintf("art:%s:%s:%s", id, sizeKey, fp))
+				if (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
+					ifNoneMatchMatches(r.Header.Get("If-None-Match"), etag) {
+					writeCoverNotModified(w, etag, coverCacheControl, "HIT")
+					return
+				}
+			}
 			imgData, readErr := os.ReadFile(path)
 			if readErr != nil {
 				s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
@@ -558,7 +703,7 @@ func (s *Server) getCoverArtHandler(w http.ResponseWriter, r *http.Request) {
 			if reqSize > 0 {
 				imgData = resizeCoverImage(imgData, reqSize)
 			}
-			writeCoverBytes(w, r, imgData, "MISS")
+			writeCoverBytesWithETag(w, r, imgData, "MISS", etag)
 			return
 		}
 		imgData, contentType, err := s.federatedSessions.EnsureCoverArt(ctx, localSessionID, remoteTrackID, reqSize)
@@ -570,9 +715,16 @@ func (s *Server) getCoverArtHandler(w http.ResponseWriter, r *http.Request) {
 			}
 			return
 		}
+		etag := coverBytesETag(imgData)
+		if (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
+			ifNoneMatchMatches(r.Header.Get("If-None-Match"), etag) {
+			writeCoverNotModified(w, etag, guestCoverCacheControl, "HIT")
+			return
+		}
 		if contentType == "" {
 			contentType = safeCoverContentType(imgData)
 		}
+		w.Header().Set("ETag", etag)
 		w.Header().Set("Content-Type", contentType)
 		w.Header().Set("Content-Length", strconv.Itoa(len(imgData)))
 		w.Header().Set("Content-Security-Policy", "sandbox")
@@ -591,30 +743,69 @@ func (s *Server) getCoverArtHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	path := s.resolveCoverPath(ctx, user.ID, id, sizeKey)
-	if path == "" {
-		if fallbackTrack, ownerID := s.resolveSessionTrackFallback(ctx, user.Username, id); fallbackTrack != nil {
-			path = s.resolveTrackCoverPath(r, ownerID, fallbackTrack, sizeKey)
+	// Zero-DB-query fast-path: check cached cover metadata + in-memory library access.
+	var path, fp string
+	var metaKey string
+	if s.cache != nil && s.store != nil && s.store.Users != nil {
+		libAccessGen := s.store.Users.LibAccessGen()
+		metaKey = coverMetaCacheKey(id, sizeKey, libAccessGen, user.ID)
+		if raw, ok := s.cache.Metadata.Get(metaKey); ok {
+			if meta, ok := raw.(*cachedCoverMeta); ok && meta != nil && meta.path != "" {
+				authorized := meta.public ||
+					(meta.scopedUserID != "" && meta.scopedUserID == user.ID) ||
+					(meta.libraryID > 0 && userHasLibraryAccess(user, meta.libraryID))
+				if authorized {
+					if curFP, statErr := coverFileFingerprint(meta.path); statErr == nil && curFP == meta.fp {
+						path = meta.path
+						fp = curFP
+					} else {
+						s.cache.Metadata.Delete(metaKey)
+					}
+				}
+			}
 		}
 	}
-	if path == "" {
-		s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
-		return
-	}
 
-	fp, statErr := coverFileFingerprint(path)
-	if statErr != nil {
-		if os.IsNotExist(statErr) {
+	if path == "" {
+		var meta *cachedCoverMeta
+		path, meta = s.resolveCoverPathWithMeta(ctx, user.ID, id, sizeKey)
+		if path == "" {
+			if fallbackTrack, ownerID := s.resolveSessionTrackFallback(ctx, user.Username, id); fallbackTrack != nil {
+				path = s.resolveTrackCoverPath(r, ownerID, fallbackTrack, sizeKey)
+			}
+		}
+		if path == "" {
 			s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
 			return
 		}
-		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
-		return
+
+		var statErr error
+		fp, statErr = coverFileFingerprint(path)
+		if statErr != nil {
+			if os.IsNotExist(statErr) {
+				s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
+				return
+			}
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+			return
+		}
+
+		if meta != nil && metaKey != "" && s.cache != nil {
+			meta.fp = fp
+			s.cache.Metadata.Set(metaKey, meta)
+		}
 	}
 
 	cacheKey := fmt.Sprintf("art:%s:%s:%s", id, sizeKey, fp)
+	etag := coverETag(cacheKey)
+	if (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
+		ifNoneMatchMatches(r.Header.Get("If-None-Match"), etag) {
+		writeCoverNotModified(w, etag, coverCacheControl, "HIT")
+		return
+	}
+
 	if imgData, ok := s.cache.Images.Get(cacheKey); ok {
-		writeCoverBytes(w, r, imgData, "HIT")
+		writeCoverBytesWithETag(w, r, imgData, "HIT", etag)
 		return
 	}
 
@@ -649,11 +840,17 @@ func (s *Server) getCoverArtHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	imgData, _ := v.([]byte)
-	writeCoverBytes(w, r, imgData, "MISS")
+	writeCoverBytesWithETag(w, r, imgData, "MISS", etag)
 }
 
 func (s *Server) resolveCoverPath(ctx context.Context, userID, id, size string) string {
+	path, _ := s.resolveCoverPathWithMeta(ctx, userID, id, size)
+	return path
+}
+
+func (s *Server) resolveCoverPathWithMeta(ctx context.Context, userID, id, size string) (string, *cachedCoverMeta) {
 	var path string
+	var meta *cachedCoverMeta
 
 	if strings.HasPrefix(id, "mf-") {
 		tid := strings.TrimPrefix(id, "mf-")
@@ -663,12 +860,18 @@ func (s *Server) resolveCoverPath(ctx context.Context, userID, id, size string) 
 		track, _ := s.store.Tracks.GetTrack(ctx, userID, tid)
 		if track != nil {
 			path = track.EmbedArtPath
+			if path != "" && track.LibraryID.Valid && track.LibraryID.Int64 > 0 {
+				meta = &cachedCoverMeta{path: path, libraryID: int(track.LibraryID.Int64)}
+			}
 		}
 	} else if m := discCoverID.FindStringSubmatch(id); m != nil {
 		aid := strings.TrimPrefix(m[1], "al-")
 		disc, _ := strconv.Atoi(m[2])
 		if album, _ := s.store.Albums.GetAlbum(ctx, userID, aid); album != nil {
 			path, _ = s.store.Tracks.GetDiscArtPath(ctx, aid, disc)
+			if path != "" && album.LibraryID > 0 {
+				meta = &cachedCoverMeta{path: path, libraryID: album.LibraryID}
+			}
 		}
 	} else if strings.HasPrefix(id, "al-") {
 		aid := strings.TrimPrefix(id, "al-")
@@ -681,6 +884,9 @@ func (s *Server) resolveCoverPath(ctx context.Context, userID, id, size string) 
 				path = custom
 			} else {
 				path = pickAlbumCover(album, size)
+			}
+			if path != "" && album.LibraryID > 0 {
+				meta = &cachedCoverMeta{path: path, libraryID: album.LibraryID}
 			}
 		}
 	} else if strings.HasPrefix(id, "ar-") {
@@ -695,12 +901,18 @@ func (s *Server) resolveCoverPath(ctx context.Context, userID, id, size string) 
 			} else {
 				path = artist.LargeImageURL
 			}
+			if path != "" {
+				meta = &cachedCoverMeta{path: path, scopedUserID: userID}
+			}
 		}
 	} else if strings.HasPrefix(id, "ir-") {
 		rid := strings.TrimPrefix(id, "ir-")
 		st, _ := s.store.Extras.GetRadio(ctx, rid)
 		if st != nil {
 			path = st.CoverArtPath
+			if path != "" {
+				meta = &cachedCoverMeta{path: path, public: true}
+			}
 		}
 	} else if strings.HasPrefix(id, "pl-") {
 		plID := strings.TrimPrefix(id, "pl-")
@@ -721,7 +933,7 @@ func (s *Server) resolveCoverPath(ctx context.Context, userID, id, size string) 
 			}
 		}
 	}
-	return path
+	return path, meta
 }
 
 func isValidPlaylistCoverID(plID string) bool {
@@ -781,6 +993,14 @@ func (s *Server) invalidateCoverCachePrefix(coverID string) {
 	prefix := "art:" + coverID + ":"
 	s.cache.Images.DeleteByFunc(func(key string, _ []byte) bool {
 		return strings.HasPrefix(key, prefix)
+	})
+	metaPrefix := "covermeta:" + coverID + ":"
+	metaDiscPrefix := "covermeta:" + coverID + "-d"
+	metaSuffixPrefix := "covermeta:" + coverID + "_"
+	s.cache.Metadata.DeleteByFunc(func(key string, _ any) bool {
+		return strings.HasPrefix(key, metaPrefix) ||
+			strings.HasPrefix(key, metaDiscPrefix) ||
+			strings.HasPrefix(key, metaSuffixPrefix)
 	})
 }
 
@@ -888,8 +1108,14 @@ func (s *Server) servePlaylistCover(w http.ResponseWriter, r *http.Request, ctx 
 			fp = fmt.Sprintf("%s:%d:%d", fp, info.ModTime().UnixNano(), info.Size())
 		}
 		cacheKey := fmt.Sprintf("art:pl-%s:%s:c:%s", plID, sizeKey, fp)
+		etag := coverETag(cacheKey)
+		if (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
+			ifNoneMatchMatches(r.Header.Get("If-None-Match"), etag) {
+			writeCoverNotModified(w, etag, coverCacheControl, "HIT")
+			return
+		}
 		if imgData, ok := s.cache.Images.Get(cacheKey); ok {
-			writeCoverBytes(w, r, imgData, "HIT")
+			writeCoverBytesWithETag(w, r, imgData, "HIT", etag)
 			return
 		}
 		imgData, readErr := os.ReadFile(customPath)
@@ -905,7 +1131,7 @@ func (s *Server) servePlaylistCover(w http.ResponseWriter, r *http.Request, ctx 
 			imgData = resizeCoverImage(imgData, reqSize)
 		}
 		s.cache.Images.Set(cacheKey, imgData)
-		writeCoverBytes(w, r, imgData, "MISS")
+		writeCoverBytesWithETag(w, r, imgData, "MISS", etag)
 		return
 	}
 
@@ -916,8 +1142,14 @@ func (s *Server) servePlaylistCover(w http.ResponseWriter, r *http.Request, ctx 
 	}
 
 	cacheKey := fmt.Sprintf("art:pl-%s:%s:%s", plID, sizeKey, hashCoverPaths(paths))
+	etag := coverETag(cacheKey)
+	if (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
+		ifNoneMatchMatches(r.Header.Get("If-None-Match"), etag) {
+		writeCoverNotModified(w, etag, coverCacheControl, "HIT")
+		return
+	}
 	if imgData, ok := s.cache.Images.Get(cacheKey); ok {
-		writeCoverBytes(w, r, imgData, "HIT")
+		writeCoverBytesWithETag(w, r, imgData, "HIT", etag)
 		return
 	}
 
@@ -935,10 +1167,16 @@ func (s *Server) servePlaylistCover(w http.ResponseWriter, r *http.Request, ctx 
 			imgData = resizeCoverImage(imgData, reqSize)
 		}
 		s.cache.Images.Set(cacheKey, imgData)
-		writeCoverBytes(w, r, imgData, "MISS")
+		writeCoverBytesWithETag(w, r, imgData, "MISS", etag)
 		return
 	}
 
+	collageSize := reqSize
+	if collageSize <= 0 {
+		collageSize = defaultPlaylistCoverSize
+	}
+
+	release := acquireCoverResizeSlot()
 	imgs := make([]image.Image, 0, len(paths))
 	var firstValidRaw []byte
 	for _, p := range paths {
@@ -960,31 +1198,30 @@ func (s *Server) servePlaylistCover(w http.ResponseWriter, r *http.Request, ctx 
 	}
 
 	if len(imgs) == 0 {
+		release()
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
 		return
 	}
 	if len(imgs) == 1 {
+		release()
 		imgData := firstValidRaw
 		if reqSize > 0 {
 			imgData = resizeCoverImage(imgData, reqSize)
 		}
 		s.cache.Images.Set(cacheKey, imgData)
-		writeCoverBytes(w, r, imgData, "MISS")
+		writeCoverBytesWithETag(w, r, imgData, "MISS", etag)
 		return
 	}
 
-	collageSize := reqSize
-	if collageSize <= 0 {
-		collageSize = defaultPlaylistCoverSize
-	}
 	collageBytes, err := composePlaylistCollage(imgs, collageSize)
+	release()
 	if err != nil {
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 		return
 	}
 
 	s.cache.Images.Set(cacheKey, collageBytes)
-	writeCoverBytes(w, r, collageBytes, "MISS")
+	writeCoverBytesWithETag(w, r, collageBytes, "MISS", etag)
 }
 
 func centerCropRect(srcBounds, dstRect image.Rectangle) image.Rectangle {
@@ -1045,9 +1282,10 @@ func composePlaylistCollage(imgs []image.Image, size int) ([]byte, error) {
 		}
 	}
 
+	scaler := coverScaler(size)
 	for _, t := range tiles {
 		srcRect := centerCropRect(t.img.Bounds(), t.rect)
-		draw.CatmullRom.Scale(dst, t.rect, t.img, srcRect, draw.Src, nil)
+		scaler.Scale(dst, t.rect, t.img, srcRect, draw.Src, nil)
 	}
 
 	var buf bytes.Buffer
@@ -1108,6 +1346,10 @@ func (s *Server) getAvatarHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if fp, err := coverFileFingerprint(avatarPath); err == nil {
+		w.Header().Set("ETag", coverETag("avatar:"+username+":"+fp))
+	}
+	w.Header().Set("Cache-Control", coverCacheControl)
 	w.Header().Set("Content-Security-Policy", "sandbox")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	s.serveFile(w, r, avatarPath, "")

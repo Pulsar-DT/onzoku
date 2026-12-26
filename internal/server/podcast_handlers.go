@@ -2,6 +2,8 @@ package server
 
 import (
 	"context"
+	"encoding/json"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -249,6 +251,11 @@ func (s *Server) deletePodcastChannelHandler(w http.ResponseWriter, r *http.Requ
 		}
 	}
 	s.removePodcastChannelDir(id)
+	if s.podcastWorker != nil {
+		_ = s.podcastWorker.DeleteChannelPolicy(id)
+	} else if s.config != nil {
+		_ = podcast.DeleteChannelPolicy(s.config.DataDir, id)
+	}
 	s.finalizePodcastMediaCleanup(ctx, deletedMediaIDs)
 	s.respondOK(w, r)
 }
@@ -393,11 +400,270 @@ func (s *Server) downloadPodcastEpisodeHandler(w http.ResponseWriter, r *http.Re
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
 		return
 	}
-	if ep.Status == "new" || ep.Status == "error" {
+	if ep.Status == "new" || ep.Status == "error" || ep.Status == "skipped" {
 		if err := s.store.Extras.SetEpisodeStatus(ctx, id, "downloading"); err != nil {
 			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 			return
 		}
 	}
 	s.respondOK(w, r)
+}
+
+// onzokuPodcastOPMLExportHandler exports all subscribed podcast channels as an OPML 2.0 XML document.
+func (s *Server) onzokuPodcastOPMLExportHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeOnzokuError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	channels, err := s.store.Extras.GetAllChannels(r.Context())
+	if err != nil {
+		writeOnzokuError(w, http.StatusInternalServerError, "failed to load podcast channels")
+		return
+	}
+	xmlBytes, err := podcast.ExportChannelsOPML("Onzoku Podcasts", channels)
+	if err != nil {
+		writeOnzokuError(w, http.StatusInternalServerError, "failed to generate opml")
+		return
+	}
+	w.Header().Set("Content-Type", "application/xml; charset=utf-8")
+	w.Header().Set("Content-Disposition", `attachment; filename="podcasts.opml"`)
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(xmlBytes)
+}
+
+// onzokuPodcastOPMLImportHandler imports podcast subscriptions from an OPML 2.0 XML document.
+// Accepts a raw XML body, multipart form file ("file"), or form field ("opml").
+func (s *Server) onzokuPodcastOPMLImportHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeOnzokuError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	ctx := r.Context()
+
+	var reader io.Reader
+	ct := strings.ToLower(r.Header.Get("Content-Type"))
+	switch {
+	case strings.HasPrefix(ct, "multipart/form-data"):
+		if err := r.ParseMultipartForm(6 << 20); err != nil {
+			writeOnzokuError(w, http.StatusBadRequest, "invalid multipart form")
+			return
+		}
+		if f, _, err := r.FormFile("file"); err == nil {
+			defer func() { _ = f.Close() }()
+			reader = f
+		} else if raw := strings.TrimSpace(r.FormValue("opml")); raw != "" {
+			reader = strings.NewReader(raw)
+		}
+	case strings.HasPrefix(ct, "application/x-www-form-urlencoded"):
+		if raw := strings.TrimSpace(r.FormValue("opml")); raw != "" {
+			reader = strings.NewReader(raw)
+		}
+	default:
+		if r.Body != nil {
+			reader = http.MaxBytesReader(w, r.Body, 5<<20+1024)
+		}
+	}
+	if reader == nil {
+		writeOnzokuError(w, http.StatusBadRequest, "missing opml payload")
+		return
+	}
+
+	if s.podcastWorker != nil {
+		if _, err := s.podcastWorker.EnsureLibrary(ctx); err != nil {
+			s.log.Warn("podcast opml import: ensure library", "err", err)
+			writeOnzokuError(w, http.StatusInternalServerError, "failed to ensure podcast library")
+			return
+		}
+	}
+
+	res, err := podcast.ImportOPML(ctx, s.store, reader, nil)
+	if err != nil {
+		writeOnzokuError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeOnzokuJSON(w, http.StatusOK, res)
+}
+
+type podcastChannelConfigPayload struct {
+	ID           string `json:"id"`
+	ChannelID    string `json:"channelId"`
+	AutoDownload *bool  `json:"autoDownload"`
+	KeepLatest   *int   `json:"keepLatest"`
+}
+
+// onzokuPodcastChannelConfigHandler gets or updates per-channel auto-download and retention settings.
+func (s *Server) onzokuPodcastChannelConfigHandler(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	dataDir := ""
+	if s.config != nil {
+		dataDir = s.config.DataDir
+	}
+
+	switch r.Method {
+	case http.MethodGet:
+		id := strings.TrimSpace(r.FormValue("id"))
+		if id == "" {
+			id = strings.TrimSpace(r.FormValue("channelId"))
+		}
+		if id == "" {
+			var (
+				all map[string]podcast.ChannelPolicy
+				err error
+			)
+			if s.podcastWorker != nil {
+				all, err = s.podcastWorker.GetAllChannelPolicies()
+			} else {
+				all, err = podcast.LoadChannelPolicies(dataDir)
+			}
+			if err != nil {
+				writeOnzokuError(w, http.StatusInternalServerError, "failed to load podcast channel policies")
+				return
+			}
+			writeOnzokuJSON(w, http.StatusOK, map[string]any{"policies": all})
+			return
+		}
+		ch, err := s.store.Extras.GetChannel(ctx, id)
+		if err != nil {
+			writeOnzokuError(w, http.StatusInternalServerError, "failed to load podcast channel")
+			return
+		}
+		if ch == nil {
+			writeOnzokuError(w, http.StatusNotFound, "podcast channel not found")
+			return
+		}
+		var policy podcast.ChannelPolicy
+		if s.podcastWorker != nil {
+			policy, err = s.podcastWorker.GetChannelPolicy(id)
+		} else {
+			policy, err = podcast.LoadChannelPolicy(dataDir, id)
+		}
+		if err != nil {
+			writeOnzokuError(w, http.StatusInternalServerError, "failed to load podcast channel policy")
+			return
+		}
+		writeOnzokuJSON(w, http.StatusOK, map[string]any{
+			"channelId":    id,
+			"autoDownload": policy.AutoDownload,
+			"keepLatest":   policy.KeepLatest,
+		})
+		return
+
+	case http.MethodPost, http.MethodPut, http.MethodPatch:
+		var p podcastChannelConfigPayload
+		ct := strings.ToLower(r.Header.Get("Content-Type"))
+		if strings.Contains(ct, "application/json") && r.Body != nil {
+			dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
+			if err := dec.Decode(&p); err != nil {
+				writeOnzokuError(w, http.StatusBadRequest, "invalid json payload")
+				return
+			}
+		}
+		id := strings.TrimSpace(p.ID)
+		if id == "" {
+			id = strings.TrimSpace(p.ChannelID)
+		}
+		if id == "" {
+			id = strings.TrimSpace(r.FormValue("id"))
+		}
+		if id == "" {
+			id = strings.TrimSpace(r.FormValue("channelId"))
+		}
+		if id == "" {
+			writeOnzokuError(w, http.StatusBadRequest, "missing channel id")
+			return
+		}
+		if p.AutoDownload == nil {
+			if raw := strings.TrimSpace(r.FormValue("autoDownload")); raw != "" {
+				b, err := strconv.ParseBool(raw)
+				if err != nil {
+					writeOnzokuError(w, http.StatusBadRequest, "invalid autoDownload value")
+					return
+				}
+				p.AutoDownload = &b
+			}
+		}
+		if p.KeepLatest == nil {
+			if raw := strings.TrimSpace(r.FormValue("keepLatest")); raw != "" {
+				n, err := strconv.Atoi(raw)
+				if err != nil {
+					writeOnzokuError(w, http.StatusBadRequest, "invalid keepLatest value")
+					return
+				}
+				p.KeepLatest = &n
+			}
+		}
+
+		ch, err := s.store.Extras.GetChannel(ctx, id)
+		if err != nil {
+			writeOnzokuError(w, http.StatusInternalServerError, "failed to load podcast channel")
+			return
+		}
+		if ch == nil {
+			writeOnzokuError(w, http.StatusNotFound, "podcast channel not found")
+			return
+		}
+
+		var cur podcast.ChannelPolicy
+		if s.podcastWorker != nil {
+			cur, err = s.podcastWorker.GetChannelPolicy(id)
+		} else {
+			cur, err = podcast.LoadChannelPolicy(dataDir, id)
+		}
+		if err != nil {
+			writeOnzokuError(w, http.StatusInternalServerError, "failed to load podcast channel policy")
+			return
+		}
+		if p.AutoDownload != nil {
+			cur.AutoDownload = *p.AutoDownload
+		}
+		if p.KeepLatest != nil {
+			if *p.KeepLatest < 0 {
+				writeOnzokuError(w, http.StatusBadRequest, "keepLatest must be >= 0")
+				return
+			}
+			cur.KeepLatest = *p.KeepLatest
+		}
+
+		if s.podcastWorker != nil {
+			err = s.podcastWorker.SetChannelPolicy(id, cur)
+		} else {
+			err = podcast.SaveChannelPolicy(dataDir, id, cur)
+		}
+		if err != nil {
+			writeOnzokuError(w, http.StatusInternalServerError, "failed to save podcast channel policy")
+			return
+		}
+
+		prunedCount := 0
+		queuedCount := 0
+		if s.podcastWorker != nil {
+			if cur.KeepLatest > 0 {
+				if pres, perr := s.podcastWorker.PruneChannel(ctx, id); perr != nil {
+					s.log.Warn("podcast config: prune channel", "channel", id, "err", perr)
+				} else {
+					prunedCount = len(pres.PrunedEpisodeIDs)
+					s.finalizePodcastMediaCleanup(ctx, pres.DeletedMediaIDs)
+				}
+			}
+			if cur.AutoDownload {
+				if q, qerr := s.podcastWorker.ApplyAutoDownload(ctx, id); qerr != nil {
+					s.log.Warn("podcast config: auto-download", "channel", id, "err", qerr)
+				} else {
+					queuedCount = q
+				}
+			}
+		}
+
+		writeOnzokuJSON(w, http.StatusOK, map[string]any{
+			"channelId":    id,
+			"autoDownload": cur.AutoDownload,
+			"keepLatest":   cur.KeepLatest,
+			"prunedCount":  prunedCount,
+			"queuedCount":  queuedCount,
+		})
+		return
+
+	default:
+		writeOnzokuError(w, http.StatusMethodNotAllowed, "method not allowed")
+	}
 }

@@ -54,7 +54,9 @@ type Config struct {
 	JukeboxBackend string
 	MPVPath        string
 
-	MasterKey string
+	MasterKey     string
+	AdminUser     string
+	AdminPassword string
 
 	LRCLibBase  string
 	LRAredBase  string
@@ -688,6 +690,12 @@ func applyEnv(cfg *Config) error {
 	}
 	if v := os.Getenv("ONZOKU_MASTER_KEY"); v != "" {
 		cfg.MasterKey = v
+	}
+	if v := strings.TrimSpace(os.Getenv("ONZOKU_ADMIN_USER")); v != "" {
+		cfg.AdminUser = v
+	}
+	if v := os.Getenv("ONZOKU_ADMIN_PASSWORD"); v != "" {
+		cfg.AdminPassword = v
 	}
 	if v := os.Getenv("ONZOKU_LRCLIB_BASE"); v != "" {
 		cfg.LRCLibBase = v
