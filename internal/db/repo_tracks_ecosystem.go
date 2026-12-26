@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 )
@@ -321,6 +322,108 @@ func (r *TrackRepo) ListTracksForExplicitTagging(ctx context.Context, libraryID 
 		out = append(out, row)
 	}
 	return out, rows.Err()
+}
+
+// ListTracksByExplicitStatus returns paginated tracks matching status ("untagged", "explicit", or "clean")
+// with an optional substring filter on title/artist/album, plus the total matching count.
+func (r *TrackRepo) ListTracksByExplicitStatus(
+	ctx context.Context,
+	libraryID int,
+	status string,
+	query string,
+	limit int,
+	offset int,
+) ([]ExplicitTaggerTrackRow, int, error) {
+	var where []string
+	var args []any
+
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "explicit":
+		where = append(where, "LOWER(explicit_status) = 'explicit'")
+	case "clean":
+		where = append(where, "LOWER(explicit_status) = 'clean'")
+	default:
+		where = append(where, "(explicit_status IS NULL OR explicit_status = '' OR LOWER(explicit_status) NOT IN ('explicit', 'clean'))")
+	}
+
+	if libraryID > 0 {
+		where = append(where, "library_id = ?")
+		args = append(args, libraryID)
+	}
+
+	if qStr := strings.TrimSpace(query); qStr != "" {
+		pat := "%" + escapeLikePattern(strings.ToLower(qStr)) + "%"
+		where = append(where, `(LOWER(title) LIKE ? ESCAPE '\' OR LOWER(artist) LIKE ? ESCAPE '\' OR LOWER(album) LIKE ? ESCAPE '\')`)
+		args = append(args, pat, pat, pat)
+	}
+
+	whereSQL := strings.Join(where, " AND ")
+
+	var total int
+	countQ := `SELECT COUNT(*) FROM media_file WHERE ` + whereSQL
+	if err := r.db.QueryRowContext(ctx, countQ, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+
+	if limit <= 0 {
+		limit = 100
+	}
+	if limit > 500 {
+		limit = 500
+	}
+	if offset < 0 {
+		offset = 0
+	}
+
+	listArgs := make([]any, 0, len(args)+2)
+	listArgs = append(listArgs, args...)
+	listArgs = append(listArgs, limit, offset)
+
+	listQ := `
+		SELECT id, library_id, album_id, path, title, artist, album, duration, explicit_status
+		FROM media_file
+		WHERE ` + whereSQL + `
+		ORDER BY LOWER(artist) ASC, LOWER(album) ASC, LOWER(title) ASC, id ASC
+		LIMIT ? OFFSET ?`
+
+	rows, err := r.db.QueryContext(ctx, listQ, listArgs...)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	var out []ExplicitTaggerTrackRow
+	for rows.Next() {
+		var row ExplicitTaggerTrackRow
+		if err := rows.Scan(
+			&row.ID, &row.LibraryID, &row.AlbumID, &row.Path,
+			&row.Title, &row.Artist, &row.Album, &row.Duration, &row.ExplicitStatus,
+		); err != nil {
+			return nil, 0, err
+		}
+		out = append(out, row)
+	}
+	return out, total, rows.Err()
+}
+
+// GetExplicitTaggerTrackByID fetches a single track's metadata for manual explicit status updates.
+func (r *TrackRepo) GetExplicitTaggerTrackByID(ctx context.Context, trackID string) (*ExplicitTaggerTrackRow, error) {
+	var row ExplicitTaggerTrackRow
+	err := r.db.QueryRowContext(ctx, `
+		SELECT id, library_id, album_id, path, title, artist, album, duration, explicit_status
+		FROM media_file
+		WHERE id = ?`, trackID,
+	).Scan(
+		&row.ID, &row.LibraryID, &row.AlbumID, &row.Path,
+		&row.Title, &row.Artist, &row.Album, &row.Duration, &row.ExplicitStatus,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &row, nil
 }
 
 // CountExplicitStats returns explicit/clean/untagged track counts for a library (or all libraries if libraryID <= 0).

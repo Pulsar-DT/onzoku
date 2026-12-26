@@ -283,9 +283,15 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	// Automatic Explicit Song Tagger
 	view(mux, "/rest/onzoku/explicit/tagger", s.authenticated(subsonic.PermAdmin, s.onzokuExplicitTaggerHandler))
 	view(mux, "/rest/onzoku/explicit/status", s.authenticated(subsonic.PermAdmin, s.onzokuExplicitTaggerStatusHandler))
+	view(mux, "/rest/onzoku/explicit/tracks", s.authenticated(subsonic.PermAdmin, s.onzokuExplicitTaggerTracksHandler))
+	view(mux, "/rest/onzoku/explicit/set", s.authenticated(subsonic.PermAdmin, s.onzokuExplicitTaggerSetHandler))
 	view(mux, "/rest/onzokuExplicitTagger", s.authenticated(subsonic.PermAdmin, s.onzokuExplicitTaggerHandler))
 	view(mux, "/rest/onzokuExplicitTaggerStatus", s.authenticated(subsonic.PermAdmin, s.onzokuExplicitTaggerStatusHandler))
+	view(mux, "/rest/onzokuExplicitTaggerTracks", s.authenticated(subsonic.PermAdmin, s.onzokuExplicitTaggerTracksHandler))
+	view(mux, "/rest/onzokuExplicitTaggerSet", s.authenticated(subsonic.PermAdmin, s.onzokuExplicitTaggerSetHandler))
 	mux.Handle("/api/admin/explicitTagger", s.authenticated(subsonic.PermAdmin, s.onzokuExplicitTaggerHandler))
+	mux.Handle("/api/admin/explicitTracks", s.authenticated(subsonic.PermAdmin, s.onzokuExplicitTaggerTracksHandler))
+	mux.Handle("/api/admin/explicitSet", s.authenticated(subsonic.PermAdmin, s.onzokuExplicitTaggerSetHandler))
 
 	// Wave 2B: Scrobble Export & Import
 	view(mux, "/rest/onzokuExportScrobbles", s.authenticated(subsonic.PermNone, s.onzokuExportScrobblesHandler))

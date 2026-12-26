@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -256,4 +257,45 @@ func TestExplicitTaggerAutoPassAndFallback(t *testing.T) {
 		t.Fatalf("second pass with force=false total = %d, want 1", secondResp.Status.Total)
 	}
 	mgr.Stop()
+
+	// List untagged tracks endpoint should return pf4 (the 1 unmatched track).
+	wList := callOnzokuJSON(t, srv, http.MethodGet, fmt.Sprintf("/rest/onzoku/explicit/tracks?status=untagged&libraryId=%d", libID), adminKey, nil)
+	if wList.Code != http.StatusOK {
+		t.Fatalf("list untagged code = %d body = %s", wList.Code, wList.Body.String())
+	}
+	var listResp struct {
+		Filter string                    `json:"filter"`
+		Total  int                       `json:"total"`
+		Tracks []explicitTaggerTrackItem `json:"tracks"`
+	}
+	if err := json.Unmarshal(wList.Body.Bytes(), &listResp); err != nil {
+		t.Fatalf("decode list untagged: %v", err)
+	}
+	if listResp.Filter != "untagged" || listResp.Total != 1 || len(listResp.Tracks) != 1 || listResp.Tracks[0].Title != "Totally Unreleased Demo" {
+		t.Fatalf("list untagged = %+v, want 1 track Totally Unreleased Demo", listResp)
+	}
+	untaggedID := listResp.Tracks[0].ID
+
+	// Manually set untagged track as explicit via /rest/onzoku/explicit/set.
+	wSet := callOnzokuJSON(t, srv, http.MethodPost, "/rest/onzoku/explicit/set", adminKey, map[string]any{
+		"trackId":        untaggedID,
+		"explicitStatus": "explicit",
+		"writeTags":      false,
+		"libraryId":      libID,
+	})
+	if wSet.Code != http.StatusOK {
+		t.Fatalf("manual set code = %d body = %s", wSet.Code, wSet.Body.String())
+	}
+	var setResp struct {
+		OK             bool                 `json:"ok"`
+		TrackID        string               `json:"trackId"`
+		ExplicitStatus string               `json:"explicitStatus"`
+		Status         explicitTaggerStatus `json:"status"`
+	}
+	if err := json.Unmarshal(wSet.Body.Bytes(), &setResp); err != nil {
+		t.Fatalf("decode manual set: %v", err)
+	}
+	if !setResp.OK || setResp.TrackID != untaggedID || setResp.ExplicitStatus != "explicit" || setResp.Status.UntaggedTracks != 0 {
+		t.Fatalf("manual set resp = %+v, want ok with 0 untagged", setResp)
+	}
 }

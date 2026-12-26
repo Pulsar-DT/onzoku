@@ -1151,3 +1151,181 @@ func (s *Server) onzokuExplicitTaggerHandler(w http.ResponseWriter, r *http.Requ
 		writeOnzokuError(w, http.StatusBadRequest, "action must be start or cancel")
 	}
 }
+
+type explicitTaggerTrackItem struct {
+	ID             string `json:"id"`
+	LibraryID      int    `json:"libraryId"`
+	AlbumID        string `json:"albumId,omitempty"`
+	Title          string `json:"title"`
+	Artist         string `json:"artist"`
+	Album          string `json:"album"`
+	Path           string `json:"path"`
+	Duration       int    `json:"duration"`
+	ExplicitStatus string `json:"explicitStatus"`
+}
+
+func (s *Server) onzokuExplicitTaggerTracksHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeOnzokuError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+
+	status := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("status")))
+	if status == "" {
+		status = "untagged"
+	}
+	if status != "untagged" && status != "explicit" && status != "clean" {
+		writeOnzokuError(w, http.StatusBadRequest, "status must be untagged, explicit, or clean")
+		return
+	}
+
+	libID := parseExplicitLibraryIDParam(r)
+	qStr := strings.TrimSpace(r.URL.Query().Get("q"))
+	limit := 100
+	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			limit = n
+		}
+	}
+	if limit > 500 {
+		limit = 500
+	}
+	offset := 0
+	if raw := strings.TrimSpace(r.URL.Query().Get("offset")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n >= 0 {
+			offset = n
+		}
+	}
+
+	rows, total, err := s.store.Tracks.ListTracksByExplicitStatus(r.Context(), libID, status, qStr, limit, offset)
+	if err != nil {
+		writeOnzokuError(w, http.StatusInternalServerError, "failed to list tracks")
+		return
+	}
+
+	items := make([]explicitTaggerTrackItem, 0, len(rows))
+	for _, row := range rows {
+		albumID := ""
+		if row.AlbumID.Valid {
+			albumID = row.AlbumID.String
+		}
+		libIDVal := 0
+		if row.LibraryID.Valid {
+			libIDVal = int(row.LibraryID.Int64)
+		}
+		items = append(items, explicitTaggerTrackItem{
+			ID:             row.ID,
+			LibraryID:      libIDVal,
+			AlbumID:        albumID,
+			Title:          row.Title,
+			Artist:         row.Artist,
+			Album:          row.Album,
+			Path:           row.Path,
+			Duration:       int(math.Round(row.Duration)),
+			ExplicitStatus: row.ExplicitStatus,
+		})
+	}
+
+	writeOnzokuJSON(w, http.StatusOK, map[string]any{
+		"filter": status,
+		"total":  total,
+		"limit":  limit,
+		"offset": offset,
+		"tracks": items,
+	})
+}
+
+type explicitTaggerSetReq struct {
+	TrackID        string `json:"trackId"`
+	ExplicitStatus string `json:"explicitStatus"`
+	WriteTags      *bool  `json:"writeTags"`
+	LibraryID      *int   `json:"libraryId"`
+}
+
+func (s *Server) onzokuExplicitTaggerSetHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeOnzokuError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+
+	var req explicitTaggerSetReq
+	if r.Body == nil {
+		writeOnzokuError(w, http.StatusBadRequest, "missing request body")
+		return
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 1<<20)).Decode(&req); err != nil {
+		writeOnzokuError(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+
+	trackID := strings.TrimSpace(req.TrackID)
+	if trackID == "" {
+		writeOnzokuError(w, http.StatusBadRequest, "trackId is required")
+		return
+	}
+
+	status := strings.ToLower(strings.TrimSpace(req.ExplicitStatus))
+	if status != "" && status != "explicit" && status != "clean" {
+		writeOnzokuError(w, http.StatusBadRequest, "explicitStatus must be explicit, clean, or empty")
+		return
+	}
+
+	ctx := r.Context()
+	row, err := s.store.Tracks.GetExplicitTaggerTrackByID(ctx, trackID)
+	if err != nil {
+		writeOnzokuError(w, http.StatusInternalServerError, "failed to load track")
+		return
+	}
+	if row == nil {
+		writeOnzokuError(w, http.StatusNotFound, "track not found")
+		return
+	}
+
+	writeTags := true
+	if req.WriteTags != nil {
+		writeTags = *req.WriteTags
+	}
+
+	var writeErrMsg string
+	if writeTags && row.Path != "" {
+		if libs, libByID, lerr := s.loadLibrariesMap(ctx); lerr == nil {
+			stub := &db.TrackModel{
+				ID:        row.ID,
+				LibraryID: row.LibraryID,
+				Path:      row.Path,
+			}
+			if _, resolvedPath, rerr := resolveTrackInLibraries(stub, libs, libByID); rerr == nil && resolvedPath != "" {
+				existingTags, _ := taglib.ReadTags(resolvedPath)
+				updates := make(map[string][]string, 2)
+				applyExplicitTagUpdates(updates, status, existingTags)
+				if len(updates) > 0 {
+					if werr := taglib.WriteTags(resolvedPath, updates, 0); werr != nil {
+						writeErrMsg = fmt.Sprintf("write tags %s: %v", filepath.Base(resolvedPath), werr)
+					}
+				}
+			}
+		}
+	}
+
+	if err := s.store.Tracks.UpdateTrackExplicitStatus(ctx, row.ID, status); err != nil {
+		writeOnzokuError(w, http.StatusInternalServerError, "failed to update explicit status")
+		return
+	}
+	if row.AlbumID.Valid && row.AlbumID.String != "" {
+		_ = s.store.Tracks.RecomputeAlbumExplicitStatus(ctx, row.AlbumID.String)
+	}
+	s.invalidateScanCache()
+
+	libID := 0
+	if req.LibraryID != nil && *req.LibraryID > 0 {
+		libID = *req.LibraryID
+	}
+	mgr := s.ensureExplicitTagger()
+	writeOnzokuJSON(w, http.StatusOK, map[string]any{
+		"ok":             true,
+		"trackId":        row.ID,
+		"explicitStatus": status,
+		"writeError":     writeErrMsg,
+		"status":         mgr.Status(ctx, libID),
+	})
+}
