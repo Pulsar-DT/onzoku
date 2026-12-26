@@ -310,18 +310,27 @@ func TestSessionCookieTamperedExpiredAndQueryFallback(t *testing.T) {
 	})
 	tamperedToken := base64.RawURLEncoding.EncodeToString(tamperedPayload) + "." + parts[1]
 
-	// Tampered signature (flip last char).
-	badSig := parts[1][:len(parts[1])-1] + "A"
+	// Tampered signature (flip first char — guaranteed to alter actual HMAC bytes,
+	// and flipping last char also fails under Strict base64 decoding).
+	badSig := "A" + parts[1][1:]
 	if badSig == parts[1] {
-		badSig = parts[1][:len(parts[1])-1] + "B"
+		badSig = "B" + parts[1][1:]
 	}
 	badSigToken := parts[0] + "." + badSig
 
+	// Also verify last-char (padding-bit) tamper is rejected by Strict base64 decoding.
+	badLastChar := parts[1][:len(parts[1])-1] + "B"
+	if badLastChar == parts[1] {
+		badLastChar = parts[1][:len(parts[1])-1] + "C"
+	}
+	badLastCharToken := parts[0] + "." + badLastChar
+
 	for name, tok := range map[string]string{
-		"tampered_payload":   tamperedToken,
-		"tampered_signature": badSigToken,
-		"malformed_no_dot":   "not-a-valid-token",
-		"malformed_extra":    "a.b.c",
+		"tampered_payload":         tamperedToken,
+		"tampered_signature":       badSigToken,
+		"tampered_sig_padding_bit": badLastCharToken,
+		"malformed_no_dot":         "not-a-valid-token",
+		"malformed_extra":          "a.b.c",
 	} {
 		t.Run(name, func(t *testing.T) {
 			req := httptest.NewRequest(http.MethodGet, "http://localhost/rest/ping.view?f=json", nil)

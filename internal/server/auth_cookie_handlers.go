@@ -120,7 +120,7 @@ func verifySessionCookie(token string, now time.Time) (*sessionCookiePayload, er
 	if err != nil {
 		return nil, err
 	}
-	sig, err := base64.RawURLEncoding.DecodeString(sigB64)
+	sig, err := base64.RawURLEncoding.Strict().DecodeString(sigB64)
 	if err != nil {
 		return nil, errSessionCookieInvalid
 	}
@@ -131,7 +131,7 @@ func verifySessionCookie(token string, now time.Time) (*sessionCookiePayload, er
 		return nil, errSessionCookieInvalid
 	}
 
-	rawPayload, err := base64.RawURLEncoding.DecodeString(payloadB64)
+	rawPayload, err := base64.RawURLEncoding.Strict().DecodeString(payloadB64)
 	if err != nil {
 		return nil, errSessionCookieInvalid
 	}
