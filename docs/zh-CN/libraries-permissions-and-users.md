@@ -49,8 +49,8 @@ Onzoku 刻意避免让个人工作流或媒体库级整理依赖 `PermAdmin`：
   - **自助账号信息更新：** 修改用户名（`newUsername`）、密码或邮箱（`/rest/onzoku/user/account`）。
   - **Discord Gateway 在线状态与扫码登录：** `/rest/onzoku/user/discord-presence`、`/rest/onzoku/discordPresence/*`。
   - **歌词源优先级排序：** `/rest/getLyricProviders` 与 `/rest/setLyricProviders`（含 `lrc.red` AI 歌词开关）。
-  - **ListenBrainz 与播放记录迁移：** 绑定/解绑个人 Token 并触发历史同步（`/rest/onzoku/integrations/listenBrainz/*`），以及以 JSON 或 CSV 格式导出/导入个人播放记录（`/rest/onzokuExportScrobbles`、`/rest/onzokuImportScrobbles`）。
-  - **按用户共享播放列表：** 将私密播放列表定向分享给指定用户，而无需将其设为全局公开（`/rest/onzokuPlaylistAccess`、`/api/playlists/access`，仅播放列表所有者或管理员可修改）。
+  - **多目标 ListenBrainz 兼容播放记录同步与迁移：** 绑定/解绑个人主 ListenBrainz Token 并触发历史同步（`/rest/onzoku/integrations/listenBrainz/*`），管理多个 ListenBrainz 兼容同步目标（如官方 ListenBrainz、Maloja、Koito 或自托管实例，`/rest/onzoku/integrations/scrobbleTargets`），以及以 JSON 或 CSV 格式导出/导入个人播放记录（`/rest/onzokuExportScrobbles`、`/rest/onzokuImportScrobbles`）。
+  - **协作播放列表与共享智能播放列表：** 将私密播放列表或智能播放列表定向分享给指定用户，而无需将其设为全局公开（`/rest/onzokuPlaylistAccess`、`/api/playlists/access`，仅播放列表所有者或管理员可修改）。普通播放列表支持细粒度协作角色：**`viewer`**（只读浏览与播放）与 **`editor`**（可增删、重排曲目或使用防冲突补丁接口协作编辑）；智能播放列表支持以只读形式向指定用户共享。
 - **按媒体库隔离（任意已认证用户可用，按其有权限的媒体库校验）：**
   - **媒体库扫描：** 通过 `/rest/onzoku/scan` 触发自己有权限的媒体库扫描（标准 `startScan.view` 仍限定为 `PermAdmin`）。
   - **Picard 风格 AcoustID + MusicBrainz 标签器：** `/rest/onzoku/tagger/{status,queue,identify,reidentify,search,attach,apply,skip,delete}` 与 `/rest/onzoku/tagger/enqueue-library`。
@@ -65,20 +65,34 @@ Onzoku 刻意避免让个人工作流或媒体库级整理依赖 `PermAdmin`：
 
 ---
 
-## 个人 API 密钥与身份认证
+## 个人 API 密钥、作用域与身份认证
 
-Onzoku 支持多种标准与扩展 OpenSubsonic 认证方式：
+Onzoku 支持多种标准与现代扩展身份认证方式：
 
 1. **加盐 MD5 Token（`u` + `t` + `s`）** —— 标准 Subsonic 1.13+ 认证方式。
-2. **OpenSubsonic API 密钥（`apiKeyAuthentication` v1）** —— 在查询参数或表单中传入 `apiKey=<key>`，无需暴露账号密码。
-3. **明文 / 十六进制编码密码（`u` + `p`）** —— 兼容旧版客户端（请务必在 HTTPS 下使用）。
-4. **反向代理请求头认证（SSO）** —— 当 `ONZOKU_PROXY_AUTH_ENABLED=true` 且请求来自 `ONZOKU_TRUSTED_PROXIES` 且不含 `Authorization` 请求头时，Onzoku 会直接认证 `ONZOKU_PROXY_AUTH_HEADER`（默认 `Remote-User`）指定的用户名，并可通过 `ONZOKU_PROXY_AUTH_AUTO_CREATE=true` 自动创建非管理员账号。
+2. **OpenSubsonic API 密钥（`apiKeyAuthentication` v1）** —— 可通过查询参数/表单（`apiKey=<key>`）或 **`Authorization: Bearer <apiKey>`** 请求头传递，避免密钥泄露到访问日志或浏览器历史记录中。
+3. **签名 `HttpOnly` 会话 Cookie（浏览器 / Web SPA）** —— 通过 `POST /rest/onzoku/auth/login`（别名 `/api/auth/login`）凭账号密码登录，签发经 HMAC-SHA256 签名（由 `ONZOKU_MASTER_KEY` 派生密钥）的 `onzoku_session` `HttpOnly` Cookie（默认有效期 30 天，支持 `POST /rest/onzoku/auth/logout` 登出清除），使浏览器客户端无需在前端存储明文凭据或 API 密钥。
+4. **明文 / 十六进制编码密码（`u` + `p`）** —— 兼容旧版客户端（请务必在 HTTPS 下使用）。
+5. **反向代理请求头认证（SSO）** —— 当 `ONZOKU_PROXY_AUTH_ENABLED=true` 且请求来自 `ONZOKU_TRUSTED_PROXIES` 且不含 `Authorization` 请求头时，Onzoku 会直接认证 `ONZOKU_PROXY_AUTH_HEADER`（默认 `Remote-User`）指定的用户名，并可通过 `ONZOKU_PROXY_AUTH_AUTO_CREATE=true` 自动创建非管理员账号。
 
-用户可在 Kikite 中或通过 `/rest/onzoku/apiKey?action=create|list|revoke|delete` 管理个人 API 密钥。密钥支持设置可选过期时间，并在入库前进行哈希处理。
+### 最小权限作用域 API 密钥与使用遥测
+
+用户可在 Kikite 中或通过 `/rest/onzoku/apiKey?action=create|list|revoke|delete` 管理个人 API 密钥。密钥在入库前进行哈希处理，支持可选过期时间、**最近使用时间（`lastUsedAt`）遥测**，以及按需收窄的**最小权限作用域（`scopes`）**：
+
+| 作用域 | 授权范围 |
+|---|---|
+| `*` | 继承该用户的全部权限（未指定 `scopes` 时的兼容默认值）。 |
+| `browse`（别名 `read`） | 浏览媒体库、搜索、歌词、章节与元数据读取。 |
+| `stream` | 音频串流、转码与 HLS 播放。 |
+| `playlists`（别名 `playlist`） | 普通与智能播放列表读写、协作补丁与 M3U8 导入导出。 |
+| `scrobble` | 播放进度上报、scrobble 与收藏/评分标注。 |
+| `upload` | 上传音频文件与压缩包。 |
+| `tagger` | 标签器队列与直接标签编辑。 |
+| `admin` | 管理员接口（仍要求所属用户本身具备 `PermAdmin`）。 |
 
 ### TV / 设备二维码配对
 
-针对不方便输入密码的电视与客厅设备，Kikite TV 通过 `/rest/onzoku/devicePair/start` 发起短期配对会话，并在屏幕上展示指向 `https://<server>/pair/<CODE>` 的二维码与 6 位配对码（`XXX-XXX`，有效期 `10m`）。任意已登录用户可在手机或网页浏览器中批准配对（`/rest/onzoku/devicePair/approve` 或 **Settings → Server & Account → Pair a TV / Device**），系统会为其签发一枚个人 API 密钥并一次性下发给等待中的设备。
+针对不方便输入密码的电视与客厅设备，Kikite TV 通过 `/rest/onzoku/devicePair/start` 发起短期配对会话，并在屏幕上展示指向 `https://<server>/pair/<CODE>` 的二维码与 6 位配对码（`XXX-XXX`，有效期 `10m`）。任意已登录用户可在手机或网页浏览器中批准配对（`/rest/onzoku/devicePair/approve` 或 **Settings → Server & Account → Pair a TV / Device**），系统会为其签发一枚遵循最小权限原则的个人 API 密钥（默认作用域：`browse,stream,playlists,scrobble`）并一次性下发给等待中的设备。
 
 ### 用户邀请与密码重置链接
 
@@ -94,7 +108,7 @@ Onzoku 支持多种标准与扩展 OpenSubsonic 认证方式：
 
 - **多工作线程批量扫描：** 可通过 `ONZOKU_SCAN_WORKERS` 与 `ONZOKU_SCAN_BATCH` 调节并发与批大小。
 - **定时扫描：** 通过 `ONZOKU_SCAN_INTERVAL`（秒）或实时 `scanInterval`（如 `1h`、`6h`）开启。
-- **实时监听：** 开启 `ONZOKU_WATCH=true`（或实时 `watchEnabled`）即可使用跨平台 `fsnotify` 监听媒体库目录变更，并支持可配置的防抖窗口（`ONZOKU_WATCH_DEBOUNCE`，默认 `5s`）。
+- **实时目录级增量监听与脏专辑终结：** 开启 `ONZOKU_WATCH=true`（或实时 `watchEnabled`）即可使用跨平台 `fsnotify` 监听媒体库目录变更，并支持可配置的防抖窗口（`ONZOKU_WATCH_DEBOUNCE`，默认 `5s`）。监听扫描器仅针对发生变动的目录执行**目录级增量重扫**，并仅对受影响的**脏专辑（dirty albums）**重新汇总封面、时长、曲目数与元数据，大幅降低大型媒体库的磁盘 I/O 与扫描耗时。
 - **EBU R128 ReplayGain：** 当 `ONZOKU_COMPUTE_REPLAYGAIN=true`（默认开启）时，对缺少 ReplayGain 标签的曲目自动调用 FFmpeg 计算响度。
 
 ### 多艺人 `"; "` 分隔格式化与冠词忽略排序
@@ -119,9 +133,9 @@ Onzoku 在媒体库扫描时自动提取曲目与有声书章节并存入 `media
 - **`.m4b` 有声书：** 自动调用 `ffprobe -show_chapters` 探测 `.m4b` 文件（若系统中缺少 `ffprobe` 则优雅跳过）并持久化内嵌章节标记（`source: "embedded"`）。
 - 客户端可通过 `GET /rest/onzokuGetChapters`（或 `/api/tracks/chapters`）携带 `?id=<trackId>`（或 `?trackId=...`）获取章节列表。
 
-### 按用户共享播放列表与自定义封面/头像
+### 协作播放列表、共享智能播放列表与自定义封面/头像
 
-- **按用户共享播放列表：** 播放列表所有者（或管理员）可通过 `/rest/onzokuPlaylistAccess`（`/api/playlists/access`）将私密播放列表授权给指定用户名，而无需将其全局公开。
+- **协作播放列表（`viewer` / `editor` 角色）与共享智能播放列表：** 播放列表所有者（或管理员）可通过 `/rest/onzokuPlaylistAccess`（`/api/playlists/access`）为私密播放列表配置按用户访问权限，并可为每位协作者指定 **`viewer`**（只读）或 **`editor`**（可编辑曲目列表与提交防冲突补丁）角色；智能播放列表也支持向指定用户定向共享。
 - **自定义封面与头像：** 有权限的用户可为专辑、艺人、播放列表上传或清除自定义 JPEG/PNG/WebP 封面（`/rest/onzokuSetCoverArt`、`/rest/onzokuDeleteCoverArt`、`/api/coverArt`；最大 10 MiB），也可上传或清除个人头像（`/rest/onzokuSetAvatar`、`/rest/onzokuDeleteAvatar`、`/api/avatar`；最大 5 MiB）。
 
 ### 绝对地址 `artistImageUrl` 解析

@@ -10,7 +10,9 @@
 
 多架构镜像（`linux/amd64` 与 `linux/arm64`）发布于 `ghcr.io/pulsar-dt/onzoku:latest`。运行时镜像默认包含：
 
-- 支持 SQLite FTS5 并**内置 Kikite Web SPA** 的静态 Onzoku Go 二进制文件（`v0.0.93`，每当 Kikite Web 发布新版本时，CI 会通过 `kikite-web-updated` 调度自动同步并重新构建）
+- 支持 SQLite FTS5 并**内置 Kikite Web SPA** 的静态 Onzoku Go 二进制文件（`v0.0.93`，每当 Kikite Web 发布新版本时，CI 会通过 `kikite-web-updated` 调度自动同步并重新构建；Web 静态资源支持智能缓存控制与 `.br`/`.gz` 预压缩附属文件协商）
+- 内置 Docker **`HEALTHCHECK`**（每 30 秒探测 `http://127.0.0.1:${ONZOKU_PORT:-4100}/healthz`，启动宽限期 `15s`）
+- 官方 GitHub Releases 同时提供预编译静态二进制文件 `onzoku-linux-amd64` 与 `onzoku-linux-arm64`
 - `ffmpeg` 与 `ffprobe`（音频转码、HLS 自适应流媒体、EBU R128 ReplayGain、`.m4b` 有声书章节、声学分析器）
 - `mpv`（服务端点唱机 Jukebox 模式）
 - `python3`、`chromaprint`（`fpcalc`）以及预构建的 **Beets + AcoustID 虚拟环境**（`/opt/tagger-venv`，通过 `ONZOKU_TAGGER_PYTHON=/opt/tagger-venv/bin/python` 自动接入）
@@ -146,15 +148,14 @@ CGO_ENABLED=1 go build -tags "sqlite_fts5 embed_web" -o dist/onzoku ./cmd/main
 
 ## 首次启动管理员设置与内置 Kikite Web 应用
 
-Onzoku 启动完成后：
+Onzoku 移除了不安全的固定默认密码，采用**安全首次启动引导**机制：
 
-1. 在浏览器中打开 **`http://localhost:4100/`** 访问内置的 **Kikite Web 应用**（其中集成了完整的 **Server Admin** 服务器管理面板 —— Onzoku 没有独立的 `/admin/` HTML 页面）。
-2. 使用默认初始化管理员账号登录：
-   - **用户名：** `admin`
-   - **密码：** `password`
-3. **立即修改密码**（也可在自助账号设置或 **Settings → Server admin → Users** 中重命名管理员用户名）。
-4. 前往 **Settings → Server admin → Libraries** 检查你的音乐文件夹并启动首次媒体库扫描。
-5. 前往 **Settings → Server admin → Settings** 配置实时服务器设置（文件监听、定时扫描间隔、ReplayGain、上传、联邦与公网 URL）。
+1. **预设初始管理员凭据（推荐用于自动化 / Docker Compose）：** 在首次启动前设置 `ONZOKU_ADMIN_USER`（默认 `admin`）与 `ONZOKU_ADMIN_PASSWORD`。
+2. **一次性随机密码（未设置 `ONZOKU_ADMIN_PASSWORD` 时）：** 当数据库为空且未提供 `ONZOKU_ADMIN_PASSWORD` 时，Onzoku 会自动生成一个加密安全的**一次性随机密码**并输出到启动日志中（可通过 `docker compose logs onzoku` 查看）。
+3. 在浏览器中打开 **`http://localhost:4100/`** 访问内置的 **Kikite Web 应用**（其中集成了完整的 **Server Admin** 服务器管理面板 —— Onzoku 没有独立的 `/admin/` HTML 页面）。内置 Web 服务自动区分 `index.html`/服务工作线程（不缓存）与带哈希的静态资源（长效不可变缓存），并在客户端支持时优先返回预压缩的 `.br`（Brotli）或 `.gz`（Gzip）附属文件。
+4. 使用上述管理员账号登录，登录后可在自助账号设置或 **Settings → Server admin → Users** 中修改密码或重命名用户名。
+5. 前往 **Settings → Server admin → Libraries** 检查你的音乐文件夹并启动首次媒体库扫描。
+6. 前往 **Settings → Server admin → Settings** 配置实时服务器设置（文件监听、定时扫描间隔、ReplayGain、上传、联邦与公网 URL）。
 
 OpenSubsonic API 位于 `http://localhost:4100/rest/`，可供 Kikite（桌面、移动、TV、车载、Web）及第三方客户端（Symfonium、Feishin、Tempo、Amperfy 等）连接。对于 Android TV / Google TV / Fire TV 客户端，可通过 **TV 二维码设备配对**轻松登录（扫描电视屏幕上的二维码，或在 **Settings → Server & Account → Pair a TV / Device** 中输入 6 位配对码）。
 
@@ -188,7 +189,7 @@ music.example.com {
 
 ### Nginx 示例
 
-需为 Server-Sent Events（`/rest/onzoku/sessions/events`、`/rest/onzoku/sessions/guest/events`）关闭代理缓冲，并放宽上传请求体大小限制：
+需为 Server-Sent Events（`/rest/onzoku/events`、`/rest/onzoku/sessions/events`、`/rest/onzoku/sessions/guest/events`）关闭代理缓冲，并放宽上传请求体大小限制：
 
 ```nginx
 server {

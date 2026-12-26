@@ -53,14 +53,17 @@ Users with `PermUpload` can upload single files, multi-file batches, folder tree
 - Re-uploading an existing track deduplicates by exact path → ISRC → MusicBrainz Recording/Track ID → `(directory, disc, trackNumber)` so track IDs, stats, and playlists stay intact.
 - When auto-tagging is enabled, uploaded audio files are staged and clustered into album/release groups and loose singletons per batch (`30m` TTL) for visual review before moving into the library.
 
-### Picard-Style AcoustID + MusicBrainz Tagger
+### Picard-Grade 3-Tier AcoustID + MusicBrainz Tagger
 
 The official Docker image ships with `python3`, `chromaprint` (`fpcalc`), and a pre-built **Beets + AcoustID venv** at `/opt/tagger-venv` (configured via `ONZOKU_TAGGER_PYTHON=/opt/tagger-venv/bin/python`). On bare-metal installs, an admin can install or manage the venv from **Kikite → Settings → Server admin → Tagger** (`/rest/onzoku/tagger/install`).
 
 #### Key Capabilities
 
 - **Picard-style album clustering (`internal/tagger/cluster.go`):** Automatically groups uploaded or library-enqueued tracks into release clusters and loose singletons using embedded tags (`MBReleaseID`, album/albumArtist/compilation) alongside directory and filename heuristics (track number prefixes, CJK slashes, dash splits, and noise suffix stripping).
-- **AcoustID + MusicBrainz identification:** Fingerprints tracks via `chromaprint` (`fpcalc`) and queries AcoustID (`useAcoustID`, built-in or custom `acoustIDKey`, `0.50` minimum score) combined with rate-limited MusicBrainz WS/2 (`1.05s` pacing) and Beets autotagger matching, filtering out low-confidence matches.
+- **Picard-grade 3-tier matching engine:**
+  - **Tier-1 exact identifiers:** Prioritizes embedded ISRC, barcode, and MusicBrainz IDs (Recording/Release/Release-Group MBIDs) before falling back to fuzzy scoring.
+  - **Tier-2 & Tier-3 multi-token & acoustic discriminators:** Combines multi-token title/artist/album similarity with **`(Live)` / `(Remix)` / `(Instrumental)` qualifier separation**, **gross length contradiction** and **artist/album contradiction** discriminators, **`Album > EP > Single`** release-type preference, and **Various Artists / compilation / bootleg penalties**.
+  - **40-recording AcoustID expansion & album-targeted MusicBrainz fallback:** Fingerprints tracks via `chromaprint` (`fpcalc`) and queries AcoustID (`useAcoustID`, expanding up to 40 recordings per lookup) combined with rate-limited MusicBrainz WS/2 (`1.05s` pacing), album-targeted MusicBrainz fallback queries, and Beets autotagger matching, filtering out low-confidence matches.
 - **Interactive candidates & per-track diffs:** Every returned candidate includes `dataSource`, `album`, `artist`, `year`, `country`, `media`, `label`, `trackCount`, `confidence`, `distance`, `coverUrl`, and **per-track before/after diffs** (`sourcePath`, `before`, `after`, `destPath`, `distance`).
 - **Interactive search, re-identify & split singles:**
   - `POST /rest/onzoku/tagger/reidentify` (also `/api/tagger/reidentify`) — Re-runs identification on a queue item, or passes `splitSingles: true` to split an album cluster into individual singleton queue items.
@@ -111,6 +114,8 @@ When Sonic is enabled or at least one track has been analyzed (`analyzed > 0`), 
 
 - `/rest/getSonicSimilarTracks.view` — Acoustically similar tracks around an anchor song (`id`, `count` default `10`, max `500`).
 - `/rest/findSonicPath.view` — Smooth acoustic transition playlist between two tracks (`startSongId`, `endSongId`, `count` default `25`, max `100`).
+- `GET/POST /rest/onzoku/sonic/radio` — **Acoustic Descriptor Radio** generating stations from named vibe presets (`chill`, `energetic`, `focus`, `workout`, `late-night`, `upbeat`, `melancholy`) and/or explicit acoustic descriptor ranges (energy, mood, brightness, BPM, etc.).
+- `GET/POST /rest/onzoku/sonic/mix` — **Multi-Seed Centroid Sonic Mixes** blending multiple seed tracks/artists into a unified acoustic centroid with **Rocchio negative repulsion** (steering away from negative seeds) plus **recency** and **low-rating** negative feedback.
 - `/rest/getSimilarSongs.view` / `getSimilarSongs2.view` — Track queries prioritize `CorpusCache` sonic neighbors corroborated by ListenBrainz Labs `similar-recordings` (with metadata/genre fallback); artist-ID queries blend the artist's own tracks with MMR-diversified artist-centroid sonic neighbors.
 - `/rest/getArtistInfo.view` / `getArtistInfo2.view` — Populates `similarArtist` using artist acoustic centroids before stored MusicBrainz/metadata similar artists.
 - `/rest/onzoku/getQuickPicks` — Sonic-informed Quick Picks on the home screen.

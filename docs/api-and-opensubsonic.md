@@ -36,16 +36,19 @@ Onzoku reports the following extensions via `/rest/getOpenSubsonicExtensions.vie
 - **M3U Auto-Sync, `.cue` & `.m4b` Chapters:** Library scans automatically sync `.m3u`/`.m3u8` playlists in music folders and extract chapters from `.cue` sheets and `.m4b` audiobooks (`ffprobe`), served via `/rest/onzokuGetChapters` (`/api/tracks/chapters`).
 - **Ignored Leading `"The "` Article Sorting:** `getIndexes.view` and `getArtists.view` sort and index artists ignoring a leading `"The "`.
 - **Absolute `artistImageUrl`:** Always resolves to a full `http(s)://...` URL across `getArtists`, `getArtist`, `getArtistInfo`, `getArtistInfo2` (including `similarArtist`), `search`/`search2`/`search3`, and `getStarred`/`getStarred2`.
-- **Smart Playlists, Live Preview & M3U8:** Dynamic rule-based playlists (including nested AND/OR rule groups) created via `/rest/onzoku/smartPlaylist` (and previewed via `/rest/onzoku/smartPlaylist/preview`) are seamlessly exposed through standard `getPlaylists.view` and `getPlaylist.view`, and playlists can be exported/imported via `.m3u8`.
-- **Public Share & Cover endpoints:** `/share/<id>`, `/rest/getShare.view`, `/rest/shareStream.view`, `/rest/shareLyrics.view`, and `/rest/publicCover.view`.
+- **Smart Playlists, Freeze & Collaborative Editing:** Dynamic rule-based playlists (supporting nested AND/OR rule groups, `mood` tag + sonic filters, `between`/`notBetween` range operators, `maxPerArtist` caps, and expanded sort modes) created via `/rest/onzoku/smartPlaylist`, previewed via `/rest/onzoku/smartPlaylist/preview`, and frozen into static playlists via `/rest/onzoku/smartPlaylist/freeze` are seamlessly exposed through standard `getPlaylists.view` and `getPlaylist.view`. Private standard and smart playlists can be shared per-user with `viewer`/`editor` roles (`/rest/onzokuPlaylistAccess`), edited conflict-safely via `POST /rest/onzoku/playlists/patch`, and exported/imported via `.m3u8`.
+- **Indexed Trigram Search & Cover Art Fast-Path:** `search2`/`search3` leverage indexed trigram matching (SQLite FTS5 `trigram` and PostgreSQL `pg_trgm`/`simple`/`unaccent`), track list queries omit heavy lyrics BLOBs, and `getCoverArt.view` serves cached artwork via a zero-DB disk fast-path with `ETag`/`If-None-Match` (`304 Not Modified`) and bounded decode/resize concurrency.
+- **Public Share & OpenGraph/Twitter Cards:** `/share/<id>` renders server-side **OpenGraph** (`og:*`) and **Twitter Card** (`twitter:*`) metadata for rich link previews alongside `/rest/getShare.view`, `/rest/shareStream.view`, `/rest/shareLyrics.view`, and `/rest/publicCover.view`.
 
 ---
 
 ## Custom `/rest/onzoku/*` Extension Overview
 
-### Account, Preferences, Pairing & API Keys (Per-User)
+### Account, Auth, Events, Pairing & API Keys (Per-User)
 
-- `/rest/onzoku/apiKey` — `action=create|list|revoke|delete` personal API keys (admins can view/manage all users).
+- `POST /rest/onzoku/auth/login` & `POST /rest/onzoku/auth/logout` (aliases `/api/auth/login`, `/api/auth/logout`) — Establish or revoke signed **`HttpOnly` session cookies**. All authenticated endpoints also accept **`Authorization: Bearer <apiKey>`**.
+- `/rest/onzoku/apiKey` — `action=create|list|revoke|delete` personal API keys with least-privilege **scopes** (`*`, `browse`, `stream`, `playlists`, `scrobble`, `upload`, `tagger`, `admin`), non-secret key prefix, and throttled `lastUsedAt`/`lastUsedIp` telemetry (admins can view/manage all users).
+- `GET /rest/onzoku/events` — Unified per-user real-time **Server-Sent Events (SSE)** stream with `Last-Event-ID` replay for live client sync across devices.
 - **TV / Device QR Pairing:**
   - `POST /rest/onzoku/devicePair/start` (unauthenticated, rate-limited `20/min`) — Starts a `10m` pairing session for `deviceName` (default `"Kikite TV"`) and returns `code` (`XXX-XXX`), `pollToken`, `expiresAt` (Unix ms), and `approveUrl` (`/pair/<CODE>`).
   - `GET /rest/onzoku/devicePair/poll` (unauthenticated, rate-limited `120/min`) — Polls `?pollToken=...`, returning `status: "pending" | "expired" | "approved"` (delivering `username`, `apiKey`, `label`, and `serverName` once before deleting the session).
@@ -56,10 +59,15 @@ Onzoku reports the following extensions via `/rest/getOpenSubsonicExtensions.vie
 - `/rest/onzoku/uploadLibrary` — `status|share|unshare` owned upload library visibility.
 - `/rest/onzoku/stats` — Personal listening statistics (`7d`, `30d`, `90d`, `365d`, `all`).
 - `/rest/onzoku/getQuickPicks` — Personalized quick picks.
-- `/rest/onzoku/smartPlaylist` — Create, edit, and evaluate dynamic rule-based playlists (`PermPlaylist`).
+- `/rest/onzoku/smartPlaylist` — Create, edit, and evaluate dynamic rule-based playlists (`PermPlaylist`), supporting nested groups, `mood` tag + sonic filters, `between`/`notBetween` range operators, `maxPerArtist`, and extra sort modes.
 - `/rest/onzoku/smartPlaylist/preview` — Evaluate draft smart playlist rules (including nested groups) and return `totalCount` + `sampleTracks` (`PermPlaylist`).
+- `POST /rest/onzoku/smartPlaylist/freeze` — Materialize a smart playlist into a static playlist snapshot (`PermPlaylist`).
+- `POST /rest/onzoku/playlists/patch` — Conflict-safe, ID-based incremental playlist mutations returning `409 Conflict` rebase metadata on concurrent edits (`PermPlaylist`).
 - `/rest/onzoku/playlist/export.m3u8` & `/rest/onzoku/playlist/import.m3u8` — Export standard or `smart:<id>` playlists as `.m3u8` and import M3U/M3U8 playlists in `replace` or `append` mode (`PermPlaylist`).
-- `/rest/onzokuPlaylistAccess` (and `/api/playlists/access`) — View or manage per-user sharing (`allowedUser`) on private playlists without making them globally public (owner or admin mutates).
+- `/rest/onzokuPlaylistAccess` (and `/api/playlists/access`) — View or manage per-user sharing (`allowedUser`) with `viewer` / `editor` roles on private standard and smart playlists without making them globally public (owner or admin mutates).
+- **Podcasts (`PermPodcast`):**
+  - `/rest/onzoku/podcasts/channel/config` — Configure per-channel auto-download and `keepLatest` retention pruning.
+  - `/rest/onzoku/podcasts/opml/export` & `/rest/onzoku/podcasts/opml/import` — Export and import podcast subscriptions in OPML 2.0 format.
 - `/rest/onzokuGetChapters` (and `/api/tracks/chapters`) — Retrieve `.cue` sheet and `.m4b` embedded audiobook chapters (`?id=<trackId>` or `?trackId=...`).
 - `/rest/onzokuSetCoverArt`, `/rest/onzokuDeleteCoverArt` (and `/api/coverArt`) — Upload or clear custom JPEG/PNG/WebP cover art (up to 10 MiB) for albums, artists, and playlists.
 - `/rest/onzokuSetAvatar`, `/rest/onzokuDeleteAvatar` (and `/api/avatar`) — Upload or clear custom user avatars (up to 5 MiB).
@@ -76,7 +84,7 @@ Onzoku reports the following extensions via `/rest/getOpenSubsonicExtensions.vie
 
 - **Discord Gateway Presence:** `/rest/onzoku/user/discord-presence` (alias `/rest/onzoku/discordPresence`), `/rest/onzoku/discordPresence/qr/{start,status,cancel}`.
 - **Outbound Webhooks (`PermAdmin`):** `/rest/onzokuWebhooks`, `/rest/onzokuWebhookTest`, and RESTful `/api/admin/webhooks[/{id}[/test]]` — HMAC-SHA256 signed webhook CRUD and synchronous test deliveries.
-- **Integrations & ListenBrainz:** `/rest/onzoku/integrations`, `/rest/onzoku/integrations/listenBrainz/{link,unlink,sync}`.
+- **Integrations, ListenBrainz & Multi-Target Scrobbling:** `/rest/onzoku/integrations`, `/rest/onzoku/integrations/listenBrainz/{link,unlink,sync}`, and `/rest/onzoku/integrations/scrobbleTargets[/{id}[/test]]` (multi-target ListenBrainz-compatible scrobbling for Maloja, Koito, self-hosted ListenBrainz, etc.).
 - **MusicBrainz enrichment (per-library):** `/rest/onzoku/integrations/musicBrainz/{artistInfo,albumInfo}`.
 
 ### Lyrics, Tagging, Beets & Sonic
@@ -86,13 +94,14 @@ Onzoku reports the following extensions via `/rest/getOpenSubsonicExtensions.vie
 - **Direct tag editor (per-library):** `/rest/onzoku/tags/{song,album,artist}`.
 - **Picard-style AcoustID + MusicBrainz tagger (per-library):** `/rest/onzoku/tagger/{status,queue,identify,reidentify,search,attach,apply,skip,delete,enqueue-library}` (interactive endpoints also exposed at `/api/tagger/{reidentify,search,attach}` and `/api/tagger/queue/{reidentify,search,attach}`).
 - **Tagger admin (`PermAdmin`):** `/rest/onzoku/tagger/{install,uninstall,config,previewPath}`.
-- **Sonic Analyzer (per-library):** `/rest/onzoku/sonic/{status,analyze}`, plus `/rest/getSonicSimilarTracks.view` and `/rest/findSonicPath.view`.
+- **Sonic Analyzer, Radio & Mixes (per-library):** `/rest/onzoku/sonic/{status,analyze}`, `GET/POST /rest/onzoku/sonic/radio` (Acoustic Descriptor Radio with vibe presets `chill`/`energetic`/`focus`/`workout`/`late-night`/`upbeat`/`melancholy` & descriptor ranges), `GET/POST /rest/onzoku/sonic/mix` (Multi-Seed Centroid Sonic Mixes with Rocchio negative repulsion + recency & low-rating feedback), plus `/rest/getSonicSimilarTracks.view` and `/rest/findSonicPath.view`.
 - **Sonic admin (`PermAdmin`):** `/rest/onzoku/sonic/{install,uninstall,config,stop}` (supports `autoAnalyze`).
 
 ### Operational & Server Administration Endpoints
 
 - `GET /healthz`, `GET /readyz`, `GET /metrics` — Unauthenticated liveness, DB read/write readiness, and Prometheus metrics (including Otter caches, HTTP request counters & latency histogram, DB write/read pool stats, scrobble outbox, transcode cache, and Sonic `CorpusCache`).
 - `POST /rest/onzokuAdminBackup` (and `/api/admin/backup`, `PermAdmin`) — Hot SQLite database snapshot streamed via `VACUUM INTO` (`application/x-sqlite3`; PostgreSQL deployments use `pg_dump`).
+- `POST /rest/onzoku/admin/backup/bundle` (and `/api/admin/backup/bundle`, `PermAdmin`) — Master-key-aware verified `.tar.gz` backup bundle containing the database snapshot, runtime settings, and `manifest.json` SHA-256 checksums (verified/restored offline via `onzoku restore <bundle.tar.gz> [--verify-only]`).
 - `GET /rest/onzokuLibraryHealth` (and `/api/admin/libraryHealth`, `PermAdmin`, `?limit=1..500`) — Library Health Audit reporting missing files, duplicate groups, missing cover art, missing ReplayGain, missing sonic embeddings, and incomplete essential tags.
 - `/rest/onzoku/server` (`PermAdmin`) — Server health, version, and runtime info.
 - `/rest/onzoku/settings` — Read/update live runtime settings (`server_settings.json`).

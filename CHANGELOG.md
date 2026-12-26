@@ -6,6 +6,36 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-26
+
+### Security
+- **Secure First-Boot Admin Bootstrap:** Removed the hardcoded `admin`/`password` default credentials. Administrators can now configure `ONZOKU_ADMIN_USER` and `ONZOKU_ADMIN_PASSWORD` on first boot; when `ONZOKU_ADMIN_PASSWORD` is unset, Onzoku generates a cryptographically random one-time bootstrap password and logs it once at startup.
+- **Bearer Header Auth & Signed `HttpOnly` Session Cookies:** Added `Authorization: Bearer <apiKey>` header authentication and signed `HttpOnly` session cookies via `/rest/onzoku/auth/login` and `/rest/onzoku/auth/logout` (with strict base64 decoding to prevent padding-bit malleability).
+- **Scoped, Least-Privilege API Keys:** Added granular API key scopes (`*`, `browse`, `stream`, `playlists`, `scrobble`, `upload`, `tagger`, `admin`) alongside non-secret key prefixes and throttled `lastUsedAt`/`lastUsedIp` telemetry.
+
+### Added
+- **Request Correlation & Panic Recovery:** Added `X-Request-Id` / `traceparent` request correlation middleware and panic-recovery middleware across HTTP handlers.
+- **Log Rotation & Structured JSON Logging:** Added built-in size-based log file rotation (`ONZOKU_LOG_MAX_SIZE_MB`, `ONZOKU_LOG_MAX_BACKUPS`) and optional structured JSON logging (`ONZOKU_LOG_FORMAT=json`).
+- **Verified `.tar.gz` Backup Bundles & `onzoku restore` CLI:** Added `POST /rest/onzoku/admin/backup/bundle` (`/api/admin/backup/bundle`) to export master-key-aware `.tar.gz` bundles with `manifest.json` SHA-256 checksums, plus the `onzoku restore <bundle.tar.gz> [--verify-only] [--data-dir <dir>] [--master-key <key>] [--allow-key-mismatch]` CLI command.
+- **SQLite Pre-Migration Snapshots & Self-Healing Maintenance:** Added automatic pre-migration `VACUUM INTO` safety snapshots and self-healing WAL/integrity maintenance for SQLite deployments.
+- **Acoustic Descriptor Radio & Multi-Seed Sonic Mixes:** Added `/rest/onzoku/sonic/radio` (with named vibe presets `chill`, `energetic`, `focus`, `workout`, `late-night`, `upbeat`, `melancholy` and descriptor ranges) and `/rest/onzoku/sonic/mix` (multi-seed centroid mixes with Rocchio negative repulsion plus recency and low-rating negative feedback).
+- **Unified Per-User Real-Time SSE Event Stream:** Added `GET /rest/onzoku/events` with `Last-Event-ID` replay for real-time per-user updates across connected clients.
+- **Multi-Target ListenBrainz-Compatible Scrobbling:** Added `/rest/onzoku/integrations/scrobbleTargets` so users can scrobble simultaneously to multiple ListenBrainz-compatible endpoints (such as Maloja, Koito, or self-hosted ListenBrainz instances).
+- **Smart Playlist Enhancements & Freeze:** Added `mood` tag + sonic filtering, `between`/`notBetween` range operators, `maxPerArtist` diversity caps, additional sort modes, and **Freeze as Static Playlist** (`POST /rest/onzoku/smartPlaylist/freeze`).
+- **Collaborative Playlists & Conflict-Safe Patching:** Added `viewer`/`editor` roles and per-user shared smart playlists to `/rest/onzokuPlaylistAccess`, plus conflict-safe ID-based playlist patching (`POST /rest/onzoku/playlists/patch`) returning `409 Conflict` rebase metadata on concurrent edits.
+- **Podcast Auto-Download, Retention & OPML 2.0:** Added per-channel podcast auto-download and `keepLatest` retention pruning (`POST /rest/onzoku/podcasts/channel/config`), plus OPML 2.0 export/import (`/rest/onzoku/podcasts/opml/export`, `/rest/onzoku/podcasts/opml/import`).
+- **OpenGraph & Twitter Cards for Public Shares:** Added server-side OpenGraph and Twitter Card meta tags to `/share/<id>` public share pages.
+- **CI, Native `linux-arm64` Releases & Docker `HEALTHCHECK`:** Added push/PR CI workflows, native `onzoku-linux-arm64` release binaries alongside `onzoku-linux-amd64`, and a built-in Docker `HEALTHCHECK`.
+
+### Changed
+- **Picard-Grade 3-Tier Beets/Tagger Matching Overhaul:** Upgraded matching with Tier-1 ISRC/barcode/MBID identification, multi-token similarity, `(Live)`/`(Remix)`/`(Instrumental)` qualifier separation, gross length and artist/album contradiction discriminators, `Album > EP > Single` preference, Various Artists/compilation/bootleg penalties, 40-recording AcoustID expansion, and album-targeted MusicBrainz fallback.
+
+### Performance
+- **Directory-Scoped Realtime Watcher & Incremental Album Finalization:** Scoped `fsnotify` watcher rescans to affected directories with incremental dirty-album finalization instead of full-library rescans.
+- **Indexed Trigram Search:** Added indexed trigram search backed by SQLite FTS5 `trigram` and PostgreSQL `pg_trgm`/`simple`/`unaccent`.
+- **Zero-DB Cover Art Fast-Path & Lighter List Queries:** Added a zero-DB cover art cache fast-path with `ETag`/`If-None-Match` (`304 Not Modified`) and bounded decode/resize concurrency, and omitted lyrics BLOB columns from track list queries.
+- **Webclient Caching & Pre-Compressed Assets:** Added smart cache headers and pre-compressed `.br`/`.gz` sidecar serving for bundled webclient assets.
+
 ## [0.0.46] - 2026-12-19
 
 ### Added

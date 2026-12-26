@@ -4,8 +4,8 @@
 
 ## Reverse Proxy, SSE & Networking
 
-### Listen-Along updates stall or disconnect behind Nginx / reverse proxies
-Listen-Along uses long-lived **Server-Sent Events (SSE)** on `/rest/onzoku/sessions/events` and `/rest/onzoku/sessions/guest/events`. Onzoku automatically sends `Cache-Control: no-cache, no-transform`, `Content-Encoding: identity`, and `X-Accel-Buffering: no`, but if your reverse proxy buffers responses or uses a short read timeout, events can still stall:
+### Listen-Along or real-time event updates stall behind Nginx / reverse proxies
+Onzoku uses long-lived **Server-Sent Events (SSE)** on `/rest/onzoku/events` (unified per-user events with `Last-Event-ID` replay), `/rest/onzoku/sessions/events`, and `/rest/onzoku/sessions/guest/events`. Onzoku automatically sends `Cache-Control: no-cache, no-transform`, `Content-Encoding: identity`, and `X-Accel-Buffering: no`, but if your reverse proxy buffers responses or uses a short read timeout, events can still stall:
 - In **Nginx**, set `proxy_buffering off;`, `proxy_cache off;`, `proxy_http_version 1.1;`, and `proxy_read_timeout 3600s;`.
 - In **Caddy**, streaming works out of the box with `reverse_proxy`.
 - If you use **Cloudflare** or another CDN proxy in front of Onzoku, ensure long-lived HTTP streams and large upload bodies aren't terminated at 100s / 100 MB limits.
@@ -79,19 +79,25 @@ For SSRF protection, Onzoku blocks outbound webhook deliveries to private/RFC 19
 ## Backups, Health Audits & Recovery
 
 ### What should I back up?
-1. **Database:**
+1. **Verified Backup Bundle (SQLite — recommended):** Call `POST /rest/onzoku/admin/backup/bundle` (or `POST /api/admin/backup/bundle`) as an admin (`PermAdmin`) to download a master-key-aware `.tar.gz` archive containing the `VACUUM INTO` SQLite snapshot, runtime settings, and `manifest.json` SHA-256 checksums. Verify or restore it offline with:
+   ```bash
+   onzoku restore onzoku-backup.tar.gz --verify-only
+   onzoku restore onzoku-backup.tar.gz --data-dir ./data
+   ```
+2. **Raw Database Snapshot:**
    - **PostgreSQL:** `pg_dump -U onzoku onzoku > onzoku.sql`
-   - **SQLite (Hot Backup — recommended):** Call `POST /rest/onzokuAdminBackup` (or `POST /api/admin/backup`) as an admin (`PermAdmin`). Onzoku executes `VACUUM INTO` to stream a consistent `.db` snapshot without stopping the server. Alternatively, stop Onzoku or run `sqlite3 <data>/onzoku.db ".backup onzoku-backup.db"`.
-2. **Master Key:** Back up `<data>/master.key` (or record your `ONZOKU_MASTER_KEY`). Without it, AES-GCM encrypted user passwords and Discord/ListenBrainz tokens cannot be decrypted after restoring to a new host.
-3. **Runtime Settings:** Back up `<data>/server_settings.json` (and `config.json` if used).
-4. **Music Files & Sidecars:** Your `/music` directory (including `.lrc` sidecars and `Uploads/`).
+   - **SQLite (Hot Backup):** Call `POST /rest/onzokuAdminBackup` (or `POST /api/admin/backup`) as an admin (`PermAdmin`) to stream a consistent `VACUUM INTO` `.db` snapshot without stopping the server. Note that SQLite deployments also automatically create pre-migration `VACUUM INTO` safety snapshots and run self-healing WAL/integrity maintenance.
+3. **Master Key:** Back up `<data>/master.key` (or record your `ONZOKU_MASTER_KEY`). Without it, AES-GCM encrypted user passwords and Discord/ListenBrainz tokens cannot be decrypted after restoring to a new host.
+4. **Runtime Settings:** Back up `<data>/server_settings.json` (and `config.json` if used).
+5. **Music Files & Sidecars:** Your `/music` directory (including `.lrc` sidecars and `Uploads/`).
 
 *(Caches in `<data>/transcode`, `<data>/covers`, and `<data>/lyrics` do not need to be backed up and will rebuild automatically.)*
 
 ### Auditing Library Health
 Admins can inspect library quality at any time via `GET /rest/onzokuLibraryHealth` (or `GET /api/admin/libraryHealth`, `?limit=100`), which reports missing files on disk, duplicate track groups, tracks missing cover art, missing ReplayGain tags, missing Sonic embeddings, and incomplete essential metadata.
 
-### Checking Server Logs
+### Checking Server Logs & Request Tracing
 - View live logs in **Kikite → Settings → Server admin → Logs** (`/rest/onzoku/logs`).
-- Download full logs via `/rest/onzoku/logs/download` or inspect `<data>/logs/onzoku.log`.
+- Download full logs via `/rest/onzoku/logs/download` or inspect `<data>/logs/onzoku.log` (automatically rotated via `ONZOKU_LOG_MAX_SIZE_MB` / `ONZOKU_LOG_MAX_BACKUPS`; set `ONZOKU_LOG_FORMAT=json` for structured JSON logs).
+- Correlate individual HTTP requests across proxies and server logs using the `X-Request-Id` or W3C `traceparent` header.
 - Temporarily raise verbosity to `debug` live in **Server Admin → Settings** (no restart required).

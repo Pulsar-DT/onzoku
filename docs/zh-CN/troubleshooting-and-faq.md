@@ -6,8 +6,8 @@
 
 ## 反向代理、SSE 与网络
 
-### 在 Nginx / 反向代理后，一起听状态卡住或频繁断开
-一起听通过 `/rest/onzoku/sessions/events` 与 `/rest/onzoku/sessions/guest/events` 使用长连接 **Server-Sent Events（SSE）**。虽然 Onzoku 会自动发送 `Cache-Control: no-cache, no-transform`、`Content-Encoding: identity` 与 `X-Accel-Buffering: no`，但如果反向代理仍然缓冲响应或读取超时过短，实时事件仍可能卡顿或断流：
+### 在 Nginx / 反向代理后，实时同步或一起听状态卡住、频繁断开
+按用户实时事件流（`/rest/onzoku/events`）与一起听会话（`/rest/onzoku/sessions/events`、`/rest/onzoku/sessions/guest/events`）均使用长连接 **Server-Sent Events（SSE）**。虽然 Onzoku 会自动发送 `Cache-Control: no-cache, no-transform`、`Content-Encoding: identity` 与 `X-Accel-Buffering: no`，但如果反向代理仍然缓冲响应或读取超时过短，实时事件仍可能卡顿或断流：
 - 在 **Nginx** 中，请配置 `proxy_buffering off;`、`proxy_cache off;`、`proxy_http_version 1.1;` 与 `proxy_read_timeout 3600s;`。
 - 在 **Caddy** 中，标准 `reverse_proxy` 开箱即支持无缓冲流式传输。
 - 若在 Onzoku 前端使用了 **Cloudflare** 或其他 CDN 代理，请留意 100 秒连接超时与 100 MB 上传体积限制，避免长连接或大文件上传被中途截断。
@@ -80,20 +80,32 @@ mkdir -p ./onzoku_data && sudo chown -R 1000:1000 ./onzoku_data
 
 ## 备份、健康检查与恢复
 
-### 应该备份哪些数据？
-1. **数据库：**
+### 应该备份哪些数据与如何恢复？
+1. **完整可校验备份归档包（SQLite 推荐）：**
+   - 以管理员（`PermAdmin`）身份调用 `POST /rest/onzoku/admin/backup/bundle`（或 `POST /api/admin/backup/bundle`）。Onzoku 会自动打包一致性 SQLite `VACUUM INTO` 快照、`server_settings.json`、SHA-256 校验清单与主密钥指纹，输出单个 `.tar.gz` 归档包。
+   - **校验与恢复：** 使用内置的 `onzoku restore` CLI：
+     ```bash
+     # 先离线校验完整性、校验和与主密钥是否匹配
+     onzoku restore onzoku-backup.tar.gz --data-dir ./data --verify-only
+
+     # 停止服务器后执行恢复
+     onzoku restore onzoku-backup.tar.gz --data-dir ./data
+     ```
+2. **仅数据库备份：**
    - **PostgreSQL：** `pg_dump -U onzoku onzoku > onzoku.sql`
-   - **SQLite（热备份 —— 推荐）：** 以管理员（`PermAdmin`）身份调用 `POST /rest/onzokuAdminBackup`（或 `POST /api/admin/backup`）。Onzoku 会执行 `VACUUM INTO`，无需停服即可流式导出一致性的 `.db` 快照。也可先停止 Onzoku，或执行 `sqlite3 <data>/onzoku.db ".backup onzoku-backup.db"`。
-2. **主密钥（Master Key）：** 务必备份 `<data>/master.key`（或妥善保存 `ONZOKU_MASTER_KEY`）。缺少主密钥会导致恢复到新主机后，AES-GCM 加密的用户密码及 Discord/ListenBrainz Token 无法解密。
-3. **运行时配置文件：** 备份 `<data>/server_settings.json`（以及使用到的 `config.json`）。
-4. **音乐文件与附属文件：** 你的 `/music` 目录（包含 `.lrc` 附属文件与 `Uploads/`）。
+   - **SQLite（热备份）：** 调用 `POST /rest/onzokuAdminBackup`（或 `POST /api/admin/backup`）流式导出一致性 `.db` 快照。此外，Onzoku 在执行待处理的 SQLite Schema 迁移前会自动通过 `VACUUM INTO` 生成迁移前安全快照，并定期执行 WAL 检查点维护。
+3. **主密钥（Master Key）：** 务必单独妥善备份 `<data>/master.key`（或保存 `ONZOKU_MASTER_KEY`）。缺少主密钥会导致恢复到新主机后，AES-GCM 加密的用户密码及 Discord / ListenBrainz 集成 Token 无法解密。
+4. **运行时配置文件：** 备份 `<data>/server_settings.json`（以及使用到的 `config.json`）。
+5. **音乐文件与附属文件：** 你的 `/music` 目录（包含 `.lrc` 附属文件与 `Uploads/`）。
 
 *（`<data>/transcode`、`<data>/covers` 与 `<data>/lyrics` 中的缓存无需备份，系统会自动重建。）*
 
 ### 执行媒体库健康检查
 管理员可随时调用 `GET /rest/onzokuLibraryHealth`（或 `GET /api/admin/libraryHealth`，`?limit=100`）审计媒体库质量，报告磁盘缺失文件、重复曲目组、缺失封面、缺失 ReplayGain 标签、缺失声学向量以及基础元数据不完整的曲目。
 
-### 查看服务器日志
+### 查看服务器日志、按体积轮转与请求追踪
 - 在 **Kikite → Settings → Server admin → Logs**（`/rest/onzoku/logs`）实时查看日志。
 - 通过 `/rest/onzoku/logs/download` 下载完整日志，或直接查阅 `<data>/logs/onzoku.log`。
+- 支持按体积自动轮转（`ONZOKU_LOG_MAX_SIZE_MB`，默认 `25` MiB；`ONZOKU_LOG_MAX_BACKUPS`，默认保留 `5` 个备份文件）以及结构化 JSON 日志格式（`ONZOKU_LOG_FORMAT=json`）。
+- 所有 HTTP 请求均自动附带并透传 `X-Request-Id` 与 W3C `traceparent` 请求头，并记录到日志中便于端到端追踪；未捕获的处理器 panic 会由全局恢复中间件安全拦截并记录堆栈。
 - 可在 **Server Admin → Settings** 中在线临时将日志级别调整为 `debug`（无需重启）。

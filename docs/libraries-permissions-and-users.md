@@ -48,7 +48,8 @@ Onzoku intentionally avoids requiring `PermAdmin` for personal workflows or libr
   - **Discord Gateway Presence & QR login:** `/rest/onzoku/user/discord-presence`, `/rest/onzoku/discordPresence/*`.
   - **Lyrics provider rankings:** `/rest/getLyricProviders` and `/rest/setLyricProviders` (including `lrc.red` AI-lyrics opt-in/out).
   - **ListenBrainz & scrobble portability:** Link/unlink token and trigger personal play history sync (`/rest/onzoku/integrations/listenBrainz/*`), plus export/import your own scrobbles in JSON or CSV (`/rest/onzokuExportScrobbles`, `/rest/onzokuImportScrobbles`).
-  - **Per-user shared playlists:** Share private playlists with specific users without making them public (`/rest/onzokuPlaylistAccess`, `/api/playlists/access`, mutable by playlist owner or admin).
+  - **Collaborative & per-user shared playlists:** Share private playlists (including smart playlists) with specific users using `viewer` or `editor` roles (`/rest/onzokuPlaylistAccess`, `/api/playlists/access`, mutable by playlist owner or admin), and apply conflict-safe collaborative edits via `POST /rest/onzoku/playlists/patch` (ID-based operations with `409 Conflict` rebase metadata).
+  - **Multi-target ListenBrainz-compatible scrobbling:** Configure additional ListenBrainz-compatible scrobble targets (e.g. Maloja, Koito, self-hosted ListenBrainz) per user via `/rest/onzoku/integrations/scrobbleTargets`.
 - **Per-Library Scoped (any authenticated user, authorized against caller's accessible libraries):**
   - **Library scanning:** Trigger scans on accessible libraries via `/rest/onzoku/scan` (while standard `startScan.view` remains `PermAdmin`).
   - **Picard-style AcoustID + MusicBrainz tagger:** `/rest/onzoku/tagger/{status,queue,identify,reidentify,search,attach,apply,skip,delete}` and `/rest/onzoku/tagger/enqueue-library`.
@@ -56,7 +57,7 @@ Onzoku intentionally avoids requiring `PermAdmin` for personal workflows or libr
   - **Sonic analysis:** Check status and run analysis for accessible libraries (`/rest/onzoku/sonic/{status,analyze}`).
   - **MusicBrainz enrichment:** Trigger artist/album enrichment with live progress scoped to accessible libraries (`/rest/onzoku/integrations/musicBrainz/{artistInfo,albumInfo}`).
 - **Server Admin Only (`PermAdmin`):**
-  - Server-wide runtime configuration (`/rest/onzoku/settings`, `/rest/onzoku/server`), server logs (`/rest/onzoku/logs*`), hot SQLite backups (`/rest/onzokuAdminBackup`), Library Health Audit (`/rest/onzokuLibraryHealth`), background lyrics prefetch (`/rest/onzokuLyricsPrefetch*`), outbound webhooks (`/rest/onzokuWebhooks`, `/rest/onzokuWebhookTest`), and library root CRUD (`/rest/onzoku/library`).
+  - Server-wide runtime configuration (`/rest/onzoku/settings`, `/rest/onzoku/server`), server logs (`/rest/onzoku/logs*`), hot SQLite backups & verified `.tar.gz` backup bundles (`/rest/onzokuAdminBackup`, `/rest/onzoku/admin/backup/bundle`), Library Health Audit (`/rest/onzokuLibraryHealth`), background lyrics prefetch (`/rest/onzokuLyricsPrefetch*`), outbound webhooks (`/rest/onzokuWebhooks`, `/rest/onzokuWebhookTest`), and library root CRUD (`/rest/onzoku/library`).
   - User creation, deletion, role assignment, and one-time **invite / password-reset links** (`/rest/onzoku/admin/users/invite`, `/rest/onzoku/admin/users/reset-link`).
   - Transcode profile mutations (all users can read profiles; only admins can create/update/delete) and transcode cache stats/clearing.
   - Backend Python venv installation, uninstallation, and global config for the Beets/AcoustID tagger (`/rest/onzoku/tagger/{install,uninstall,config,previewPath}`) and the Sonic Analyzer (`/rest/onzoku/sonic/{install,uninstall,config,stop}`).
@@ -65,14 +66,29 @@ Onzoku intentionally avoids requiring `PermAdmin` for personal workflows or libr
 
 ## Personal API Keys & Authentication
 
-Onzoku supports standard OpenSubsonic authentication methods:
+Onzoku supports modern token/cookie auth alongside standard OpenSubsonic authentication methods:
 
-1. **Salted MD5 token (`u` + `t` + `s`)** — Standard Subsonic 1.13+ authentication.
-2. **OpenSubsonic API Key (`apiKeyAuthentication` v1)** — Pass `apiKey=<key>` in query/form parameters without exposing your account password.
-3. **Plaintext / hex-encoded password (`u` + `p`)** — Supported for legacy clients (always use HTTPS).
-4. **Reverse-Proxy Header Auth (SSO)** — When `ONZOKU_PROXY_AUTH_ENABLED=true` and the request arrives from `ONZOKU_TRUSTED_PROXIES` without an `Authorization` header, Onzoku authenticates the username supplied in `ONZOKU_PROXY_AUTH_HEADER` (default `Remote-User`) and can optionally auto-provision non-admin users (`ONZOKU_PROXY_AUTH_AUTO_CREATE=true`).
+1. **`Authorization: Bearer <apiKey>` header** — Recommended for API clients, scripts, and integrations so secrets stay out of URL query strings and access logs.
+2. **Signed `HttpOnly` session cookies** — Browser/SPA sessions established via `POST /rest/onzoku/auth/login` (`/api/auth/login`) and cleared via `POST /rest/onzoku/auth/logout` (`/api/auth/logout`).
+3. **OpenSubsonic API Key (`apiKeyAuthentication` v1)** — Pass `apiKey=<key>` in query/form parameters without exposing your account password.
+4. **Salted MD5 token (`u` + `t` + `s`)** — Standard Subsonic 1.13+ authentication.
+5. **Plaintext / hex-encoded password (`u` + `p`)** — Supported for legacy clients (always use HTTPS).
+6. **Reverse-Proxy Header Auth (SSO)** — When `ONZOKU_PROXY_AUTH_ENABLED=true` and the request arrives from `ONZOKU_TRUSTED_PROXIES` without an `Authorization` header, Onzoku authenticates the username supplied in `ONZOKU_PROXY_AUTH_HEADER` (default `Remote-User`) and can optionally auto-provision non-admin users (`ONZOKU_PROXY_AUTH_AUTO_CREATE=true`).
 
-Users can manage their own API keys in Kikite or via `/rest/onzoku/apiKey?action=create|list|revoke|delete`. Keys can have an optional expiration timestamp and are hashed before storage.
+### Scoped, Least-Privilege API Keys
+
+Users can manage their own API keys in Kikite or via `/rest/onzoku/apiKey?action=create|list|revoke|delete`. Keys are hashed before storage, expose a non-secret **key prefix** for identification, record throttled **`lastUsedAt`** and **`lastUsedIp`** usage telemetry, support optional expiration timestamps, and can be restricted to least-privilege **scopes**:
+
+| Scope | Grants Access To |
+|---|---|
+| `*` | Full access matching the user's account roles (default for backwards compatibility). |
+| `browse` | Library browsing, search, lyrics, chapters, cover art, and read-only metadata. |
+| `stream` | Audio streaming, transcoding, and HLS playback. |
+| `playlists` | Standard, smart, and collaborative playlist operations. |
+| `scrobble` | Playback reporting, starring, ratings, and scrobble endpoints. |
+| `upload` | Audio and archive uploads (`upload.view`). |
+| `tagger` | Direct tag editing and Beets/MusicBrainz tagger queue operations. |
+| `admin` | Server administration endpoints (still requires the underlying user to have `AdminRole`). |
 
 ### TV / Device QR Pairing
 
@@ -92,7 +108,7 @@ Administrators can generate one-time onboarding and recovery links:
 
 - **Multi-worker batched scanning:** Tunable via `ONZOKU_SCAN_WORKERS` and `ONZOKU_SCAN_BATCH`.
 - **Periodic scanning:** Enable with `ONZOKU_SCAN_INTERVAL` (seconds) or live `scanInterval` (e.g. `1h`, `6h`).
-- **Real-time watcher:** Enable `ONZOKU_WATCH=true` (or live `watchEnabled`) to monitor library directories via cross-platform `fsnotify` with a configurable debounce window (`ONZOKU_WATCH_DEBOUNCE`, default `5s`).
+- **Real-time watcher:** Enable `ONZOKU_WATCH=true` (or live `watchEnabled`) to monitor library directories via cross-platform `fsnotify` with a configurable debounce window (`ONZOKU_WATCH_DEBOUNCE`, default `5s`). Watcher-triggered rescans are **directory-scoped** and use **incremental dirty-album finalization**, updating only affected folders and albums rather than rescanning the entire library.
 - **EBU R128 ReplayGain:** When `ONZOKU_COMPUTE_REPLAYGAIN=true` (default), Onzoku automatically computes track loudness via FFmpeg when ReplayGain tags are missing.
 
 ### Multi-Artist `"; "` Formatting & Ignored Articles
@@ -117,9 +133,11 @@ Onzoku extracts track/audiobook chapters during library scans and stores them in
 - **`.m4b` audiobooks:** Automatically probes `.m4b` files with `ffprobe -show_chapters` (gracefully skipped if `ffprobe` is absent) and persists embedded chapter markers (`source: "embedded"`).
 - Clients retrieve chapters via `GET /rest/onzokuGetChapters` (or `/api/tracks/chapters`) with `?id=<trackId>` (or `?trackId=...`).
 
-### Per-User Shared Playlists & Custom Artwork
+### Collaborative Playlists, Smart Playlists & Podcasts
 
-- **Per-user shared playlists:** Playlist owners (or admins) can grant private playlists to specific usernames via `/rest/onzokuPlaylistAccess` (`/api/playlists/access`) without marking the playlist globally public.
+- **Collaborative & per-user shared playlists:** Playlist owners (or admins) can share private playlists — including **smart playlists** — with specific usernames via `/rest/onzokuPlaylistAccess` (`/api/playlists/access`) with granular **`viewer`** (read-only) or **`editor`** (collaborative write) roles without marking the playlist globally public.
+- **Conflict-safe playlist patching:** Clients can submit ID-based incremental playlist mutations via `POST /rest/onzoku/playlists/patch`; concurrent edits return `409 Conflict` with rebase metadata so editors never silently clobber each other's changes.
+- **Podcast automation & OPML 2.0:** Users with `PermPodcast` can configure per-channel **auto-download** and **`keepLatest` retention pruning** via `/rest/onzoku/podcasts/channel/config`, and export or import podcast subscriptions using **OPML 2.0** (`/rest/onzoku/podcasts/opml/export`, `/rest/onzoku/podcasts/opml/import`).
 - **Custom cover art & avatars:** Authorized users can upload or clear custom JPEG/PNG/WebP cover art for albums, artists, and playlists (`/rest/onzokuSetCoverArt`, `/rest/onzokuDeleteCoverArt`, `/api/coverArt`; up to 10 MiB) and personal user avatars (`/rest/onzokuSetAvatar`, `/rest/onzokuDeleteAvatar`, `/api/avatar`; up to 5 MiB).
 
 ### Absolute `artistImageUrl` Resolution

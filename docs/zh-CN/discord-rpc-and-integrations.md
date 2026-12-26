@@ -2,7 +2,7 @@
 
 # Discord RPC、Webhook 与生态集成
 
-Onzoku 原生内置了**服务端 Discord Gateway Rich Presence**、**HMAC-SHA256 签名出站 Webhook**、**ListenBrainz**（播放记录同步、全局艺人热门歌曲、Labs 相似度与播放记录导入导出）以及 **MusicBrainz / Cover Art Archive** 集成。
+Onzoku 原生内置了**服务端 Discord Gateway Rich Presence**、**HMAC-SHA256 签名出站 Webhook**、**多目标 ListenBrainz 兼容播放记录同步**（支持官方 ListenBrainz、Maloja、Koito 与自托管实例，以及全局艺人热门歌曲、Labs 相似度与播放记录导入导出）以及 **MusicBrainz / Cover Art Archive** 集成。
 
 如需桌面端、直播推流或操作系统级配套集成（CLI 遥控、OBS 叠加层、KDE Plasma 媒体控制与桌面助手），请参阅 **[Kikite Integrations](https://github.com/Pulsar-DT/kikite-integrations/blob/main/README.zh-CN.md)**。
 
@@ -77,14 +77,15 @@ Onzoku 原生内置了**服务端 Discord Gateway Rich Presence**、**HMAC-SHA25
 
 ---
 
-## ListenBrainz 播放记录同步、热门歌曲与推荐
+## 多目标 ListenBrainz 兼容 Scrobbling、热门歌曲与推荐
 
-ListenBrainz 集成为**按用户独立配置** —— 任意已认证用户均可绑定自己的 ListenBrainz Token，无需管理员权限：
+ListenBrainz 集成为**按用户独立配置** —— 任意已认证用户均可绑定自己的 ListenBrainz Token，并额外添加多个 **ListenBrainz 兼容同步目标**（如 **Maloja**、**Koito** 或自托管 ListenBrainz 实例），无需管理员权限：
 
 - `GET /rest/onzoku/integrations` —— 查看当前用户与服务器的集成状态。
-- `POST /rest/onzoku/integrations/listenBrainz/link` —— 绑定个人 ListenBrainz 用户 Token（落盘使用 AES-GCM 加密）。
-- `POST /rest/onzoku/integrations/listenBrainz/unlink` —— 解绑 Token。
+- `POST /rest/onzoku/integrations/listenBrainz/link` —— 绑定个人主 ListenBrainz 用户 Token（落盘使用 AES-GCM 加密）。
+- `POST /rest/onzoku/integrations/listenBrainz/unlink` —— 解绑主 Token。
 - `POST /rest/onzoku/integrations/listenBrainz/sync` —— 手动触发播放历史同步。
+- `GET/POST/PUT/PATCH/DELETE /rest/onzoku/integrations/scrobbleTargets[/{id}]` —— 管理多个额外的 ListenBrainz 兼容 scrobble 目标（独立配置名称、兼容 API 基础 URL、AES-GCM 加密 Token 与启用开关；支持 Maloja、Koito 及任意实现 ListenBrainz `/1/submit-listens` 协议的自托管服务）。每次播放记录与“正在播放”状态都会通过发件箱可靠扇出至所有已启用的目标。
 - `GET /rest/onzokuExportScrobbles`（`/api/scrobbles/export`）—— 以 `format=json` 或 `format=csv` 导出个人播放记录。
 - `POST /rest/onzokuImportScrobbles`（`/api/scrobbles/import`）—— 导入个人播放记录（支持 JSON 或 CSV，最大 16 MiB）。
 
@@ -103,7 +104,7 @@ Onzoku 还会查询 **ListenBrainz Labs**（`https://labs.api.listenbrainz.org` 
 
 | 变量名 | 默认值 | 说明 |
 |---|---|---|
-| `ONZOKU_LISTENBRAINZ_BASE` | *(官方 API)* | 自定义兼容 ListenBrainz 的 API 基础 URL（如 Maloja 或自托管实例）。 |
+| `ONZOKU_LISTENBRAINZ_BASE` | *(官方 API)* | 自定义默认 ListenBrainz 兼容 API 基础 URL（如 Maloja、Koito 或自托管 ListenBrainz 实例）。 |
 | `ONZOKU_LISTENBRAINZ_SYNC_MIRROR` | `false` | 镜像同步 ListenBrainz 播放历史。 |
 | `ONZOKU_LISTENBRAINZ_SYNC_AFTER_SCAN` | `false` | 媒体库扫描完成后自动触发 ListenBrainz 同步。 |
 

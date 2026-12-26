@@ -10,9 +10,9 @@ Live runtime settings edited in **Kikite → Settings → Server admin → Setti
 
 ---
 
-## CLI Flags
+## CLI Flags & Subcommands
 
-The `onzoku` binary accepts five CLI flags:
+The `onzoku` binary accepts five server flags plus a `restore` subcommand for verified backup bundles:
 
 | Flag | Default | Description |
 |---|---|---|
@@ -21,6 +21,19 @@ The `onzoku` binary accepts five CLI flags:
 | `--port <n>` | `$ONZOKU_PORT`, else `4100` | HTTP listen port (`1`–`65535`). |
 | `--data <dir>` | `$ONZOKU_DATA`, else `./data` | Persistent data directory for DB, caches, keys, and logs. |
 | `--log-level <lvl>` | `$ONZOKU_LOG_LEVEL`, else `info` | Log verbosity: `debug`, `info`, `warn`, or `error`. |
+
+### Backup Restore CLI (`onzoku restore`)
+
+Restore or verify a `.tar.gz` backup bundle exported via `POST /rest/onzoku/admin/backup/bundle`:
+
+```bash
+onzoku restore <bundle.tar.gz> [--verify-only] [--data-dir <dir>] [--master-key <key>] [--allow-key-mismatch]
+```
+
+- `--verify-only` — Verifies `manifest.json` SHA-256 checksums, SQLite integrity, and master-key fingerprint compatibility without modifying any files on disk.
+- `--data-dir <dir>` (alias `--data`) — Target data directory containing `onzoku.db` (defaults to `$ONZOKU_DATA` or `./data`).
+- `--master-key <key>` — Explicit AES master key for fingerprint verification (defaults to `$ONZOKU_MASTER_KEY`, config, or `<data-dir>/master.key`).
+- `--allow-key-mismatch` — Proceed even if the bundle's master-key fingerprint does not match (stored encrypted secrets will be unreadable).
 
 ---
 
@@ -45,8 +58,10 @@ Boolean environment variables accept `true`/`false`, `on`/`off`, `1`/`0`, or `ye
 | `ONZOKU_DB` | `postgres` | Database engine: `postgres` or `sqlite`. |
 | `ONZOKU_DB_DSN` | `postgres://onzoku:onzoku@localhost:5432/onzoku` | PostgreSQL connection string (required when `ONZOKU_DB=postgres`). |
 | `ONZOKU_PUBLIC_URL` | — | External base URL (`http://` or `https://`) for shares, federation, invites, and Discord buttons. |
+| `ONZOKU_ADMIN_USER` | `admin` | Initial administrator username created on first boot against an empty database. |
+| `ONZOKU_ADMIN_PASSWORD` | *(one-time random)* | Initial administrator password created on first boot (never logged). If unset, Onzoku generates a cryptographically random one-time bootstrap password and logs it once on first boot. |
 | `ONZOKU_MASTER_KEY` | Auto-generated | AES key for encrypting stored passwords and tokens (16, 24, or 32 raw bytes, or 64 hex chars). If unset, Onzoku generates and persists a 32-byte hex key at `<data>/master.key` (`0600`). |
-| `ONZOKU_WEB_DIR` | — | Serve a custom static web frontend directory instead of the embedded Kikite Web SPA. |
+| `ONZOKU_WEB_DIR` | — | Serve a custom static web frontend directory instead of the embedded Kikite Web SPA (served with smart cache headers and pre-compressed `.br`/`.gz` sidecars). |
 
 ### Scanning, Watcher & Audio
 
@@ -92,6 +107,9 @@ Boolean environment variables accept `true`/`false`, `on`/`off`, `1`/`0`, or `ye
 | `ONZOKU_FEDERATION_CACHE_MB` | `500` | Federated media and cover art disk cache cap in MB (minimum `1`). |
 | `ONZOKU_WEBHOOKS_ALLOW_PRIVATE` | `false` | Allow outbound webhook targets resolving to private/RFC 1918 or loopback IP ranges on trusted LANs (disables private-IP SSRF protection for webhooks). |
 | `ONZOKU_LOG_LEVEL` | `info` | Log level: `debug`, `info`, `warn`, or `error`. |
+| `ONZOKU_LOG_FORMAT` | `text` | Log output format: `text` or structured `json`. |
+| `ONZOKU_LOG_MAX_SIZE_MB` | `25` | Size-based log rotation threshold in MB for `<data>/logs/onzoku.log` (`0` disables rotation). |
+| `ONZOKU_LOG_MAX_BACKUPS` | `5` | Maximum number of rotated log backup files to retain. |
 | `ONZOKU_LOG_RING` | `5000` | In-memory log ring buffer capacity for **Server Admin → Logs** (minimum `100`). |
 
 ### Integrations & Lyrics Providers
@@ -157,8 +175,17 @@ Everything Onzoku persists (outside your music libraries and external PostgreSQL
 
 Onzoku maintains strict **dual-DB parity** between PostgreSQL and SQLite:
 
-- **PostgreSQL (`ONZOKU_DB=postgres`, default):** Recommended for large libraries, concurrent multi-user streaming, and production Docker stacks. Uses PostgreSQL full-text search (`tsvector` + `ts_rank` with `ILIKE` fallback) and the schema in `internal/db/postgres/ddl.sql`.
-- **SQLite (`ONZOKU_DB=sqlite`):** Zero-dependency single-file database at `<data>/onzoku.db`, configured with **WAL mode**, separate **read and write connection pools** (`ReadDB()` / `DB()`), **FTS5** full-text search, and **256 MiB mmap**. Requires building with `-tags sqlite_fts5` and `CGO_ENABLED=1`.
+- **PostgreSQL (`ONZOKU_DB=postgres`, default):** Recommended for large libraries, concurrent multi-user streaming, and production Docker stacks. Uses indexed trigram and full-text search (`pg_trgm`, `simple`, `unaccent`, `tsvector` + `ts_rank` with `ILIKE` fallback) and the schema in `internal/db/postgres/ddl.sql`.
+- **SQLite (`ONZOKU_DB=sqlite`):** Zero-dependency single-file database at `<data>/onzoku.db`, configured with **WAL mode**, separate **read and write connection pools** (`ReadDB()` / `DB()`), **FTS5 `trigram`** indexed search, **256 MiB mmap**, automatic **pre-migration `VACUUM INTO` safety snapshots**, and **self-healing WAL/integrity maintenance**. Requires building with `-tags sqlite_fts5` and `CGO_ENABLED=1`.
+
+---
+
+## Observability, Middleware & Performance Fast-Paths
+
+- **Request correlation & panic recovery:** Every HTTP request propagates/generates correlation IDs (`X-Request-Id` and W3C `traceparent`) into structured logs and response headers, and runs behind panic-recovery middleware so unexpected handler panics return a clean `500` instead of crashing the process.
+- **Cover art fast-path & list query optimization:** Cover art requests hit a zero-DB disk cache fast-path with `ETag` / `If-None-Match` (`304 Not Modified`) support and bounded decode/resize concurrency. Heavy lyrics BLOB columns are omitted from track list queries.
+- **Smart webclient caching:** Embedded and `ONZOKU_WEB_DIR` static assets are served with smart cache-control policies (immutable hashed assets, revalidated HTML/service workers) and automatic pre-compressed Brotli (`.br`) / Gzip (`.gz`) sidecar negotiation.
+- **Verified backup bundles:** In addition to raw SQLite `VACUUM INTO` snapshots (`/rest/onzokuAdminBackup`), `POST /rest/onzoku/admin/backup/bundle` exports a master-key-aware `.tar.gz` archive containing the database snapshot, runtime settings, and `manifest.json` SHA-256 checksums for offline verification and restore via `onzoku restore`.
 
 ---
 

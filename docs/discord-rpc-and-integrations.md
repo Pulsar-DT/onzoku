@@ -86,6 +86,13 @@ ListenBrainz integration is **per-user** — every authenticated user can link t
 - `GET /rest/onzokuExportScrobbles` (`/api/scrobbles/export`) — Export your personal scrobble history as `format=json` or `format=csv`.
 - `POST /rest/onzokuImportScrobbles` (`/api/scrobbles/import`) — Import personal scrobbles (JSON or CSV, up to 16 MiB).
 
+### Multi-Target ListenBrainz-Compatible Scrobbling
+
+In addition to your primary ListenBrainz account, each user can configure **multiple ListenBrainz-compatible scrobble targets** (such as **Maloja**, **Koito**, or self-hosted **ListenBrainz** instances) so plays are fanned out to every enabled target:
+
+- `GET/POST/PUT/PATCH/DELETE /rest/onzoku/integrations/scrobbleTargets` (and `/rest/onzoku/integrations/scrobbleTargets/{id}[/test]`) — Manage per-user ListenBrainz-compatible target URLs and tokens (encrypted at rest with AES-GCM) and test connectivity synchronously.
+- Uses the same SSRF protections as other outbound integrations.
+
 ### Artist Top Songs (`getTopSongs.view`) with MusicBrainz + ListenBrainz
 
 When a client queries `getTopSongs.view` for an artist (`id` or `artist`), Onzoku ranks tracks as follows:

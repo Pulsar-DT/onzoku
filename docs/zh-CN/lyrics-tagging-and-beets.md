@@ -62,7 +62,10 @@ lrclib:word → lrc.red:word → netease:word → embedded:line → lrclib:line 
 #### 核心能力
 
 - **Picard 风格专辑聚类（`internal/tagger/cluster.go`）：** 结合内嵌标签（`MBReleaseID`、专辑/专辑艺人/合辑标志）与目录/文件名启发式规则（曲目编号前缀、中日韩斜杠、连字符拆分与噪声后缀清理），自动将上传或媒体库入队的曲目分组为专辑集群与零散单曲。
-- **AcoustID + MusicBrainz 音频指纹识别：** 使用 `chromaprint`（`fpcalc`）提取音频指纹并查询 AcoustID（`useAcoustID`，内置或自定义 `acoustIDKey`，最低置信度阈值 `0.50`），结合限速 MusicBrainz WS/2（`1.05s` 节流）与 Beets 自动打标算法过滤低置信度结果。
+- **Picard 级三层匹配引擎（Beets + AcoustID + MusicBrainz）：** 使用 `chromaprint`（`fpcalc`）提取音频指纹并查询 AcoustID（`useAcoustID`，内置或自定义 `acoustIDKey`，最低置信度阈值 `0.50`），结合限速 MusicBrainz WS/2（`1.05s` 节流）与全新重构的三层评分引擎计算精准的 0–100 置信度：
+  1. **第一层（精确标识符匹配）：** 优先核验 ISRC、条形码（Barcode）、目录号（Catalog Number）与 MusicBrainz Release/Recording/Artist ID，命中精确标识给予强加分，不匹配时施加置信度上限。
+  2. **第二层（时长与发行质量评估）：** 引入 Picard 级大幅时长偏差判别器（60 秒至 600 秒渐进衰减）与发行质量评分，对非精确匹配的 Bootleg / 伪发行版本（Pseudo-Release）自动降权。
+  3. **第三层（合辑约束与矛盾判别器）：** 严格区分普通专辑与合辑（Various Artists），并针对艺人矛盾与专辑标题矛盾施加判别惩罚，杜绝错误张冠李戴。
 - **交互式候选匹配与单曲前后差异对比：** 每个候选结果均包含 `dataSource`、`album`、`artist`、`year`、`country`、`media`、`label`、`trackCount`、`confidence`、`distance`、`coverUrl` 以及**逐曲目前后对比（diff）**（`sourcePath`、`before`、`after`、`destPath`、`distance`）。
 - **交互式搜索、重新识别与拆分为单曲：**
   - `POST /rest/onzoku/tagger/reidentify`（同时支持 `/api/tagger/reidentify`）—— 对队列项重新执行识别，或传入 `splitSingles: true` 将专辑集群拆分为独立的单曲队列项。
@@ -113,6 +116,8 @@ Onzoku 内置的**声学分析器**（`internal/sonic`）可提取 **96 维分�
 
 - `/rest/getSonicSimilarTracks.view` —— 查找围绕锚点曲目听感最相似的歌曲（`id`，`count` 默认 `10`，最大 `500`）。
 - `/rest/findSonicPath.view` —— 在两首曲目之间生成听感平滑过渡的播放列表（`startSongId`、`endSongId`，`count` 默认 `25`，最大 `100`）。
+- `/rest/onzoku/sonic/radio` —— **声学描述电台（Acoustic Descriptor Radio）**：支持选择内置氛围预设（`preset`）或按能量、明亮度、节奏/BPM、情绪等连续声学描述符动态筛选并排序生成个性电台。
+- `/rest/onzoku/sonic/mix` —— **多种子质心声学混音（Multi-Seed Centroid Sonic Mix）**：基于一首或多首种子曲目（`seedTrackIds`）或整张播放列表（`playlistId`）计算声学空间质心，支持排除曲目与负向参考曲目（`negativeTrackIds`、`negativeWeight`），并自动融合用户的**近期播放记录**与**低评分反馈**，减少重复推送与不喜欢曲风的权重。
 - `/rest/getSimilarSongs.view` / `getSimilarSongs2.view` —— 按曲目查询时优先采用 `CorpusCache` 声学近邻并结合 ListenBrainz Labs `similar-recordings` 佐证（最后回退至元数据/流派）；按艺人 ID 查询时混合该艺人自身作品与经 MMR 多样化后的艺人质心声学近邻。
 - `/rest/getArtistInfo.view` / `getArtistInfo2.view` —— 优先使用艺人声学质心填充 `similarArtist`，其次回退至已存储的 MusicBrainz/元数据相似艺人。
 - `/rest/onzoku/getQuickPicks` —— 为首页提供结合声学特征的个性精选（Quick Picks）。

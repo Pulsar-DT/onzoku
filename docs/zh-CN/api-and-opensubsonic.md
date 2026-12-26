@@ -38,16 +38,23 @@ Onzoku 通过 `/rest/getOpenSubsonicExtensions.view` 报告以下扩展支持：
 - **M3U 自动同步与 `.cue` / `.m4b` 章节：** 媒体库扫描自动同步目录中的 `.m3u`/`.m3u8` 播放列表，并提取 `.cue` 分轨表与 `.m4b` 有声书章节（`ffprobe`），通过 `/rest/onzokuGetChapters`（`/api/tracks/chapters`）对外提供。
 - **忽略前导 `"The "` 冠词排序：** `getIndexes.view` 与 `getArtists.view` 在艺人排序和字母索引分组时忽略前导 `"The "`。
 - **绝对地址 `artistImageUrl`：** 在 `getArtists`、`getArtist`、`getArtistInfo`、`getArtistInfo2`（含 `similarArtist`）、`search`/`search2`/`search3` 及 `getStarred`/`getStarred2` 中始终返回完整的 `http(s)://...` URL。
-- **智能播放列表、实时预览与 M3U8 导入导出：** 通过 `/rest/onzoku/smartPlaylist` 创建的动态规则播放列表（支持嵌套 AND/OR 规则组，并可通过 `/rest/onzoku/smartPlaylist/preview` 实时预览）会无缝出现在标准 `getPlaylists.view` 与 `getPlaylist.view` 中，且支持 `.m3u8` 导出与导入。
-- **公开分享与公开封面接口：** `/share/<id>`、`/rest/getShare.view`、`/rest/shareStream.view`、`/rest/shareLyrics.view` 与 `/rest/publicCover.view`。
+- **智能播放列表增强与冻结为静态播放列表：** 通过 `/rest/onzoku/smartPlaylist` 创建的动态规则播放列表支持嵌套 AND/OR 规则组、已修复的 **`mood`** 规则过滤、范围运算符 **`between`**、按艺人限流 **`maxPerArtist`**、实时预览（`/rest/onzoku/smartPlaylist/preview`）以及**冻结为静态播放列表**（`POST /rest/onzoku/smartPlaylist/freeze`）。动态列表无缝出现在标准 `getPlaylists.view` 与 `getPlaylist.view` 中，支持向指定用户共享及 `.m3u8` 导入导出。
+- **零数据库封面缓存与 ETag/304：** `getCoverArt.view` 命中磁盘缓存时采用零数据库查询快速路径，并结合 `ETag` / `If-None-Match` 返回 `304 Not Modified`，显著减轻高并发封面加载时的数据库压力。
+- **公开分享与 SSR OpenGraph / Twitter Cards：** `/share/<id>` 页面在服务端直接渲染丰富的 **OpenGraph**（`og:title`、`og:description`、`og:image`、`og:type`）与 **Twitter Cards**（`twitter:card` 等）元标签，使分享链接在 Discord、Telegram、Slack 与社交平台中自动呈现专辑封面与曲目预览；同时提供 `/rest/getShare.view`、`/rest/shareStream.view`、`/rest/shareLyrics.view` 与 `/rest/publicCover.view`。
 
 ---
 
 ## 自定义 `/rest/onzoku/*` 扩展接口总览
 
-### 账号、偏好、配对与 API 密钥（按用户）
+### 账号、会话认证、实时事件、配对与 API 密钥（按用户）
 
-- `/rest/onzoku/apiKey` —— `action=create|list|revoke|delete` 管理个人 API 密钥（管理员可查看/管理全部用户）。
+- **Bearer 与签名 `HttpOnly` 会话 Cookie 认证：**
+  - 所有受保护接口均支持通过 `Authorization: Bearer <apiKey>` 认证。
+  - `POST /rest/onzoku/auth/login`（别名 `/api/auth/login`）—— 校验凭据并签发 HMAC-SHA256 签名的 `onzoku_session` `HttpOnly` Cookie。
+  - `POST /rest/onzoku/auth/logout`（别名 `/api/auth/logout`）—— 清除会话 Cookie。
+- **按用户实时 SSE 事件流：**
+  - `GET /rest/onzoku/events`（需认证 `PermNone`）—— 推送当前用户的实时状态变更事件（`star.changed`、`rating.changed`、`playlist.updated`、`playlist.deleted`、`preferences.updated`、`playQueue.updated`、`scan.completed`），支持 `Last-Event-ID` 断线重放（单用户环形历史缓冲 128 条）与代理加固响应头。
+- `/rest/onzoku/apiKey` —— `action=create|list|revoke|delete` 管理个人 API 密钥，支持最小权限 `scopes`（`*`、`browse`、`stream`、`playlists`、`scrobble`、`upload`、`tagger`、`admin`）与 `lastUsedAt` 最近使用时间遥测（管理员可查看/管理全部用户）。
 - **TV / 设备二维码配对：**
   - `POST /rest/onzoku/devicePair/start`（免认证，限流 `20/min`）—— 为 `deviceName`（默认 `"Kikite TV"`）发起有效期 `10m` 的配对会话，返回 `code`（`XXX-XXX`）、`pollToken`、`expiresAt`（Unix 毫秒时间戳）与 `approveUrl`（`/pair/<CODE>`）。
   - `GET /rest/onzoku/devicePair/poll`（免认证，限流 `120/min`）—— 轮询 `?pollToken=...`，返回 `status: "pending" | "expired" | "approved"`（批准后一次性下发 `username`、`apiKey`、`label` 与 `serverName`，随即销毁会话）。
@@ -58,10 +65,16 @@ Onzoku 通过 `/rest/getOpenSubsonicExtensions.view` 报告以下扩展支持：
 - `/rest/onzoku/uploadLibrary` —— `status|share|unshare` 控制个人上传媒体库的可见性。
 - `/rest/onzoku/stats` —— 个人听歌统计（`7d`、`30d`、`90d`、`365d`、`all`）。
 - `/rest/onzoku/getQuickPicks` —— 个性化快速精选。
-- `/rest/onzoku/smartPlaylist` —— 创建、编辑并计算动态规则播放列表（`PermPlaylist`）。
+- `/rest/onzoku/smartPlaylist` —— 创建、编辑并计算动态规则播放列表，支持嵌套规则组、`mood`、`between` 范围条件与 `maxPerArtist` 艺人去重上限（`PermPlaylist`）。
 - `/rest/onzoku/smartPlaylist/preview` —— 实时评估草稿智能播放列表规则（含嵌套组），返回 `totalCount` 与 `sampleTracks`（`PermPlaylist`）。
+- `POST /rest/onzoku/smartPlaylist/freeze` —— 将智能播放列表的当前计算结果快照**冻结为独立的静态播放列表**（`PermPlaylist`）。
+- `POST /rest/onzoku/playlists/patch` —— **防冲突 ID 级播放列表补丁接口**（`PermPlaylist`，支持所有者与 `editor` 协作者）。接受基于曲目 ID 的原子操作列表 `ops`（增删、相对 `afterTrackId` 或索引重排）或 `songIdsToAdd` / `songIdsToRemove`，并支持乐观并发校验字段 `expectedRevision` / `expectedUpdatedAt` / `expectedUpdatedAtMs`（版本冲突时返回 HTTP `409 Conflict` 及当前 `currentRevision` 与 `currentTrackIds`）。
 - `/rest/onzoku/playlist/export.m3u8` 与 `/rest/onzoku/playlist/import.m3u8` —— 将普通或 `smart:<id>` 播放列表导出为 `.m3u8`，或以 `replace` / `append` 模式导入 M3U/M3U8 播放列表（`PermPlaylist`）。
-- `/rest/onzokuPlaylistAccess`（及 `/api/playlists/access`）—— 查看或管理私密播放列表的按用户共享权限（`allowedUser`），无需将其全局公开（仅所有者或管理员可修改）。
+- `/rest/onzokuPlaylistAccess`（及 `/api/playlists/access`）—— 查看或管理私密普通播放列表（支持 **`viewer`** / **`editor`** 协作角色）与共享智能播放列表的按用户访问权限（仅所有者或管理员可修改）。
+- **播客策略与 OPML 2.0（`PermPodcast`）：**
+  - `GET/POST/PUT /rest/onzoku/podcasts/channel/config` —— 按播客频道配置 `autoDownload`（新单集自动下载）与 `keepLatest`（本地保留最新 N 集，超出自动清理磁盘文件）。
+  - `GET /rest/onzoku/podcasts/opml/export` —— 将已订阅播客频道导出为标准 **OPML 2.0** XML 文件。
+  - `POST /rest/onzoku/podcasts/opml/import` —— 从 **OPML 2.0** 文件批量导入并订阅播客频道。
 - `/rest/onzokuGetChapters`（及 `/api/tracks/chapters`）—— 获取 `.cue` 分轨表与 `.m4b` 内嵌有声书章节（`?id=<trackId>` 或 `?trackId=...`）。
 - `/rest/onzokuSetCoverArt`、`/rest/onzokuDeleteCoverArt`（及 `/api/coverArt`）—— 为专辑、艺人、播放列表上传或清除自定义 JPEG/PNG/WebP 封面（最大 10 MiB）。
 - `/rest/onzokuSetAvatar`、`/rest/onzokuDeleteAvatar`（及 `/api/avatar`）—— 上传或清除自定义用户头像（最大 5 MiB）。
@@ -78,7 +91,7 @@ Onzoku 通过 `/rest/getOpenSubsonicExtensions.view` 报告以下扩展支持：
 
 - **Discord Gateway 在线状态：** `/rest/onzoku/user/discord-presence`（别名 `/rest/onzoku/discordPresence`）、`/rest/onzoku/discordPresence/qr/{start,status,cancel}`。
 - **出站 Webhook（`PermAdmin`）：** `/rest/onzokuWebhooks`、`/rest/onzokuWebhookTest` 以及 RESTful `/api/admin/webhooks[/{id}[/test]]` —— 支持 HMAC-SHA256 签名 Webhook 管理与同步测试投递。
-- **集成状态与 ListenBrainz：** `/rest/onzoku/integrations`、`/rest/onzoku/integrations/listenBrainz/{link,unlink,sync}`。
+- **集成状态与多目标 ListenBrainz 兼容 Scrobbling：** `/rest/onzoku/integrations`、`/rest/onzoku/integrations/listenBrainz/{link,unlink,sync}`，以及 **`/rest/onzoku/integrations/scrobbleTargets[/{id}]`**（按用户增删改查多个 ListenBrainz 兼容同步目标，如 Maloja、Koito 与自托管 ListenBrainz 实例）。
 - **MusicBrainz 补全（按媒体库）：** `/rest/onzoku/integrations/musicBrainz/{artistInfo,albumInfo}`。
 
 ### 歌词、标签、Beets 与声学分析
@@ -88,13 +101,17 @@ Onzoku 通过 `/rest/getOpenSubsonicExtensions.view` 报告以下扩展支持：
 - **直接标签编辑器（按媒体库）：** `/rest/onzoku/tags/{song,album,artist}`。
 - **Picard 风格 AcoustID + MusicBrainz 标签器（按媒体库）：** `/rest/onzoku/tagger/{status,queue,identify,reidentify,search,attach,apply,skip,delete,enqueue-library}`（交互端点同时映射于 `/api/tagger/{reidentify,search,attach}` 与 `/api/tagger/queue/{reidentify,search,attach}`）。
 - **标签器管理（`PermAdmin`）：** `/rest/onzoku/tagger/{install,uninstall,config,previewPath}`。
-- **声学分析器（按媒体库）：** `/rest/onzoku/sonic/{status,analyze}`，以及 `/rest/getSonicSimilarTracks.view` 与 `/rest/findSonicPath.view`。
+- **声学分析器、声学电台与多种子混音（按媒体库）：** `/rest/onzoku/sonic/{status,analyze}`、`/rest/getSonicSimilarTracks.view`、`/rest/findSonicPath.view`，以及：
+  - `GET/POST /rest/onzoku/sonic/radio` —— **声学描述电台（Acoustic Descriptor Radio）**，基于预设氛围或能量、节奏、明亮度、情绪等连续声学描述符生成电台队列。
+  - `GET/POST /rest/onzoku/sonic/mix` —— **多种子质心声学混音（Multi-Seed Centroid Sonic Mix）**，围绕多个种子曲目或播放列表（`seedTrackIds` / `playlistId`）计算声学质心，支持排除曲目与负向样本（`negativeTrackIds`、`negativeWeight`），并结合近期播放去重与低评分反馈降权。
 - **声学分析管理（`PermAdmin`）：** `/rest/onzoku/sonic/{install,uninstall,config,stop}`（支持 `autoAnalyze`）。
 
 ### 运维监控与服务器管理接口
 
 - `GET /healthz`、`GET /readyz`、`GET /metrics` —— 免认证存活探针、数据库读写连接池就绪探针，以及 Prometheus 监控指标（涵盖 Otter 缓存、HTTP 请求计数与延迟直方图、数据库读写池指标、scrobble 发件箱积压、转码缓存与 Sonic `CorpusCache`）。
 - `POST /rest/onzokuAdminBackup`（及 `/api/admin/backup`，`PermAdmin`）—— 通过 `VACUUM INTO` 流式导出一致性 SQLite 热备份快照（`application/x-sqlite3`；PostgreSQL 部署请使用 `pg_dump`）。
+- `POST /rest/onzoku/admin/backup/bundle`（及 `/api/admin/backup/bundle`，`PermAdmin`）—— 导出包含数据库快照、`server_settings.json`、SHA-256 校验清单与主密钥指纹的**可校验 `.tar.gz` 备份归档包**，可直接使用 `onzoku restore <bundle.tar.gz>` 离线校验与恢复。
+- **链路追踪与稳定性：** 所有 HTTP 响应自动携带并透传 `X-Request-Id` 与 W3C `traceparent` 请求头，并由全局 Panic 恢复中间件兜底。
 - `GET /rest/onzokuLibraryHealth`（及 `/api/admin/libraryHealth`，`PermAdmin`，`?limit=1..500`）—— 媒体库健康检查，报告磁盘缺失文件、重复曲目组、缺失封面、缺失 ReplayGain、缺失声学向量以及关键标签不完整的曲目。
 - `/rest/onzoku/server`（`PermAdmin`）—— 服务器健康状态、版本与运行时信息。
 - `/rest/onzoku/settings` —— 读取与更新实时运行时设置（`server_settings.json`）。

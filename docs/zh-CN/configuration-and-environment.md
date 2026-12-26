@@ -12,7 +12,9 @@ CLI 参数  >  ONZOKU_* 环境变量  >  JSON 配置文件  >  默认值
 
 ---
 
-## CLI 命令行参数
+## CLI 命令行参数与子命令
+
+### 启动服务器（`onzoku [flags]`）
 
 `onzoku` 二进制文件支持以下 5 个 CLI 参数：
 
@@ -23,6 +25,26 @@ CLI 参数  >  ONZOKU_* 环境变量  >  JSON 配置文件  >  默认值
 | `--port <n>` | `$ONZOKU_PORT`，否则为 `4100` | HTTP 监听端口（`1`–`65535`）。 |
 | `--data <dir>` | `$ONZOKU_DATA`，否则为 `./data` | 持久化数据目录，用于存放数据库、缓存、密钥与日志。 |
 | `--log-level <lvl>` | `$ONZOKU_LOG_LEVEL`，否则为 `info` | 日志级别：`debug`、`info`、`warn` 或 `error`。 |
+
+### 备份归档恢复（`onzoku restore`）
+
+使用 `onzoku restore` 子命令可离线校验并恢复由 `/rest/onzoku/admin/backup/bundle` 导出的 `.tar.gz` 备份归档包（含清单校验和、SQLite 完整性检查与主密钥指纹校验）：
+
+```bash
+# 仅校验归档包完整性、SHA-256 校验和与主密钥兼容性（不修改任何文件）
+onzoku restore onzoku-backup.tar.gz --data-dir ./data --verify-only
+
+# 停止服务器后执行原子恢复
+onzoku restore onzoku-backup.tar.gz --data-dir ./data
+```
+
+| 参数 | 说明 |
+|---|---|
+| `--config <path>` | JSON 配置文件路径（默认 `$ONZOKU_CONFIG` 或 `config.json`）。 |
+| `--data-dir <dir>`（别名 `--data`） | 目标数据目录（默认 `$ONZOKU_DATA` 或 `./data`）。 |
+| `--master-key <key>` | 用于指纹校验的 AES 主密钥（默认依次读取 `$ONZOKU_MASTER_KEY`、配置文件或 `<data-dir>/master.key`）。 |
+| `--verify-only` | 仅校验归档校验和、SQLite 完整性与主密钥兼容性，不写入或覆盖任何文件。 |
+| `--allow-key-mismatch` | 即使主密钥指纹不匹配也继续恢复（注意：已加密的密码和第三方 Token 将无法解密）。 |
 
 ---
 
@@ -48,7 +70,9 @@ CLI 参数  >  ONZOKU_* 环境变量  >  JSON 配置文件  >  默认值
 | `ONZOKU_DB_DSN` | `postgres://onzoku:onzoku@localhost:5432/onzoku` | PostgreSQL 连接字符串（`ONZOKU_DB=postgres` 时必填）。 |
 | `ONZOKU_PUBLIC_URL` | — | 对外公开基础 URL（`http://` 或 `https://`），用于公开分享、联邦、邀请链接与 Discord 按钮。 |
 | `ONZOKU_MASTER_KEY` | 自动生成 | 用于加密存储密码与 Token 的 AES 密钥（16、24 或 32 字节原始密钥，或 64 位十六进制字符串）。未设置时自动在 `<data>/master.key`（权限 `0600`）生成并持久化 32 字节十六进制密钥。 |
-| `ONZOKU_WEB_DIR` | — | 指定自定义静态 Web 前端目录以替代内置的 Kikite Web SPA。 |
+| `ONZOKU_ADMIN_USER` | `admin` | 首次启动（用户表为空）时创建的初始管理员用户名。 |
+| `ONZOKU_ADMIN_PASSWORD` | 随机生成 | 首次启动（用户表为空）时为初始管理员设置的密码。未设置时自动生成一次性随机强密码并输出至启动日志。 |
+| `ONZOKU_WEB_DIR` | — | 指定自定义静态 Web 前端目录以替代内置的 Kikite Web SPA（同样支持智能缓存与 `.br`/`.gz` 预压缩附属文件）。 |
 
 ### 扫描、实时监听与音频
 
@@ -58,7 +82,7 @@ CLI 参数  >  ONZOKU_* 环境变量  >  JSON 配置文件  >  默认值
 | `ONZOKU_SCAN_BATCH` | `0` | 扫描器数据库批处理大小（`0` 表示自动决定）。 |
 | `ONZOKU_SCAN_INTERVAL` | `0` | 定期扫描间隔秒数（`0` 表示禁用）。 |
 | `ONZOKU_INOTIFY` | `false` | 旧版 Linux `inotify` 监听开关。 |
-| `ONZOKU_WATCH` | `false` | 启用跨平台 `fsnotify` 实时媒体库目录监听。 |
+| `ONZOKU_WATCH` | `false` | 启用跨平台 `fsnotify` 实时媒体库目录监听，支持**目录级增量重扫**与**脏专辑终结**（无需每次改动都全库扫描）。 |
 | `ONZOKU_WATCH_DEBOUNCE` | `5s` | 触发增量扫描前的防抖窗口（Go duration 格式，必须 `> 0`）。 |
 | `ONZOKU_COMPUTE_REPLAYGAIN` | `true` | 当文件缺少 ReplayGain 标签时，通过 FFmpeg 自动计算 EBU R128 响度。 |
 | `ONZOKU_FFMPEG_PATH` | `ffmpeg` | `ffmpeg` 可执行文件路径。 |
@@ -79,7 +103,7 @@ CLI 参数  >  ONZOKU_* 环境变量  >  JSON 配置文件  >  默认值
 | `ONZOKU_UPLOAD_MAX_MB` | `500` | 单个上传文件最大体积，单位 MB（最小值 `1`）。 |
 | `ONZOKU_UPLOAD_MAX_UNPACKED_MB` | `4096` | 压缩包解压后总大小上限，单位 MB（最小值 `1`；内置路径穿越 ZIP-slip 与压缩炸弹防护）。 |
 | `ONZOKU_PODCAST_MAX_MB` | `500` | 播客单集最大下载体积，单位 MB（最小值 `1`）。 |
-| `ONZOKU_PODCAST_REFRESH_INTERVAL` | `1h` | 后台自动刷新播客订阅源的间隔（Go duration 格式；`0` 表示关闭定时刷新，但手动 `refreshPodcasts.view` 仍可用）。 |
+| `ONZOKU_PODCAST_REFRESH_INTERVAL` | `1h` | 后台自动刷新播客订阅源的间隔（Go duration 格式；`0` 表示关闭定时刷新，但手动 `refreshPodcasts.view` 仍可用）。配合按频道策略（`/rest/onzoku/podcasts/channel/config`）可自动下载最新单集并按 `keepLatest` 清理旧集。 |
 | `ONZOKU_AUTH_CACHE_SIZE` | `1000` | 认证查询 LRU 缓存条目上限。 |
 | `ONZOKU_METADATA_CACHE_SIZE` | `5000` | 元数据查询 LRU 缓存条目上限。 |
 | `ONZOKU_COVER_CACHE_SIZE` | `512` | 封面图磁盘缓存上限，单位 MB（最小值 `1`）。 |
@@ -94,6 +118,9 @@ CLI 参数  >  ONZOKU_* 环境变量  >  JSON 配置文件  >  默认值
 | `ONZOKU_FEDERATION_CACHE_MB` | `500` | 联邦音频与封面磁盘缓存上限，单位 MB（最小值 `1`）。 |
 | `ONZOKU_WEBHOOKS_ALLOW_PRIVATE` | `false` | 允许出站 Webhook 目标解析到私有/RFC 1918 或回环 IP 段（仅在受信任局域网中关闭 Webhook 私有 IP SSRF 防护）。 |
 | `ONZOKU_LOG_LEVEL` | `info` | 日志级别：`debug`、`info`、`warn` 或 `error`。 |
+| `ONZOKU_LOG_FORMAT` | `text` | 日志输出格式：`text`（人类可读文本）或 `json`（结构化 JSON，便于 Loki/ELK/Datadog 采集）。 |
+| `ONZOKU_LOG_MAX_SIZE_MB` | `25` | 单个活动日志文件触发按体积轮转前的最大体积，单位 MiB（设为 `0` 表示关闭按体积轮转）。 |
+| `ONZOKU_LOG_MAX_BACKUPS` | `5` | 日志轮转时保留的历史备份文件数量上限（如 `onzoku.log.1` .. `.5`）。 |
 | `ONZOKU_LOG_RING` | `5000` | 供 **Server Admin → Logs** 展示的内存环形日志缓冲区容量（最小值 `100`）。 |
 
 ### 第三方集成与歌词提供方
@@ -155,12 +182,21 @@ CLI 参数  >  ONZOKU_* 环境变量  >  JSON 配置文件  >  默认值
 
 ---
 
-## 数据库引擎：PostgreSQL vs SQLite + FTS5
+## 数据库引擎：PostgreSQL vs SQLite + 三元组索引搜索
 
-Onzoku 在 PostgreSQL 与 SQLite 之间保持严格的**双库行为一致性**：
+Onzoku 在 PostgreSQL 与 SQLite 之间保持严格的**双库行为一致性**，并在两端都启用了**索引化三元组（Trigram）子串检索**以加速大型媒体库的模糊搜索：
 
-- **PostgreSQL（`ONZOKU_DB=postgres`，默认）：** 推荐用于大型媒体库、高并发多用户串流及生产环境 Docker 部署。使用 PostgreSQL 全文检索（`tsvector` + `ts_rank`，并带 `ILIKE` 兜底），表结构定义见 `internal/db/postgres/ddl.sql`。
-- **SQLite（`ONZOKU_DB=sqlite`）：** 零依赖单文件数据库（位于 `<data>/onzoku.db`），默认启用 **WAL 模式**、独立的**读写连接池分离**（`ReadDB()` / `DB()`）、**FTS5** 全文检索与 **256 MiB mmap**。编译时需开启 `-tags sqlite_fts5` 与 `CGO_ENABLED=1`。
+- **PostgreSQL（`ONZOKU_DB=postgres`，默认）：** 推荐用于大型媒体库、高并发多用户串流及生产环境 Docker 部署。使用 **`pg_trgm`** 三元组索引结合 **`simple` / `unaccent`** 分词与重音归一化全文检索（`tsvector` + `ts_rank`，并带 `ILIKE` 兜底），表结构定义见 `internal/db/postgres/ddl.sql`。
+- **SQLite（`ONZOKU_DB=sqlite`）：** 零依赖单文件数据库（位于 `<data>/onzoku.db`），默认启用 **WAL 模式**、独立的**读写连接池分离**（`ReadDB()` / `DB()`）、**FTS5 `trigram` 三元组索引**与 **256 MiB mmap**。编译时需开启 `-tags sqlite_fts5` 与 `CGO_ENABLED=1`。
+  - **迁移前安全快照与 WAL 维护：** 在执行待处理的 SQLite Schema 迁移前，Onzoku 会自动通过 `VACUUM INTO` 生成迁移前安全快照（以便升级异常时回滚），并定期执行 WAL 检查点与维护，防止 `-wal` 文件无限膨胀。
+
+---
+
+## 请求链路追踪与 Panic 恢复
+
+所有 HTTP 请求均经过全局中间件，提供开箱即用的可观测性与稳定性保障：
+- **`X-Request-Id` 与 W3C `traceparent`：** 自动透传客户端或反向代理传入的 `X-Request-Id` 与 `traceparent`（若未提供则自动生成），并在响应头中回显，同时注入结构化日志上下文中以便跨服务排障。
+- **Panic 恢复：** 全局恢复中间件捕获处理器内的意外 panic，将堆栈信息连同请求 ID 记录至日志并返回受控的 `500 Internal Server Error`，避免单个异常请求导致整个进程崩溃。
 
 ---
 

@@ -8,7 +8,9 @@ This guide covers deploying **Onzoku** with Docker Compose (PostgreSQL or SQLite
 
 Multi-arch images (`linux/amd64` and `linux/arm64`) are published to `ghcr.io/pulsar-dt/onzoku:latest`. The runtime image includes:
 
-- Static Onzoku Go binary with SQLite FTS5 and **embedded Kikite Web SPA** (`v0.0.93`, automatically synced and rebuilt via CI `kikite-web-updated` dispatch whenever Kikite Web releases)
+- Static Onzoku Go binary with SQLite FTS5 (`trigram`) and **embedded Kikite Web SPA** (`v0.0.93`, served with smart caching and pre-compressed `.br`/`.gz` sidecars, automatically synced and rebuilt via CI `kikite-web-updated` dispatch whenever Kikite Web releases)
+- Native pre-built Linux release binaries are also published for both **`linux-amd64`** (`onzoku-linux-amd64`) and **`linux-arm64`** (`onzoku-linux-arm64`), verified by push/PR CI
+- Built-in Docker **`HEALTHCHECK`** probing `/healthz` for automatic container health status
 - `ffmpeg` and `ffprobe` (transcoding, HLS adaptive streaming, EBU R128 ReplayGain, `.m4b` audiobook chapters, Sonic Analyzer)
 - `mpv` (server jukebox mode)
 - `python3`, `chromaprint` (`fpcalc`), and a pre-built **Beets + AcoustID venv** (`/opt/tagger-venv`, wired via `ONZOKU_TAGGER_PYTHON=/opt/tagger-venv/bin/python`)
@@ -144,17 +146,20 @@ Alternatively, point any headless Onzoku binary at a static web directory at run
 
 ## First-Run Admin Setup & Embedded Kikite Web App
 
+Onzoku does **not** ship with hardcoded default credentials. When starting against an empty database, Onzoku bootstraps the initial administrator account securely:
+
+- **Explicit credentials (recommended for automation):** Set `ONZOKU_ADMIN_USER` (default `admin`) and `ONZOKU_ADMIN_PASSWORD` in your environment before first boot. Configured passwords are never printed to logs.
+- **Automatic one-time random password:** If `ONZOKU_ADMIN_PASSWORD` is unset on first boot, Onzoku generates a **cryptographically random one-time password** and prints it once in the startup logs (e.g. `docker compose logs onzoku`).
+
 Once Onzoku is running:
 
 1. Open **`http://localhost:4100/`** in your browser to load the bundled **Kikite Web App** (which includes the built-in **Server Admin** panel — Onzoku has no separate `/admin/` HTML UI).
-2. Sign in with the default bootstrap administrator account:
-   - **Username:** `admin`
-   - **Password:** `password`
-3. **Immediately change the password** (and optionally rename the account via self-service account settings or **Settings → Server admin → Users**).
+2. Sign in with your configured `ONZOKU_ADMIN_USER` / `ONZOKU_ADMIN_PASSWORD`, or with the one-time bootstrap password logged on first boot.
+3. Change or rotate the password (and optionally rename the account) in **Settings → Server admin → Users** or self-service account settings.
 4. Review **Settings → Server admin → Libraries** to verify your music folders and start an initial scan.
 5. Configure live server settings (real-time watcher, scan interval, ReplayGain, uploads, federation, and public URL) in **Settings → Server admin → Settings**.
 
-The OpenSubsonic API is available at `http://localhost:4100/rest/` for Kikite (Desktop, Mobile, TV, Car, Web) and third-party clients (Symfonium, Feishin, Tempo, Amperfy, etc.). For Android TV / Google TV / Fire TV clients, sign in effortlessly via **TV QR Device Pairing** (scan the QR code or enter the 6-character code in **Settings → Server & Account → Pair a TV / Device**).
+The OpenSubsonic API is available at `http://localhost:4100/rest/` for Kikite (Desktop, Mobile, TV, Car, Web) and third-party clients (Symfonium, Feishin, Tempo, Amperfy, etc.), supporting standard Subsonic auth, `Authorization: Bearer <apiKey>`, scoped personal API keys, and signed `HttpOnly` browser session cookies. For Android TV / Google TV / Fire TV clients, sign in effortlessly via **TV QR Device Pairing** (scan the QR code or enter the 6-character code in **Settings → Server & Account → Pair a TV / Device**).
 
 ---
 
@@ -186,7 +191,7 @@ music.example.com {
 
 ### Nginx Example
 
-Disable proxy buffering for Server-Sent Events (`/rest/onzoku/sessions/events`, `/rest/onzoku/sessions/guest/events`) and allow large uploads:
+Disable proxy buffering for Server-Sent Events (`/rest/onzoku/events`, `/rest/onzoku/sessions/events`, `/rest/onzoku/sessions/guest/events`) and allow large uploads:
 
 ```nginx
 server {
