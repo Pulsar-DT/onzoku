@@ -244,8 +244,9 @@ func (m *explicitTaggerManager) run(ctx context.Context, cancel context.CancelFu
 			// sees new explicit badges in real time without waiting for the entire library.
 			if flushCounter >= 25 {
 				for aid := range dirtyAlbums {
-					_ = m.server.store.Tracks.RecomputeAlbumExplicitStatus(ctx, aid)
-					delete(dirtyAlbums, aid)
+					if err := m.server.store.Tracks.RecomputeAlbumExplicitStatus(ctx, aid); err == nil {
+						delete(dirtyAlbums, aid)
+					}
 				}
 				m.server.invalidateScanCache()
 				flushCounter = 0

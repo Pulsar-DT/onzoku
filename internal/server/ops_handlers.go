@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -272,20 +273,24 @@ func (s *Server) onzokuAdminBackupHandler(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	// Reserve a unique temporary file path, then remove the empty placeholder because
-	// SQLite VACUUM INTO requires the destination file to not yet exist.
-	tmpFile, err := os.CreateTemp("", "onzoku-backup-*.db")
+	// Create a private 0700 temporary directory so VACUUM INTO writes into a
+	// non-existent path inside a directory inaccessible to other local users
+	// (avoiding both TOCTOU symlink races and world-readable /tmp dumps).
+	tmpDir, err := os.MkdirTemp("", "onzoku-backup-*")
 	if err != nil {
-		s.log.Warn("admin backup: create temp file", "err", err)
+		s.log.Warn("admin backup: create temp dir", "err", err)
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 		return
 	}
-	tmpPath := tmpFile.Name()
-	_ = tmpFile.Close()
-	_ = os.Remove(tmpPath)
 	defer func() {
-		_ = os.Remove(tmpPath)
+		_ = os.RemoveAll(tmpDir)
 	}()
+	if err := os.Chmod(tmpDir, 0o700); err != nil {
+		s.log.Warn("admin backup: chmod temp dir", "err", err)
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+		return
+	}
+	tmpPath := filepath.Join(tmpDir, "backup.db")
 
 	if _, err := s.store.DB().ExecContext(r.Context(), `VACUUM INTO ?`, tmpPath); err != nil {
 		s.log.Warn("admin backup: vacuum into failed", "err", err)

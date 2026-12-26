@@ -58,6 +58,9 @@ func readUploadedImageBytes(r *http.Request, maxBytes int64) ([]byte, *types.Err
 				return nil, subsonic.NewError(subsonic.ErrMissingParameter)
 			}
 		}
+		if r.MultipartForm != nil {
+			defer func() { _ = r.MultipartForm.RemoveAll() }()
+		}
 		for _, field := range []string{"file", "image", "cover"} {
 			f, _, err := r.FormFile(field)
 			if err != nil {

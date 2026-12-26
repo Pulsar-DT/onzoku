@@ -10,7 +10,7 @@ import (
 	"sync"
 	"time"
 
-	_ "github.com/mattn/go-sqlite3"
+	sqlite3 "github.com/mattn/go-sqlite3"
 )
 
 // BatchDefault is the scanner's per-commit write batch on SQLite.
@@ -19,13 +19,41 @@ const BatchDefault = 200
 // DefaultMaintenanceInterval is how often background WAL checkpoint + PRAGMA optimize runs.
 const DefaultMaintenanceInterval = 30 * time.Minute
 
+const onzokuDriverName = "sqlite3_onzoku"
+
+var registerDriverOnce sync.Once
+
+// ensureDriver registers a custom sqlite3 driver with a ConnectHook so that
+// per-connection PRAGMAs (temp_store, mmap_size, cache_size, busy_timeout) are
+// applied to every connection opened in any pool, not just the first connection.
+func ensureDriver() {
+	registerDriverOnce.Do(func() {
+		sql.Register(onzokuDriverName, &sqlite3.SQLiteDriver{
+			ConnectHook: func(conn *sqlite3.SQLiteConn) error {
+				for _, p := range []string{
+					"PRAGMA cache_size = -64000;",
+					"PRAGMA temp_store = MEMORY;",
+					"PRAGMA mmap_size = 268435456;",
+					"PRAGMA busy_timeout = 10000;",
+				} {
+					if _, err := conn.Exec(p, nil); err != nil {
+						return fmt.Errorf("sqlite connect hook pragma %q: %w", p, err)
+					}
+				}
+				return nil
+			},
+		})
+	})
+}
+
 // Open opens the SQLite database at path with WAL journaling on a single write connection.
 func Open(path string) (*sql.DB, error) {
+	ensureDriver()
 	sep := "?"
 	if strings.Contains(path, "?") {
 		sep = "&"
 	}
-	db, err := sql.Open("sqlite3", path+sep+"_journal_mode=WAL&_foreign_keys=1&_synchronous=NORMAL&_busy_timeout=10000&_txlock=immediate")
+	db, err := sql.Open(onzokuDriverName, path+sep+"_journal_mode=WAL&_foreign_keys=1&_synchronous=NORMAL&_busy_timeout=10000&_txlock=immediate")
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite %s: %w", path, err)
 	}
@@ -33,10 +61,6 @@ func Open(path string) (*sql.DB, error) {
 	db.SetMaxOpenConns(1)
 	if err := applyPragmas(db, path, []string{
 		"PRAGMA synchronous = NORMAL;",
-		"PRAGMA cache_size = -64000;",
-		"PRAGMA temp_store = MEMORY;",
-		"PRAGMA mmap_size = 268435456;",
-		"PRAGMA busy_timeout = 10000;",
 	}); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -61,7 +85,7 @@ func OpenPools(path string) (writeDB, readDB *sql.DB, err error) {
 		sep = "&"
 	}
 	readDSN := path + sep + "mode=ro&_foreign_keys=1&_busy_timeout=10000&_query_only=1&_cache_size=-64000"
-	readDB, err = sql.Open("sqlite3", readDSN)
+	readDB, err = sql.Open(onzokuDriverName, readDSN)
 	if err != nil {
 		_ = writeDB.Close()
 		return nil, nil, fmt.Errorf("open sqlite read pool %s: %w", path, err)
@@ -73,10 +97,6 @@ func OpenPools(path string) (writeDB, readDB *sql.DB, err error) {
 
 	if err := applyPragmas(readDB, path, []string{
 		"PRAGMA query_only = ON;",
-		"PRAGMA cache_size = -64000;",
-		"PRAGMA temp_store = MEMORY;",
-		"PRAGMA mmap_size = 268435456;",
-		"PRAGMA busy_timeout = 10000;",
 	}); err != nil {
 		_ = readDB.Close()
 		_ = writeDB.Close()

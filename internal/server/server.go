@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -251,20 +252,27 @@ func (s *Server) invalidateScanCache() {
 }
 
 func (s *Server) Init() (err error) {
+	var conn, readConn *sql.DB
+	defer func() {
+		if err != nil {
+			if s.store == nil {
+				if readConn != nil && readConn != conn {
+					_ = readConn.Close()
+				}
+				if conn != nil {
+					_ = conn.Close()
+				}
+			}
+			s.Shutdown()
+		}
+	}()
+
 	s.loadRuntimeSettings()
 
-	conn, readConn, err := s.openDB()
+	conn, readConn, err = s.openDB()
 	if err != nil {
 		return err
 	}
-	defer func() {
-		if err != nil {
-			if readConn != nil && readConn != conn {
-				_ = readConn.Close()
-			}
-			_ = conn.Close()
-		}
-	}()
 
 	if err = conn.Ping(); err != nil {
 		return fmt.Errorf("connecting to %s database: %w", s.config.DBEngine, err)
@@ -697,13 +705,18 @@ func (s *Server) stopScanTriggers() {
 	}
 }
 
+func (s *Server) listenAddr() string {
+	return net.JoinHostPort(s.config.Host, strconv.Itoa(s.config.Port))
+}
+
 // Run starts the HTTP server and blocks until SIGINT/SIGTERM, then performs the locked graceful-shutdown sequence.
 func (s *Server) Run() error {
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(stop)
 
 	router := s.Router()
-	addr := fmt.Sprintf("%s:%d", s.config.Host, s.config.Port)
+	addr := s.listenAddr()
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		s.Shutdown()
@@ -715,6 +728,11 @@ func (s *Server) Run() error {
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
+	httpServer.RegisterOnShutdown(func() {
+		if s.sharedSessions != nil {
+			s.sharedSessions.Close()
+		}
+	})
 	s.log.Info("listening", "addr", addr)
 
 	serveErr := make(chan error, 1)
@@ -742,6 +760,7 @@ func (s *Server) Run() error {
 	defer cancel()
 	if err := httpServer.Shutdown(ctx); err != nil {
 		s.log.Error("http shutdown", "error", err)
+		_ = httpServer.Close()
 	}
 
 	s.Shutdown()
@@ -753,12 +772,11 @@ func (s *Server) Run() error {
 // for active scans, stops integrations, waits for background goroutines, and closes the database.
 func (s *Server) Shutdown() {
 	s.shutdownOnce.Do(func() {
-		s.log.Info("pause scan")
-		s.stopScanTriggers()
-
 		if s.bgCancel != nil {
 			s.bgCancel()
 		}
+		s.log.Info("pause scan")
+		s.stopScanTriggers()
 		s.stopDiscordPresenceWorker()
 		if s.federatedSessions != nil {
 			s.federatedSessions.Shutdown()

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -498,8 +499,8 @@ func (r *TrackRepo) GetTracksAssociatedWithArtist(ctx context.Context, userID, a
 	where := `(t.artist_id = ? OR EXISTS (SELECT 1 FROM media_file_artists mfa WHERE mfa.media_file_id = t.id AND mfa.artist_id = ?) OR EXISTS (SELECT 1 FROM album al WHERE al.id = t.album_id AND al.album_artist_id = ?)`
 	args := []any{userID, artistID, artistID, artistID}
 	if trimmed := strings.TrimSpace(artistName); trimmed != "" {
-		where += ` OR LOWER(t.album_artist) LIKE ?`
-		args = append(args, "%"+strings.ToLower(trimmed)+"%")
+		where += ` OR LOWER(t.album_artist) LIKE ? ESCAPE '\'`
+		args = append(args, "%"+escapeLikePattern(strings.ToLower(trimmed))+"%")
 	}
 	where += `) AND t.library_id` + userLibAccess
 	args = append(args, userID)
@@ -544,20 +545,49 @@ func (r *TrackRepo) GetTracksByGenresExcludingArtist(ctx context.Context, userID
 	if len(genres) == 0 {
 		return nil, nil
 	}
-	ph := make([]string, len(genres))
-	args := make([]any, 0, len(genres)+3)
-	args = append(args, userID)
-	for i, g := range genres {
-		ph[i] = "?"
-		args = append(args, g)
+	seen := make(map[string]struct{}, len(genres))
+	uniq := make([]string, 0, len(genres))
+	for _, g := range genres {
+		if _, ok := seen[g]; !ok {
+			seen[g] = struct{}{}
+			uniq = append(uniq, g)
+		}
 	}
-	query := queryGetTrackBase + ` WHERE t.genre IN (` + strings.Join(ph, ",") + `) AND t.artist_id <> ? AND t.library_id` + userLibAccess + ` ORDER BY t.sort_title ASC, t.id ASC`
-	args = append(args, artistID, userID)
-	if limit > 0 {
-		query += " LIMIT ?"
-		args = append(args, limit)
+	var out []*TrackModel
+	for start := 0; start < len(uniq); start += idBatchSize {
+		end := min(start+idBatchSize, len(uniq))
+		chunk := uniq[start:end]
+		ph := make([]string, len(chunk))
+		args := make([]any, 0, len(chunk)+4)
+		args = append(args, userID)
+		for i, g := range chunk {
+			ph[i] = "?"
+			args = append(args, g)
+		}
+		query := queryGetTrackBase + ` WHERE t.genre IN (` + strings.Join(ph, ",") + `) AND t.artist_id <> ? AND t.library_id` + userLibAccess + ` ORDER BY t.sort_title ASC, t.id ASC`
+		args = append(args, artistID, userID)
+		if limit > 0 {
+			query += " LIMIT ?"
+			args = append(args, limit)
+		}
+		batch, err := r.scanTracks(ctx, query, args...)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, batch...)
 	}
-	return r.scanTracks(ctx, query, args...)
+	if len(uniq) > idBatchSize {
+		sort.Slice(out, func(i, j int) bool {
+			if out[i].SortTitle != out[j].SortTitle {
+				return out[i].SortTitle < out[j].SortTitle
+			}
+			return out[i].ID < out[j].ID
+		})
+		if limit > 0 && len(out) > limit {
+			out = out[:limit]
+		}
+	}
+	return out, nil
 }
 
 func (r *TrackRepo) CreateTrack(ctx context.Context, t *TrackModel) error {
@@ -567,6 +597,10 @@ func (r *TrackRepo) CreateTrack(ctx context.Context, t *TrackModel) error {
 		t.CreatedAt = sql.NullTime{Time: now, Valid: true}
 	}
 	t.UpdatedAt = sql.NullTime{Time: now, Valid: true}
+	lyrics := t.Lyrics
+	if len(lyrics) == 0 {
+		lyrics = []byte("[]")
+	}
 
 	_, err := stmt.ExecContext(ctx,
 		t.ID, t.LibraryID, t.FolderID, t.Path, t.EmbedArtPath, t.Size, t.Suffix, t.BirthTime,
@@ -574,7 +608,7 @@ func (r *TrackRepo) CreateTrack(ctx context.Context, t *TrackModel) error {
 		t.RGAlbumGain, t.RGAlbumPeak, t.RGTrackGain, t.RGTrackPeak, t.RGBaseGain, t.RGFallbackGain,
 		t.Title, t.Album, t.Artist, t.ArtistID, t.AlbumArtist, t.AlbumID, t.Genre, t.Year,
 		t.GenresJSON, t.ArtistsJSON, t.AlbumArtistsJSON, t.ContributorsJSON, t.MoodsJSON, t.ISRCJSON,
-		t.TrackNumber, t.DiscNumber, t.OrderTitle, t.SortTitle, t.SortName, t.Lyrics, t.Comment,
+		t.TrackNumber, t.DiscNumber, t.OrderTitle, t.SortTitle, t.SortName, lyrics, t.Comment,
 		t.MusicBrainzRecordingID, t.MusicBrainzTrackID, t.ExplicitStatus,
 		t.DisplayArtist, t.DisplayAlbumArtist, t.DisplayComposer,
 		t.CreatedAt, t.UpdatedAt, t.PlayedAt,
@@ -668,16 +702,31 @@ func (r *TrackRepo) GetTracksByRecordingMBIDs(ctx context.Context, userID string
 	if len(uniq) == 0 {
 		return nil, nil
 	}
-	ph := make([]string, len(uniq))
-	args := make([]any, 0, len(uniq)+2)
-	args = append(args, userID)
-	for i, id := range uniq {
-		ph[i] = "?"
-		args = append(args, id)
+	var out []*TrackModel
+	for start := 0; start < len(uniq); start += idBatchSize {
+		end := min(start+idBatchSize, len(uniq))
+		chunk := uniq[start:end]
+		ph := make([]string, len(chunk))
+		args := make([]any, 0, len(chunk)+2)
+		args = append(args, userID)
+		for i, id := range chunk {
+			ph[i] = "?"
+			args = append(args, id)
+		}
+		args = append(args, userID)
+		query := queryGetTrackBase + ` WHERE t.mbz_recording_id IN (` + strings.Join(ph, ",") + `) AND t.library_id` + userLibAccess + ` ORDER BY t.id ASC`
+		batch, err := r.scanTracks(ctx, query, args...)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, batch...)
 	}
-	args = append(args, userID)
-	query := queryGetTrackBase + ` WHERE t.mbz_recording_id IN (` + strings.Join(ph, ",") + `) AND t.library_id` + userLibAccess + ` ORDER BY t.id ASC`
-	return r.scanTracks(ctx, query, args...)
+	if len(uniq) > idBatchSize && len(out) > 1 {
+		sort.Slice(out, func(i, j int) bool {
+			return out[i].ID < out[j].ID
+		})
+	}
+	return out, nil
 }
 
 // GetTracksByLowerTitles returns visible tracks matching any lowercase title in lowerTitles.
@@ -890,8 +939,7 @@ func (r *TrackRepo) GetTracksWithMoods(ctx context.Context, userID string, limit
 	}
 	query := queryGetTrackBase + `
 		WHERE t.moods_json IS NOT NULL
-		  AND t.moods_json <> ''
-		  AND t.moods_json <> '[]'
+		  AND TRIM(CAST(t.moods_json AS TEXT)) NOT IN ('', '[]', 'null')
 		  AND t.library_id` + userLibAccess + `
 		ORDER BY t.sort_title ASC, t.id ASC
 		LIMIT ?`

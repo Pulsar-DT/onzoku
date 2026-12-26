@@ -17,6 +17,7 @@ const transcodeParamsTTL = 15 * time.Minute
 
 // TranscodeParamsClaim is the signed payload of a getTranscodeStream token.
 type TranscodeParamsClaim struct {
+	UserID    string `json:"userId,omitempty"`
 	MediaID   string `json:"mediaId"`
 	MediaType string `json:"mediaType"`
 	ProfileID string `json:"profileId,omitempty"`
@@ -32,16 +33,17 @@ func transcodeParamsKey() []byte {
 	return h.Sum(nil)
 }
 
-// MintTranscodeParams signs an opaque getTranscodeStream token for the decided (media, profile) pair.
-func MintTranscodeParams(mediaID, mediaType string, profile *transcode.Profile) (string, error) {
-	return mintTranscodeParamsAt(mediaID, mediaType, profile, time.Now())
+// MintTranscodeParams signs an opaque getTranscodeStream token for the decided (user, media, profile) tuple.
+func MintTranscodeParams(userID, mediaID, mediaType string, profile *transcode.Profile) (string, error) {
+	return mintTranscodeParamsAt(userID, mediaID, mediaType, profile, time.Now())
 }
 
-func mintTranscodeParamsAt(mediaID, mediaType string, profile *transcode.Profile, now time.Time) (string, error) {
+func mintTranscodeParamsAt(userID, mediaID, mediaType string, profile *transcode.Profile, now time.Time) (string, error) {
 	if mediaID == "" || (mediaType != "song" && mediaType != "podcast") {
 		return "", errors.New("transcodeParams: media claim")
 	}
 	claim := TranscodeParamsClaim{
+		UserID:    userID,
 		MediaID:   mediaID,
 		MediaType: mediaType,
 		Exp:       now.Add(transcodeParamsTTL).Unix(),

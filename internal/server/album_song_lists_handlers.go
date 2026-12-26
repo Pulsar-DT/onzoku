@@ -434,11 +434,12 @@ func (s *Server) getStarred2Handler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	alIDs, _ := s.store.Interactions.GetStarredAlbumIDs(ctx, user.ID)
+	libGen := s.libAccessGen()
 	cachedAlbums := make(map[string]*types.AlbumID3WithSongs, len(alIDs))
 	missingAlbums := make([]string, 0, len(alIDs))
 	for _, id := range alIDs {
 		if libID == 0 {
-			cacheKey := fmt.Sprintf("album:%s:%s", user.ID, id)
+			cacheKey := fmt.Sprintf("album:%s:%d:%s", user.ID, libGen, id)
 			if val, ok := s.cache.Metadata.Get(cacheKey); ok {
 				if data, ok := val.(*types.AlbumID3WithSongs); ok {
 					cachedAlbums[id] = data

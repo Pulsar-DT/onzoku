@@ -84,6 +84,27 @@ func (t *transcoder) sweepStaleTmp(maxAge time.Duration) {
 	var total int64
 	for _, e := range entries {
 		if e.IsDir() {
+			if e.Name() == "hls" {
+				hlsRoot := filepath.Join(t.dir, "hls")
+				if hlsEntries, herr := os.ReadDir(hlsRoot); herr == nil {
+					for _, he := range hlsEntries {
+						if !he.IsDir() {
+							continue
+						}
+						hName := he.Name()
+						hPath := filepath.Join(hlsRoot, hName)
+						if strings.HasPrefix(hName, ".tmp-") {
+							if info, ierr := he.Info(); ierr == nil && info.ModTime().Before(cutoff) {
+								if err := os.RemoveAll(hPath); err == nil && t.log != nil {
+									t.log.Debug("transcode cache: removed stale hls tmp", "name", hName)
+								}
+							}
+							continue
+						}
+						total += dirTotalBytes(hPath)
+					}
+				}
+			}
 			continue
 		}
 		name := e.Name()

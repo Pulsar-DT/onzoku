@@ -247,6 +247,9 @@ func readScrobbleImportPayload(r *http.Request, explicitFormat string) ([]byte, 
 		if err := r.ParseMultipartForm(maxScrobbleImportBytes); err != nil {
 			return nil, "", fmt.Errorf("invalid multipart form: %w", err)
 		}
+		if r.MultipartForm != nil {
+			defer func() { _ = r.MultipartForm.RemoveAll() }()
+		}
 		if explicitFormat == "" {
 			explicitFormat = strings.ToLower(strings.TrimSpace(r.FormValue("format")))
 		}

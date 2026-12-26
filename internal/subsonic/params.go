@@ -38,9 +38,8 @@ func ParseParams(r *http.Request) (*Params, *types.Error) {
 // (e.g. trusted-proxy SSO middleware) can resolve the user from proxy headers.
 func ParseParamsWithOptions(r *http.Request, allowNoAuth bool) (*Params, *types.Error) {
 	q := r.URL.Query()
-	queryHasAuth := q.Has("apiKey") || (q.Has("u") && (q.Has("p") || (q.Has("t") && q.Has("s"))))
 
-	if !isMultipartUpload(r) || !queryHasAuth {
+	if !isMultipartUpload(r) {
 		if err := r.ParseMultipartForm(4 << 20); err != nil && !errors.Is(err, http.ErrNotMultipart) {
 			var maxErr *http.MaxBytesError
 			if errors.As(err, &maxErr) {

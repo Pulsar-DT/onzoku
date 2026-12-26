@@ -284,29 +284,42 @@ func (s *Server) onzokuSessionsCommandHandler(w http.ResponseWriter, r *http.Req
 			return
 		}
 	}
+	cmd := strings.TrimSpace(req.Command)
+	var preVerifiedOwners map[string]string
+	if (cmd == "enqueue" || cmd == "setQueue") && len(req.TrackIDs) > 0 {
+		if existing, _, ok := s.sharedSessions.GetSession(req.SessionID); ok && existing.hasMember(user.Username) {
+			inQueue := make(map[string]struct{}, len(existing.Queue))
+			for _, qid := range existing.Queue {
+				inQueue[qid] = struct{}{}
+			}
+			preVerifiedOwners = make(map[string]string, len(req.TrackIDs))
+			for _, rawTID := range req.TrackIDs {
+				tid := strings.TrimSpace(rawTID)
+				if tid == "" {
+					continue
+				}
+				if _, _, isFed := parseFederatedTrackID(tid); isFed {
+					continue
+				}
+				if t, terr := s.store.Tracks.GetTrack(r.Context(), user.ID, tid); terr == nil && t != nil {
+					preVerifiedOwners[tid] = user.Username
+					continue
+				}
+				if _, already := inQueue[tid]; already {
+					continue
+				}
+				writeSessionError(w, errSessionForbidden)
+				return
+			}
+		}
+	}
 	sess, serverNowMs, err := s.sharedSessions.ExecuteCommand(user.Username, req)
 	if err != nil {
 		writeSessionError(w, err)
 		return
 	}
-	cmd := strings.TrimSpace(req.Command)
-	if (cmd == "enqueue" || cmd == "setQueue") && len(req.TrackIDs) > 0 {
-		owners := make(map[string]string, len(req.TrackIDs))
-		for _, tid := range req.TrackIDs {
-			tid = strings.TrimSpace(tid)
-			if tid == "" {
-				continue
-			}
-			if _, _, isFed := parseFederatedTrackID(tid); isFed {
-				continue
-			}
-			if t, terr := s.store.Tracks.GetTrack(r.Context(), user.ID, tid); terr == nil && t != nil {
-				owners[tid] = user.Username
-			}
-		}
-		if len(owners) > 0 {
-			s.sharedSessions.RecordTrackOwners(sess.ID, owners)
-		}
+	if len(preVerifiedOwners) > 0 {
+		s.sharedSessions.RecordTrackOwners(sess.ID, preVerifiedOwners)
 	}
 	writeOnzokuJSON(w, http.StatusOK, map[string]any{
 		"session":     s.decorateSessionPublicURL(sess),
@@ -540,8 +553,11 @@ func (s *Server) onzokuSessionsGuestCommandHandler(w http.ResponseWriter, r *htt
 	if strings.TrimSpace(req.GuestToken) == "" {
 		req.GuestToken = strings.TrimSpace(r.Header.Get("X-Onzoku-Session-Token"))
 	}
+	var hostSessionID string
+	var rewrittenIDs map[string]struct{}
 	if len(req.TrackSources) > 0 {
-		hostSessionID, verr := s.sharedSessions.ValidateGuestQueueCommand(req)
+		var verr error
+		hostSessionID, verr = s.sharedSessions.ValidateGuestQueueCommand(req)
 		if verr != nil {
 			s.recordGuestAuthResult(ip, verr)
 			writeSessionError(w, verr)
@@ -552,6 +568,7 @@ func (s *Server) onzokuSessionsGuestCommandHandler(w http.ResponseWriter, r *htt
 			return
 		}
 		rewritten := make(map[string]string, len(req.TrackSources))
+		rewrittenIDs = make(map[string]struct{}, len(req.TrackSources))
 		for origID, src := range req.TrackSources {
 			canonicalID, rerr := s.federatedSessions.RegisterHostedPeerTrack(hostSessionID, src)
 			if rerr != nil {
@@ -559,6 +576,7 @@ func (s *Server) onzokuSessionsGuestCommandHandler(w http.ResponseWriter, r *htt
 				return
 			}
 			rewritten[origID] = canonicalID
+			rewrittenIDs[canonicalID] = struct{}{}
 		}
 		if len(req.TrackIDs) > 0 {
 			mapped := make([]string, len(req.TrackIDs))
@@ -570,6 +588,42 @@ func (s *Server) onzokuSessionsGuestCommandHandler(w http.ResponseWriter, r *htt
 				}
 			}
 			req.TrackIDs = mapped
+		}
+	}
+	cmd := strings.TrimSpace(req.Command)
+	if (cmd == "enqueue" || cmd == "setQueue") && len(req.TrackIDs) > 0 {
+		if hostSessionID == "" {
+			var verr error
+			hostSessionID, verr = s.sharedSessions.ValidateGuestQueueCommand(req)
+			if verr != nil {
+				s.recordGuestAuthResult(ip, verr)
+				writeSessionError(w, verr)
+				return
+			}
+		}
+		existing, _, ok := s.sharedSessions.GetSession(hostSessionID)
+		if !ok {
+			s.recordGuestAuthResult(ip, errSessionNotFound)
+			writeSessionError(w, errSessionNotFound)
+			return
+		}
+		inQueue := make(map[string]struct{}, len(existing.Queue))
+		for _, qid := range existing.Queue {
+			inQueue[qid] = struct{}{}
+		}
+		for _, rawTID := range req.TrackIDs {
+			tid := strings.TrimSpace(rawTID)
+			if tid == "" {
+				continue
+			}
+			if _, ok := rewrittenIDs[tid]; ok {
+				continue
+			}
+			if _, ok := inQueue[tid]; ok {
+				continue
+			}
+			writeSessionError(w, errSessionForbidden)
+			return
 		}
 	}
 	sess, serverNowMs, err := s.sharedSessions.ExecuteGuestCommand(req)
@@ -845,7 +899,17 @@ func (s *Server) onzokuSessionsGuestCoverArtHandler(w http.ResponseWriter, r *ht
 		return
 	}
 
-	cacheKey := fmt.Sprintf("guest-art:%s:%s", path, sizeKey)
+	fp, statErr := coverFileFingerprint(path)
+	if statErr != nil {
+		if os.IsNotExist(statErr) {
+			writeSessionError(w, errSessionNotFound)
+			return
+		}
+		writeOnzokuError(w, http.StatusInternalServerError, "failed to read cover art")
+		return
+	}
+
+	cacheKey := fmt.Sprintf("guest-art:%s:%s:%s", path, sizeKey, fp)
 	imgData, ok := s.cache.Images.Get(cacheKey)
 	if !ok {
 		flightKey := fmt.Sprintf("%p:%s", s, cacheKey)
@@ -1042,7 +1106,16 @@ func (s *Server) onzokuSessionsPeerCoverArtHandler(w http.ResponseWriter, r *htt
 		writeSessionError(w, errSessionNotFound)
 		return
 	}
-	cacheKey := fmt.Sprintf("guest-art:%s:%s", path, sizeKey)
+	fp, statErr := coverFileFingerprint(path)
+	if statErr != nil {
+		if os.IsNotExist(statErr) {
+			writeSessionError(w, errSessionNotFound)
+			return
+		}
+		writeOnzokuError(w, http.StatusInternalServerError, "failed to read cover art")
+		return
+	}
+	cacheKey := fmt.Sprintf("guest-art:%s:%s:%s", path, sizeKey, fp)
 	imgData, hit := s.cache.Images.Get(cacheKey)
 	if !hit {
 		flightKey := fmt.Sprintf("%p:%s", s, cacheKey)

@@ -180,7 +180,11 @@ func (s *Server) ensureHLSCache(ctx context.Context, srcPath, key string, bitRat
 	playlistPath := filepath.Join(targetDir, "index.m3u8")
 
 	if fi, err := os.Stat(playlistPath); err == nil && fi.Size() > 0 {
-		s.transcoder.touchIfStale(targetDir, fi.ModTime())
+		if dirInfo, derr := os.Stat(targetDir); derr == nil {
+			s.transcoder.touchIfStale(targetDir, dirInfo.ModTime())
+		} else {
+			s.transcoder.touchIfStale(targetDir, fi.ModTime())
+		}
 		return playlistPath, nil
 	}
 
@@ -188,16 +192,25 @@ func (s *Server) ensureHLSCache(ctx context.Context, srcPath, key string, bitRat
 		return "", errors.New("ffmpeg not found: " + s.transcoder.ffmpeg)
 	}
 
-	v, err, _ := s.hlsFlight.Do(key, func() (any, error) {
+	encParent := s.bgCtx
+	if encParent == nil {
+		encParent = context.Background()
+	}
+
+	ch := s.hlsFlight.DoChan(key, func() (any, error) {
 		if fi, err := os.Stat(playlistPath); err == nil && fi.Size() > 0 {
-			s.transcoder.touchIfStale(targetDir, fi.ModTime())
+			if dirInfo, derr := os.Stat(targetDir); derr == nil {
+				s.transcoder.touchIfStale(targetDir, dirInfo.ModTime())
+			} else {
+				s.transcoder.touchIfStale(targetDir, fi.ModTime())
+			}
 			return playlistPath, nil
 		}
 
 		select {
 		case s.transcoder.sem <- struct{}{}:
-		case <-ctx.Done():
-			return "", ctx.Err()
+		case <-encParent.Done():
+			return "", encParent.Err()
 		}
 		defer func() { <-s.transcoder.sem }()
 
@@ -212,10 +225,6 @@ func (s *Server) ensureHLSCache(ctx context.Context, srcPath, key string, bitRat
 			}
 		}()
 
-		encParent := s.bgCtx
-		if encParent == nil {
-			encParent = ctx
-		}
 		encCtx, cancel := context.WithTimeout(encParent, hlsEncodeTimeout)
 		defer cancel()
 
@@ -228,8 +237,8 @@ func (s *Server) ensureHLSCache(ctx context.Context, srcPath, key string, bitRat
 		cmd.Stderr = stderr
 
 		if err := cmd.Run(); err != nil {
-			if ctx.Err() != nil {
-				return "", ctx.Err()
+			if encParent.Err() != nil {
+				return "", encParent.Err()
 			}
 			return "", fmt.Errorf("ffmpeg hls: %v: %s", err, stderr.Tail())
 		}
@@ -253,10 +262,16 @@ func (s *Server) ensureHLSCache(ctx context.Context, srcPath, key string, bitRat
 		s.transcoder.evictAsync()
 		return playlistPath, nil
 	})
-	if err != nil {
-		return "", err
+
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case res := <-ch:
+		if res.Err != nil {
+			return "", res.Err
+		}
+		return res.Val.(string), nil
 	}
-	return v.(string), nil
 }
 
 func (s *Server) hlsHandler(w http.ResponseWriter, r *http.Request) {
@@ -308,6 +323,35 @@ func (s *Server) hlsHandler(w http.ResponseWriter, r *http.Request) {
 	rgFilter := s.resolveReplayGainFilter(r, track)
 	mtime, _ := s.store.Scanner.GetFileMtime(ctx, track.Path)
 	key := hlsCacheKey(track.ID, mtime, br, rgFilter)
+
+	if r.Method == http.MethodHead {
+		if s.transcoder.dir != "" {
+			hlsRoot := filepath.Clean(filepath.Join(s.transcoder.dir, "hls"))
+			targetDir := filepath.Clean(filepath.Join(hlsRoot, key))
+			if assertPathInDir(hlsRoot, targetDir) == nil {
+				playlistPath := filepath.Join(targetDir, "index.m3u8")
+				if fi, statErr := os.Stat(playlistPath); statErr == nil && fi.Size() > 0 {
+					if dirInfo, derr := os.Stat(targetDir); derr == nil {
+						s.transcoder.touchIfStale(targetDir, dirInfo.ModTime())
+					}
+					w.Header().Set("Content-Type", hlsContentTypeM3U8)
+					w.Header().Set("Cache-Control", "no-cache")
+					w.WriteHeader(http.StatusOK)
+					return
+				}
+			}
+		}
+		if !s.transcoder.ffmpegReady() {
+			e := subsonic.NewError(subsonic.ErrGeneric)
+			e.Message = "HLS transcoding requires ffmpeg"
+			s.respondError(w, r, e)
+			return
+		}
+		w.Header().Set("Content-Type", hlsContentTypeM3U8)
+		w.Header().Set("Cache-Control", "no-cache")
+		w.WriteHeader(http.StatusOK)
+		return
+	}
 
 	playlistPath, err := s.ensureHLSCache(ctx, track.Path, key, br, rgFilter)
 	if err != nil {
@@ -386,6 +430,9 @@ func (s *Server) hlsSegmentHandler(w http.ResponseWriter, r *http.Request) {
 	if !s.fileExists(segPath) {
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
 		return
+	}
+	if dirInfo, derr := os.Stat(segDir); derr == nil {
+		s.transcoder.touchIfStale(segDir, dirInfo.ModTime())
 	}
 
 	w.Header().Set("Content-Type", hlsContentTypeTS)

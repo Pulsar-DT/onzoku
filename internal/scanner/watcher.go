@@ -293,12 +293,11 @@ func (w *Watcher) handle(ev fsnotify.Event) {
 func (w *Watcher) libraryIDForPath(path string) (int, bool) {
 	clean := filepath.Clean(path)
 	w.mu.Lock()
-	roots := w.roots
-	w.mu.Unlock()
+	defer w.mu.Unlock()
 
 	bestLen := -1
 	bestID := 0
-	for _, r := range roots {
+	for _, r := range w.roots {
 		if clean == r.Path || strings.HasPrefix(clean, r.Path+string(filepath.Separator)) {
 			if len(r.Path) > bestLen {
 				bestLen = len(r.Path)

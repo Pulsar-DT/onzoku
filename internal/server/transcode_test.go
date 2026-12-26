@@ -27,7 +27,7 @@ import (
 var v135Profile = &transcode.Profile{ID: "mp3-320", Format: "mp3", BitRate: 320}
 
 func TestTranscodeParamsRoundTrip(t *testing.T) {
-	tok, err := MintTranscodeParams("track-1", "song", v135Profile)
+	tok, err := MintTranscodeParams("user-1", "track-1", "song", v135Profile)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -35,7 +35,7 @@ func TestTranscodeParamsRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
-	if claim.MediaID != "track-1" || claim.MediaType != "song" {
+	if claim.UserID != "user-1" || claim.MediaID != "track-1" || claim.MediaType != "song" {
 		t.Fatalf("media claim: %+v", claim)
 	}
 	if claim.ProfileID != "mp3-320" || claim.Format != "mp3" || claim.BitRate != 320 {
@@ -48,7 +48,7 @@ func TestTranscodeParamsRoundTrip(t *testing.T) {
 }
 
 func TestTranscodeParamsPodcastMedia(t *testing.T) {
-	tok, err := MintTranscodeParams("ep-1", "podcast", v135Profile)
+	tok, err := MintTranscodeParams("user-1", "ep-1", "podcast", v135Profile)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -62,7 +62,7 @@ func TestTranscodeParamsPodcastMedia(t *testing.T) {
 }
 
 func TestTranscodeParamsExpired(t *testing.T) {
-	tok, err := mintTranscodeParamsAt("track-1", "song", v135Profile,
+	tok, err := mintTranscodeParamsAt("user-1", "track-1", "song", v135Profile,
 		time.Now().Add(-transcodeParamsTTL-time.Second))
 	if err != nil {
 		t.Fatal(err)
@@ -72,7 +72,7 @@ func TestTranscodeParamsExpired(t *testing.T) {
 	} else if !strings.Contains(err.Error(), "expired") {
 		t.Fatalf("want expired, got: %v", err)
 	}
-	tok, err = mintTranscodeParamsAt("track-1", "song", v135Profile,
+	tok, err = mintTranscodeParamsAt("user-1", "track-1", "song", v135Profile,
 		time.Now().Add(-14*time.Minute))
 	if err != nil {
 		t.Fatal(err)
@@ -83,7 +83,7 @@ func TestTranscodeParamsExpired(t *testing.T) {
 }
 
 func TestTranscodeParamsTampered(t *testing.T) {
-	tok, err := MintTranscodeParams("track-1", "song", v135Profile)
+	tok, err := MintTranscodeParams("user-1", "track-1", "song", v135Profile)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -161,7 +161,7 @@ func statusGetV135(t *testing.T, srv *Server, query string) (int, string) {
 
 func TestGetTranscodeStreamTokenErrors(t *testing.T) {
 	srv := newTestServer(t)
-	_, apiKey, _ := seedLibraryUser(t, srv, "v135", true)
+	uid, apiKey, _ := seedLibraryUser(t, srv, "v135", true)
 	q := "v=1.16.1&c=onzoku-test&f=json&apiKey=" + url.QueryEscape(apiKey)
 
 	code, body := statusGetV135(t, srv, "/rest/getTranscodeStream?"+q)
@@ -174,7 +174,7 @@ func TestGetTranscodeStreamTokenErrors(t *testing.T) {
 		t.Fatalf("garbage token: code=%d body=%q", code, body)
 	}
 
-	expired, err := mintTranscodeParamsAt("whatever", "song", v135Profile,
+	expired, err := mintTranscodeParamsAt(uid, "whatever", "song", v135Profile,
 		time.Now().Add(-transcodeParamsTTL-time.Second))
 	if err != nil {
 		t.Fatal(err)
@@ -184,7 +184,26 @@ func TestGetTranscodeStreamTokenErrors(t *testing.T) {
 		t.Fatalf("expired token: code=%d body=%q", code, body)
 	}
 
-	tok, err := MintTranscodeParams("ep-42", "podcast", v135Profile)
+	// Token bound to another user or missing userId must be rejected with 403.
+	otherTok, err := MintTranscodeParams("other-user", "ep-42", "podcast", v135Profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, body = statusGetV135(t, srv, "/rest/getTranscodeStream?"+q+"&transcodeParams="+url.QueryEscape(otherTok))
+	if code != http.StatusForbidden || !strings.Contains(body, "user mismatch") {
+		t.Fatalf("other user token: code=%d body=%q", code, body)
+	}
+
+	unboundTok, err := MintTranscodeParams("", "ep-42", "podcast", v135Profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, body = statusGetV135(t, srv, "/rest/getTranscodeStream?"+q+"&transcodeParams="+url.QueryEscape(unboundTok))
+	if code != http.StatusForbidden || !strings.Contains(body, "user mismatch") {
+		t.Fatalf("unbound token: code=%d body=%q", code, body)
+	}
+
+	tok, err := MintTranscodeParams(uid, "ep-42", "podcast", v135Profile)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -548,6 +567,82 @@ func TestAACTranscodeLinearPipeAndCache(t *testing.T) {
 					t.Fatalf("unexpected cached m4a duration=%q (parsed=%v err=%v)", val, dur, err)
 				}
 			}
+		}
+	}
+}
+
+func TestGetTranscodeStreamEnforcesUserMaxBitRate(t *testing.T) {
+	srv := newTestServer(t)
+	uid, apiKey, libID := seedLibraryUser(t, srv, "capped", true)
+	trackID, _, _ := seedSingleTrack(t, srv, libID)
+	u, err := srv.store.Users.GetUser(context.Background(), uid)
+	if err != nil || u == nil {
+		t.Fatalf("get user: %v", err)
+	}
+	u.MaxBitRate = 128
+	if err := srv.store.Users.UpdateUser(context.Background(), u); err != nil {
+		t.Fatalf("set user maxBitRate: %v", err)
+	}
+	q := "v=1.16.1&c=onzoku-test&f=json&apiKey=" + url.QueryEscape(apiKey)
+
+	// 320 kbps profile exceeds user.MaxBitRate (128).
+	highTok, err := MintTranscodeParams(uid, trackID, "song", &transcode.Profile{ID: "mp3-320", Format: "mp3", BitRate: 320})
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, body := statusGetV135(t, srv, "/rest/getTranscodeStream?"+q+"&transcodeParams="+url.QueryEscape(highTok))
+	if code != http.StatusForbidden || !strings.Contains(body, "bitrate") {
+		t.Fatalf("high bitrate token: code=%d body=%q", code, body)
+	}
+
+	// Lossless FLAC profile (bitrate 0) is also forbidden when user.MaxBitRate > 0.
+	flacTok, err := MintTranscodeParams(uid, trackID, "song", &transcode.Profile{ID: "flac", Format: "flac", BitRate: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, body = statusGetV135(t, srv, "/rest/getTranscodeStream?"+q+"&transcodeParams="+url.QueryEscape(flacTok))
+	if code != http.StatusForbidden || !strings.Contains(body, "bitrate") {
+		t.Fatalf("lossless token under maxBitRate: code=%d body=%q", code, body)
+	}
+}
+
+func TestTranscoderNilGuards(t *testing.T) {
+	srv := newTestServer(t)
+	srv.transcoder = nil
+
+	track := &db.TrackModel{
+		ID:      "track-nil-tc",
+		Path:    filepath.Join(t.TempDir(), "song.flac"),
+		BitRate: 1000,
+		Suffix:  "flac",
+	}
+	req := httptest.NewRequest(http.MethodPost, "http://localhost/rest/getTranscodeDecision?mediaId=track-nil-tc&mediaType=song&format=mp3&maxBitRate=128", nil)
+	_ = req.ParseForm()
+	dec := srv.decideTranscode(req, track, nil)
+	if dec.CanTranscode || dec.ErrorReason != "ffmpeg unavailable" {
+		t.Fatalf("expected ffmpeg unavailable with nil transcoder, got %+v", dec)
+	}
+
+	w := httptest.NewRecorder()
+	if err := srv.serveTranscoded(w, req, track, v135Profile); err == nil || !strings.Contains(err.Error(), "transcoder unavailable") {
+		t.Fatalf("expected serveTranscoded error with nil transcoder, got %v", err)
+	}
+	if err := srv.encodeToClient(context.Background(), track, v135Profile, 0, "", "", nil, w); err == nil || !strings.Contains(err.Error(), "transcoder unavailable") {
+		t.Fatalf("expected encodeToClient error with nil transcoder, got %v", err)
+	}
+}
+
+func TestRadioHTTPClientsDisableProxy(t *testing.T) {
+	for name, client := range map[string]*http.Client{
+		"radio":      getRadioHTTPClient(),
+		"radioCover": getRadioCoverHTTPClient(),
+	} {
+		tr, ok := client.Transport.(*http.Transport)
+		if !ok || tr == nil {
+			t.Fatalf("%s: expected *http.Transport", name)
+		}
+		if tr.Proxy != nil {
+			t.Fatalf("%s: expected Proxy == nil to prevent SSRF bypass via HTTP_PROXY", name)
 		}
 	}
 }

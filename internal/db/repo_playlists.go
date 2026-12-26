@@ -197,28 +197,7 @@ func (r *PlaylistRepo) GetPlaylistsByUser(ctx context.Context, ownerID string) (
 }
 
 func (r *PlaylistRepo) withTx(ctx context.Context, fn func(exec DBExecutor) error) error {
-	sqlDB, ok := r.db.(*sql.DB)
-	if !ok {
-		return fn(r.db)
-	}
-	tx, err := sqlDB.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	committed := false
-	defer func() {
-		if !committed {
-			_ = tx.Rollback()
-		}
-	}()
-	if err := fn(tx); err != nil {
-		return err
-	}
-	if err := tx.Commit(); err != nil {
-		return err
-	}
-	committed = true
-	return nil
+	return withTx(ctx, r.db, fn)
 }
 
 func (r *PlaylistRepo) CreatePlaylist(ctx context.Context, p *PlaylistModel, trackIDs []string) error {
@@ -475,36 +454,45 @@ func (r *PlaylistRepo) GetAllowedUsers(ctx context.Context, playlistID string) (
 
 // GetAllowedUsersMap batch-fetches allowed usernames keyed by playlist_id.
 func (r *PlaylistRepo) GetAllowedUsersMap(ctx context.Context, playlistIDs []string) (map[string][]string, error) {
-	out := make(map[string][]string, len(playlistIDs))
-	if len(playlistIDs) == 0 {
+	unique := dedupeStrings(playlistIDs)
+	out := make(map[string][]string, len(unique))
+	if len(unique) == 0 {
 		return out, nil
 	}
-	placeholders := strings.Repeat("?,", len(playlistIDs)-1) + "?"
-	args := make([]any, len(playlistIDs))
-	for i, id := range playlistIDs {
-		args[i] = id
-	}
-	rows, err := r.db.QueryContext(ctx,
-		`SELECT pau.playlist_id, u.user_name
-		 FROM playlist_allowed_user pau
-		 JOIN user u ON u.id = pau.user_id
-		 WHERE pau.playlist_id IN (`+placeholders+`)
-		 ORDER BY u.user_name ASC`,
-		args...,
-	)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-
-	for rows.Next() {
-		var pid, uname string
-		if err := rows.Scan(&pid, &uname); err != nil {
+	for start := 0; start < len(unique); start += idBatchSize {
+		end := min(start+idBatchSize, len(unique))
+		chunk := unique[start:end]
+		placeholders := strings.Repeat("?,", len(chunk)-1) + "?"
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			args[i] = id
+		}
+		rows, err := r.db.QueryContext(ctx,
+			`SELECT pau.playlist_id, u.user_name
+			 FROM playlist_allowed_user pau
+			 JOIN user u ON u.id = pau.user_id
+			 WHERE pau.playlist_id IN (`+placeholders+`)
+			 ORDER BY u.user_name ASC`,
+			args...,
+		)
+		if err != nil {
 			return nil, err
 		}
-		out[pid] = append(out[pid], uname)
+		for rows.Next() {
+			var pid, uname string
+			if err := rows.Scan(&pid, &uname); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			out[pid] = append(out[pid], uname)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		_ = rows.Close()
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 // IsAllowedUser reports whether userID has been explicitly shared playlistID.

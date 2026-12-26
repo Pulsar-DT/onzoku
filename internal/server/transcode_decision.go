@@ -98,6 +98,10 @@ func (s *Server) decideTranscode(r *http.Request, track *db.TrackModel, info *ty
 
 	if info == nil {
 		user := subsonic.UserFromContext(r.Context())
+		userID := ""
+		if user != nil {
+			userID = user.ID
+		}
 		dec, err := s.resolveDecision(r.Context(), user, r, track)
 		if err != nil || dec == nil {
 			d.ErrorReason = "unresolvable stream params"
@@ -107,11 +111,11 @@ func (s *Server) decideTranscode(r *http.Request, track *db.TrackModel, info *ty
 			d.CanDirectPlay = true
 			return d
 		}
-		if !s.transcoder.ffmpegReady() {
+		if s.transcoder == nil || !s.transcoder.ffmpegReady() {
 			d.ErrorReason = "ffmpeg unavailable"
 			return d
 		}
-		tok := s.mintTranscodeParams(mediaID, mediaType, dec.Profile)
+		tok := s.mintTranscodeParams(userID, mediaID, mediaType, dec.Profile)
 		if tok == "" {
 			d.ErrorReason = "failed to mint transcode params"
 			return d
@@ -124,9 +128,13 @@ func (s *Server) decideTranscode(r *http.Request, track *db.TrackModel, info *ty
 	}
 
 	user := subsonic.UserFromContext(r.Context())
+	userID := ""
 	userMaxBitRate := 0
-	if user != nil && user.MaxBitRate > 0 {
-		userMaxBitRate = user.MaxBitRate
+	if user != nil {
+		userID = user.ID
+		if user.MaxBitRate > 0 {
+			userMaxBitRate = user.MaxBitRate
+		}
 	}
 
 	d.CanDirectPlay = s.clientCanDirectPlay(info, track, container, codec, bitrateBps)
@@ -134,7 +142,7 @@ func (s *Server) decideTranscode(r *http.Request, track *db.TrackModel, info *ty
 		d.CanDirectPlay = false
 	}
 
-	if len(info.TranscodingProfiles) > 0 && s.transcoder.ffmpegReady() {
+	if len(info.TranscodingProfiles) > 0 && s.transcoder != nil && s.transcoder.ffmpegReady() {
 		profiles, err := s.store.Transcode.ListProfiles(r.Context())
 		if err == nil {
 			enabled := make([]transcode.Profile, 0, len(profiles))
@@ -151,8 +159,17 @@ func (s *Server) decideTranscode(r *http.Request, track *db.TrackModel, info *ty
 			if userMaxBitRate > 0 && budget > userMaxBitRate {
 				budget = userMaxBitRate
 			}
-			if p := transcode.PickBest(enabled, budget); p != nil {
-				tok := s.mintTranscodeParams(mediaID, mediaType, p)
+			p := transcode.PickBest(enabled, budget)
+			if p == nil && userMaxBitRate == 0 {
+				for i := range enabled {
+					if strings.EqualFold(enabled[i].Format, "flac") && enabled[i].BitRate == 0 {
+						p = &enabled[i]
+						break
+					}
+				}
+			}
+			if p != nil {
+				tok := s.mintTranscodeParams(userID, mediaID, mediaType, p)
 				if tok == "" {
 					d.CanTranscode = false
 					d.ErrorReason = "failed to mint transcode params"
@@ -193,7 +210,7 @@ func (s *Server) clientCanDirectPlay(info *types.ClientInfo, track *db.TrackMode
 		if !hasProtocol(p.Protocols, "http") {
 			continue
 		}
-		if len(p.Containers) > 0 && !containsStr(p.Containers, container) {
+		if len(p.Containers) > 0 && !containsContainer(p.Containers, container) {
 			continue
 		}
 		if len(p.AudioCodecs) > 0 && !containsStr(p.AudioCodecs, codec) {
@@ -308,8 +325,8 @@ func streamDetailsForProfile(p *transcode.Profile) *types.StreamDetails {
 	}
 }
 
-func (s *Server) mintTranscodeParams(mediaID, mediaType string, profile *transcode.Profile) string {
-	tok, err := MintTranscodeParams(mediaID, mediaType, profile)
+func (s *Server) mintTranscodeParams(userID, mediaID, mediaType string, profile *transcode.Profile) string {
+	tok, err := MintTranscodeParams(userID, mediaID, mediaType, profile)
 	if err != nil {
 		s.log.Warn("transcodeParams: mint", "mediaId", mediaID, "err", err)
 		return ""
@@ -336,6 +353,15 @@ func hasProtocol(list []string, want string) bool {
 func containsStr(list []string, want string) bool {
 	for _, s := range list {
 		if strings.EqualFold(s, want) {
+			return true
+		}
+	}
+	return false
+}
+
+func containsContainer(list []string, want string) bool {
+	for _, c := range list {
+		if strings.EqualFold(c, want) || strings.EqualFold(sourceContainer(c), want) {
 			return true
 		}
 	}

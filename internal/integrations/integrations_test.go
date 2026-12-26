@@ -315,3 +315,120 @@ func TestListenBrainzSyncAndEnrichmentEngines(t *testing.T) {
 	}
 	_ = enriched
 }
+
+func TestOutboxListenBrainz429BackoffAndAckWithoutCancel(t *testing.T) {
+	s := openIntegrationsTestStore(t)
+	ctx := context.Background()
+	if err := s.Integrations.SetListenBrainzLink(ctx, &db.ListenBrainzLink{UserID: "u1", Token: "tok-1", Username: "alice"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Scanner.UpsertTrack(ctx, &db.TrackModel{
+		ID: "t1", FolderID: "/music", Path: "/music/t1.flac", Title: "Song", Artist: "Artist", Album: "Album", Lyrics: []byte("[]"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 429 with X-RateLimit-Reset-In aborts the batch without hammering subsequent items.
+	var calls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.Header().Set("X-RateLimit-Reset-In", "30")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"code":429,"error":"rate limit exceeded"}`))
+	}))
+	defer srv.Close()
+
+	baseNow := time.Now().UTC()
+	if err := s.Integrations.EnqueueOutbox(ctx, []db.OutboxRow{
+		{UserID: "u1", TrackID: "t1", Service: db.OutboxServiceListenBrainz, Kind: db.OutboxKindNowPlaying, EventTime: baseNow},
+		{UserID: "u1", TrackID: "t1", Service: db.OutboxServiceListenBrainz, Kind: db.OutboxKindNowPlaying, EventTime: baseNow},
+		{UserID: "u1", TrackID: "t1", Service: db.OutboxServiceListenBrainz, Kind: db.OutboxKindNowPlaying, EventTime: baseNow},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	lb := NewListenBrainzClient(srv.URL)
+	w := NewOutboxWorker(s.Integrations, lb, func(_ context.Context, _, _ string) (TrackMeta, bool, error) {
+		return TrackMeta{Track: "Song", Artist: "Artist", Duration: 180}, true, nil
+	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	w.tickOnceAt(ctx, baseNow.Add(time.Second))
+	if calls != 1 {
+		t.Fatalf("expected 429 to abort batch after 1 call, got %d", calls)
+	}
+	// A tick during the 30s backoff window should not send any ListenBrainz requests.
+	w.tickOnceAt(ctx, baseNow.Add(10*time.Second))
+	if calls != 1 {
+		t.Fatalf("expected backoff to suppress calls during reset window, got %d", calls)
+	}
+
+	// 2. After a successful submit, OutboxDone succeeds even if ctx is cancelled right as the HTTP response returns.
+	s2 := openIntegrationsTestStore(t)
+	if err := s2.Integrations.SetListenBrainzLink(ctx, &db.ListenBrainzLink{UserID: "u1", Token: "tok-1", Username: "alice"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s2.Scanner.UpsertTrack(ctx, &db.TrackModel{
+		ID: "t1", FolderID: "/music", Path: "/music/t1.flac", Title: "Song", Artist: "Artist", Album: "Album", Lyrics: []byte("[]"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s2.Integrations.EnqueueOutbox(ctx, []db.OutboxRow{
+		{UserID: "u1", TrackID: "t1", Service: db.OutboxServiceListenBrainz, Kind: db.OutboxKindScrobble, EventTime: baseNow},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	reqCtx, cancelReq := context.WithCancel(ctx)
+	defer cancelReq()
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+	}))
+	defer srv2.Close()
+
+	lb2 := NewListenBrainzClient(srv2.URL)
+	baseRT := http.DefaultTransport
+	lb2.HTTP = &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			resp, err := baseRT.RoundTrip(req)
+			if err != nil {
+				return nil, err
+			}
+			resp.Body = &cancelOnCloseBody{ReadCloser: resp.Body, onClose: cancelReq}
+			return resp, nil
+		}),
+	}
+
+	w2 := NewOutboxWorker(s2.Integrations, lb2, func(_ context.Context, _, _ string) (TrackMeta, bool, error) {
+		return TrackMeta{Track: "Song", Artist: "Artist", Duration: 180}, true, nil
+	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	w2.tickOnceAt(reqCtx, baseNow.Add(time.Second))
+	if reqCtx.Err() == nil {
+		t.Fatal("expected reqCtx to be cancelled before OutboxDone")
+	}
+	left, err := s2.Integrations.ClaimOutbox(ctx, baseNow.Add(time.Hour), 10)
+	if err != nil {
+		t.Fatalf("ClaimOutbox: %v", err)
+	}
+	if len(left) != 0 {
+		t.Fatalf("expected submitted scrobble to be acked despite cancelled ctx, remaining=%d", len(left))
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+type cancelOnCloseBody struct {
+	io.ReadCloser
+	onClose func()
+}
+
+func (b *cancelOnCloseBody) Close() error {
+	err := b.ReadCloser.Close()
+	if b.onClose != nil {
+		b.onClose()
+	}
+	return err
+}

@@ -23,9 +23,11 @@ type LogsQuery struct {
 
 // ParseLogsQuery validates the onzoku/logs params.
 func ParseLogsQuery(level, q, after, limit string) (LogsQuery, error) {
-	query := LogsQuery{Q: strings.ToLower(q), After: -1, Limit: LogsDefaultLimit}
+	query := LogsQuery{Level: slog.LevelDebug, Q: strings.ToLower(q), After: -1, Limit: LogsDefaultLimit}
 	if level != "" {
 		switch strings.ToLower(level) {
+		case "debug":
+			query.Level = slog.LevelDebug
 		case "info":
 			query.Level = slog.LevelInfo
 		case "warn":

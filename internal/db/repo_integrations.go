@@ -116,7 +116,10 @@ func (r *IntegrationsRepo) RecordScrobble(ctx context.Context, userID, trackID s
 	return false, nil
 }
 
-func (r *IntegrationsRepo) GetScrobbles(ctx context.Context, userID string, from, to time.Time, trackID string, limit int) ([]Scrobble, error) {
+func (r *IntegrationsRepo) GetScrobbles(ctx context.Context, userID string, from, to time.Time, trackID string, limit, offset int) ([]Scrobble, error) {
+	if offset < 0 {
+		offset = 0
+	}
 	q := `SELECT media_file_id, submission_time FROM scrobbles WHERE user_id = ?`
 	args := []any{userID}
 	if trackID != "" {
@@ -131,8 +134,8 @@ func (r *IntegrationsRepo) GetScrobbles(ctx context.Context, userID string, from
 		q += ` AND submission_time <= ?`
 		args = append(args, to.UnixMilli())
 	}
-	q += ` ORDER BY submission_time ASC, media_file_id LIMIT ?`
-	args = append(args, limit)
+	q += ` ORDER BY submission_time ASC, media_file_id LIMIT ? OFFSET ?`
+	args = append(args, limit, offset)
 
 	rows, err := r.db.QueryContext(ctx, q, args...)
 	if err != nil {
@@ -243,18 +246,30 @@ func (r *IntegrationsRepo) ClaimOutbox(ctx context.Context, now time.Time, limit
 
 // OutboxDone deletes rows that submitted successfully.
 func (r *IntegrationsRepo) OutboxDone(ctx context.Context, ids []int64) error {
-	q, args := outboxIDQuery("DELETE FROM scrobble_outbox WHERE id IN", ids)
-	if _, err := r.db.ExecContext(ctx, q, args...); err != nil {
-		return fmt.Errorf("outbox done: %w", err)
+	if len(ids) == 0 {
+		return nil
+	}
+	for start := 0; start < len(ids); start += idBatchSize {
+		end := min(start+idBatchSize, len(ids))
+		q, args := outboxIDQuery("DELETE FROM scrobble_outbox WHERE id IN", ids[start:end])
+		if _, err := r.db.ExecContext(ctx, q, args...); err != nil {
+			return fmt.Errorf("outbox done: %w", err)
+		}
 	}
 	return nil
 }
 
 // OutboxRetry records one failed attempt on each row and pushes next_attempt_at to `next`.
 func (r *IntegrationsRepo) OutboxRetry(ctx context.Context, ids []int64, next time.Time) error {
-	q, _ := outboxIDQuery("UPDATE scrobble_outbox SET attempts = attempts + 1, next_attempt_at = ? WHERE id IN", ids)
-	if _, err := r.db.ExecContext(ctx, q, append([]any{next}, toAny(ids)...)...); err != nil {
-		return fmt.Errorf("outbox retry: %w", err)
+	if len(ids) == 0 {
+		return nil
+	}
+	for start := 0; start < len(ids); start += idBatchSize {
+		end := min(start+idBatchSize, len(ids))
+		q, args := outboxIDQuery("UPDATE scrobble_outbox SET attempts = attempts + 1, next_attempt_at = ? WHERE id IN", ids[start:end])
+		if _, err := r.db.ExecContext(ctx, q, append([]any{next}, args...)...); err != nil {
+			return fmt.Errorf("outbox retry: %w", err)
+		}
 	}
 	return nil
 }
@@ -389,28 +404,7 @@ func (r *IntegrationsRepo) RemoveListenBrainzSyncTracks(ctx context.Context, use
 		return nil
 	}
 
-	sqlDB, ok := r.db.(*sql.DB)
-	if !ok {
-		return run(r.db)
-	}
-	tx, err := sqlDB.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("begin remove listenbrainz sync tracks: %w", err)
-	}
-	committed := false
-	defer func() {
-		if !committed {
-			_ = tx.Rollback()
-		}
-	}()
-	if err := run(tx); err != nil {
-		return err
-	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit remove listenbrainz sync tracks: %w", err)
-	}
-	committed = true
-	return nil
+	return withTx(ctx, r.db, run)
 }
 
 func toAnyStrings(ids []string) []any {

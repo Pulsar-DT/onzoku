@@ -66,11 +66,12 @@ func (r *Ring) Entries() []Entry {
 func (r *Ring) Capacity() int { return r.cap }
 
 type capture struct {
-	mu    *sync.Mutex
-	buf   *bytes.Buffer
-	inner *slog.TextHandler
-	w     io.Writer
-	ring  *Ring
+	mu     *sync.Mutex
+	buf    *bytes.Buffer
+	inner  *slog.TextHandler
+	stdout io.Writer
+	file   io.Writer
+	ring   *Ring
 }
 
 func (c *capture) Enabled(ctx context.Context, level slog.Level) bool {
@@ -78,32 +79,39 @@ func (c *capture) Enabled(ctx context.Context, level slog.Level) bool {
 }
 
 func (c *capture) WithAttrs(attrs []slog.Attr) slog.Handler {
-	return &capture{mu: c.mu, buf: c.buf, inner: c.inner.WithAttrs(attrs).(*slog.TextHandler), w: c.w, ring: c.ring}
+	return &capture{mu: c.mu, buf: c.buf, inner: c.inner.WithAttrs(attrs).(*slog.TextHandler), stdout: c.stdout, file: c.file, ring: c.ring}
 }
 
 func (c *capture) WithGroup(name string) slog.Handler {
-	return &capture{mu: c.mu, buf: c.buf, inner: c.inner.WithGroup(name).(*slog.TextHandler), w: c.w, ring: c.ring}
+	return &capture{mu: c.mu, buf: c.buf, inner: c.inner.WithGroup(name).(*slog.TextHandler), stdout: c.stdout, file: c.file, ring: c.ring}
 }
 
 func (c *capture) Handle(ctx context.Context, r slog.Record) error {
 	c.mu.Lock()
 	c.buf.Reset()
 	err := c.inner.Handle(ctx, r)
-	data := make([]byte, c.buf.Len())
-	copy(data, c.buf.Bytes())
-	c.mu.Unlock()
 	if err != nil {
+		c.mu.Unlock()
 		return err
 	}
+	data := make([]byte, c.buf.Len())
+	copy(data, c.buf.Bytes())
+
+	var fileErr error
+	if c.file != nil {
+		_, fileErr = c.file.Write(data)
+	}
+	if c.stdout != nil {
+		_, _ = c.stdout.Write(data)
+	}
+	c.mu.Unlock()
+
 	line := string(data)
 	if n := len(line); n > 0 && line[n-1] == '\n' {
 		line = line[:n-1]
 	}
-	if _, err := c.w.Write(data); err != nil {
-		return err
-	}
 	c.ring.Append(Entry{Time: r.Time, Level: r.Level, Line: line})
-	return nil
+	return fileErr
 }
 
 // Logger bundles the root slog.Logger with its ring buffer and file.
@@ -147,11 +155,12 @@ func New(level string, logFile string, ringCapacity int) (*Logger, error) {
 	buf := &bytes.Buffer{}
 	inner := slog.NewTextHandler(buf, &slog.HandlerOptions{Level: levelVar})
 	handler := &capture{
-		mu:    &sync.Mutex{},
-		buf:   buf,
-		inner: inner,
-		w:     io.MultiWriter(os.Stdout, f),
-		ring:  ring,
+		mu:     &sync.Mutex{},
+		buf:    buf,
+		inner:  inner,
+		stdout: os.Stdout,
+		file:   f,
+		ring:   ring,
 	}
 	return &Logger{Logger: slog.New(handler), level: levelVar, ring: ring, file: f}, nil
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"go.senan.xyz/taglib"
 
@@ -1230,5 +1232,232 @@ func TestMultiArtistOverrideAndScannerRoundTrip(t *testing.T) {
 	if len(parsed.Track.ArtistsJSON) != 2 || len(parsed.Track.AlbumArtistsJSON) != 2 {
 		t.Fatalf("expected 2 ArtistsJSON and 2 AlbumArtistsJSON, got artists=%+v albumArtists=%+v",
 			parsed.Track.ArtistsJSON, parsed.Track.AlbumArtistsJSON)
+	}
+}
+
+func TestManagerIdentifyConcurrencyBounded(t *testing.T) {
+	dir := t.TempDir()
+	m := NewManager(dir, slog.New(slog.NewTextHandler(io.Discard, nil)), nil)
+	defer m.Close()
+
+	var cur, maxSeen int32
+	var mu sync.Mutex
+	m.SetRunner(runnerFunc(func(ctx context.Context, cmd string, args []string, stdin []byte) ([]byte, []byte, error) {
+		mu.Lock()
+		cur++
+		if cur > maxSeen {
+			maxSeen = cur
+		}
+		mu.Unlock()
+		time.Sleep(25 * time.Millisecond)
+		mu.Lock()
+		cur--
+		mu.Unlock()
+		return []byte(`{"currentTags":[],"candidates":[]}`), nil, nil
+	}))
+
+	for i := 0; i < 6; i++ {
+		f := filepath.Join(dir, fmt.Sprintf("track-%d.mp3", i))
+		if _, err := m.EnqueueUpload(context.Background(), 1, dir, []string{f}); err != nil {
+			t.Fatalf("EnqueueUpload %d: %v", i, err)
+		}
+	}
+	m.Wait()
+
+	if maxSeen > maxIdentifyConcurrency {
+		t.Fatalf("max concurrent runIdentify = %d, want <= %d", maxSeen, maxIdentifyConcurrency)
+	}
+	if maxSeen == 0 {
+		t.Fatal("expected runIdentify to be invoked")
+	}
+}
+
+func TestManagerLoadStateRecoversStuckIdentifyingItems(t *testing.T) {
+	dir := t.TempDir()
+	seed := []*QueueItem{
+		{
+			ID:     "stuck-1",
+			Status: QueueStatusIdentifying,
+			Files:  []string{"/music/a.flac"},
+		},
+		{
+			ID:     "ready-1",
+			Status: QueueStatusPendingReview,
+			Files:  []string{"/music/b.flac"},
+		},
+	}
+	raw, err := json.Marshal(seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, queueFileName), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	m := NewManager(dir, slog.New(slog.NewTextHandler(io.Discard, nil)), nil)
+	defer m.Close()
+
+	stuck, ok := m.GetQueueItem("stuck-1")
+	if !ok {
+		t.Fatal("stuck-1 missing after loadState")
+	}
+	if stuck.Status != QueueStatusError {
+		t.Fatalf("stuck-1 status = %q, want %q", stuck.Status, QueueStatusError)
+	}
+	if stuck.Error == "" {
+		t.Fatal("expected non-empty error message on recovered stuck item")
+	}
+
+	ready, ok := m.GetQueueItem("ready-1")
+	if !ok || ready.Status != QueueStatusPendingReview {
+		t.Fatalf("ready-1 unexpectedly modified: %+v (ok=%v)", ready, ok)
+	}
+}
+
+type runnerFunc func(ctx context.Context, cmd string, args []string, stdin []byte) ([]byte, []byte, error)
+
+func (f runnerFunc) Run(ctx context.Context, cmd string, args []string, stdin []byte) ([]byte, []byte, error) {
+	return f(ctx, cmd, args, stdin)
+}
+
+func TestAttachCandidateAndBuildApplyTracksPathValidation(t *testing.T) {
+	dir := t.TempDir()
+	allowed := filepath.Join(dir, "allowed.flac")
+	outside := filepath.Join(dir, "outside.flac")
+
+	m := NewManager(dir, discardLogger(), nil)
+	defer m.Close()
+
+	m.mu.Lock()
+	m.queue = append(m.queue, &QueueItem{
+		ID:        "q-path-val",
+		SourceDir: dir,
+		Files:     []string{allowed},
+		Status:    QueueStatusPendingReview,
+	})
+	m.mu.Unlock()
+
+	// Reject SourcePath outside item.Files.
+	_, _, err := m.AttachCandidate(context.Background(), AttachCandidateRequest{
+		QueueID: "q-path-val",
+		Candidate: &Candidate{
+			ID: "cand-bad-src",
+			Tracks: []TrackMatch{
+				{SourcePath: outside, After: TrackTags{Path: allowed, Title: "Song"}},
+			},
+		},
+	})
+	if err == nil || !strings.Contains(err.Error(), "not in queue item files") {
+		t.Fatalf("expected source path rejection, got err=%v", err)
+	}
+
+	// Reject After.Path outside item.Files.
+	_, _, err = m.AttachCandidate(context.Background(), AttachCandidateRequest{
+		QueueID: "q-path-val",
+		Candidate: &Candidate{
+			ID: "cand-bad-after",
+			Tracks: []TrackMatch{
+				{SourcePath: allowed, After: TrackTags{Path: outside, Title: "Song"}},
+			},
+		},
+	})
+	if err == nil || !strings.Contains(err.Error(), "not in queue item files") {
+		t.Fatalf("expected after path rejection, got err=%v", err)
+	}
+
+	// Accept valid paths.
+	_, _, err = m.AttachCandidate(context.Background(), AttachCandidateRequest{
+		QueueID: "q-path-val",
+		Candidate: &Candidate{
+			ID: "cand-ok",
+			Tracks: []TrackMatch{
+				{SourcePath: allowed, After: TrackTags{Path: allowed, Title: "Song"}},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("expected valid candidate attach to succeed, got %v", err)
+	}
+
+	// Defense-in-depth: buildApplyTracks rejects tampered candidate paths.
+	tampered := QueueItem{
+		ID:    "q-tampered",
+		Files: []string{allowed},
+		Candidates: []Candidate{
+			{
+				ID: "cand-tampered",
+				Tracks: []TrackMatch{
+					{SourcePath: outside, After: TrackTags{Path: outside, Title: "Evil"}},
+				},
+			},
+		},
+	}
+	if _, _, err := buildApplyTracks(tampered, ApplyRequest{QueueID: "q-tampered", CandidateID: "cand-tampered"}); err == nil || !strings.Contains(err.Error(), "not in queue item files") {
+		t.Fatalf("expected buildApplyTracks to reject outside path, got err=%v", err)
+	}
+}
+
+func TestManagerApplyGuardsConcurrentAndStatus(t *testing.T) {
+	dir := t.TempDir()
+	allowed := filepath.Join(dir, "track.flac")
+	if err := os.WriteFile(allowed, []byte("fake"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	m := NewManager(dir, discardLogger(), nil)
+	defer m.Close()
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	m.SetRunner(runnerFunc(func(ctx context.Context, cmd string, args []string, stdin []byte) ([]byte, []byte, error) {
+		close(started)
+		<-release
+		return []byte(`{"appliedPaths":["` + filepath.ToSlash(allowed) + `"],"moved":[]}`), nil, nil
+	}))
+
+	m.mu.Lock()
+	m.queue = append(m.queue,
+		&QueueItem{
+			ID:        "q-identifying",
+			SourceDir: dir,
+			Files:     []string{allowed},
+			Status:    QueueStatusIdentifying,
+		},
+		&QueueItem{
+			ID:        "q-concurrent",
+			SourceDir: dir,
+			Files:     []string{allowed},
+			Status:    QueueStatusPendingReview,
+		},
+	)
+	m.mu.Unlock()
+
+	// Reject while identifying.
+	if _, err := m.Apply(context.Background(), ApplyRequest{QueueID: "q-identifying"}); err == nil || !strings.Contains(err.Error(), "identified") {
+		t.Fatalf("expected identifying status error, got %v", err)
+	}
+
+	// Start first Apply and wait until runner is in-flight.
+	firstErrCh := make(chan error, 1)
+	go func() {
+		_, err := m.Apply(context.Background(), ApplyRequest{QueueID: "q-concurrent"})
+		firstErrCh <- err
+	}()
+
+	<-started
+
+	// Second concurrent Apply on the same item must fail immediately.
+	if _, err := m.Apply(context.Background(), ApplyRequest{QueueID: "q-concurrent"}); err == nil || !strings.Contains(err.Error(), "already in progress") {
+		t.Fatalf("expected concurrent apply error, got %v", err)
+	}
+
+	close(release)
+	if err := <-firstErrCh; err != nil {
+		t.Fatalf("first Apply failed: %v", err)
+	}
+
+	// Repeat Apply after Applied must fail.
+	if _, err := m.Apply(context.Background(), ApplyRequest{QueueID: "q-concurrent"}); err == nil || !strings.Contains(err.Error(), "already been applied") {
+		t.Fatalf("expected already applied error, got %v", err)
 	}
 }

@@ -234,6 +234,7 @@ type DiscordPresenceManager struct {
 	idleTimeout          time.Duration
 	dialer               *websocket.Dialer
 	httpClient           *http.Client
+	mbLimiter            *RateLimiter
 
 	mu       sync.Mutex
 	closed   bool
@@ -273,6 +274,7 @@ func NewDiscordPresenceManager(users *db.UserRepo, log *slog.Logger) *DiscordPre
 		httpClient: &http.Client{
 			Timeout: discordCoverHTTPTimeout,
 		},
+		mbLimiter:          SharedMusicBrainzLimiter(),
 		cfgCache:           make(map[string]storedDiscordPresence),
 		clients:            make(map[string]*discordUserClient),
 		coverURLCache:      make(map[string]string),
@@ -1146,18 +1148,20 @@ func (c *discordUserClient) writePresence(conn *websocket.Conn, st DiscordPlayba
 			act["assets"] = assets
 		}
 
-		inviteURL := strings.TrimSpace(st.InviteURL)
-		hasValidInvite := strings.HasPrefix(inviteURL, "https://") && len(inviteURL) <= 512
-		if st.PartyID != "" && (st.PartySize > 1 || hasValidInvite) {
-			act["party"] = map[string]any{
-				"id":   st.PartyID,
-				"size": []int{max(1, st.PartySize), max(st.PartySize, 2)},
+		if opts.ShowSessionParty {
+			inviteURL := strings.TrimSpace(st.InviteURL)
+			hasValidInvite := strings.HasPrefix(inviteURL, "https://") && len(inviteURL) <= 512
+			if st.PartyID != "" && (st.PartySize > 1 || hasValidInvite) {
+				act["party"] = map[string]any{
+					"id":   st.PartyID,
+					"size": []int{max(1, st.PartySize), max(st.PartySize, 2)},
+				}
 			}
-		}
-		if hasValidInvite {
-			act["buttons"] = []string{"Join Listen-Along"}
-			act["metadata"] = map[string]any{
-				"button_urls": []string{inviteURL},
+			if hasValidInvite {
+				act["buttons"] = []string{"Join Listen-Along"}
+				act["metadata"] = map[string]any{
+					"button_urls": []string{inviteURL},
+				}
 			}
 		}
 		activities = append(activities, act)

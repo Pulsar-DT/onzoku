@@ -258,15 +258,21 @@ func (s *Server) onzokuWebhooksHandler(w http.ResponseWriter, r *http.Request) {
 			writeOnzokuError(w, http.StatusBadRequest, "invalid request payload")
 			return
 		}
-		if p.Action != "" && p.Action != "create" {
+		if p.Action != "" {
 			// Re-dispatch JSON body action if passed via JSON rather than query param
-			switch strings.ToLower(p.Action) {
+			switch strings.ToLower(strings.TrimSpace(p.Action)) {
+			case "create", "":
+				// Fall through to create
 			case "delete":
-				if p.ID == "" {
+				id := pathID
+				if id == "" {
+					id = p.ID
+				}
+				if id == "" {
 					writeOnzokuError(w, http.StatusBadRequest, "webhook id is required")
 					return
 				}
-				if err := s.store.Webhooks.Delete(ctx, p.ID); err != nil {
+				if err := s.store.Webhooks.Delete(ctx, id); err != nil {
 					if errors.Is(err, sql.ErrNoRows) {
 						writeOnzokuError(w, http.StatusNotFound, "webhook not found")
 						return
@@ -274,14 +280,18 @@ func (s *Server) onzokuWebhooksHandler(w http.ResponseWriter, r *http.Request) {
 					writeOnzokuError(w, http.StatusInternalServerError, "failed to delete webhook")
 					return
 				}
-				writeOnzokuJSON(w, http.StatusOK, map[string]any{"deleted": true, "id": p.ID})
+				writeOnzokuJSON(w, http.StatusOK, map[string]any{"deleted": true, "id": id})
 				return
 			case "update":
-				if p.ID == "" {
+				id := pathID
+				if id == "" {
+					id = p.ID
+				}
+				if id == "" {
 					writeOnzokuError(w, http.StatusBadRequest, "webhook id is required")
 					return
 				}
-				existing, err := s.store.Webhooks.Get(ctx, p.ID)
+				existing, err := s.store.Webhooks.Get(ctx, id)
 				if err != nil {
 					writeOnzokuError(w, http.StatusInternalServerError, "failed to load webhook")
 					return
@@ -311,6 +321,12 @@ func (s *Server) onzokuWebhooksHandler(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 				writeOnzokuJSON(w, http.StatusOK, map[string]any{"webhook": toWebhookAPIView(existing)})
+				return
+			case "test":
+				s.runWebhookTest(w, r, pathID, p)
+				return
+			default:
+				writeOnzokuError(w, http.StatusBadRequest, "unknown action")
 				return
 			}
 		}
@@ -357,18 +373,23 @@ func (s *Server) onzokuWebhookTestHandler(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) handleWebhookTest(w http.ResponseWriter, r *http.Request, pathID string) {
-	ctx := r.Context()
 	p, err := parseWebhookPayload(r)
 	if err != nil {
 		writeOnzokuError(w, http.StatusBadRequest, "invalid request payload")
 		return
 	}
+	s.runWebhookTest(w, r, pathID, p)
+}
+
+func (s *Server) runWebhookTest(w http.ResponseWriter, r *http.Request, pathID string, p webhookMutatePayload) {
+	ctx := r.Context()
 	id := pathID
 	if id == "" {
 		id = p.ID
 	}
 
 	var hook *db.WebhookModel
+	var err error
 	if id != "" {
 		hook, err = s.store.Webhooks.Get(ctx, id)
 		if err != nil {

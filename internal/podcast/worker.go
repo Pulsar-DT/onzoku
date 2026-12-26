@@ -43,6 +43,7 @@ type Worker struct {
 	done       chan struct{}
 	stopOnce   sync.Once
 	started    bool
+	stopped    bool
 	refreshing atomic.Bool
 	refreshWG  sync.WaitGroup
 }
@@ -96,7 +97,7 @@ func (w *Worker) SetFetchFunc(fn func(ctx context.Context, rawURL string) (*Feed
 // Start launches the worker goroutine.
 func (w *Worker) Start() {
 	w.mu.Lock()
-	if w.started {
+	if w.started || w.stopped {
 		w.mu.Unlock()
 		return
 	}
@@ -117,6 +118,7 @@ func (w *Worker) Stop() {
 	}
 	w.stopOnce.Do(func() {
 		w.mu.Lock()
+		w.stopped = true
 		started := w.started
 		cancel := w.runCancel
 		w.mu.Unlock()
@@ -167,15 +169,18 @@ func (w *Worker) TriggerRefresh() bool {
 		return false
 	}
 	w.mu.Lock()
-	ctx := w.runCtx
-	w.mu.Unlock()
-	if ctx == nil || ctx.Err() != nil {
+	if w.stopped || w.runCtx == nil || w.runCtx.Err() != nil {
+		w.mu.Unlock()
 		return false
 	}
 	if !w.refreshing.CompareAndSwap(false, true) {
+		w.mu.Unlock()
 		return false
 	}
+	ctx := w.runCtx
 	w.refreshWG.Add(1)
+	w.mu.Unlock()
+
 	go func() {
 		defer w.refreshWG.Done()
 		defer w.refreshing.Store(false)

@@ -158,18 +158,20 @@ func TestUserMaxBitRateEnforced(t *testing.T) {
 
 func TestQueueManagerCopyAndPlayQueueIndexRemap(t *testing.T) {
 	qm := NewQueueManager()
-	qm.Save("u1", &types.PlayQueue{
+	if err := qm.Save("u1", &types.PlayQueue{
 		Current: "t2",
 		Entry:   []types.Child{{ID: "t1"}, {ID: "t2"}},
-	})
+	}); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
 
 	var wg sync.WaitGroup
 	for i := 0; i < 16; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			q, ok := qm.Get("u1")
-			if !ok {
+			q, ok, err := qm.Get("u1")
+			if err != nil || !ok {
 				return
 			}
 			q.CurrentIndex = 1
@@ -177,9 +179,9 @@ func TestQueueManagerCopyAndPlayQueueIndexRemap(t *testing.T) {
 	}
 	wg.Wait()
 
-	q, ok := qm.Get("u1")
-	if !ok || q.CurrentIndex != 0 {
-		t.Fatalf("expected stored CurrentIndex=0 to remain unmutated, got ok=%v idx=%d", ok, q.CurrentIndex)
+	q, ok, err := qm.Get("u1")
+	if err != nil || !ok || q.CurrentIndex != 0 {
+		t.Fatalf("expected stored CurrentIndex=0 to remain unmutated, got ok=%v idx=%d err=%v", ok, q.CurrentIndex, err)
 	}
 }
 

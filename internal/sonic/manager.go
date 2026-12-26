@@ -270,14 +270,22 @@ func (m *Manager) status(ctx context.Context, libraryIDs []int, scoped bool) Sta
 			m.mu.Unlock()
 		}
 	} else if !installing && !installChecked {
-		ok := probeSonicDeps(ctx, runner, venvPy) == nil
-		m.mu.Lock()
-		if !m.installing {
-			m.installed = ok
-			m.installChecked = true
-			installed = ok
+		probeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		probeErr := probeSonicDeps(probeCtx, runner, venvPy)
+		probeCanceledOrTimedOut := probeCtx.Err() != nil || ctx.Err() != nil
+		cancel()
+		ok := probeErr == nil
+		if ok || !probeCanceledOrTimedOut {
+			m.mu.Lock()
+			if !m.installing {
+				m.installed = ok
+				m.installChecked = true
+				installed = ok
+			}
+			m.mu.Unlock()
+		} else {
+			installed = false
 		}
-		m.mu.Unlock()
 	}
 
 	var (

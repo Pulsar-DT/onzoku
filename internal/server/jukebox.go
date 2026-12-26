@@ -49,6 +49,7 @@ type mpvBackend struct {
 	mu           sync.Mutex
 	mpvPath      string
 	socketPath   string
+	ownedSockDir string
 	externalSock bool
 	log          *slog.Logger
 
@@ -80,18 +81,35 @@ func newMPVBackend(mpvPath, socketDir string, log *slog.Logger) (*mpvBackend, er
 	if err != nil {
 		return nil, fmt.Errorf("jukebox mpv binary %q not found: %w", mpvPath, err)
 	}
-	sockPath := filepath.Join(os.TempDir(), fmt.Sprintf("onzoku-jb-%d-%d.sock", os.Getpid(), time.Now().UnixNano()))
+	var ownedDir, sockPath string
 	if socketDir != "" {
-		cand := filepath.Join(socketDir, "jukebox-mpv.sock")
-		// Keep Unix socket path safely under Linux's 108-byte sun_path limit.
-		if len(cand) < 96 {
-			sockPath = cand
+		if mkErr := os.MkdirAll(socketDir, 0o755); mkErr == nil {
+			if dir, tmpErr := os.MkdirTemp(socketDir, "jb-*"); tmpErr == nil {
+				cand := filepath.Join(dir, "mpv.sock")
+				// Keep Unix socket path safely under Linux's 108-byte sun_path limit.
+				if len(cand) < 96 {
+					ownedDir = dir
+					sockPath = cand
+				} else {
+					_ = os.RemoveAll(dir)
+				}
+			}
 		}
 	}
+	if ownedDir == "" {
+		dir, tmpErr := os.MkdirTemp("", "onzoku-jb-*")
+		if tmpErr != nil {
+			return nil, fmt.Errorf("create jukebox socket dir: %w", tmpErr)
+		}
+		ownedDir = dir
+		sockPath = filepath.Join(dir, "mpv.sock")
+	}
+	_ = os.Chmod(ownedDir, 0o700)
 	return &mpvBackend{
-		mpvPath:    resolved,
-		socketPath: sockPath,
-		log:        log,
+		mpvPath:      resolved,
+		socketPath:   sockPath,
+		ownedSockDir: ownedDir,
+		log:          log,
 	}, nil
 }
 
@@ -136,8 +154,14 @@ func (b *mpvBackend) ensureConnectedLocked() error {
 	if !b.externalSock {
 		if b.cmd == nil || b.processExitedLocked() {
 			_ = os.Remove(b.socketPath)
-			if err := os.MkdirAll(filepath.Dir(b.socketPath), 0o755); err != nil {
+			sockDir := filepath.Dir(b.socketPath)
+			if err := os.MkdirAll(sockDir, 0o700); err != nil {
 				return fmt.Errorf("mpv socket dir: %w", err)
+			}
+			if b.ownedSockDir != "" {
+				if err := os.Chmod(b.ownedSockDir, 0o700); err != nil {
+					return fmt.Errorf("chmod mpv socket dir: %w", err)
+				}
 			}
 			cmd := exec.Command(
 				b.mpvPath,
@@ -290,6 +314,9 @@ func (b *mpvBackend) Seek(positionSec int) error {
 func (b *mpvBackend) SetVolume(gain float64) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if math.IsNaN(gain) || math.IsInf(gain, 0) {
+		return errors.New("jukebox: invalid non-finite gain")
+	}
 	if gain < 0 {
 		gain = 0
 	}
@@ -364,8 +391,13 @@ func (b *mpvBackend) Close() error {
 		b.cmd = nil
 		b.waitCh = nil
 	}
-	if !b.externalSock && b.socketPath != "" {
-		_ = os.Remove(b.socketPath)
+	if !b.externalSock {
+		if b.socketPath != "" {
+			_ = os.Remove(b.socketPath)
+		}
+		if b.ownedSockDir != "" {
+			_ = os.RemoveAll(b.ownedSockDir)
+		}
 	}
 	return nil
 }
@@ -623,6 +655,15 @@ func (j *jukeboxState) shuffle() {
 }
 
 func (j *jukeboxState) setGain(gain float64) {
+	if math.IsNaN(gain) || math.IsInf(gain, 0) {
+		return
+	}
+	if gain < 0 {
+		gain = 0
+	}
+	if gain > 1 {
+		gain = 1
+	}
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	j.gain = gain

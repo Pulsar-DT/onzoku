@@ -19,9 +19,11 @@ import (
 )
 
 const (
-	sharePassMaxFailures = 10
-	sharePassWindow      = 5 * time.Minute
-	shareVisitTTL        = 60 * time.Second
+	sharePassMaxFailures     = 10
+	sharePassWindow          = 5 * time.Minute
+	shareVisitTTL            = 60 * time.Second
+	sharePassMaxEntries      = 16384
+	sharePassCleanupInterval = 5 * time.Second
 )
 
 type sharePassLimitEntry struct {
@@ -35,6 +37,7 @@ type sharePassRateLimiter struct {
 	lastCleanup time.Time
 	maxFailures int
 	window      time.Duration
+	maxEntries  int
 }
 
 func newSharePassRateLimiter(maxFailures int, window time.Duration) *sharePassRateLimiter {
@@ -42,11 +45,15 @@ func newSharePassRateLimiter(maxFailures int, window time.Duration) *sharePassRa
 		entries:     make(map[string]sharePassLimitEntry),
 		maxFailures: maxFailures,
 		window:      window,
+		maxEntries:  sharePassMaxEntries,
 	}
 }
 
 func (l *sharePassRateLimiter) cleanupLocked(now time.Time) {
-	if !l.lastCleanup.IsZero() && now.Sub(l.lastCleanup) < l.window && len(l.entries) <= 1024 {
+	if !l.lastCleanup.IsZero() && now.Sub(l.lastCleanup) < sharePassCleanupInterval {
+		return
+	}
+	if len(l.entries) <= 1024 && !l.lastCleanup.IsZero() && now.Sub(l.lastCleanup) < l.window {
 		return
 	}
 	for k, e := range l.entries {
@@ -55,6 +62,18 @@ func (l *sharePassRateLimiter) cleanupLocked(now time.Time) {
 		}
 	}
 	l.lastCleanup = now
+}
+
+func (l *sharePassRateLimiter) evictSomeLocked() {
+	const targetEvict = 64
+	evicted := 0
+	for k := range l.entries {
+		delete(l.entries, k)
+		evicted++
+		if evicted >= targetEvict {
+			return
+		}
+	}
 }
 
 func (l *sharePassRateLimiter) allow(key string, now time.Time) bool {
@@ -78,6 +97,13 @@ func (l *sharePassRateLimiter) recordFailure(key string, now time.Time) {
 	l.cleanupLocked(now)
 	e, ok := l.entries[key]
 	if !ok || now.Sub(e.windowStart) >= l.window {
+		limit := l.maxEntries
+		if limit <= 0 {
+			limit = sharePassMaxEntries
+		}
+		if !ok && len(l.entries) >= limit {
+			l.evictSomeLocked()
+		}
 		l.entries[key] = sharePassLimitEntry{failures: 1, windowStart: now}
 		return
 	}
@@ -206,7 +232,7 @@ func (s *Server) requestHeaderPublicBase(r *http.Request) string {
 }
 
 func (s *Server) observeRequestPublicBase(r *http.Request) {
-	if s == nil || r == nil {
+	if s == nil || r == nil || !s.isTrustedProxyRequest(r) {
 		return
 	}
 	base := strings.TrimRight(s.requestHeaderPublicBase(r), "/")
@@ -285,12 +311,13 @@ func (s *Server) getSharesHandler(w http.ResponseWriter, r *http.Request) {
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 		return
 	}
+	libGen := s.libAccessGen()
 	shares := make([]types.Share, 0, len(models))
 	for _, m := range models {
 		fIDs, _ := s.store.Interactions.GetShareFiles(ctx, m.ID)
 		entries := make([]types.Child, 0)
 		for _, id := range fIDs {
-			cacheKey := fmt.Sprintf("track:%s:%s", user.ID, id)
+			cacheKey := fmt.Sprintf("track:%s:%d:%s", user.ID, libGen, id)
 			if cached, ok := s.cache.Metadata.Get(cacheKey); ok {
 				if data, ok := cached.(*types.Child); ok {
 					entries = append(entries, *data)
@@ -464,6 +491,7 @@ func (s *Server) createShareHandler(w http.ResponseWriter, r *http.Request) {
 		Description: desc,
 		Username:    user.Username,
 		Created:     time.Now().Format(time.RFC3339),
+		HasPassword: pwHash != "",
 		Entry:       entries,
 	}
 	if expires != nil {

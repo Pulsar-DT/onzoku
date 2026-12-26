@@ -43,6 +43,13 @@ func (m *DiscordPresenceManager) SetCoverArtBases(mbzBase, caaBase string) {
 	}
 }
 
+// SetMusicBrainzLimiter sets the shared MusicBrainz RateLimiter used by cover art lookups.
+func (m *DiscordPresenceManager) SetMusicBrainzLimiter(rl *RateLimiter) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.mbLimiter = rl
+}
+
 func boundedCacheGet(cache map[string]string, key string) (string, bool) {
 	v, ok := cache[key]
 	return v, ok
@@ -140,7 +147,14 @@ func (m *DiscordPresenceManager) lookupMBZReleaseGroup(ctx context.Context, arti
 	m.mu.Lock()
 	mbzBase := m.musicBrainzBase
 	client := m.httpClient
+	limiter := m.mbLimiter
 	m.mu.Unlock()
+
+	if limiter != nil {
+		if err := limiter.Acquire(ctx); err != nil {
+			return "", true
+		}
+	}
 
 	esc := func(s string) string {
 		return strings.ReplaceAll(s, `"`, `\"`)
@@ -161,6 +175,11 @@ func (m *DiscordPresenceManager) lookupMBZReleaseGroup(ctx context.Context, arti
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if isTransientCoverHTTPStatus(resp.StatusCode) {
+		if limiter != nil && (resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable) {
+			if d, ok := parseRetryAfter(resp.Header.Get("Retry-After"), time.Now()); ok {
+				limiter.Backoff(d)
+			}
+		}
 		return "", true
 	}
 	if resp.StatusCode != http.StatusOK {

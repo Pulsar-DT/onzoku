@@ -301,16 +301,22 @@ func (r *UserRepo) CountLibraryAccess(ctx context.Context, libraryID int) (int, 
 
 // SetUserLibraryAccess replaces the user's library-access set: delete all rows, insert the given set.
 func (r *UserRepo) SetUserLibraryAccess(ctx context.Context, userID string, libraryIDs []int) error {
-	if _, err := r.db.ExecContext(ctx, queryRevokeAllLibraryAccess, userID); err != nil {
-		return fmt.Errorf("revoke all library access: %w", err)
-	}
-	r.bumpLibAccessGen()
-	for _, id := range libraryIDs {
-		if err := r.GrantLibraryAccess(ctx, userID, id); err != nil {
-			return fmt.Errorf("grant library %d: %w", id, err)
+	err := withTx(ctx, r.db, func(exec DBExecutor) error {
+		if _, err := exec.ExecContext(ctx, queryRevokeAllLibraryAccess, userID); err != nil {
+			return fmt.Errorf("revoke all library access: %w", err)
 		}
+		stmtGrant := ResolveStmt(exec, r.stmtGrantLibraryAccess)
+		for _, id := range libraryIDs {
+			if _, err := stmtGrant.ExecContext(ctx, userID, id); err != nil {
+				return fmt.Errorf("grant library %d: %w", id, err)
+			}
+		}
+		return nil
+	})
+	if err == nil {
+		r.bumpLibAccessGen()
 	}
-	return nil
+	return err
 }
 
 func (r *UserRepo) GetAPIKeyByHash(ctx context.Context, hash string) (*APIKeyModel, error) {

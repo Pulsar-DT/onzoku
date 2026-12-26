@@ -174,6 +174,11 @@ func (s *Server) createPodcastChannelHandler(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
+	if s.podcastWorker == nil {
+		s.log.Warn("podcast create channel: podcast worker unavailable")
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+		return
+	}
 	if _, err := s.podcastWorker.EnsureLibrary(ctx); err != nil {
 		s.log.Warn("podcast ensure library", "err", err)
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
@@ -203,6 +208,7 @@ func (s *Server) refreshPodcastsHandler(w http.ResponseWriter, r *http.Request) 
 	s.bgWG.Add(1)
 	go func() {
 		defer s.bgWG.Done()
+		defer wkr.Stop()
 		if err := wkr.RefreshAll(bgCtx); err != nil && bgCtx.Err() == nil {
 			s.log.Warn("podcast refresh failed", "err", err)
 		}

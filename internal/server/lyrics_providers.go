@@ -398,6 +398,7 @@ func (p *lyricsProvider) fetchWithStored(ctx context.Context, artist, title, alb
 	var fbSynced, fbInstr bool
 	var fbLink, fbSrc string
 	wordProviderTransientErr := false
+	anyTransientErr := false
 	recordHit := func(stepProv, winnerName, t, f, tt string, s2, i2 bool, l, det string, enabled bool) bool {
 		rank := rankOf(f, s2, t)
 		if !enabled {
@@ -470,8 +471,11 @@ func (p *lyricsProvider) fetchWithStored(ctx context.Context, artist, title, alb
 		}
 
 		res := fetchBase(row.Provider)
-		if text == "" && wantWords && row.Enabled && (!tiered || row.Quality == "word") && isTransientFetchDetail(res.Detail) {
-			wordProviderTransientErr = true
+		if row.Enabled && isTransientFetchDetail(res.Detail) {
+			anyTransientErr = true
+			if text == "" && wantWords && (!tiered || row.Quality == "word") {
+				wordProviderTransientErr = true
+			}
 		}
 		if res.Text == "" && res.PlainText == "" {
 			add(providerStep{Provider: stepName, Consulted: true, Outcome: "miss", Detail: missDetail(res.Detail)})
@@ -542,7 +546,7 @@ func (p *lyricsProvider) fetchWithStored(ctx context.Context, artist, title, alb
 		t, f, tt, sr := cacheServe(cached)
 		return t, f, tt, withSteps(sr, steps)
 	}
-	if !traceOpts.SkipCache && ctx.Err() == nil {
+	if !traceOpts.SkipCache && ctx.Err() == nil && !anyTransientErr {
 		if werr := writeLyricsCacheAtomic(path, nil); werr != nil {
 			p.log.Warn("write lyrics cache", "path", path, "err", werr)
 		}
@@ -962,6 +966,9 @@ func (p *lyricsProvider) lrcredRecord(ctx context.Context, isrc string) (lrcredT
 			return t, t.Sync == "word" || t.Sync == "line"
 		})
 	if err != nil {
+		if se, ok := err.(*statusError); ok && se.code == http.StatusNotFound {
+			return lrcredTrack{}, "not found", err
+		}
 		return lrcredTrack{}, "request failed", err
 	}
 	if t.Sync != "word" && t.Sync != "line" {
@@ -1057,7 +1064,12 @@ func (p *lyricsProvider) fetchLRcRed(ctx context.Context, artist, title string, 
 		return "", "", "", false, "", detail + "; record carried no LRC"
 	}
 
-	text, err := getJSON(p.client, ctx, p.lrcredURL(track.Files.LRC), 2<<20,
+	lrcURL := p.lrcredURL(track.Files.LRC)
+	if lrcURL == "" {
+		return "", "", "", false, "", detail + "; rejected non-same-origin LRC URL"
+	}
+
+	text, err := getJSON(p.client, ctx, lrcURL, 2<<20,
 		func(b []byte) (string, bool) {
 			t := strings.TrimSpace(stripLRCWordMarkers(string(b)))
 			return t, t != "" && hasLRC(t)
@@ -1071,22 +1083,26 @@ func (p *lyricsProvider) fetchLRcRed(ctx context.Context, artist, title string, 
 
 	file := ""
 	if track.Sync == "word" && track.Files.LyricsFile != "" {
-		if y, yerr := getJSON(p.client, ctx, p.lrcredURL(track.Files.LyricsFile), 2<<20,
-			func(b []byte) (string, bool) {
-				t := strings.TrimSpace(string(b))
-				return t, t != ""
-			}); yerr == nil {
-			file = y
+		if fileURL := p.lrcredURL(track.Files.LyricsFile); fileURL != "" {
+			if y, yerr := getJSON(p.client, ctx, fileURL, 2<<20,
+				func(b []byte) (string, bool) {
+					t := strings.TrimSpace(string(b))
+					return t, t != ""
+				}); yerr == nil {
+				file = y
+			}
 		}
 	}
 	ttml := ""
 	if track.Files.TTML != "" {
-		if x, terr := getJSON(p.client, ctx, p.lrcredURL(track.Files.TTML), 2<<20,
-			func(b []byte) (string, bool) {
-				t := strings.TrimSpace(string(b))
-				return t, t != ""
-			}); terr == nil {
-			ttml = x
+		if ttmlURL := p.lrcredURL(track.Files.TTML); ttmlURL != "" {
+			if x, terr := getJSON(p.client, ctx, ttmlURL, 2<<20,
+				func(b []byte) (string, bool) {
+					t := strings.TrimSpace(string(b))
+					return t, t != ""
+				}); terr == nil {
+				ttml = x
+			}
 		}
 	}
 	return text, file, ttml, true, p.lrcredURL(track.Page), detail
@@ -1100,13 +1116,26 @@ func notesPrefix(notes []string) string {
 }
 
 func (p *lyricsProvider) lrcredURL(u string) string {
+	u = strings.TrimSpace(u)
 	if u == "" {
 		return ""
 	}
-	if strings.HasPrefix(u, "http://") || strings.HasPrefix(u, "https://") {
-		return u
+	base, err := url.Parse(strings.TrimSpace(p.lrared))
+	if err != nil || base == nil || (base.Scheme != "http" && base.Scheme != "https") || base.Host == "" {
+		return ""
 	}
-	return p.lrared + u
+	ref, err := url.Parse(u)
+	if err != nil {
+		return ""
+	}
+	resolved := base.ResolveReference(ref)
+	if resolved.User != nil {
+		return ""
+	}
+	if !strings.EqualFold(resolved.Scheme, base.Scheme) || !strings.EqualFold(resolved.Host, base.Host) {
+		return ""
+	}
+	return resolved.String()
 }
 
 func getJSON[T any](client *http.Client, ctx context.Context, rawURL string, maxBytes int64,

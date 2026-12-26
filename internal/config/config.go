@@ -4,6 +4,7 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"net"
 	"net/netip"
 	"os"
@@ -243,7 +244,7 @@ type fileConfig struct {
 	} `json:"coverArt"`
 }
 
-func (f *fileConfig) apply(cfg *Config) {
+func (f *fileConfig) apply(cfg *Config) error {
 	if f.Server.Host != nil {
 		cfg.Host = *f.Server.Host
 	}
@@ -323,9 +324,11 @@ func (f *fileConfig) apply(cfg *Config) {
 		cfg.Watch = *f.Scan.Watch
 	}
 	if f.Scan.WatchDebounce != nil {
-		if d, err := time.ParseDuration(*f.Scan.WatchDebounce); err == nil {
-			cfg.WatchDebounce = d
+		d, err := time.ParseDuration(strings.TrimSpace(*f.Scan.WatchDebounce))
+		if err != nil {
+			return fmt.Errorf("scan.watchDebounce %q: %w", *f.Scan.WatchDebounce, err)
 		}
+		cfg.WatchDebounce = d
 	}
 	if f.Scan.Batch != nil {
 		cfg.ScanBatch = *f.Scan.Batch
@@ -367,7 +370,14 @@ func (f *fileConfig) apply(cfg *Config) {
 		raw := strings.TrimSpace(*f.Podcast.RefreshInterval)
 		if raw == "0" {
 			cfg.PodcastRefreshInterval = 0
-		} else if d, err := time.ParseDuration(raw); err == nil && d >= 0 {
+		} else {
+			d, err := time.ParseDuration(raw)
+			if err != nil {
+				return fmt.Errorf("podcast.refreshInterval %q: %w", *f.Podcast.RefreshInterval, err)
+			}
+			if d < 0 {
+				return fmt.Errorf("podcast.refreshInterval %q must be >= 0", *f.Podcast.RefreshInterval)
+			}
 			cfg.PodcastRefreshInterval = d
 		}
 	}
@@ -416,6 +426,7 @@ func (f *fileConfig) apply(cfg *Config) {
 	if f.Webhooks.AllowPrivate != nil {
 		cfg.WebhooksAllowPrivate = *f.Webhooks.AllowPrivate
 	}
+	return nil
 }
 
 func configFilePath(opts LoadOptions) (string, error) {
@@ -444,7 +455,9 @@ func loadFile(path string, cfg *Config) error {
 	if err := json.Unmarshal(raw, &fc); err != nil {
 		return fmt.Errorf("invalid config JSON in %s: %w", path, err)
 	}
-	fc.apply(cfg)
+	if err := fc.apply(cfg); err != nil {
+		return fmt.Errorf("invalid config in %s: %w", path, err)
+	}
 	return nil
 }
 
@@ -648,8 +661,11 @@ func applyEnv(cfg *Config) error {
 	}
 	if v := os.Getenv("ONZOKU_MUSICBRAINZ_RATE"); v != "" {
 		n, err := strconv.ParseFloat(v, 64)
-		if err != nil || n < 0 {
+		if err != nil {
 			return fmt.Errorf("ONZOKU_MUSICBRAINZ_RATE: %w", err)
+		}
+		if n < 0 || math.IsNaN(n) || math.IsInf(n, 0) {
+			return fmt.Errorf("ONZOKU_MUSICBRAINZ_RATE: %v must be a finite number >= 0", n)
 		}
 		cfg.MusicBrainzRate = n
 	}
@@ -837,11 +853,10 @@ func (c *Config) ParseTrustedProxies() ([]netip.Prefix, error) {
 				return nil, fmt.Errorf("trusted proxy CIDR %q: %w", raw, err)
 			}
 			if addr := p.Addr(); addr.Is4In6() {
-				bits := p.Bits() - 96
-				if bits < 0 {
-					bits = 0
+				if p.Bits() < 96 {
+					return nil, fmt.Errorf("trusted proxy CIDR %q: IPv4-mapped IPv6 prefix length %d must be at least 96", raw, p.Bits())
 				}
-				p = netip.PrefixFrom(addr.Unmap(), bits)
+				p = netip.PrefixFrom(addr.Unmap(), p.Bits()-96).Masked()
 			} else {
 				p = p.Masked()
 			}
@@ -871,7 +886,8 @@ func validate(cfg *Config) error {
 	if cfg.LogRing < 100 {
 		return fmt.Errorf("log ring buffer %d below minimum 100", cfg.LogRing)
 	}
-	switch strings.ToLower(cfg.DBEngine) {
+	cfg.DBEngine = strings.ToLower(strings.TrimSpace(cfg.DBEngine))
+	switch cfg.DBEngine {
 	case DBPostgres:
 		if cfg.DBDSN == "" {
 			return fmt.Errorf("DB engine %q requires a DSN (ONZOKU_DB_DSN)", cfg.DBEngine)
@@ -888,6 +904,21 @@ func validate(cfg *Config) error {
 	}
 	if cfg.WatchDebounce <= 0 {
 		return fmt.Errorf("watch debounce %s must be > 0", cfg.WatchDebounce)
+	}
+	if cfg.TranscodeWork < 1 {
+		return fmt.Errorf("transcode workers %d below minimum 1", cfg.TranscodeWork)
+	}
+	if cfg.UploadMaxMB < 1 {
+		return fmt.Errorf("upload max MB %d below minimum 1", cfg.UploadMaxMB)
+	}
+	if cfg.UploadMaxUnpackedMB < 1 {
+		return fmt.Errorf("upload max unpacked MB %d below minimum 1", cfg.UploadMaxUnpackedMB)
+	}
+	if cfg.PodcastMaxMB < 1 {
+		return fmt.Errorf("podcast max MB %d below minimum 1", cfg.PodcastMaxMB)
+	}
+	if cfg.MusicBrainzRate < 0 || math.IsNaN(cfg.MusicBrainzRate) || math.IsInf(cfg.MusicBrainzRate, 0) {
+		return fmt.Errorf("musicbrainz rate %v must be a finite number >= 0", cfg.MusicBrainzRate)
 	}
 	if cfg.Cache.CoverMB < 1 {
 		return fmt.Errorf("cover cache size %d MB below minimum 1", cfg.Cache.CoverMB)

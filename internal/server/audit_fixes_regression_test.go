@@ -254,9 +254,9 @@ func TestQueueColdHydrationRemapsCurrentIndex(t *testing.T) {
 
 	qm := NewQueueManager()
 	qm.SetStore(srv.store)
-	got, ok := qm.Get(admin.ID)
-	if !ok || got == nil {
-		t.Fatal("expected cold queue hydration to succeed")
+	got, ok, err := qm.Get(admin.ID)
+	if err != nil || !ok || got == nil {
+		t.Fatalf("expected cold queue hydration to succeed, got ok=%v err=%v", ok, err)
 	}
 	if len(got.Entry) != 2 || got.Entry[0].ID != "qt2" {
 		t.Fatalf("entries = %+v, want [qt2, qt3]", got.Entry)

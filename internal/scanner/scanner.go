@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pulsar-dt/onzoku/internal/db"
@@ -47,8 +48,9 @@ type Engine struct {
 	pauseReq      map[int]bool
 	ingestedFiles map[int]map[string]bool
 	ingestedDirs  map[int]map[string]bool
-	waitCh        chan struct{}
-	writeMu       sync.Mutex
+	waitCh         chan struct{}
+	writeMu        sync.Mutex
+	ingestInFlight atomic.Int64
 
 	bgCtx context.Context
 	bgWG  sync.WaitGroup
@@ -284,6 +286,9 @@ func (e *Engine) Resume(ctx context.Context) (int, error) {
 	for _, l := range libs {
 		byID[l.ID] = l.Path
 	}
+	if err := e.store.Scanner.ResetLibraryFlags(ctx); err != nil {
+		return 0, err
+	}
 	n := 0
 	for _, r := range active {
 		root := byID[r.LibraryID]
@@ -295,7 +300,7 @@ func (e *Engine) Resume(ctx context.Context) (int, error) {
 		n++
 	}
 	e.log.Info("resumed scan(s) from previous boot", "count", n)
-	return n, e.store.Scanner.ResetLibraryFlags(ctx)
+	return n, nil
 }
 
 // Start begins a scan for every configured library (boot, interval rescan, inotify, standard startScan).
@@ -359,6 +364,11 @@ func (e *Engine) trigger(ctx context.Context, libraryID int, forced bool) (start
 		}
 		switch {
 		case id == 0:
+			if forced {
+				if _, err := e.store.Scanner.ClearLibraryManifest(ctx, abs); err != nil {
+					return started, resumed, fmt.Errorf("clear manifest %q: %w", abs, err)
+				}
+			}
 			rowID, err := e.store.Scanner.InsertScanRow(ctx, time.Now(), libID)
 			if err != nil {
 				return started, resumed, fmt.Errorf("insert scan row: %w", err)
@@ -367,12 +377,23 @@ func (e *Engine) trigger(ctx context.Context, libraryID int, forced bool) (start
 			started = append(started, rowID)
 			e.log.Info("scan started", "id", rowID, "library", abs)
 		case id > 0:
+			if e.active[id] {
+				continue
+			}
 			row, err := e.store.Scanner.GetScanRow(ctx, id)
 			if err != nil {
 				return started, resumed, fmt.Errorf("get scan row %d: %w", id, err)
 			}
-			if row.Status == "scanning" {
+			if row == nil || row.Status == "scanning" {
 				continue
+			}
+			if forced {
+				if _, err := e.store.Scanner.ClearLibraryManifest(ctx, abs); err != nil {
+					return started, resumed, fmt.Errorf("clear manifest %q: %w", abs, err)
+				}
+			}
+			if err := e.store.Scanner.ResumeScan(ctx, id); err != nil {
+				return started, resumed, fmt.Errorf("resume scan %d: %w", id, err)
 			}
 			delete(e.pauseReq, id)
 			e.beginLocked(id, libID, abs, forced)
@@ -403,22 +424,6 @@ func (e *Engine) Pause(ctx context.Context, libraryID int) (int, error) {
 
 // Force clears the target libraries' manifest rows, so the scan diffs every file as new, then triggers.
 func (e *Engine) Force(ctx context.Context, libraryID int) (started, resumed []int, err error) {
-	roots, err := e.triggerRoots(ctx, libraryID)
-	if err != nil {
-		return nil, nil, err
-	}
-	for _, p := range roots {
-		abs, err := filepath.Abs(p)
-		if err != nil {
-			return started, resumed, fmt.Errorf("abs %q: %w", p, err)
-		}
-		if _, err := os.Stat(abs); err != nil {
-			continue
-		}
-		if _, err := e.store.Scanner.ClearLibraryManifest(ctx, abs); err != nil {
-			return started, resumed, fmt.Errorf("clear manifest %q: %w", abs, err)
-		}
-	}
 	return e.trigger(ctx, libraryID, true)
 }
 
@@ -870,7 +875,24 @@ func (e *Engine) walk(ctx context.Context, root string) (*walkResult, error) {
 		return err
 	}
 
-	walkErr := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+	walkRoot := root
+	if resolved, err := filepath.EvalSymlinks(root); err == nil && resolved != "" {
+		walkRoot = resolved
+	}
+
+	walkErr := filepath.WalkDir(walkRoot, func(walkPath string, d fs.DirEntry, err error) error {
+		path := walkPath
+		if walkRoot != root {
+			rel, relErr := filepath.Rel(walkRoot, walkPath)
+			if relErr != nil {
+				return relErr
+			}
+			if rel == "." {
+				path = root
+			} else {
+				path = filepath.Join(root, rel)
+			}
+		}
 		if err != nil {
 			if os.IsNotExist(err) {
 				return nil
@@ -885,7 +907,10 @@ func (e *Engine) walk(ctx context.Context, root string) (*walkResult, error) {
 			return err
 		}
 		name := d.Name()
-		if strings.HasPrefix(name, ".") {
+		if path == root {
+			name = filepath.Base(root)
+		}
+		if path != root && strings.HasPrefix(name, ".") {
 			if d.IsDir() {
 				return filepath.SkipDir
 			}
@@ -1636,7 +1661,9 @@ func (e *Engine) finalize(ctx context.Context, scanID int, walk *walkResult, err
 	}
 
 	discSubs := map[string]map[int]string{}
-	if rows, err := e.store.Scanner.AlbumDiscSubtitles(ctx); err == nil {
+	if rows, err := e.store.Scanner.AlbumDiscSubtitles(ctx); err != nil {
+		e.log.Warn("scanner: album disc subtitles", "err", err)
+	} else {
 		for _, r := range rows {
 			m, ok := discSubs[r.AlbumID]
 			if !ok {

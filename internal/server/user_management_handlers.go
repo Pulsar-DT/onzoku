@@ -395,7 +395,9 @@ func (s *Server) updateUserHandler(w http.ResponseWriter, r *http.Request) {
 			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 			return
 		}
-		s.cache.Metadata.Clear()
+		if s.cache != nil {
+			s.cache.ClearMetadata()
+		}
 		s.ensureSonicCache().InvalidateUser(user.ID)
 	}
 
@@ -441,7 +443,7 @@ func (s *Server) deleteUserHandler(w http.ResponseWriter, r *http.Request) {
 		s.discordPresence.RemoveUser(user.ID)
 	}
 	if s.queue != nil {
-		s.queue.Clear(user.ID)
+		_ = s.queue.Clear(user.ID)
 	}
 	if s.sharedSessions != nil {
 		s.sharedSessions.RemoveUser(user.UserName)

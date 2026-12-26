@@ -3,6 +3,7 @@ package webhooks
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -62,6 +63,33 @@ func TestValidateURLSSRF(t *testing.T) {
 	}
 	if err := ValidateURL("ftp://127.0.0.1/hook", true); err == nil {
 		t.Errorf("ValidateURL(ftp, true) = nil, expected scheme error")
+	}
+}
+
+func TestValidateURLSSRFIPv6TransitionAndZonedLiterals(t *testing.T) {
+	blocked := []string{
+		"http://255.255.255.255/hook",
+		"http://[::127.0.0.1]/hook",
+		"http://[::ffff:0:127.0.0.1]/hook",
+		"http://[64:ff9b::127.0.0.1]/hook",
+		"http://[64:ff9b:1::10.0.0.1]/hook",
+		"http://[100::1]/hook",
+		"http://[2001::1]/hook",
+		"http://[2002:7f00:1::1]/hook",
+		"http://[fec0::1]/hook",
+		"http://[fe80::1%25eth0]/hook",
+		"http://[fe80::1%25lo0]:8080/hook",
+		"http://[fec0::1%25eth0]/hook",
+	}
+	for _, u := range blocked {
+		err := ValidateURL(u, false)
+		if !errors.Is(err, ErrSSRFBlocked) {
+			t.Errorf("ValidateURL(%q, false) = %v, want ErrSSRFBlocked", u, err)
+		}
+	}
+
+	if err := ValidateURL("https://[2606:4700:4700::1111]/hook", false); err != nil {
+		t.Errorf("ValidateURL(public IPv6, false) unexpected error: %v", err)
 	}
 }
 

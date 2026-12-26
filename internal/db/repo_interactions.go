@@ -463,17 +463,18 @@ func (r *InteractionRepo) CreateShare(ctx context.Context, userID, shareID, desc
 	if expires != nil {
 		exp = NullTimePtr(*expires)
 	}
-	_, err := r.db.ExecContext(ctx, queryCreateShare, shareID, userID, description, passwordHash, 0, exp, time.Now())
-	if err != nil {
-		return err
-	}
-	for _, tid := range trackIDs {
-		_, err = r.db.ExecContext(ctx, queryAddShareFile, shareID, tid)
-		if err != nil {
+	now := time.Now()
+	return withTx(ctx, r.db, func(exec DBExecutor) error {
+		if _, err := exec.ExecContext(ctx, queryCreateShare, shareID, userID, description, passwordHash, 0, exp, now); err != nil {
 			return err
 		}
-	}
-	return nil
+		for _, tid := range trackIDs {
+			if _, err := exec.ExecContext(ctx, queryAddShareFile, shareID, tid); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 func (r *InteractionRepo) GetShareFiles(ctx context.Context, shareID string) ([]string, error) {
@@ -725,28 +726,37 @@ func (r *InteractionRepo) ExportUserScrobbles(ctx context.Context, userID string
 // ImportScrobbleIfNotExists inserts a scrobble at submissionTimeMs if an identical
 // (user_id, media_file_id, submission_time) row does not already exist, returning true if inserted.
 func (r *InteractionRepo) ImportScrobbleIfNotExists(ctx context.Context, userID, trackID string, submissionTimeMs int64) (bool, error) {
-	var exists int
-	err := r.db.QueryRowContext(ctx,
-		`SELECT 1 FROM scrobbles WHERE user_id = ? AND media_file_id = ? AND submission_time = ? LIMIT 1`,
-		userID, trackID, submissionTimeMs,
-	).Scan(&exists)
-	if err == nil {
-		return false, nil
-	}
-	if !errors.Is(err, sql.ErrNoRows) {
-		return false, err
-	}
+	inserted := false
+	err := withTx(ctx, r.db, func(exec DBExecutor) error {
+		txRepo := r.Copy(exec)
+		var exists int
+		err := exec.QueryRowContext(ctx,
+			`SELECT 1 FROM scrobbles WHERE user_id = ? AND media_file_id = ? AND submission_time = ? LIMIT 1`,
+			userID, trackID, submissionTimeMs,
+		).Scan(&exists)
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
 
-	stmt := ResolveStmt(r.db, r.stmtAddScrobble)
-	if _, err := stmt.ExecContext(ctx, userID, trackID, submissionTimeMs); err != nil {
+		stmt := ResolveStmt(exec, r.stmtAddScrobble)
+		if _, err := stmt.ExecContext(ctx, userID, trackID, submissionTimeMs); err != nil {
+			return err
+		}
+		playedAt := time.UnixMilli(submissionTimeMs).UTC()
+		if err := txRepo.IncrementTrackPlayCount(ctx, userID, trackID, playedAt); err != nil {
+			return err
+		}
+		inserted = true
+		return nil
+	})
+	if err != nil {
 		return false, err
 	}
-	if r.scrobbleGen != nil {
+	if inserted && r.scrobbleGen != nil {
 		r.scrobbleGen.Add(1)
 	}
-	playedAt := time.UnixMilli(submissionTimeMs).UTC()
-	if err := r.IncrementTrackPlayCount(ctx, userID, trackID, playedAt); err != nil {
-		return true, err
-	}
-	return true, nil
+	return inserted, nil
 }

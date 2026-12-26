@@ -1103,3 +1103,46 @@ func TestManagerInstallAndStartAnalysisMutuallyExclusive(t *testing.T) {
 	close(releaseInstall)
 	m.Wait()
 }
+
+func TestStatusCanceledProbeDoesNotPoisonInstallChecked(t *testing.T) {
+	dataDir := t.TempDir()
+	m := NewManager(dataDir, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	m.SetLookPath(func(string) (string, error) { return "/usr/bin/fake", nil })
+
+	// Create a fake venv python so venvExists is true.
+	venvPy := m.VenvPython()
+	if err := os.MkdirAll(filepath.Dir(venvPy), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(venvPy, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var calls atomic.Int32
+	m.SetRunner(&fakeRunner{
+		fn: func(ctx context.Context, cmd string, args []string, stdin []byte) ([]byte, []byte, error) {
+			calls.Add(1)
+			if err := ctx.Err(); err != nil {
+				return nil, nil, err
+			}
+			return []byte("ok\n"), nil, nil
+		},
+	})
+
+	// First Status call with a canceled context must not poison installChecked.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	st1 := m.Status(canceledCtx)
+	if st1.Installed {
+		t.Fatalf("expected Installed=false on canceled probe, got true")
+	}
+
+	// Subsequent Status call with healthy context must re-probe and report Installed=true.
+	st2 := m.Status(context.Background())
+	if !st2.Installed {
+		t.Fatalf("expected Installed=true after healthy probe, got false (calls=%d)", calls.Load())
+	}
+	if calls.Load() < 2 {
+		t.Fatalf("expected re-probe after canceled ctx, got calls=%d", calls.Load())
+	}
+}

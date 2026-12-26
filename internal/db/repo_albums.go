@@ -172,8 +172,9 @@ func (r *AlbumRepo) GetAlbumsByIDs(ctx context.Context, userID string, ids []str
 	if len(unique) == 0 {
 		return out, nil
 	}
-	for start := 0; start < len(unique); start += idBatchSize {
-		end := start + idBatchSize
+	const batchSize = idBatchSize / 2
+	for start := 0; start < len(unique); start += batchSize {
+		end := start + batchSize
 		if end > len(unique) {
 			end = len(unique)
 		}

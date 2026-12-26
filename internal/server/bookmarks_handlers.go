@@ -23,7 +23,11 @@ func (s *Server) getBookmarksHandler(w http.ResponseWriter, r *http.Request) {
 	for i, m := range models {
 		trackIDs[i] = m.MediaFileID
 	}
-	hydrated, _ := s.hydrateTracksByIDs(ctx, user.ID, trackIDs)
+	hydrated, err := s.hydrateTracksByIDs(ctx, user.ID, trackIDs)
+	if err != nil {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+		return
+	}
 	trackMap := make(map[string]types.Child, len(hydrated))
 	for _, t := range hydrated {
 		trackMap[t.ID] = t
@@ -60,8 +64,18 @@ func (s *Server) createBookmarkHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	pos, err := strconv.ParseInt(posStr, 10, 64)
-	if err != nil {
+	if err != nil || pos < 0 {
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrMissingParameter))
+		return
+	}
+
+	track, err := s.store.Tracks.GetTrack(ctx, user.ID, id)
+	if err != nil {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+		return
+	}
+	if track == nil {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
 		return
 	}
 
@@ -97,7 +111,11 @@ func (s *Server) getPlayQueueHandler(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	user := subsonic.UserFromContext(ctx)
 
-	queue, ok := s.queue.Get(user.ID)
+	queue, ok, err := s.queue.Get(user.ID)
+	if err != nil {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+		return
+	}
 	if !ok {
 		s.respondOK(w, r)
 		return
@@ -107,6 +125,8 @@ func (s *Server) getPlayQueueHandler(w http.ResponseWriter, r *http.Request) {
 	resp.PlayQueue = queue
 	s.respond(w, r, resp)
 }
+
+const maxPlayQueueEntries = 5000
 
 func (s *Server) savePlayQueueHandler(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
@@ -119,12 +139,40 @@ func (s *Server) savePlayQueueHandler(w http.ResponseWriter, r *http.Request) {
 	positionStr := q.Get("position")
 
 	if len(ids) == 0 {
-		s.queue.Clear(user.ID)
+		if err := s.queue.Clear(user.ID); err != nil {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+			return
+		}
 		s.respondOK(w, r)
 		return
 	}
+	if len(ids) > maxPlayQueueEntries {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+		return
+	}
 
-	entries, _ := s.hydrateTracksByIDs(ctx, user.ID, ids)
+	libGen := s.libAccessGen()
+	entries, err := s.hydrateTracksByIDs(ctx, user.ID, ids)
+	if err != nil {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+		return
+	}
+
+	currentIndex := 0
+	if currentID != "" {
+		found := false
+		for i, e := range entries {
+			if e.ID == currentID {
+				currentIndex = i
+				found = true
+				break
+			}
+		}
+		if !found {
+			currentID = ""
+			currentIndex = 0
+		}
+	}
 
 	pos := int64(0)
 	if positionStr != "" {
@@ -133,15 +181,19 @@ func (s *Server) savePlayQueueHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	newQueue := &types.PlayQueue{
-		Current:   currentID,
-		Position:  pos,
-		Username:  user.Username,
-		Changed:   time.Now().Format(time.RFC3339),
-		ChangedBy: params.Client,
-		Entry:     entries,
+		CurrentIndex: currentIndex,
+		Current:      currentID,
+		Position:     pos,
+		Username:     user.Username,
+		Changed:      time.Now().Format(time.RFC3339),
+		ChangedBy:    params.Client,
+		Entry:        entries,
 	}
 
-	s.queue.Save(user.ID, newQueue)
+	if err := s.queue.SaveWithLibGen(user.ID, newQueue, libGen); err != nil {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+		return
+	}
 	s.respondOK(w, r)
 }
 
@@ -149,7 +201,11 @@ func (s *Server) getPlayQueueByIndexHandler(w http.ResponseWriter, r *http.Reque
 	ctx := r.Context()
 	user := subsonic.UserFromContext(ctx)
 
-	queue, ok := s.queue.Get(user.ID)
+	queue, ok, err := s.queue.Get(user.ID)
+	if err != nil {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+		return
+	}
 	if !ok {
 		s.respondOK(w, r)
 		return
@@ -201,8 +257,15 @@ func (s *Server) savePlayQueueByIndexHandler(w http.ResponseWriter, r *http.Requ
 	positionStr := q.Get("position")
 
 	if len(ids) == 0 {
-		s.queue.Clear(user.ID)
+		if err := s.queue.Clear(user.ID); err != nil {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+			return
+		}
 		s.respondOK(w, r)
+		return
+	}
+	if len(ids) > maxPlayQueueEntries {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 		return
 	}
 
@@ -217,7 +280,12 @@ func (s *Server) savePlayQueueByIndexHandler(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	entries, _ := s.hydrateTracksByIDs(ctx, user.ID, ids)
+	libGen := s.libAccessGen()
+	entries, err := s.hydrateTracksByIDs(ctx, user.ID, ids)
+	if err != nil {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+		return
+	}
 
 	currentID := ids[idx]
 	remappedIdx := 0
@@ -231,6 +299,9 @@ func (s *Server) savePlayQueueByIndexHandler(w http.ResponseWriter, r *http.Requ
 				break
 			}
 			ePos++
+		}
+		if i == idx {
+			break
 		}
 	}
 	if !found {
@@ -263,6 +334,9 @@ func (s *Server) savePlayQueueByIndexHandler(w http.ResponseWriter, r *http.Requ
 		Entry:        entries,
 	}
 
-	s.queue.Save(user.ID, newQueue)
+	if err := s.queue.SaveWithLibGen(user.ID, newQueue, libGen); err != nil {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+		return
+	}
 	s.respondOK(w, r)
 }

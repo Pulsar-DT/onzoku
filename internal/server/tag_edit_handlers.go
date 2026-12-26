@@ -847,6 +847,16 @@ func (s *Server) taggerEnqueueLibraryHandler(w http.ResponseWriter, r *http.Requ
 	}
 	var batches []enqueueBatch
 
+	appendPartitioned := func(byLib map[int][]string, libOrder []int, label string) {
+		for _, lid := range libOrder {
+			ps := byLib[lid]
+			if len(ps) == 0 {
+				continue
+			}
+			batches = append(batches, enqueueBatch{libraryID: lid, label: label, paths: ps})
+		}
+	}
+
 	if req.AlbumID != "" {
 		album, aerr := s.store.Albums.GetAlbum(ctx, user.ID, req.AlbumID)
 		if aerr != nil {
@@ -862,10 +872,9 @@ func (s *Server) taggerEnqueueLibraryHandler(w http.ResponseWriter, r *http.Requ
 			writeTaggerError(w, http.StatusInternalServerError, "failed to load album tracks")
 			return
 		}
-		var (
-			libID int
-			paths []string
-		)
+		byLib := make(map[int][]string)
+		var libOrder []int
+		totalPaths := 0
 		for _, t := range tracks {
 			lib, resolved, rerr := resolveTrackInLibraries(t, libs, libByID)
 			if rerr != nil {
@@ -876,12 +885,13 @@ func (s *Server) taggerEnqueueLibraryHandler(w http.ResponseWriter, r *http.Requ
 				writeTaggerError(w, http.StatusForbidden, "access to library is not permitted")
 				return
 			}
-			if libID == 0 {
-				libID = lib.ID
+			if _, exists := byLib[lib.ID]; !exists {
+				libOrder = append(libOrder, lib.ID)
 			}
-			paths = append(paths, resolved)
+			byLib[lib.ID] = append(byLib[lib.ID], resolved)
+			totalPaths++
 		}
-		if len(paths) == 0 {
+		if totalPaths == 0 {
 			writeTaggerError(w, http.StatusBadRequest, "album has no audio files")
 			return
 		}
@@ -889,7 +899,7 @@ func (s *Server) taggerEnqueueLibraryHandler(w http.ResponseWriter, r *http.Requ
 		if album.AlbumArtist != "" && album.Name != "" {
 			label = album.AlbumArtist + " - " + album.Name
 		}
-		batches = append(batches, enqueueBatch{libraryID: libID, label: label, paths: paths})
+		appendPartitioned(byLib, libOrder, label)
 	} else if req.ArtistID != "" {
 		artist, aerr := s.store.Artists.GetArtist(ctx, user.ID, req.ArtistID)
 		if aerr != nil {
@@ -912,10 +922,8 @@ func (s *Server) taggerEnqueueLibraryHandler(w http.ResponseWriter, r *http.Requ
 				writeTaggerError(w, http.StatusInternalServerError, "failed to load album tracks")
 				return
 			}
-			var (
-				libID int
-				paths []string
-			)
+			byLib := make(map[int][]string)
+			var libOrder []int
 			for _, t := range tracks {
 				lib, resolved, rerr := resolveTrackInLibraries(t, libs, libByID)
 				if rerr != nil {
@@ -927,17 +935,17 @@ func (s *Server) taggerEnqueueLibraryHandler(w http.ResponseWriter, r *http.Requ
 					return
 				}
 				seenTrack[t.ID] = true
-				if libID == 0 {
-					libID = lib.ID
+				if _, exists := byLib[lib.ID]; !exists {
+					libOrder = append(libOrder, lib.ID)
 				}
-				paths = append(paths, resolved)
+				byLib[lib.ID] = append(byLib[lib.ID], resolved)
 			}
-			if len(paths) > 0 {
+			if len(libOrder) > 0 {
 				label := al.Name
 				if artist.Name != "" && al.Name != "" {
 					label = artist.Name + " - " + al.Name
 				}
-				batches = append(batches, enqueueBatch{libraryID: libID, label: label, paths: paths})
+				appendPartitioned(byLib, libOrder, label)
 			}
 		}
 
@@ -945,10 +953,8 @@ func (s *Server) taggerEnqueueLibraryHandler(w http.ResponseWriter, r *http.Requ
 		// (e.g. guest appearances / compilation tracks).
 		rawTracks, terr := s.store.Tracks.GetTracksAssociatedWithArtist(ctx, user.ID, req.ArtistID, artist.Name)
 		if terr == nil {
-			var (
-				extraLibID int
-				extraPaths []string
-			)
+			extraByLib := make(map[int][]string)
+			var extraLibOrder []int
 			for _, t := range filterTracksForArtist(rawTracks, req.ArtistID, artist.Name) {
 				if seenTrack[t.ID] {
 					continue
@@ -962,29 +968,22 @@ func (s *Server) taggerEnqueueLibraryHandler(w http.ResponseWriter, r *http.Requ
 					return
 				}
 				seenTrack[t.ID] = true
-				if extraLibID == 0 {
-					extraLibID = lib.ID
+				if _, exists := extraByLib[lib.ID]; !exists {
+					extraLibOrder = append(extraLibOrder, lib.ID)
 				}
-				extraPaths = append(extraPaths, resolved)
+				extraByLib[lib.ID] = append(extraByLib[lib.ID], resolved)
 			}
-			if len(extraPaths) > 0 {
-				batches = append(batches, enqueueBatch{
-					libraryID: extraLibID,
-					label:     artist.Name,
-					paths:     extraPaths,
-				})
-			}
+			appendPartitioned(extraByLib, extraLibOrder, artist.Name)
 		}
 		if len(batches) == 0 {
 			writeTaggerError(w, http.StatusBadRequest, "artist has no audio files")
 			return
 		}
 	} else {
-		var (
-			libID int
-			paths []string
-			first *db.TrackModel
-		)
+		byLib := make(map[int][]string)
+		firstByLib := make(map[int]*db.TrackModel)
+		var libOrder []int
+		totalPaths := 0
 		seenPath := make(map[string]bool)
 		for _, sid := range req.SongIDs {
 			sid = strings.TrimSpace(sid)
@@ -1013,27 +1012,30 @@ func (s *Server) taggerEnqueueLibraryHandler(w http.ResponseWriter, r *http.Requ
 				continue
 			}
 			seenPath[resolved] = true
-			if first == nil {
-				first = t
+			if _, exists := byLib[lib.ID]; !exists {
+				libOrder = append(libOrder, lib.ID)
+				firstByLib[lib.ID] = t
 			}
-			if libID == 0 {
-				libID = lib.ID
-			}
-			paths = append(paths, resolved)
+			byLib[lib.ID] = append(byLib[lib.ID], resolved)
+			totalPaths++
 		}
-		if len(paths) == 0 {
+		if totalPaths == 0 {
 			writeTaggerError(w, http.StatusBadRequest, "no valid songs specified")
 			return
 		}
-		label := fmt.Sprintf("%d tracks", len(paths))
-		if len(paths) == 1 && first != nil {
-			if first.Artist != "" && first.Title != "" {
-				label = first.Artist + " - " + first.Title
-			} else if first.Title != "" {
-				label = first.Title
+		for _, lid := range libOrder {
+			ps := byLib[lid]
+			label := fmt.Sprintf("%d tracks", len(ps))
+			if len(ps) == 1 && firstByLib[lid] != nil {
+				first := firstByLib[lid]
+				if first.Artist != "" && first.Title != "" {
+					label = first.Artist + " - " + first.Title
+				} else if first.Title != "" {
+					label = first.Title
+				}
 			}
+			batches = append(batches, enqueueBatch{libraryID: lid, label: label, paths: ps})
 		}
-		batches = append(batches, enqueueBatch{libraryID: libID, label: label, paths: paths})
 	}
 
 	queued := make([]tagger.QueueItem, 0, len(batches))
@@ -1308,6 +1310,9 @@ func buildSongTagUpdates(req songTagUpdateRequest, existingTags map[string][]str
 		if curTotal == 0 {
 			curTotal = parsePositiveInt(firstTagVal(existingTags, "TRACKTOTAL"))
 		}
+		if curTotal == 0 {
+			curTotal = parsePositiveInt(firstTagVal(existingTags, "TOTALTRACKS"))
+		}
 		num := curNum
 		total := curTotal
 		if req.Track != nil {
@@ -1318,13 +1323,14 @@ func buildSongTagUpdates(req songTagUpdateRequest, existingTags map[string][]str
 		}
 		if num <= 0 {
 			updates["TRACKNUMBER"] = []string{}
-			if req.TrackTotal != nil && total <= 0 {
-				updates["TRACKTOTAL"] = []string{}
-			}
 		} else if total > 0 {
 			updates["TRACKNUMBER"] = []string{fmt.Sprintf("%d/%d", num, total)}
 		} else {
 			updates["TRACKNUMBER"] = []string{strconv.Itoa(num)}
+		}
+		if req.TrackTotal != nil && total <= 0 {
+			updates["TRACKTOTAL"] = []string{}
+			updates["TOTALTRACKS"] = []string{}
 		}
 	}
 
@@ -1332,6 +1338,9 @@ func buildSongTagUpdates(req songTagUpdateRequest, existingTags map[string][]str
 		curNum, curTotal := parseFractionTag(firstTagVal(existingTags, "DISCNUMBER"))
 		if curTotal == 0 {
 			curTotal = parsePositiveInt(firstTagVal(existingTags, "DISCTOTAL"))
+		}
+		if curTotal == 0 {
+			curTotal = parsePositiveInt(firstTagVal(existingTags, "TOTALDISCS"))
 		}
 		num := curNum
 		total := curTotal
@@ -1346,13 +1355,14 @@ func buildSongTagUpdates(req songTagUpdateRequest, existingTags map[string][]str
 		}
 		if num <= 0 {
 			updates["DISCNUMBER"] = []string{}
-			if req.DiscTotal != nil && total <= 0 {
-				updates["DISCTOTAL"] = []string{}
-			}
 		} else if total > 0 {
 			updates["DISCNUMBER"] = []string{fmt.Sprintf("%d/%d", num, total)}
 		} else {
 			updates["DISCNUMBER"] = []string{strconv.Itoa(num)}
+		}
+		if req.DiscTotal != nil && total <= 0 {
+			updates["DISCTOTAL"] = []string{}
+			updates["TOTALDISCS"] = []string{}
 		}
 	}
 
@@ -1360,8 +1370,10 @@ func buildSongTagUpdates(req songTagUpdateRequest, existingTags map[string][]str
 		v := strings.TrimSpace(*req.Comment)
 		if v == "" {
 			updates["COMMENT"] = []string{}
+			updates["DESCRIPTION"] = []string{}
 		} else {
 			updates["COMMENT"] = []string{v}
+			updates["DESCRIPTION"] = []string{v}
 		}
 	}
 

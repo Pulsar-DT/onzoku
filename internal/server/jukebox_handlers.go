@@ -2,6 +2,7 @@ package server
 
 import (
 	"errors"
+	"math"
 	"net/http"
 	"strconv"
 
@@ -140,7 +141,7 @@ func (s *Server) jukeboxControlHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		gain, err := strconv.ParseFloat(gainStr, 64)
-		if err != nil || gain < 0 || gain > 1 {
+		if err != nil || math.IsNaN(gain) || math.IsInf(gain, 0) || gain < 0 || gain > 1 {
 			s.respondError(w, r, subsonic.NewError(subsonic.ErrMissingParameter))
 			return
 		}

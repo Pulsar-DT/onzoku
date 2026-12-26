@@ -126,15 +126,22 @@ func splitUploadExt(name string) (base, ext string) {
 	return name[:len(name)-len(ext)], ext
 }
 
-func uniqueUploadPath(dir, name string) string {
+const maxUniqueUploadAttempts = 10000
+
+func uniqueUploadPath(dir, name string) (string, error) {
 	base, ext := splitUploadExt(name)
 	candidate := filepath.Join(dir, name)
-	for n := 1; ; n++ {
-		if _, err := os.Stat(candidate); os.IsNotExist(err) {
-			return candidate
+	for n := 1; n <= maxUniqueUploadAttempts; n++ {
+		_, err := os.Stat(candidate)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return candidate, nil
+			}
+			return "", fmt.Errorf("stat upload path %q: %w", candidate, err)
 		}
 		candidate = filepath.Join(dir, fmt.Sprintf("%s (%d)%s", base, n, ext))
 	}
+	return "", fmt.Errorf("could not allocate unique upload path for %q after %d attempts", name, maxUniqueUploadAttempts)
 }
 
 func isWithinDir(parent, child string) bool {
@@ -491,7 +498,11 @@ func (s *Server) uploadHandler(w http.ResponseWriter, r *http.Request) {
 		}
 
 		if archive {
-			dst := uniqueUploadPath(destDir, name)
+			dst, err := uniqueUploadPath(destDir, name)
+			if err != nil {
+				_ = os.Remove(tmp)
+				return subsonic.ErrGeneric, "cannot allocate upload path: " + err.Error()
+			}
 			if err := os.Rename(tmp, dst); err != nil {
 				_ = os.Remove(tmp)
 				return subsonic.ErrGeneric, "cannot finalize the uploaded file: " + err.Error()
@@ -511,7 +522,11 @@ func (s *Server) uploadHandler(w http.ResponseWriter, r *http.Request) {
 		}
 
 		if taggerActive {
-			dst := uniqueUploadPath(destDir, name)
+			dst, err := uniqueUploadPath(destDir, name)
+			if err != nil {
+				_ = os.Remove(tmp)
+				return subsonic.ErrGeneric, "cannot allocate upload path: " + err.Error()
+			}
 			if err := os.Rename(tmp, dst); err != nil {
 				_ = os.Remove(tmp)
 				return subsonic.ErrGeneric, "cannot finalize uploaded file: " + err.Error()
@@ -739,7 +754,11 @@ func (s *Server) ingestUploadedAudio(ctx context.Context, tmpPath, uploadRoot, d
 			oldPath = matched.Path
 		}
 	} else if tmpPath != cleanDst {
-		dst = uniqueUploadPath(destDir, name)
+		var uerr error
+		dst, uerr = uniqueUploadPath(destDir, name)
+		if uerr != nil {
+			return nil, fmt.Errorf("allocate upload path: %w", uerr)
+		}
 	}
 	if tmpPath != dst {
 		if err := os.Rename(tmpPath, dst); err != nil {
@@ -879,7 +898,10 @@ func (a *archiveWalk) entry(name string, size int64, r io.Reader, isDir bool) er
 	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
 		return err
 	}
-	dest = uniqueUploadPath(filepath.Dir(dest), filepath.Base(dest))
+	dest, uerr := uniqueUploadPath(filepath.Dir(dest), filepath.Base(dest))
+	if uerr != nil {
+		return uerr
+	}
 	out, err := os.OpenFile(dest, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
 	if err != nil {
 		return err
@@ -1080,7 +1102,13 @@ func (s *Server) processArchiveUpload(ctx context.Context, dst, destDir string, 
 		baseName := filepath.Base(rel)
 
 		if taggerActive {
-			outPath := uniqueUploadPath(outDir, baseName)
+			outPath, uerr := uniqueUploadPath(outDir, baseName)
+			if uerr != nil {
+				if firstFail == "" {
+					firstFail = baseName + ": " + uerr.Error()
+				}
+				continue
+			}
 			if err := os.Rename(sp, outPath); err != nil {
 				if firstFail == "" {
 					firstFail = baseName + ": " + err.Error()
@@ -1145,11 +1173,12 @@ func (s *Server) invalidateIngested(pf *scanner.ParsedFile) {
 		artistIDs[scanner.ArtistID(pf.Album.AlbumArtist)] = true
 	}
 	artistIDs[scanner.ArtistID("Various Artists")] = true
+	libGen := s.libAccessGen()
 	for _, u := range users {
-		s.cache.Metadata.Delete(fmt.Sprintf("track:%s:%s", u.ID, pf.Track.ID))
-		s.cache.Metadata.Delete(fmt.Sprintf("album:%s:%s", u.ID, pf.Album.ID))
+		s.cache.Metadata.Delete(fmt.Sprintf("track:%s:%d:%s", u.ID, libGen, pf.Track.ID))
+		s.cache.Metadata.Delete(fmt.Sprintf("album:%s:%d:%s", u.ID, libGen, pf.Album.ID))
 		for id := range artistIDs {
-			s.cache.Metadata.Delete(fmt.Sprintf("artist:%s:%s", u.ID, id))
+			s.cache.Metadata.Delete(fmt.Sprintf("artist:%s:%d:%s", u.ID, libGen, id))
 		}
 	}
 }
@@ -1224,6 +1253,9 @@ func (s *Server) setLibraryGlobal(ctx context.Context, libraryID int, ownerID st
 		if err := s.store.Users.RevokeLibraryAccessForAllExcept(ctx, libraryID, ownerID); err != nil {
 			return err
 		}
+		if s.cache != nil {
+			s.cache.ClearMetadata()
+		}
 		refs, err := s.store.Tracks.ListLibraryTrackRefs(ctx, libraryID)
 		if err != nil {
 			return err
@@ -1232,17 +1264,18 @@ func (s *Server) setLibraryGlobal(ctx context.Context, libraryID int, ownerID st
 		if err != nil {
 			return err
 		}
+		libGen := s.libAccessGen()
 		for _, u := range users {
 			if u.ID == ownerID {
 				continue
 			}
 			for _, ref := range refs {
-				s.cache.Metadata.Delete(fmt.Sprintf("track:%s:%s", u.ID, ref.TrackID))
+				s.cache.Metadata.Delete(fmt.Sprintf("track:%s:%d:%s", u.ID, libGen, ref.TrackID))
 				if ref.AlbumID != "" {
-					s.cache.Metadata.Delete(fmt.Sprintf("album:%s:%s", u.ID, ref.AlbumID))
+					s.cache.Metadata.Delete(fmt.Sprintf("album:%s:%d:%s", u.ID, libGen, ref.AlbumID))
 				}
 				if ref.ArtistID != "" {
-					s.cache.Metadata.Delete(fmt.Sprintf("artist:%s:%s", u.ID, ref.ArtistID))
+					s.cache.Metadata.Delete(fmt.Sprintf("artist:%s:%d:%s", u.ID, libGen, ref.ArtistID))
 				}
 			}
 			s.ensureSonicCache().InvalidateUser(u.ID)

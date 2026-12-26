@@ -38,3 +38,43 @@ func TestTrustedProxiesEnvAndValidation(t *testing.T) {
 		t.Fatal("expected validation error for invalid ONZOKU_TRUSTED_PROXIES")
 	}
 }
+
+func TestParseTrustedProxiesIPv4MappedPrefixValidationAndMasking(t *testing.T) {
+	t.Run("rejects IPv4-mapped IPv6 prefix shorter than 96 bits", func(t *testing.T) {
+		for _, cidr := range []string{"::ffff:10.0.0.1/64", "::ffff:127.0.0.1/95", "::ffff:0.0.0.0/0"} {
+			cfg := &Config{TrustedProxies: []string{cidr}}
+			if _, err := cfg.ParseTrustedProxies(); err == nil {
+				t.Errorf("ParseTrustedProxies(%q) = nil error, want rejection for prefix < 96", cidr)
+			}
+		}
+	})
+
+	t.Run("masks unmapped IPv4-mapped and regular prefixes", func(t *testing.T) {
+		cfg := &Config{
+			TrustedProxies: []string{
+				"::ffff:10.1.2.3/104",
+				"::ffff:192.168.1.42/120",
+				"10.1.2.3/8",
+				"fd12:3456::1/32",
+			},
+		}
+		prefixes, err := cfg.ParseTrustedProxies()
+		if err != nil {
+			t.Fatalf("ParseTrustedProxies: %v", err)
+		}
+		want := []string{
+			"10.0.0.0/8",
+			"192.168.1.0/24",
+			"10.0.0.0/8",
+			"fd12:3456::/32",
+		}
+		if len(prefixes) != len(want) {
+			t.Fatalf("prefixes len = %d, want %d", len(prefixes), len(want))
+		}
+		for i, w := range want {
+			if got := prefixes[i].String(); got != w {
+				t.Errorf("prefixes[%d] = %q, want %q", i, got, w)
+			}
+		}
+	})
+}

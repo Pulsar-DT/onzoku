@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -20,9 +22,53 @@ const (
 	lbRecTimeout                = 5 * time.Second
 	lbRecCacheTTL               = 6 * time.Hour
 	lbRecCacheMaxEntries        = 2048
+	lbMaxRateLimitDelay         = 10 * time.Minute
 	defaultSimilarArtistsAlgo   = "session_based_days_7500_session_300_contribution_5_threshold_10_limit_100_filter_True_skip_30"
 	defaultSimilarRecsAlgo      = "session_based_days_7500_session_300_contribution_5_threshold_10_limit_100_filter_True_skip_30"
 )
+
+// LBRateLimitError is returned when ListenBrainz responds with HTTP 429 Too Many Requests.
+type LBRateLimitError struct {
+	RetryAfter time.Duration
+	Body       string
+}
+
+func (e *LBRateLimitError) Error() string {
+	if e.RetryAfter > 0 {
+		return fmt.Sprintf("listenbrainz: http 429 rate limited (retry after %s): %s", e.RetryAfter.Round(time.Second), e.Body)
+	}
+	return fmt.Sprintf("listenbrainz: http 429 rate limited: %s", e.Body)
+}
+
+func parseLBRateLimitDelay(h http.Header, now time.Time) time.Duration {
+	if v := strings.TrimSpace(h.Get("X-RateLimit-Reset-In")); v != "" {
+		if secs, err := strconv.ParseFloat(v, 64); err == nil && !math.IsNaN(secs) && !math.IsInf(secs, 0) && secs > 0 {
+			d := time.Duration(math.Ceil(secs * float64(time.Second)))
+			if d > lbMaxRateLimitDelay {
+				d = lbMaxRateLimitDelay
+			}
+			return d
+		}
+	}
+	if v := strings.TrimSpace(h.Get("Retry-After")); v != "" {
+		if secs, err := strconv.ParseFloat(v, 64); err == nil && !math.IsNaN(secs) && !math.IsInf(secs, 0) && secs > 0 {
+			d := time.Duration(math.Ceil(secs * float64(time.Second)))
+			if d > lbMaxRateLimitDelay {
+				d = lbMaxRateLimitDelay
+			}
+			return d
+		}
+		if t, err := http.ParseTime(v); err == nil {
+			if d := t.Sub(now); d > 0 {
+				if d > lbMaxRateLimitDelay {
+					d = lbMaxRateLimitDelay
+				}
+				return d
+			}
+		}
+	}
+	return 0
+}
 
 type lbCacheEntry[V any] struct {
 	val       V
@@ -262,6 +308,12 @@ func (c *ListenBrainzClient) submitPayload(ctx context.Context, token string, do
 	if err != nil {
 		return fmt.Errorf("listenbrainz: read: %w", err)
 	}
+	if res.StatusCode == http.StatusTooManyRequests {
+		return &LBRateLimitError{
+			RetryAfter: parseLBRateLimitDelay(res.Header, time.Now()),
+			Body:       truncate(string(data), 200),
+		}
+	}
 	if res.StatusCode != http.StatusOK {
 		return fmt.Errorf("listenbrainz: submit http %d: %s", res.StatusCode, truncate(string(data), 200))
 	}
@@ -304,6 +356,12 @@ func (c *ListenBrainzClient) SubmitFeedback(ctx context.Context, token, recordin
 	if err != nil {
 		return fmt.Errorf("listenbrainz: read: %w", err)
 	}
+	if res.StatusCode == http.StatusTooManyRequests {
+		return &LBRateLimitError{
+			RetryAfter: parseLBRateLimitDelay(res.Header, time.Now()),
+			Body:       truncate(string(data), 200),
+		}
+	}
 	if res.StatusCode != http.StatusOK {
 		return fmt.Errorf("listenbrainz: feedback http %d: %s", res.StatusCode, truncate(string(data), 200))
 	}
@@ -333,6 +391,12 @@ func (c *ListenBrainzClient) GetUserFeedback(ctx context.Context, username strin
 	data, err := io.ReadAll(io.LimitReader(res.Body, 2<<20))
 	if err != nil {
 		return nil, 0, fmt.Errorf("listenbrainz: read: %w", err)
+	}
+	if res.StatusCode == http.StatusTooManyRequests {
+		return nil, 0, &LBRateLimitError{
+			RetryAfter: parseLBRateLimitDelay(res.Header, time.Now()),
+			Body:       truncate(string(data), 200),
+		}
 	}
 	if res.StatusCode != http.StatusOK {
 		return nil, 0, fmt.Errorf("listenbrainz: get-feedback http %d: %s", res.StatusCode, truncate(string(data), 200))

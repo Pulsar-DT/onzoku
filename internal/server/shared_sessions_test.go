@@ -208,6 +208,32 @@ func TestSharedSessionsLifecycleAndAuth(t *testing.T) {
 	}
 
 	// 7. Shared queue editing by both users.
+	ctx := context.Background()
+	libID, err := srv.store.Scanner.UpsertLibrary(ctx, "SessionLib", t.TempDir())
+	if err != nil {
+		t.Fatalf("upsert library: %v", err)
+	}
+	for _, uname := range []string{"admin", "alice"} {
+		if u, uerr := srv.store.Users.GetUserByUsername(ctx, uname); uerr == nil && u != nil {
+			if gerr := srv.store.Users.GrantLibraryAccess(ctx, u.ID, libID); gerr != nil {
+				t.Fatalf("grant %s library access: %v", uname, gerr)
+			}
+		}
+	}
+	for _, tid := range []string{"t4", "t5"} {
+		if err := srv.store.Tracks.CreateTrack(ctx, &db.TrackModel{
+			ID:        tid,
+			LibraryID: sql.NullInt64{Int64: int64(libID), Valid: true},
+			Path:      "/music/" + tid + ".mp3",
+			Title:     "Track " + tid,
+			Artist:    "Artist",
+			Album:     "Album",
+			Suffix:    "mp3",
+			Lyrics:    []byte("[]"),
+		}); err != nil {
+			t.Fatalf("create track %s: %v", tid, err)
+		}
+	}
 	// Alice enqueues "t4" next (after currentIndex=0 -> [t1, t4, t2, t3])
 	enqNext := call(http.MethodPost, "/rest/onzoku/sessions/command", aliceAuth, map[string]any{
 		"sessionId": sess.ID,
@@ -563,11 +589,18 @@ func TestSharedSessionGuestAccessTiersAndEndpoints(t *testing.T) {
 		t.Fatalf("lookup admin user: %v", err)
 	}
 
-	// Seed a library and two real audio files: one in the session queue, one outside.
+	// Seed a library and real audio files: one in the session queue, one outside.
 	audioDir := t.TempDir()
 	libID, err := srv.store.Scanner.UpsertLibrary(ctx, "GuestTestLib", audioDir)
 	if err != nil {
 		t.Fatalf("create library: %v", err)
+	}
+	for _, uname := range []string{"admin", "alice"} {
+		if u, uerr := srv.store.Users.GetUserByUsername(ctx, uname); uerr == nil && u != nil {
+			if gerr := srv.store.Users.GrantLibraryAccess(ctx, u.ID, libID); gerr != nil {
+				t.Fatalf("grant %s library access: %v", uname, gerr)
+			}
+		}
 	}
 	if err := srv.store.Users.GrantLibraryAccess(ctx, adminUser.ID, libID); err != nil {
 		t.Fatalf("grant library access: %v", err)
@@ -586,6 +619,7 @@ func TestSharedSessionGuestAccessTiersAndEndpoints(t *testing.T) {
 	inQueueID := "track-in-queue"
 	outsideID := "track-outside-queue"
 	extraID := "track-extra"
+	aliceTrackID := "t-alice"
 	for _, tr := range []*db.TrackModel{
 		{
 			ID:        inQueueID,
@@ -624,6 +658,19 @@ func TestSharedSessionGuestAccessTiersAndEndpoints(t *testing.T) {
 			Suffix:    "mp3",
 			Size:      int64(len(inQueueBytes)),
 			Duration:  150,
+			Lyrics:    []byte("[]"),
+		},
+		{
+			ID:        aliceTrackID,
+			LibraryID: sql.NullInt64{Int64: int64(libID), Valid: true},
+			FolderID:  audioDir,
+			Path:      inQueuePath,
+			Title:     "Alice Song",
+			Artist:    "Alice Artist",
+			Album:     "Alice Album",
+			Suffix:    "mp3",
+			Size:      int64(len(inQueueBytes)),
+			Duration:  140,
 			Lyrics:    []byte("[]"),
 		},
 	} {
@@ -859,7 +906,8 @@ func TestSharedSessionGuestAccessTiersAndEndpoints(t *testing.T) {
 		assertForbidden(t, "control tier "+blocked.name, rec)
 	}
 
-	// 8. Upgrade guestAccess to "queue": allows enqueue.
+	// 8. Upgrade guestAccess to "queue": allows enqueue of tracks already in queue,
+	//    but rejects injecting arbitrary host track IDs not in queue or trackSources.
 	queueTierRec := authCall(http.MethodPost, "/rest/onzoku/sessions/command", adminAuth, map[string]any{
 		"sessionId":   sess.ID,
 		"command":     "setShareable",
@@ -869,13 +917,24 @@ func TestSharedSessionGuestAccessTiersAndEndpoints(t *testing.T) {
 	if queueTierRec.Code != http.StatusOK {
 		t.Fatalf("setShareable queue status=%d body=%s", queueTierRec.Code, queueTierRec.Body.String())
 	}
+	guestInject := guestCall(http.MethodPost, "/rest/onzoku/sessions/guest/command", map[string]any{
+		"sessionId":  sess.ID,
+		"deviceId":   "guest-1",
+		"code":       sess.JoinCode,
+		"guestToken": guestTok,
+		"command":    "enqueue",
+		"trackIds":   []string{outsideID},
+		"mode":       "end",
+	}, nil)
+	assertForbidden(t, "queue tier guest inject outside track", guestInject)
+
 	guestEnq := guestCall(http.MethodPost, "/rest/onzoku/sessions/guest/command", map[string]any{
 		"sessionId":  sess.ID,
 		"deviceId":   "guest-1",
 		"code":       sess.JoinCode,
 		"guestToken": guestTok,
 		"command":    "enqueue",
-		"trackIds":   []string{"t-guest-queued"},
+		"trackIds":   []string{inQueueID},
 		"mode":       "end",
 	}, nil)
 	if guestEnq.Code != http.StatusOK {
@@ -2573,5 +2632,881 @@ func TestSharedSessionCreateInPlaceSetsLastCommandDeviceID(t *testing.T) {
 	}
 	if updated.LastCommandDeviceID != "dev-a" {
 		t.Fatalf("after in-place Create LastCommandDeviceID = %q, want %q", updated.LastCommandDeviceID, "dev-a")
+	}
+}
+
+func TestHostedSessionDeletionInvokesOnSessionDeleted(t *testing.T) {
+	hub := NewSharedSessionHub()
+	defer hub.Close()
+
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	hub.now = func() time.Time { return now }
+
+	var mu sync.Mutex
+	deleted := make(map[string]int)
+	deletedCh := make(chan string, 10)
+	hub.SetOnSessionDeleted(func(sessionID string) {
+		mu.Lock()
+		deleted[sessionID]++
+		mu.Unlock()
+		deletedCh <- sessionID
+	})
+
+	// 1. Leave (last device)
+	sLeave, _, err := hub.Create("alice", CreateSessionRequest{DeviceID: "d1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, closed, _, err := hub.Leave("alice", LeaveSessionRequest{SessionID: sLeave.ID, DeviceID: "d1"}); err != nil || !closed {
+		t.Fatalf("Leave: closed=%v err=%v", closed, err)
+	}
+
+	// 2. LeaveGuest (last device)
+	sGuest, _, err := hub.Create("alice", CreateSessionRequest{DeviceID: "d1", AllowOthers: boolPtr(true)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, guestTok, _, err := hub.JoinGuest(GuestJoinRequest{
+		Code:     sGuest.JoinCode,
+		DeviceID: "g1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, closed, _, err := hub.Leave("alice", LeaveSessionRequest{SessionID: sGuest.ID, DeviceID: "d1"}); err != nil || closed {
+		t.Fatalf("Leave owner before guest: closed=%v err=%v", closed, err)
+	}
+	if _, closed, _, err := hub.LeaveGuest(GuestLeaveRequest{
+		SessionID:  sGuest.ID,
+		Code:       sGuest.JoinCode,
+		DeviceID:   "g1",
+		GuestToken: guestTok,
+	}); err != nil || !closed {
+		t.Fatalf("LeaveGuest: closed=%v err=%v", closed, err)
+	}
+
+	// 3. RemoveUser (owner path)
+	sOwner, _, err := hub.Create("bob", CreateSessionRequest{DeviceID: "d1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hub.RemoveUser("bob")
+
+	// 4. RemoveUser (last-device path where owner already left)
+	sLastDev, _, err := hub.Create("alice", CreateSessionRequest{DeviceID: "d1", AllowOthers: boolPtr(true)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := hub.Join("charlie", JoinSessionRequest{SessionID: sLastDev.ID, DeviceID: "c1"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, closed, _, err := hub.Leave("alice", LeaveSessionRequest{SessionID: sLastDev.ID, DeviceID: "d1"}); err != nil || closed {
+		t.Fatalf("Leave alice: closed=%v err=%v", closed, err)
+	}
+	hub.RemoveUser("charlie")
+
+	// 5. reapLocked (stale timeout)
+	sReap, _, err := hub.Create("dave", CreateSessionRequest{DeviceID: "d1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(time.Duration(hub.staleTimeoutMs+1000) * time.Millisecond)
+	hub.ListForUser("dave")
+
+	// Wait for all 5 deletion callbacks (reapLocked invokes in a goroutine).
+	wantIDs := []string{sLeave.ID, sGuest.ID, sOwner.ID, sLastDev.ID, sReap.ID}
+	deadline := time.After(2 * time.Second)
+	for {
+		mu.Lock()
+		n := len(deleted)
+		mu.Unlock()
+		if n >= len(wantIDs) {
+			break
+		}
+		select {
+		case <-deletedCh:
+		case <-deadline:
+			mu.Lock()
+			t.Fatalf("timed out waiting for onSessionDeleted callbacks; got=%v want=%v", deleted, wantIDs)
+			mu.Unlock()
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for _, id := range wantIDs {
+		if deleted[id] != 1 {
+			t.Fatalf("expected onSessionDeleted(%q) once, got %d", id, deleted[id])
+		}
+	}
+}
+
+func assertSubClosed(t *testing.T, ch <-chan SharedSession, label string) {
+	t.Helper()
+	select {
+	case _, ok := <-ch:
+		if ok {
+			t.Fatalf("%s: expected channel to be closed, received event instead", label)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("%s: timed out waiting for channel to close", label)
+	}
+}
+
+func assertSubReceives(t *testing.T, ch <-chan SharedSession, label string) SharedSession {
+	t.Helper()
+	select {
+	case snap, ok := <-ch:
+		if !ok {
+			t.Fatalf("%s: expected event, but channel was closed", label)
+		}
+		return snap
+	case <-time.After(time.Second):
+		t.Fatalf("%s: timed out waiting for event", label)
+		return SharedSession{}
+	}
+}
+
+func TestSharedSessionRemoveUserClosesAllSubscriberForms(t *testing.T) {
+	hub := NewSharedSessionHub()
+	defer hub.Close()
+
+	sess, _, err := hub.Create("alice", CreateSessionRequest{
+		Name:        "Room",
+		DeviceID:    "alice-dev",
+		AllowOthers: boolPtr(true),
+		Queue:       []string{"t1"},
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if _, _, err := hub.Join("bob", JoinSessionRequest{
+		SessionID: sess.ID,
+		DeviceID:  "bob-dev",
+	}); err != nil {
+		t.Fatalf("Join bob: %v", err)
+	}
+
+	_, chAlice, unsubAlice, _, err := hub.Subscribe(sess.ID, "alice", "alice-dev")
+	if err != nil {
+		t.Fatalf("Subscribe alice: %v", err)
+	}
+	defer unsubAlice()
+
+	_, chBobOwned, unsubBobOwned, _, err := hub.Subscribe(sess.ID, "bob", "bob-dev")
+	if err != nil {
+		t.Fatalf("Subscribe bob owned: %v", err)
+	}
+	defer unsubBobOwned()
+
+	_, chBobEmpty, unsubBobEmpty, _, err := hub.Subscribe(sess.ID, "bob", "")
+	if err != nil {
+		t.Fatalf("Subscribe bob empty deviceID: %v", err)
+	}
+	defer unsubBobEmpty()
+
+	_, chBobSpoofed, unsubBobSpoofed, _, err := hub.Subscribe(sess.ID, "bob", "alice-dev")
+	if err != nil {
+		t.Fatalf("Subscribe bob spoofed deviceID: %v", err)
+	}
+	defer unsubBobSpoofed()
+
+	hub.RemoveUser("bob")
+
+	assertSubClosed(t, chBobOwned, "bob owned-device sub")
+	assertSubClosed(t, chBobEmpty, "bob empty-device sub")
+	assertSubClosed(t, chBobSpoofed, "bob spoofed-device sub")
+
+	snap := assertSubReceives(t, chAlice, "alice sub after RemoveUser(bob)")
+	if len(snap.Devices) != 1 || snap.Devices[0].DeviceID != "alice-dev" {
+		t.Fatalf("unexpected devices after RemoveUser(bob): %+v", snap.Devices)
+	}
+}
+
+func TestSharedSessionLeaveAndLeaveGuestCloseSubscribers(t *testing.T) {
+	t.Run("Leave closes device sub and revokes non-owner user subs on last device", func(t *testing.T) {
+		hub := NewSharedSessionHub()
+		defer hub.Close()
+
+		sess, _, err := hub.Create("alice", CreateSessionRequest{
+			Name:        "Room",
+			DeviceID:    "alice-dev",
+			AllowOthers: boolPtr(true),
+			Queue:       []string{"t1"},
+		})
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		if _, _, err := hub.Join("bob", JoinSessionRequest{SessionID: sess.ID, DeviceID: "bob-1"}); err != nil {
+			t.Fatalf("Join bob-1: %v", err)
+		}
+		if _, _, err := hub.Join("bob", JoinSessionRequest{SessionID: sess.ID, DeviceID: "bob-2"}); err != nil {
+			t.Fatalf("Join bob-2: %v", err)
+		}
+
+		_, chAliceDev, unsubAliceDev, _, err := hub.Subscribe(sess.ID, "alice", "alice-dev")
+		if err != nil {
+			t.Fatalf("Subscribe alice-dev: %v", err)
+		}
+		defer unsubAliceDev()
+		_, chAliceEmpty, unsubAliceEmpty, _, err := hub.Subscribe(sess.ID, "alice", "")
+		if err != nil {
+			t.Fatalf("Subscribe alice empty: %v", err)
+		}
+		defer unsubAliceEmpty()
+
+		_, chBob1, unsubBob1, _, err := hub.Subscribe(sess.ID, "bob", "bob-1")
+		if err != nil {
+			t.Fatalf("Subscribe bob-1: %v", err)
+		}
+		defer unsubBob1()
+		_, chBob2, unsubBob2, _, err := hub.Subscribe(sess.ID, "bob", "bob-2")
+		if err != nil {
+			t.Fatalf("Subscribe bob-2: %v", err)
+		}
+		defer unsubBob2()
+		_, chBobEmpty, unsubBobEmpty, _, err := hub.Subscribe(sess.ID, "bob", "")
+		if err != nil {
+			t.Fatalf("Subscribe bob empty: %v", err)
+		}
+		defer unsubBobEmpty()
+
+		// Bob leaves bob-1 while bob-2 remains: only bob-1 sub is closed.
+		if _, closed, _, err := hub.Leave("bob", LeaveSessionRequest{SessionID: sess.ID, DeviceID: "bob-1"}); err != nil || closed {
+			t.Fatalf("Leave bob-1: closed=%v err=%v", closed, err)
+		}
+		assertSubClosed(t, chBob1, "bob-1 after Leave")
+		assertSubReceives(t, chBob2, "bob-2 after bob-1 Leave")
+		assertSubReceives(t, chBobEmpty, "bob empty after bob-1 Leave")
+		assertSubReceives(t, chAliceDev, "alice-dev after bob-1 Leave")
+		assertSubReceives(t, chAliceEmpty, "alice empty after bob-1 Leave")
+
+		// Alice kicks bob-2 (bob's last remaining device): both bob-2 and bob empty subs close.
+		if _, closed, _, err := hub.Leave("alice", LeaveSessionRequest{SessionID: sess.ID, DeviceID: "bob-2"}); err != nil || closed {
+			t.Fatalf("Leave bob-2: closed=%v err=%v", closed, err)
+		}
+		assertSubClosed(t, chBob2, "bob-2 after kick")
+		assertSubClosed(t, chBobEmpty, "bob empty after last device kicked")
+		assertSubReceives(t, chAliceDev, "alice-dev after bob-2 kick")
+		assertSubReceives(t, chAliceEmpty, "alice empty after bob-2 kick")
+
+		// Charlie joins; owner alice leaves alice-dev. alice-dev sub closes, but owner's empty sub stays open.
+		if _, _, err := hub.Join("charlie", JoinSessionRequest{SessionID: sess.ID, DeviceID: "charlie-1"}); err != nil {
+			t.Fatalf("Join charlie-1: %v", err)
+		}
+		assertSubReceives(t, chAliceDev, "alice-dev after charlie join")
+		assertSubReceives(t, chAliceEmpty, "alice empty after charlie join")
+
+		if _, closed, _, err := hub.Leave("alice", LeaveSessionRequest{SessionID: sess.ID, DeviceID: "alice-dev"}); err != nil || closed {
+			t.Fatalf("Leave alice-dev: closed=%v err=%v", closed, err)
+		}
+		assertSubClosed(t, chAliceDev, "alice-dev after owner device Leave")
+		assertSubReceives(t, chAliceEmpty, "owner alice empty sub stays open")
+	})
+
+	t.Run("LeaveGuest and owner kick close guest SSE subscribers", func(t *testing.T) {
+		hub := NewSharedSessionHub()
+		defer hub.Close()
+
+		sess, _, err := hub.Create("alice", CreateSessionRequest{
+			Name:        "Guest Room",
+			DeviceID:    "alice-dev",
+			AllowOthers: boolPtr(true),
+			GuestAccess: GuestAccessListen,
+			Queue:       []string{"t1"},
+		})
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+
+		_, tok1, _, err := hub.JoinGuest(GuestJoinRequest{
+			Code:       sess.JoinCode,
+			DeviceID:   "guest-1",
+			DeviceName: "Guest One",
+		})
+		if err != nil {
+			t.Fatalf("JoinGuest guest-1: %v", err)
+		}
+		_, tok2, _, err := hub.JoinGuest(GuestJoinRequest{
+			Code:       sess.JoinCode,
+			DeviceID:   "guest-2",
+			DeviceName: "Guest Two",
+		})
+		if err != nil {
+			t.Fatalf("JoinGuest guest-2: %v", err)
+		}
+
+		_, chAlice, unsubAlice, _, err := hub.Subscribe(sess.ID, "alice", "alice-dev")
+		if err != nil {
+			t.Fatalf("Subscribe alice: %v", err)
+		}
+		defer unsubAlice()
+		_, chGuest1, unsubGuest1, _, err := hub.SubscribeGuest(sess.ID, "guest-1", sess.JoinCode, tok1)
+		if err != nil {
+			t.Fatalf("SubscribeGuest guest-1: %v", err)
+		}
+		defer unsubGuest1()
+		_, chGuest2, unsubGuest2, _, err := hub.SubscribeGuest(sess.ID, "guest-2", sess.JoinCode, tok2)
+		if err != nil {
+			t.Fatalf("SubscribeGuest guest-2: %v", err)
+		}
+		defer unsubGuest2()
+
+		// guest-1 leaves via LeaveGuest -> guest-1 sub closed, guest-2 and alice receive update.
+		if _, closed, _, err := hub.LeaveGuest(GuestLeaveRequest{
+			SessionID:  sess.ID,
+			Code:       sess.JoinCode,
+			DeviceID:   "guest-1",
+			GuestToken: tok1,
+		}); err != nil || closed {
+			t.Fatalf("LeaveGuest guest-1: closed=%v err=%v", closed, err)
+		}
+		assertSubClosed(t, chGuest1, "guest-1 after LeaveGuest")
+		assertSubReceives(t, chGuest2, "guest-2 after guest-1 LeaveGuest")
+		assertSubReceives(t, chAlice, "alice after guest-1 LeaveGuest")
+
+		// Owner kicks guest-2 via Leave -> guest-2 sub closed, alice receives update.
+		if _, closed, _, err := hub.Leave("alice", LeaveSessionRequest{
+			SessionID: sess.ID,
+			DeviceID:  "guest-2",
+		}); err != nil || closed {
+			t.Fatalf("Leave guest-2: closed=%v err=%v", closed, err)
+		}
+		assertSubClosed(t, chGuest2, "guest-2 after owner kick")
+		assertSubReceives(t, chAlice, "alice after guest-2 kick")
+	})
+}
+
+func TestSharedSessionGuestUsernameSpoofingBlocked(t *testing.T) {
+	hub := NewSharedSessionHub()
+	defer hub.Close()
+
+	var nowMu sync.Mutex
+	now := time.UnixMilli(1000)
+	hub.mu.Lock()
+	hub.now = func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return now
+	}
+	hub.mu.Unlock()
+
+	sess, _, err := hub.Create("alice", CreateSessionRequest{
+		Name:        "Party",
+		DeviceID:    "alice-dev",
+		AllowOthers: boolPtr(true),
+		GuestAccess: GuestAccessListen,
+		Queue:       []string{"t1"},
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	guestSnap, _, _, err := hub.JoinGuest(GuestJoinRequest{
+		Code:       sess.JoinCode,
+		DeviceID:   "guest-dev",
+		DeviceName: "Eve",
+	})
+	if err != nil {
+		t.Fatalf("JoinGuest: %v", err)
+	}
+
+	var guestUsername string
+	var guestLastSeen int64
+	for _, d := range guestSnap.Devices {
+		if d.DeviceID == "guest-dev" {
+			if !d.IsGuest {
+				t.Fatalf("expected guest-dev to have IsGuest=true")
+			}
+			guestUsername = d.Username
+			guestLastSeen = d.LastSeenMs
+		}
+	}
+	if guestUsername == "" {
+		t.Fatalf("expected non-empty guest username")
+	}
+
+	// hasUser / hasMember must not treat a local user with the guest's username as a member.
+	if guestSnap.hasUser(guestUsername) {
+		t.Fatalf("hasUser(%q) = true, want false for guest device", guestUsername)
+	}
+	if guestSnap.hasMember(guestUsername) {
+		t.Fatalf("hasMember(%q) = true, want false for guest device", guestUsername)
+	}
+
+	// Subscribe as local user matching guest username must be forbidden.
+	if _, _, _, _, err := hub.Subscribe(sess.ID, guestUsername, ""); err != errSessionForbidden {
+		t.Fatalf("Subscribe(%q) err = %v, want errSessionForbidden", guestUsername, err)
+	}
+
+	// Join updating guest-dev in place must be forbidden for non-owner local user.
+	if _, _, err := hub.Join(guestUsername, JoinSessionRequest{
+		SessionID:  sess.ID,
+		DeviceID:   "guest-dev",
+		DeviceName: "Hijacked",
+	}); err != errSessionForbidden {
+		t.Fatalf("Join(%q, guest-dev) err = %v, want errSessionForbidden", guestUsername, err)
+	}
+
+	// Leave kicking guest-dev must be forbidden for non-owner local user.
+	if _, _, _, err := hub.Leave(guestUsername, LeaveSessionRequest{
+		SessionID: sess.ID,
+		DeviceID:  "guest-dev",
+	}); err != errSessionForbidden {
+		t.Fatalf("Leave(%q, guest-dev) err = %v, want errSessionForbidden", guestUsername, err)
+	}
+
+	// TouchDevice must not refresh guest-dev's LastSeenMs.
+	nowMu.Lock()
+	now = time.UnixMilli(5000)
+	nowMu.Unlock()
+	hub.TouchDevice(sess.ID, guestUsername, "guest-dev")
+	hub.mu.Lock()
+	got := hub.sessions[sess.ID].session.clone()
+	hub.mu.Unlock()
+	for _, d := range got.Devices {
+		if d.DeviceID == "guest-dev" && d.LastSeenMs != guestLastSeen {
+			t.Fatalf("TouchDevice modified guest LastSeenMs: got %d, want %d", d.LastSeenMs, guestLastSeen)
+		}
+	}
+}
+
+func TestSharedSessionCreateUpdateInPlaceClosesGuestSubscribers(t *testing.T) {
+	hub := NewSharedSessionHub()
+	defer hub.Close()
+
+	sess, _, err := hub.Create("alice", CreateSessionRequest{
+		Name:        "Living Room",
+		DeviceID:    "alice-dev",
+		AllowOthers: boolPtr(true),
+		GuestAccess: GuestAccessListen,
+		Queue:       []string{"t1"},
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	_, tok, _, err := hub.JoinGuest(GuestJoinRequest{
+		Code:       sess.JoinCode,
+		DeviceID:   "guest-1",
+		DeviceName: "Guest One",
+	})
+	if err != nil {
+		t.Fatalf("JoinGuest: %v", err)
+	}
+
+	_, chAlice, unsubAlice, _, err := hub.Subscribe(sess.ID, "alice", "alice-dev")
+	if err != nil {
+		t.Fatalf("Subscribe alice: %v", err)
+	}
+	defer unsubAlice()
+
+	_, chGuest, unsubGuest, _, err := hub.SubscribeGuest(sess.ID, "guest-1", sess.JoinCode, tok)
+	if err != nil {
+		t.Fatalf("SubscribeGuest: %v", err)
+	}
+	defer unsubGuest()
+
+	updated, _, err := hub.Create("alice", CreateSessionRequest{
+		DeviceID:    "alice-dev",
+		AllowOthers: boolPtr(false),
+	})
+	if err != nil {
+		t.Fatalf("Create update-in-place: %v", err)
+	}
+	if updated.ID != sess.ID || updated.AllowOthers {
+		t.Fatalf("unexpected updated session: id=%s allowOthers=%v", updated.ID, updated.AllowOthers)
+	}
+
+	assertSubClosed(t, chGuest, "guest sub after Create update-in-place with AllowOthers=false")
+	snap := assertSubReceives(t, chAlice, "alice sub after Create update-in-place")
+	if snap.AllowOthers {
+		t.Fatalf("expected AllowOthers=false in alice snapshot")
+	}
+}
+
+func TestSharedSessionReapClosesOrphanedSubscribers(t *testing.T) {
+	hub := NewSharedSessionHub()
+	defer hub.Close()
+
+	var nowMu sync.Mutex
+	now := time.UnixMilli(10_000)
+	hub.mu.Lock()
+	hub.now = func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return now
+	}
+	hub.staleTimeoutMs = 1_000
+	hub.mu.Unlock()
+
+	sess, _, err := hub.Create("alice", CreateSessionRequest{
+		Name:        "Room",
+		DeviceID:    "alice-dev",
+		AllowOthers: boolPtr(true),
+		Queue:       []string{"t1"},
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if _, _, err := hub.Join("bob", JoinSessionRequest{
+		SessionID: sess.ID,
+		DeviceID:  "bob-dev",
+	}); err != nil {
+		t.Fatalf("Join bob: %v", err)
+	}
+
+	// Alice's device-bound sub keeps alice-dev alive across reap.
+	_, chAlice, unsubAlice, _, err := hub.Subscribe(sess.ID, "alice", "alice-dev")
+	if err != nil {
+		t.Fatalf("Subscribe alice: %v", err)
+	}
+	defer unsubAlice()
+
+	// Bob's unbound sub (deviceID == "") does not pin bob-dev in activeSubs.
+	_, chBobEmpty, unsubBobEmpty, _, err := hub.Subscribe(sess.ID, "bob", "")
+	if err != nil {
+		t.Fatalf("Subscribe bob empty: %v", err)
+	}
+	defer unsubBobEmpty()
+
+	// Also register a subscriber whose non-empty deviceID is not present in Devices.
+	orphanSub := &sessionSubscriber{
+		username: "alice",
+		deviceID: "ghost-dev",
+		ch:       make(chan SharedSession, 16),
+	}
+	hub.mu.Lock()
+	hub.sessions[sess.ID].subscribers[orphanSub] = struct{}{}
+	hub.mu.Unlock()
+
+	nowMu.Lock()
+	now = now.Add(2 * time.Second)
+	nowMs := now.UnixMilli()
+	nowMu.Unlock()
+	hub.mu.Lock()
+	hub.reapLocked(nowMs)
+	hub.mu.Unlock()
+
+	assertSubClosed(t, chBobEmpty, "bob unbound sub after bob-dev reaped")
+	assertSubClosed(t, orphanSub.ch, "subscriber with missing deviceID after reap")
+	snap := assertSubReceives(t, chAlice, "alice sub after bob-dev reaped")
+	if len(snap.Devices) != 1 || snap.Devices[0].DeviceID != "alice-dev" {
+		t.Fatalf("unexpected devices after reap: %+v", snap.Devices)
+	}
+}
+
+func TestSharedSessionRenameAndRemoveUserUpdateTrackOwners(t *testing.T) {
+	hub := NewSharedSessionHub()
+	defer hub.Close()
+
+	sess, _, err := hub.Create("alice", CreateSessionRequest{
+		Name:        "Room",
+		DeviceID:    "alice-dev",
+		AllowOthers: boolPtr(true),
+		Queue:       []string{"t-alice"},
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if _, _, err := hub.Join("bob", JoinSessionRequest{
+		SessionID: sess.ID,
+		DeviceID:  "bob-dev",
+	}); err != nil {
+		t.Fatalf("Join bob: %v", err)
+	}
+	if _, _, err := hub.ExecuteCommand("bob", SessionCommandRequest{
+		SessionID: sess.ID,
+		DeviceID:  "bob-dev",
+		Command:   "enqueue",
+		TrackIDs:  []string{"t-bob"},
+	}); err != nil {
+		t.Fatalf("Command enqueue: %v", err)
+	}
+	hub.RecordTrackOwners(sess.ID, map[string]string{"t-bob": "bob"})
+
+	if owner, ok := hub.FindSessionTrackOwner("alice", "t-bob"); !ok || owner != "bob" {
+		t.Fatalf("FindSessionTrackOwner before rename = (%q, %v), want (bob, true)", owner, ok)
+	}
+
+	hub.RenameUser("bob", "robert")
+
+	if owner, ok := hub.FindSessionTrackOwner("alice", "t-bob"); !ok || owner != "robert" {
+		t.Fatalf("FindSessionTrackOwner after rename = (%q, %v), want (robert, true)", owner, ok)
+	}
+	if owner, _, err := hub.ValidateGuestTrackAccess(sess.ID, sess.JoinCode, "t-bob"); err != nil || owner != "robert" {
+		t.Fatalf("ValidateGuestTrackAccess after rename = (%q, %v), want (robert, nil)", owner, err)
+	}
+
+	hub.RemoveUser("robert")
+
+	if owner, ok := hub.FindSessionTrackOwner("alice", "t-bob"); ok || owner != "" {
+		t.Fatalf("FindSessionTrackOwner after remove = (%q, %v), want (\"\", false)", owner, ok)
+	}
+	if owner, _, err := hub.ValidateGuestTrackAccess(sess.ID, sess.JoinCode, "t-bob"); err != errSessionForbidden || owner != "" {
+		t.Fatalf("ValidateGuestTrackAccess after remove = (%q, %v), want (\"\", errSessionForbidden)", owner, err)
+	}
+	if owner, _, err := hub.ValidateGuestTrackAccess(sess.ID, sess.JoinCode, "t-alice"); err != nil || owner != "alice" {
+		t.Fatalf("ValidateGuestTrackAccess for owner track = (%q, %v), want (alice, nil)", owner, err)
+	}
+}
+
+func TestSharedSessionValidateGuestTrackAccessOwnership(t *testing.T) {
+	hub := NewSharedSessionHub()
+	defer hub.Close()
+
+	sess, _, err := hub.Create("alice", CreateSessionRequest{
+		Name:        "Room",
+		DeviceID:    "alice-dev",
+		AllowOthers: boolPtr(true),
+		Queue:       []string{"t-alice"},
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	sameFedID := formatFederatedTrackID(sess.ID, "remote-1")
+	otherFedID := formatFederatedTrackID("other-session", "remote-2")
+
+	hub.mu.Lock()
+	entry := hub.sessions[sess.ID]
+	entry.session.Queue = append(entry.session.Queue, sameFedID, otherFedID, "t-unowned")
+	hub.mu.Unlock()
+
+	if owner, _, err := hub.ValidateGuestTrackAccess(sess.ID, sess.JoinCode, "t-alice"); err != nil || owner != "alice" {
+		t.Fatalf("t-alice: got (%q, %v), want (alice, nil)", owner, err)
+	}
+	if owner, _, err := hub.ValidateGuestTrackAccess(sess.ID, sess.JoinCode, sameFedID); err != nil || owner != "" {
+		t.Fatalf("same-session federated track: got (%q, %v), want (\"\", nil)", owner, err)
+	}
+	if owner, _, err := hub.ValidateGuestTrackAccess(sess.ID, sess.JoinCode, otherFedID); err != errSessionForbidden || owner != "" {
+		t.Fatalf("other-session federated track: got (%q, %v), want (\"\", errSessionForbidden)", owner, err)
+	}
+	if owner, _, err := hub.ValidateGuestTrackAccess(sess.ID, sess.JoinCode, "t-unowned"); err != errSessionForbidden || owner != "" {
+		t.Fatalf("unowned track with non-nil trackOwners: got (%q, %v), want (\"\", errSessionForbidden)", owner, err)
+	}
+
+	// Legacy fallback only when trackOwners == nil.
+	hub.mu.Lock()
+	entry.trackOwners = nil
+	hub.mu.Unlock()
+
+	if owner, _, err := hub.ValidateGuestTrackAccess(sess.ID, sess.JoinCode, "t-unowned"); err != nil || owner != "alice" {
+		t.Fatalf("unowned track with nil trackOwners: got (%q, %v), want (alice, nil)", owner, err)
+	}
+}
+
+func TestSharedSessionFederatedGuestDenial(t *testing.T) {
+	hub := NewSharedSessionHub()
+	defer hub.Close()
+
+	remoteSnap := SharedSession{
+		ID:            "remote-sess",
+		Name:          "Remote Room",
+		OwnerUsername: "remote-owner",
+		JoinCode:      "FED123",
+		AllowOthers:   true,
+		GuestAccess:   GuestAccessControl,
+		Queue:         []string{"r1"},
+	}
+	fedSess, _ := hub.RegisterFederatedSession("fed-local-1", "https://remote.example", remoteSnap, 0, "alice", JoinSessionRequest{
+		DeviceID:   "alice-dev",
+		DeviceName: "Alice",
+	})
+
+	// Seed a guest device/token directly to confirm guest endpoints still reject federated sessions.
+	hub.mu.Lock()
+	entry := hub.sessions[fedSess.ID]
+	entry.session.Devices = append(entry.session.Devices, SessionDevice{
+		DeviceID: "guest-dev",
+		Name:     "Guest",
+		Username: "guest:Guest",
+		IsGuest:  true,
+	})
+	entry.guestTokens["guest-dev"] = "secret-guest-token"
+	hub.mu.Unlock()
+
+	if _, _, err := hub.ExecuteGuestCommand(GuestCommandRequest{
+		SessionCommandRequest: SessionCommandRequest{
+			SessionID: fedSess.ID,
+			DeviceID:  "guest-dev",
+			Command:   "play",
+		},
+		Code:       fedSess.JoinCode,
+		GuestToken: "secret-guest-token",
+	}); err != errSessionForbidden {
+		t.Fatalf("ExecuteGuestCommand on federated session err = %v, want errSessionForbidden", err)
+	}
+
+	if _, _, _, _, err := hub.SubscribeGuest(fedSess.ID, "guest-dev", fedSess.JoinCode, "secret-guest-token"); err != errSessionForbidden {
+		t.Fatalf("SubscribeGuest on federated session err = %v, want errSessionForbidden", err)
+	}
+
+	if _, _, _, err := hub.LeaveGuest(GuestLeaveRequest{
+		SessionID:  fedSess.ID,
+		DeviceID:   "guest-dev",
+		Code:       fedSess.JoinCode,
+		GuestToken: "secret-guest-token",
+	}); err != errSessionForbidden {
+		t.Fatalf("LeaveGuest on federated session err = %v, want errSessionForbidden", err)
+	}
+
+	if _, _, err := hub.ValidateGuestTrackAccess(fedSess.ID, fedSess.JoinCode, fedSess.Queue[0]); err != errSessionForbidden {
+		t.Fatalf("ValidateGuestTrackAccess on federated session err = %v, want errSessionForbidden", err)
+	}
+
+	if _, _, err := hub.GetGuestState(fedSess.ID, "guest-dev", fedSess.JoinCode, "secret-guest-token"); err != errSessionForbidden {
+		t.Fatalf("GetGuestState (with deviceId+code) on federated session err = %v, want errSessionForbidden", err)
+	}
+
+	if _, _, err := hub.GetGuestState(fedSess.ID, "", "", "secret-guest-token"); err != errSessionForbidden {
+		t.Fatalf("GetGuestState (token-only) on federated session err = %v, want errSessionForbidden", err)
+	}
+}
+
+func TestSharedSessionTrackOwnersPrunedOnQueueRemoval(t *testing.T) {
+	hub := NewSharedSessionHub()
+	defer hub.Close()
+
+	sess, _, err := hub.Create("alice", CreateSessionRequest{
+		Name:        "Room",
+		DeviceID:    "alice-dev",
+		AllowOthers: boolPtr(true),
+		Queue:       []string{"t1"},
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if _, _, err := hub.ExecuteCommand("alice", SessionCommandRequest{
+		SessionID: sess.ID,
+		DeviceID:  "alice-dev",
+		Command:   "enqueue",
+		TrackIDs:  []string{"t2", "t3"},
+	}); err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	hub.RecordTrackOwners(sess.ID, map[string]string{"t2": "bob", "t3": "carol"})
+
+	checkOwners := func(step string, want map[string]string) {
+		t.Helper()
+		hub.mu.Lock()
+		defer hub.mu.Unlock()
+		got := hub.sessions[sess.ID].trackOwners
+		if got == nil {
+			t.Fatalf("%s: trackOwners became nil", step)
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("%s: trackOwners = %v, want %v", step, got, want)
+		}
+	}
+
+	// removeAt removes t2 (index 1).
+	idx1 := 1
+	if _, _, err := hub.ExecuteCommand("alice", SessionCommandRequest{
+		SessionID: sess.ID,
+		DeviceID:  "alice-dev",
+		Command:   "removeAt",
+		Index:     &idx1,
+	}); err != nil {
+		t.Fatalf("removeAt: %v", err)
+	}
+	checkOwners("after removeAt", map[string]string{"t1": "alice", "t3": "carol"})
+
+	// setShuffle with subset of existing queue prunes omitted track t3.
+	if _, _, err := hub.ExecuteCommand("alice", SessionCommandRequest{
+		SessionID: sess.ID,
+		DeviceID:  "alice-dev",
+		Command:   "setShuffle",
+		Shuffle:   boolPtr(true),
+		TrackIDs:  []string{"t1"},
+	}); err != nil {
+		t.Fatalf("setShuffle: %v", err)
+	}
+	checkOwners("after setShuffle", map[string]string{"t1": "alice"})
+
+	// setQueue replaces queue with t4 (pruning t1).
+	if _, _, err := hub.ExecuteCommand("alice", SessionCommandRequest{
+		SessionID: sess.ID,
+		DeviceID:  "alice-dev",
+		Command:   "setQueue",
+		TrackIDs:  []string{"t4"},
+	}); err != nil {
+		t.Fatalf("setQueue: %v", err)
+	}
+	hub.RecordTrackOwners(sess.ID, map[string]string{"t4": "alice"})
+	checkOwners("after setQueue", map[string]string{"t4": "alice"})
+
+	// clearQueue prunes all remaining owners while keeping map non-nil.
+	if _, _, err := hub.ExecuteCommand("alice", SessionCommandRequest{
+		SessionID: sess.ID,
+		DeviceID:  "alice-dev",
+		Command:   "clearQueue",
+	}); err != nil {
+		t.Fatalf("clearQueue: %v", err)
+	}
+	checkOwners("after clearQueue", map[string]string{})
+}
+
+func TestSharedSessionCreatePreservesContributorsAndNormalizesQueue(t *testing.T) {
+	hub := NewSharedSessionHub()
+	defer hub.Close()
+
+	// Initial Create normalizes whitespace/empty track IDs.
+	sess, _, err := hub.Create("alice", CreateSessionRequest{
+		Name:        "Room",
+		DeviceID:    "alice-dev",
+		AllowOthers: boolPtr(true),
+		Queue:       []string{" t1 ", "", "   ", "t2"},
+	})
+	if err != nil {
+		t.Fatalf("Create initial: %v", err)
+	}
+	if !reflect.DeepEqual(sess.Queue, []string{"t1", "t2"}) {
+		t.Fatalf("initial queue = %v, want [t1 t2]", sess.Queue)
+	}
+
+	// Bob joins and contributes t-bob.
+	if _, _, err := hub.Join("bob", JoinSessionRequest{
+		SessionID: sess.ID,
+		DeviceID:  "bob-dev",
+	}); err != nil {
+		t.Fatalf("Join bob: %v", err)
+	}
+	if _, _, err := hub.ExecuteCommand("bob", SessionCommandRequest{
+		SessionID: sess.ID,
+		DeviceID:  "bob-dev",
+		Command:   "enqueue",
+		TrackIDs:  []string{"t-bob"},
+	}); err != nil {
+		t.Fatalf("enqueue t-bob: %v", err)
+	}
+	hub.RecordTrackOwners(sess.ID, map[string]string{"t-bob": "bob"})
+
+	// Alice updates the existing session in place via Create: keeps t-bob, drops t2, adds t3, includes blanks.
+	updated, _, err := hub.Create("alice", CreateSessionRequest{
+		Name:     "Room",
+		DeviceID: "alice-dev",
+		Queue:    []string{"", " t1 ", "t-bob", "  ", " t3"},
+	})
+	if err != nil {
+		t.Fatalf("Create update: %v", err)
+	}
+	if updated.ID != sess.ID {
+		t.Fatalf("Create update created new session %q, want %q", updated.ID, sess.ID)
+	}
+	if !reflect.DeepEqual(updated.Queue, []string{"t1", "t-bob", "t3"}) {
+		t.Fatalf("updated queue = %v, want [t1 t-bob t3]", updated.Queue)
+	}
+
+	hub.mu.Lock()
+	gotOwners := hub.sessions[sess.ID].trackOwners
+	hub.mu.Unlock()
+
+	wantOwners := map[string]string{
+		"t1":    "alice",
+		"t-bob": "bob",
+		"t3":    "alice",
+	}
+	if !reflect.DeepEqual(gotOwners, wantOwners) {
+		t.Fatalf("trackOwners after Create update = %v, want %v", gotOwners, wantOwners)
 	}
 }

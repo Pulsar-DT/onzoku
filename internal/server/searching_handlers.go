@@ -98,11 +98,12 @@ func (s *Server) hydrateSearchArtists(ctx context.Context, r *http.Request, user
 		return artists, nil
 	}
 
+	libGen := s.libAccessGen()
 	cached := make(map[string]*types.ArtistWithAlbumsID3, len(aIds))
 	missing := make([]string, 0, len(aIds))
 	for _, id := range aIds {
 		if libID == 0 {
-			cacheKey := fmt.Sprintf("artist:%s:%s", user.ID, id)
+			cacheKey := fmt.Sprintf("artist:%s:%d:%s", user.ID, libGen, id)
 			if val, ok := s.cache.Metadata.Get(cacheKey); ok {
 				if data, ok := val.(*types.ArtistWithAlbumsID3); ok {
 					cached[id] = data
@@ -153,10 +154,11 @@ func (s *Server) hydrateSearchAlbums(ctx context.Context, user *types.User, quer
 		return albums, nil
 	}
 
+	libGen := s.libAccessGen()
 	cached := make(map[string]*types.AlbumID3WithSongs, len(alIds))
 	missing := make([]string, 0, len(alIds))
 	for _, id := range alIds {
-		cacheKey := fmt.Sprintf("album:%s:%s", user.ID, id)
+		cacheKey := fmt.Sprintf("album:%s:%d:%s", user.ID, libGen, id)
 		if val, ok := s.cache.Metadata.Get(cacheKey); ok {
 			if data, ok := val.(*types.AlbumID3WithSongs); ok {
 				cached[id] = data
@@ -207,6 +209,7 @@ func (s *Server) hydrateTracksByIDsInLibrary(ctx context.Context, userID string,
 		return songs, nil
 	}
 
+	libGen := s.libAccessGen()
 	cached := make(map[string]*types.Child, len(ids))
 	missing := make([]string, 0, len(ids))
 	for _, id := range ids {
@@ -214,7 +217,7 @@ func (s *Server) hydrateTracksByIDsInLibrary(ctx context.Context, userID string,
 			continue
 		}
 		if libID == 0 {
-			cacheKey := fmt.Sprintf("track:%s:%s", userID, id)
+			cacheKey := fmt.Sprintf("track:%s:%d:%s", userID, libGen, id)
 			if val, ok := s.cache.Metadata.Get(cacheKey); ok {
 				if data, ok := val.(*types.Child); ok {
 					cached[id] = data
@@ -235,7 +238,7 @@ func (s *Server) hydrateTracksByIDsInLibrary(ctx context.Context, userID string,
 		}
 		api := m.ToAPI()
 		if libID == 0 {
-			s.cache.Metadata.Set(fmt.Sprintf("track:%s:%s", userID, id), &api)
+			s.cache.Metadata.Set(fmt.Sprintf("track:%s:%d:%s", userID, libGen, id), &api)
 		}
 		cached[id] = &api
 	}
@@ -402,11 +405,12 @@ func (s *Server) search3Handler(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if len(aIds) > 0 {
+				libGen := s.libAccessGen()
 				cachedArtists := make(map[string]*types.ArtistWithAlbumsID3, len(aIds))
 				missingArtists := make([]string, 0, len(aIds))
 				for _, id := range aIds {
 					if libID == 0 {
-						cacheKey := fmt.Sprintf("artist:%s:%s", user.ID, id)
+						cacheKey := fmt.Sprintf("artist:%s:%d:%s", user.ID, libGen, id)
 						if val, ok := s.cache.Metadata.Get(cacheKey); ok {
 							if data, ok := val.(*types.ArtistWithAlbumsID3); ok {
 								cachedArtists[id] = data
@@ -442,10 +446,11 @@ func (s *Server) search3Handler(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if len(alIds) > 0 {
+				libGen := s.libAccessGen()
 				cachedAlbums := make(map[string]*types.AlbumID3WithSongs, len(alIds))
 				missingAlbums := make([]string, 0, len(alIds))
 				for _, id := range alIds {
-					cacheKey := fmt.Sprintf("album:%s:%s", user.ID, id)
+					cacheKey := fmt.Sprintf("album:%s:%d:%s", user.ID, libGen, id)
 					if val, ok := s.cache.Metadata.Get(cacheKey); ok {
 						if data, ok := val.(*types.AlbumID3WithSongs); ok {
 							cachedAlbums[id] = data

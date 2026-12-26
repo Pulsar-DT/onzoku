@@ -69,7 +69,7 @@ func (s *Server) resolveDecision(ctx context.Context, user *types.User, r *http.
 	}
 
 	src := transcode.Source{
-		Codec:    transcode.CodecForSuffix(track.Suffix),
+		Codec:    transcode.CodecForTrack(track.Suffix, track.BitDepth),
 		Suffix:   track.Suffix,
 		BitRate:  track.BitRate,
 		Duration: track.Duration,
@@ -152,6 +152,9 @@ func (s *Server) resolveReplayGainFilter(r *http.Request, track *db.TrackModel) 
 }
 
 func (s *Server) serveTranscoded(w http.ResponseWriter, r *http.Request, track *db.TrackModel, profile *transcode.Profile) error {
+	if s.transcoder == nil {
+		return errors.New("transcoder unavailable")
+	}
 	ctx := r.Context()
 
 	_, contentType, suffix, _ := transcode.ContainerFor(profile.Format)
@@ -314,6 +317,9 @@ func (s *Server) serveTranscoded(w http.ResponseWriter, r *http.Request, track *
 }
 
 func (s *Server) encodeToClient(ctx context.Context, track *db.TrackModel, profile *transcode.Profile, seekSec float64, audioFilter string, cachePath string, writeHeaders func(), w http.ResponseWriter) error {
+	if s.transcoder == nil {
+		return errors.New("transcoder unavailable")
+	}
 	if !s.transcoder.ffmpegReady() {
 		return errors.New("ffmpeg not found: " + s.transcoder.ffmpeg)
 	}
@@ -469,6 +475,10 @@ func (s *Server) getTranscodeStreamHandler(w http.ResponseWriter, r *http.Reques
 		s.transcodeStreamError(w, status, err.Error())
 		return
 	}
+	if claim.UserID == "" || user == nil || claim.UserID != user.ID {
+		s.transcodeStreamError(w, http.StatusForbidden, "transcodeParams user mismatch")
+		return
+	}
 	if id := r.Form.Get("mediaId"); id != "" && id != claim.MediaID {
 		s.transcodeStreamError(w, http.StatusBadRequest, "mediaId does not match transcodeParams")
 		return
@@ -495,6 +505,10 @@ func (s *Server) getTranscodeStreamHandler(w http.ResponseWriter, r *http.Reques
 	profile := s.resolveTokenProfile(ctx, claim)
 	if profile == nil {
 		s.transcodeStreamError(w, http.StatusBadRequest, "unknown transcode profile")
+		return
+	}
+	if user != nil && user.MaxBitRate > 0 && (isLosslessOrRawFormat(profile.Format) || profile.BitRate == 0 || profile.BitRate > user.MaxBitRate) {
+		s.transcodeStreamError(w, http.StatusForbidden, "requested bitrate exceeds user limit")
 		return
 	}
 

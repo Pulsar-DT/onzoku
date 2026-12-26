@@ -88,7 +88,7 @@ func (s *Server) onzokuGetQuickPicksHandler(w http.ResponseWriter, r *http.Reque
 	customSeed := quickPicksFormValue(r, "seed")
 	useCache := !isTruthyParam(refreshRaw) && customSeed == ""
 	dayStr := now.Format("2006-01-02")
-	cacheKey := fmt.Sprintf("quickpicks:%s:%s:%d:%d", user.ID, dayStr, count, tracksPerPick)
+	cacheKey := fmt.Sprintf("quickpicks:%s:%d:%s:%d:%d", user.ID, s.libAccessGen(), dayStr, count, tracksPerPick)
 
 	if useCache && s.cache != nil {
 		if cached, ok := s.cache.Metadata.Get(cacheKey); ok {

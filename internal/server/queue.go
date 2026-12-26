@@ -2,7 +2,9 @@ package server
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"sync"
 	"time"
 
@@ -14,6 +16,7 @@ type QueueManager struct {
 	mu       sync.RWMutex
 	queues   map[string]*types.PlayQueue
 	gen      map[string]uint64
+	libGen   map[string]uint64
 	userDBMu map[string]*sync.Mutex
 	store    *db.Store
 }
@@ -22,8 +25,16 @@ func NewQueueManager() *QueueManager {
 	return &QueueManager{
 		queues:   make(map[string]*types.PlayQueue),
 		gen:      make(map[string]uint64),
+		libGen:   make(map[string]uint64),
 		userDBMu: make(map[string]*sync.Mutex),
 	}
+}
+
+func currentLibGen(store *db.Store) uint64 {
+	if store == nil || store.Users == nil {
+		return 0
+	}
+	return store.Users.LibAccessGen()
 }
 
 func clonePlayQueue(q *types.PlayQueue) *types.PlayQueue {
@@ -38,7 +49,15 @@ func clonePlayQueue(q *types.PlayQueue) *types.PlayQueue {
 	return &cp
 }
 
-func (m *QueueManager) userDBMutexLocked(userID string) *sync.Mutex {
+func (m *QueueManager) lockUserDB(userID string) *sync.Mutex {
+	m.mu.RLock()
+	mu := m.userDBMu[userID]
+	m.mu.RUnlock()
+	if mu != nil {
+		return mu
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if m.userDBMu == nil {
 		m.userDBMu = make(map[string]*sync.Mutex)
 	}
@@ -58,36 +77,112 @@ func (m *QueueManager) SetStore(store *db.Store) {
 }
 
 // Get returns a copy of the user's current play queue, hydrating from DB on a cold cache miss after a server restart.
-func (m *QueueManager) Get(userID string) (*types.PlayQueue, bool) {
+func (m *QueueManager) Get(userID string) (*types.PlayQueue, bool, error) {
 	m.mu.RLock()
 	q, ok := m.queues[userID]
 	store := m.store
-	gen := m.gen[userID]
 	var cp *types.PlayQueue
 	if ok {
-		cp = clonePlayQueue(q)
+		if store != nil && m.libGen[userID] != currentLibGen(store) {
+			ok = false
+		} else {
+			cp = clonePlayQueue(q)
+		}
 	}
 	m.mu.RUnlock()
 	if ok {
-		return cp, true
+		return cp, true, nil
 	}
 	if store == nil {
-		return nil, false
+		return nil, false, nil
 	}
 
+	dbMu := m.lockUserDB(userID)
+	dbMu.Lock()
+	defer dbMu.Unlock()
+
+	for {
+		m.mu.RLock()
+		q, ok := m.queues[userID]
+		store = m.store
+		gen := m.gen[userID]
+		if ok && (store == nil || m.libGen[userID] == currentLibGen(store)) {
+			cp = clonePlayQueue(q)
+			m.mu.RUnlock()
+			return cp, true, nil
+		}
+		m.mu.RUnlock()
+		if store == nil {
+			return nil, false, nil
+		}
+
+		hydrateLibGen := currentLibGen(store)
+		hydrated, ok, err := hydratePlayQueueFromDB(store, userID)
+		if err != nil {
+			return nil, false, err
+		}
+		if currentLibGen(store) != hydrateLibGen {
+			continue
+		}
+		if !ok {
+			return nil, false, nil
+		}
+
+		m.mu.Lock()
+		if m.gen[userID] != gen {
+			cur, curOK := m.queues[userID]
+			curStore := m.store
+			curLibGen := m.libGen[userID]
+			if !curOK {
+				m.mu.Unlock()
+				return nil, false, nil
+			}
+			if curStore == nil || curLibGen == currentLibGen(curStore) {
+				curCopy := clonePlayQueue(cur)
+				m.mu.Unlock()
+				return curCopy, true, nil
+			}
+			m.mu.Unlock()
+			continue
+		}
+		if currentLibGen(store) != hydrateLibGen {
+			m.mu.Unlock()
+			continue
+		}
+		if m.libGen == nil {
+			m.libGen = make(map[string]uint64)
+		}
+		m.queues[userID] = hydrated
+		m.libGen[userID] = hydrateLibGen
+		out := clonePlayQueue(hydrated)
+		m.mu.Unlock()
+		return out, true, nil
+	}
+}
+
+func hydratePlayQueueFromDB(store *db.Store, userID string) (*types.PlayQueue, bool, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
 	row, err := store.Interactions.GetPlayQueue(ctx, userID)
-	if err != nil || row == nil {
-		return nil, false
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	if row == nil {
+		return nil, false, nil
 	}
 
 	var ids []string
 	if row.EntryIDsJSON != "" {
 		_ = json.Unmarshal([]byte(row.EntryIDsJSON), &ids)
 	}
-	tracksByID, _ := store.Tracks.GetTracksByIDs(ctx, userID, ids)
+	tracksByID, err := store.Tracks.GetTracksByIDs(ctx, userID, ids)
+	if err != nil {
+		return nil, false, err
+	}
 	entries := make([]types.Child, 0, len(ids))
 	remappedIndex := -1
 	for i, id := range ids {
@@ -99,31 +194,29 @@ func (m *QueueManager) Get(userID string) (*types.PlayQueue, bool) {
 		}
 	}
 	if len(entries) == 0 && row.CurrentID == "" {
-		return nil, false
+		return nil, false, nil
 	}
 
 	currentID := row.CurrentID
 	currentIndex := remappedIndex
-	if currentIndex < 0 {
+	if !(currentIndex >= 0 && currentIndex < len(entries) && (currentID == "" || entries[currentIndex].ID == currentID)) {
+		found := false
 		if currentID != "" {
 			for i, entry := range entries {
 				if entry.ID == currentID {
 					currentIndex = i
+					found = true
 					break
 				}
 			}
 		}
-		if currentIndex < 0 {
-			if len(entries) == 0 {
+		if !found {
+			if len(entries) > 0 {
 				currentIndex = 0
+				currentID = entries[0].ID
 			} else {
-				currentIndex = row.CurrentIndex
-				if currentIndex < 0 {
-					currentIndex = 0
-				} else if currentIndex >= len(entries) {
-					currentIndex = len(entries) - 1
-				}
-				currentID = entries[currentIndex].ID
+				currentID = ""
+				currentIndex = 0
 			}
 		}
 	}
@@ -133,7 +226,7 @@ func (m *QueueManager) Get(userID string) (*types.PlayQueue, bool) {
 		username = user.UserName
 	}
 
-	hydrated := &types.PlayQueue{
+	return &types.PlayQueue{
 		Current:      currentID,
 		CurrentIndex: currentIndex,
 		Position:     row.PositionMs,
@@ -141,19 +234,7 @@ func (m *QueueManager) Get(userID string) (*types.PlayQueue, bool) {
 		Changed:      row.ChangedAt.UTC().Format(time.RFC3339),
 		ChangedBy:    row.ChangedBy,
 		Entry:        entries,
-	}
-
-	m.mu.Lock()
-	if m.gen[userID] != gen {
-		cur, ok := m.queues[userID]
-		curCopy := clonePlayQueue(cur)
-		m.mu.Unlock()
-		return curCopy, ok
-	}
-	m.queues[userID] = hydrated
-	out := clonePlayQueue(hydrated)
-	m.mu.Unlock()
-	return out, true
+	}, true, nil
 }
 
 // GetAll returns all active in-memory queues for the getNowPlaying endpoint.
@@ -168,85 +249,100 @@ func (m *QueueManager) GetAll() map[string]*types.PlayQueue {
 }
 
 // Save stores the user's play queue in memory and persists it to the database.
-func (m *QueueManager) Save(userID string, q *types.PlayQueue) {
+func (m *QueueManager) Save(userID string, q *types.PlayQueue) error {
+	m.mu.RLock()
+	store := m.store
+	m.mu.RUnlock()
+	return m.SaveWithLibGen(userID, q, currentLibGen(store))
+}
+
+// SaveWithLibGen stores the user's play queue in memory tagged with the library
+// access generation observed before track hydration, and persists it to the database.
+func (m *QueueManager) SaveWithLibGen(userID string, q *types.PlayQueue, libGen uint64) error {
 	if q == nil {
-		m.Clear(userID)
-		return
+		return m.Clear(userID)
 	}
 	stored := clonePlayQueue(q)
-	m.mu.Lock()
-	if m.gen == nil {
-		m.gen = make(map[string]uint64)
+	changedAt, err := time.Parse(time.RFC3339, stored.Changed)
+	if err != nil {
+		changedAt = time.Now().UTC()
+	} else {
+		changedAt = changedAt.UTC()
 	}
-	m.gen[userID]++
-	myGen := m.gen[userID]
-	m.queues[userID] = stored
-	store := m.store
-	dbMu := m.userDBMutexLocked(userID)
-	m.mu.Unlock()
+	stored.Changed = changedAt.Format(time.RFC3339)
 
-	if store == nil {
-		return
-	}
 	ids := make([]string, len(stored.Entry))
 	for i, e := range stored.Entry {
 		ids[i] = e.ID
 	}
-	idsBytes, _ := json.Marshal(ids)
-	changedAt, err := time.Parse(time.RFC3339, stored.Changed)
+	idsBytes, err := json.Marshal(ids)
 	if err != nil {
-		changedAt = time.Now().UTC()
+		return err
 	}
 
+	dbMu := m.lockUserDB(userID)
 	dbMu.Lock()
 	defer dbMu.Unlock()
+
 	m.mu.RLock()
-	latest := m.gen[userID] == myGen
+	store := m.store
 	m.mu.RUnlock()
-	if !latest {
-		return
+
+	if store != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := store.Interactions.UpsertPlayQueue(ctx, &db.PlayQueueModel{
+			UserID:       userID,
+			CurrentID:    stored.Current,
+			CurrentIndex: stored.CurrentIndex,
+			PositionMs:   stored.Position,
+			ChangedBy:    stored.ChangedBy,
+			EntryIDsJSON: string(idsBytes),
+			ChangedAt:    changedAt,
+		}); err != nil {
+			return err
+		}
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	_ = store.Interactions.UpsertPlayQueue(ctx, &db.PlayQueueModel{
-		UserID:       userID,
-		CurrentID:    stored.Current,
-		CurrentIndex: stored.CurrentIndex,
-		PositionMs:   stored.Position,
-		ChangedBy:    stored.ChangedBy,
-		EntryIDsJSON: string(idsBytes),
-		ChangedAt:    changedAt,
-	})
+	m.mu.Lock()
+	if m.gen == nil {
+		m.gen = make(map[string]uint64)
+	}
+	if m.libGen == nil {
+		m.libGen = make(map[string]uint64)
+	}
+	m.gen[userID]++
+	m.queues[userID] = stored
+	m.libGen[userID] = libGen
+	m.mu.Unlock()
+	return nil
 }
 
 // Clear removes a specific user's queue from memory and the database.
-func (m *QueueManager) Clear(userID string) {
+func (m *QueueManager) Clear(userID string) error {
+	dbMu := m.lockUserDB(userID)
+	dbMu.Lock()
+	defer dbMu.Unlock()
+
+	m.mu.RLock()
+	store := m.store
+	m.mu.RUnlock()
+
+	if store != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := store.Interactions.DeletePlayQueue(ctx, userID); err != nil {
+			return err
+		}
+	}
+
 	m.mu.Lock()
 	if m.gen == nil {
 		m.gen = make(map[string]uint64)
 	}
 	m.gen[userID]++
-	myGen := m.gen[userID]
 	delete(m.queues, userID)
-	store := m.store
-	dbMu := m.userDBMutexLocked(userID)
+	delete(m.libGen, userID)
 	m.mu.Unlock()
-
-	if store == nil {
-		return
-	}
-
-	dbMu.Lock()
-	defer dbMu.Unlock()
-	m.mu.RLock()
-	latest := m.gen[userID] == myGen
-	m.mu.RUnlock()
-	if !latest {
-		return
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	_ = store.Interactions.DeletePlayQueue(ctx, userID)
+	return nil
 }

@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"fmt"
+	"math"
 	"net/http"
 	"strconv"
 	"time"
@@ -130,22 +131,23 @@ func (s *Server) invalidateTrackMetadata(ctx context.Context, userID string, tra
 	if s.cache == nil || track == nil {
 		return
 	}
-	s.cache.Metadata.Delete(fmt.Sprintf("track:%s:%s", userID, track.ID))
+	libGen := s.libAccessGen()
+	s.cache.Metadata.Delete(fmt.Sprintf("track:%s:%d:%s", userID, libGen, track.ID))
 	if track.ArtistID.Valid && track.ArtistID.String != "" {
-		s.cache.Metadata.Delete(fmt.Sprintf("artist:%s:%s", userID, track.ArtistID.String))
+		s.cache.Metadata.Delete(fmt.Sprintf("artist:%s:%d:%s", userID, libGen, track.ArtistID.String))
 	}
 	for _, a := range track.ArtistsJSON {
 		if a.ID != "" {
-			s.cache.Metadata.Delete(fmt.Sprintf("artist:%s:%s", userID, a.ID))
+			s.cache.Metadata.Delete(fmt.Sprintf("artist:%s:%d:%s", userID, libGen, a.ID))
 		}
 	}
 	for _, a := range track.AlbumArtistsJSON {
 		if a.ID != "" {
-			s.cache.Metadata.Delete(fmt.Sprintf("artist:%s:%s", userID, a.ID))
+			s.cache.Metadata.Delete(fmt.Sprintf("artist:%s:%d:%s", userID, libGen, a.ID))
 		}
 	}
 	if track.AlbumID.Valid && track.AlbumID.String != "" {
-		s.cache.Metadata.Delete(fmt.Sprintf("album:%s:%s", userID, track.AlbumID.String))
+		s.cache.Metadata.Delete(fmt.Sprintf("album:%s:%d:%s", userID, libGen, track.AlbumID.String))
 		if album, err := s.store.Albums.GetAlbum(ctx, userID, track.AlbumID.String); err == nil && album != nil {
 			s.invalidateAlbumMetadata(userID, album)
 		}
@@ -156,13 +158,14 @@ func (s *Server) invalidateAlbumMetadata(userID string, album *db.AlbumModel) {
 	if s.cache == nil || album == nil {
 		return
 	}
-	s.cache.Metadata.Delete(fmt.Sprintf("album:%s:%s", userID, album.ID))
+	libGen := s.libAccessGen()
+	s.cache.Metadata.Delete(fmt.Sprintf("album:%s:%d:%s", userID, libGen, album.ID))
 	if album.AlbumArtistID.Valid && album.AlbumArtistID.String != "" {
-		s.cache.Metadata.Delete(fmt.Sprintf("artist:%s:%s", userID, album.AlbumArtistID.String))
+		s.cache.Metadata.Delete(fmt.Sprintf("artist:%s:%d:%s", userID, libGen, album.AlbumArtistID.String))
 	}
 	for _, a := range album.ArtistsJSON {
 		if a.ID != "" {
-			s.cache.Metadata.Delete(fmt.Sprintf("artist:%s:%s", userID, a.ID))
+			s.cache.Metadata.Delete(fmt.Sprintf("artist:%s:%d:%s", userID, libGen, a.ID))
 		}
 	}
 }
@@ -171,7 +174,7 @@ func (s *Server) invalidateArtistMetadata(userID, artistID string) {
 	if s.cache == nil || artistID == "" {
 		return
 	}
-	s.cache.Metadata.Delete(fmt.Sprintf("artist:%s:%s", userID, artistID))
+	s.cache.Metadata.Delete(fmt.Sprintf("artist:%s:%d:%s", userID, s.libAccessGen(), artistID))
 }
 
 func (s *Server) starHandler(w http.ResponseWriter, r *http.Request) {
@@ -423,7 +426,7 @@ func (s *Server) reportPlaybackHandler(w http.ResponseWriter, r *http.Request) {
 	rate := 1.0
 	if rs := q.Get("playbackRate"); rs != "" {
 		rate, err = strconv.ParseFloat(rs, 64)
-		if err != nil || rate <= 0 || rate > 8 {
+		if err != nil || math.IsNaN(rate) || math.IsInf(rate, 0) || rate < 0.1 || rate > 8 {
 			s.respondError(w, r, subsonic.NewError(subsonic.ErrMissingParameter))
 			return
 		}
@@ -441,12 +444,30 @@ func (s *Server) reportPlaybackHandler(w http.ResponseWriter, r *http.Request) {
 	var durationMS int64
 	switch mediaType {
 	case "song":
-		if m, _ := s.store.Tracks.GetTrack(ctx, user.ID, mediaID); m != nil && m.Duration > 0 {
+		m, err := s.store.Tracks.GetTrack(ctx, user.ID, mediaID)
+		if err != nil {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+			return
+		}
+		if m == nil {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
+			return
+		}
+		if m.Duration > 0 {
 			durationMS = int64(m.Duration * 1000)
 		}
 	default:
-		if e, _ := s.store.Extras.GetEpisode(ctx, mediaID); e != nil && e.Duration > 0 {
-			durationMS = int64(e.Duration * 1000)
+		ep, err := s.store.Extras.GetEpisode(ctx, mediaID)
+		if err != nil {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+			return
+		}
+		if ep == nil {
+			s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
+			return
+		}
+		if ep.Duration > 0 {
+			durationMS = int64(ep.Duration * 1000)
 		}
 	}
 

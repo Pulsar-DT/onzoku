@@ -1372,12 +1372,14 @@ func TestDiscordPresenceSoloHostJoinButtonAndNonHTTPSOmission(t *testing.T) {
 	defer mgr.Close()
 
 	enabled := true
+	showParty := true
 	tok := "discord-solo-btn-token"
 	imgNone := "none"
 	if _, err := mgr.SaveConfig(ctx, userID, DiscordPresenceUpdateRequest{
-		Enabled:       &enabled,
-		Token:         &tok,
-		ImagePriority: &imgNone,
+		Enabled:          &enabled,
+		Token:            &tok,
+		ShowSessionParty: &showParty,
+		ImagePriority:    &imgNone,
 	}); err != nil {
 		t.Fatalf("SaveConfig: %v", err)
 	}
@@ -1461,5 +1463,27 @@ func TestDiscordPresenceSoloHostJoinButtonAndNonHTTPSOmission(t *testing.T) {
 	}
 	if len(act3.Buttons) != 0 || act3.Metadata != nil {
 		t.Fatalf("expected buttons & metadata omitted for >512 URL, got buttons=%+v metadata=%+v", act3.Buttons, act3.Metadata)
+	}
+
+	// 4. Disabling ShowSessionParty suppresses party, buttons, and metadata even with valid invite + multi-listener party.
+	hideParty := false
+	if _, err := mgr.SaveConfig(ctx, userID, DiscordPresenceUpdateRequest{
+		ShowSessionParty: &hideParty,
+	}); err != nil {
+		t.Fatalf("SaveConfig disable ShowSessionParty: %v", err)
+	}
+	mgr.UpdatePlayback(userID, DiscordPlaybackState{
+		TrackTitle: "Hysteria",
+		Artist:     "Muse",
+		DurationMs: 227_000,
+		Playing:    true,
+		PartyID:    "sess-hidden",
+		PartySize:  3,
+		InviteURL:  inviteURL,
+	})
+	act4 := decodeAct(gw.waitForOp(t, discordOpPresenceUpdate, 3*time.Second))
+	if act4.Party != nil || len(act4.Buttons) != 0 || act4.Metadata != nil {
+		t.Fatalf("expected party, buttons, and metadata suppressed when ShowSessionParty=false, got party=%+v buttons=%+v metadata=%+v",
+			act4.Party, act4.Buttons, act4.Metadata)
 	}
 }

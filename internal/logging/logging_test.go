@@ -1,11 +1,16 @@
 package logging
 
 import (
+	"bytes"
+	"context"
+	"errors"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 func TestRingEvictionOldestFirst(t *testing.T) {
@@ -119,5 +124,36 @@ func TestLoggerDynamicSetLevel(t *testing.T) {
 
 	if err := l.SetLevel("invalid"); err == nil {
 		t.Fatal("expected error for invalid log level")
+	}
+}
+
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("broken pipe") }
+
+func TestCaptureHandleSurvivesStdoutError(t *testing.T) {
+	var fileBuf bytes.Buffer
+	ring := NewRing(10)
+	buf := &bytes.Buffer{}
+	inner := slog.NewTextHandler(buf, &slog.HandlerOptions{Level: slog.LevelInfo})
+	h := &capture{
+		mu:     &sync.Mutex{},
+		buf:    buf,
+		inner:  inner,
+		stdout: failingWriter{},
+		file:   &fileBuf,
+		ring:   ring,
+	}
+
+	rec := slog.NewRecord(time.Now(), slog.LevelInfo, "important log", 0)
+	if err := h.Handle(context.Background(), rec); err != nil {
+		t.Fatalf("Handle returned error despite file succeeding: %v", err)
+	}
+	if !strings.Contains(fileBuf.String(), `msg="important log"`) {
+		t.Fatalf("file sink missed log line: %q", fileBuf.String())
+	}
+	entries := ring.Entries()
+	if len(entries) != 1 || !strings.Contains(entries[0].Line, `msg="important log"`) {
+		t.Fatalf("ring buffer missed log line: %+v", entries)
 	}
 }

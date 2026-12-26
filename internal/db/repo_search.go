@@ -199,7 +199,7 @@ func buildSubstringSearchQuery(tokens []string, itemType, accessSQL string, acce
 		first = false
 		variants := tokenCaseVariants(tok)
 		if len(variants) == 1 {
-			b.WriteString(`text_content LIKE ? ESCAPE '\'`)
+			b.WriteString(`LOWER(text_content) LIKE LOWER(?) ESCAPE '\'`)
 			args = append(args, "%"+escapeLikePattern(variants[0])+"%")
 		} else {
 			b.WriteByte('(')
@@ -207,7 +207,7 @@ func buildSubstringSearchQuery(tokens []string, itemType, accessSQL string, acce
 				if i > 0 {
 					b.WriteString(" OR ")
 				}
-				b.WriteString(`text_content LIKE ? ESCAPE '\'`)
+				b.WriteString(`LOWER(text_content) LIKE LOWER(?) ESCAPE '\'`)
 				args = append(args, "%"+escapeLikePattern(v)+"%")
 			}
 			b.WriteByte(')')

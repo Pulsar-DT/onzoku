@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -529,5 +530,45 @@ func TestWorkerDrainRetryAfterError(t *testing.T) {
 	}
 	if tr.Title != "Track A" {
 		t.Errorf("ingested track title = %q, want %q", tr.Title, "Track A")
+	}
+}
+
+func TestSafeHTTPClientDisablesProxy(t *testing.T) {
+	c := newSafeHTTPClient(5*time.Second, 5*time.Second)
+	tr, ok := c.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("unexpected transport type %T", c.Transport)
+	}
+	if tr.Proxy != nil {
+		t.Fatal("expected safe HTTP client transport Proxy to be nil so HTTP_PROXY cannot bypass safeDialContext")
+	}
+}
+
+func TestWorkerStopAndTriggerRefreshNoRace(t *testing.T) {
+	for i := 0; i < 20; i++ {
+		st, dataDir, eng, log := newWorkerEnv(t)
+		w := NewWorker(st, eng, dataDir, 500, log)
+		w.SetRefreshInterval(0)
+		w.SetFetchFunc(func(ctx context.Context, rawURL string) (*Feed, error) {
+			return &Feed{Title: "T"}, nil
+		})
+		w.Start()
+
+		var wg sync.WaitGroup
+		for g := 0; g < 4; g++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for j := 0; j < 10; j++ {
+					w.TriggerRefresh()
+				}
+			}()
+		}
+		w.Stop()
+		wg.Wait()
+
+		if w.TriggerRefresh() {
+			t.Fatal("expected TriggerRefresh to return false after Stop")
+		}
 	}
 }

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"math"
 	"sync"
 	"time"
 )
@@ -21,6 +22,8 @@ var playbackStates = map[string]bool{
 
 const (
 	playbackGCWindow            = 30 * time.Minute
+	playbackMaxRemaining        = 24 * time.Hour
+	maxPlaybackSessionsPerUser  = 32
 	scrobbleMaxThresholdMS      = 240_000 // 4 minutes
 	scrobbleFallbackThresholdMS = 30_000  // 30s fallback when duration is unknown
 )
@@ -64,39 +67,76 @@ func (s *playbackSession) accumulatePlayed(now time.Time) {
 		return
 	}
 	r := s.rate
-	if r <= 0 {
+	if math.IsNaN(r) || math.IsInf(r, 0) || r <= 0 {
 		r = 1.0
 	}
-	deltaMS := int64(elapsed.Seconds() * r * 1000)
+	deltaF := elapsed.Seconds() * r * 1000
+	if math.IsNaN(deltaF) || deltaF <= 0 {
+		return
+	}
 	maxDelta := int64(playbackGCWindow / time.Millisecond)
 	if s.durationMS > 0 && s.durationMS < maxDelta {
 		maxDelta = s.durationMS
 	}
-	if deltaMS > maxDelta {
+	var deltaMS int64
+	if math.IsInf(deltaF, 0) || deltaF >= float64(maxDelta) {
 		deltaMS = maxDelta
+	} else {
+		deltaMS = int64(deltaF)
 	}
 	s.playedMS += deltaMS
 }
 
 func (s *playbackSession) positionAt(now time.Time) int64 {
-	if s.state != playbackStatePlaying || s.rate <= 0 {
-		return s.posMS
+	basePos := s.posMS
+	if basePos < 0 {
+		basePos = 0
 	}
-	pos := s.posMS + int64(now.Sub(s.lastAt).Seconds()*s.rate*1000)
+	if s.durationMS > 0 && basePos >= s.durationMS {
+		return s.durationMS
+	}
+	if s.state != playbackStatePlaying || math.IsNaN(s.rate) || math.IsInf(s.rate, 0) || s.rate <= 0 {
+		return basePos
+	}
+	elapsed := now.Sub(s.lastAt)
+	if elapsed <= 0 {
+		return basePos
+	}
+	deltaF := elapsed.Seconds() * s.rate * 1000
+	if math.IsNaN(deltaF) || deltaF <= 0 {
+		return basePos
+	}
+	if s.durationMS > 0 && (math.IsInf(deltaF, 0) || deltaF >= float64(s.durationMS-basePos)) {
+		return s.durationMS
+	}
+	if math.IsInf(deltaF, 0) || deltaF >= float64(math.MaxInt64-basePos) {
+		return math.MaxInt64
+	}
+	pos := basePos + int64(deltaF)
 	if s.durationMS > 0 && pos > s.durationMS {
-		pos = s.durationMS
+		return s.durationMS
 	}
 	return pos
 }
 
 func (s *playbackSession) expireAt() time.Time {
 	base := s.lastAt
-	if s.state == playbackStatePlaying && s.durationMS > 0 && s.rate > 0 {
-		remaining := float64(s.durationMS - s.posMS)
-		if remaining < 0 {
-			remaining = 0
+	if s.state == playbackStatePlaying && s.durationMS > 0 && !math.IsNaN(s.rate) && !math.IsInf(s.rate, 0) && s.rate > 0 {
+		basePos := s.posMS
+		if basePos < 0 {
+			basePos = 0
 		}
-		base = s.lastAt.Add(time.Duration(remaining / s.rate * float64(time.Millisecond)))
+		remaining := float64(s.durationMS - basePos)
+		if remaining > 0 {
+			remNS := remaining / s.rate * float64(time.Millisecond)
+			var extra time.Duration
+			if math.IsNaN(remNS) || math.IsInf(remNS, 0) || remNS >= float64(playbackMaxRemaining) {
+				extra = playbackMaxRemaining
+			} else {
+				extra = time.Duration(remNS)
+			}
+			base = s.lastAt.Add(extra)
+		}
 	}
 	return base.Add(playbackGCWindow)
 }
@@ -128,6 +168,9 @@ func playbackKey(userID, mediaID string) string {
 
 // Report applies one reportPlayback event and returns the session.
 func (m *PlaybackManager) Report(userID, mediaID, mediaType, state string, posMS int64, rate float64, noScrobble bool, hasIgnore bool, durationMS int64) *playbackSession {
+	if posMS < 0 {
+		posMS = 0
+	}
 	now := m.currentTime()
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -135,9 +178,16 @@ func (m *PlaybackManager) Report(userID, mediaID, mediaType, state string, posMS
 
 	key := playbackKey(userID, mediaID)
 	if state == playbackStateStarting {
+		if _, exists := m.sessions[key]; !exists {
+			m.evictOldestForUserLocked(userID)
+		}
+		startRate := rate
+		if math.IsNaN(startRate) || math.IsInf(startRate, 0) || startRate <= 0 {
+			startRate = 1.0
+		}
 		sess := &playbackSession{
 			userID: userID, mediaID: mediaID, mediaType: mediaType,
-			state: state, posMS: posMS, rate: rate, lastAt: now,
+			state: state, posMS: posMS, rate: startRate, lastAt: now,
 			noScrobble: noScrobble, durationMS: durationMS,
 		}
 		m.sessions[key] = sess
@@ -146,6 +196,7 @@ func (m *PlaybackManager) Report(userID, mediaID, mediaType, state string, posMS
 	}
 	sess := m.sessions[key]
 	if sess == nil {
+		m.evictOldestForUserLocked(userID)
 		sess = &playbackSession{
 			userID: userID, mediaID: mediaID, mediaType: mediaType,
 			rate: 1.0, durationMS: durationMS,
@@ -158,7 +209,7 @@ func (m *PlaybackManager) Report(userID, mediaID, mediaType, state string, posMS
 	sess.accumulatePlayed(now)
 	sess.state = state
 	sess.posMS = posMS
-	if rate > 0 {
+	if !math.IsNaN(rate) && !math.IsInf(rate, 0) && rate > 0 {
 		sess.rate = rate
 	}
 	sess.lastAt = now
@@ -184,6 +235,25 @@ func (m *PlaybackManager) Snapshot() map[string]*playbackSession {
 		out[k] = &cp
 	}
 	return out
+}
+
+func (m *PlaybackManager) evictOldestForUserLocked(userID string) {
+	count := 0
+	var oldestKey string
+	var oldestAt time.Time
+	for k, s := range m.sessions {
+		if s.userID != userID {
+			continue
+		}
+		count++
+		if oldestKey == "" || s.lastAt.Before(oldestAt) || (s.lastAt.Equal(oldestAt) && k < oldestKey) {
+			oldestKey = k
+			oldestAt = s.lastAt
+		}
+	}
+	if count >= maxPlaybackSessionsPerUser && oldestKey != "" {
+		delete(m.sessions, oldestKey)
+	}
 }
 
 func (m *PlaybackManager) sweepLocked(now time.Time) {

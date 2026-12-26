@@ -605,7 +605,10 @@ func parseFile(path string) (*ParsedFile, error) {
 	track.Label = first(tags["LABEL"])
 	track.ReleaseType = first(tags["RELEASETYPE"])
 	track.DisplayComposer = formatDisplayNames(composerNames(tags["COMPOSER"]))
-	track.Comment = first(tags["DESCRIPTION"])
+	track.Comment = first(tags["COMMENT"])
+	if track.Comment == "" {
+		track.Comment = first(tags["DESCRIPTION"])
+	}
 	track.ExplicitStatus = ParseExplicitFromTags(tags)
 
 	trackArtistNames := make([]string, len(artistRefs))

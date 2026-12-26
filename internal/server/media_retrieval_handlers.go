@@ -57,11 +57,28 @@ var (
 		netip.MustParsePrefix("127.0.0.0/8"),
 		netip.MustParsePrefix("169.254.0.0/16"),
 		netip.MustParsePrefix("172.16.0.0/12"),
+		netip.MustParsePrefix("192.0.0.0/24"),
+		netip.MustParsePrefix("192.0.2.0/24"),
 		netip.MustParsePrefix("192.168.0.0/16"),
+		netip.MustParsePrefix("198.18.0.0/15"),
+		netip.MustParsePrefix("198.51.100.0/24"),
+		netip.MustParsePrefix("203.0.113.0/24"),
+		netip.MustParsePrefix("224.0.0.0/4"),
+		netip.MustParsePrefix("240.0.0.0/4"),
 		netip.MustParsePrefix("::/128"),
 		netip.MustParsePrefix("::1/128"),
+		netip.MustParsePrefix("::/96"),
+		netip.MustParsePrefix("::ffff:0:0:0/96"),
+		netip.MustParsePrefix("64:ff9b::/96"),
+		netip.MustParsePrefix("64:ff9b:1::/48"),
+		netip.MustParsePrefix("100::/64"),
+		netip.MustParsePrefix("2001::/32"),
+		netip.MustParsePrefix("2001:db8::/32"),
+		netip.MustParsePrefix("2002::/16"),
 		netip.MustParsePrefix("fc00::/7"),
 		netip.MustParsePrefix("fe80::/10"),
+		netip.MustParsePrefix("fec0::/10"),
+		netip.MustParsePrefix("ff00::/8"),
 	}
 
 	radioHTTPClientOnce sync.Once
@@ -73,13 +90,12 @@ var (
 	coverArtFlight singleflight.Group
 )
 
-func isPrivateOrBlockedIP(ip net.IP) bool {
-	addr, ok := netip.AddrFromSlice(ip)
-	if !ok {
+func isPrivateOrBlockedAddr(addr netip.Addr) bool {
+	if !addr.IsValid() {
 		return true
 	}
-	addr = addr.Unmap()
-	if addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() ||
+	addr = addr.WithZone("").Unmap()
+	if !addr.IsValid() || addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() ||
 		addr.IsLinkLocalMulticast() || addr.IsUnspecified() || addr.IsMulticast() {
 		return true
 	}
@@ -91,6 +107,14 @@ func isPrivateOrBlockedIP(ip net.IP) bool {
 	return false
 }
 
+func isPrivateOrBlockedIP(ip net.IP) bool {
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return true
+	}
+	return isPrivateOrBlockedAddr(addr)
+}
+
 func safeDialContext(dialer *net.Dialer) func(ctx context.Context, network, addr string) (net.Conn, error) {
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
 		if allowPrivateURLs {
@@ -100,11 +124,11 @@ func safeDialContext(dialer *net.Dialer) func(ctx context.Context, network, addr
 		if err != nil {
 			return nil, fmt.Errorf("ssrf: invalid address %q: %w", addr, err)
 		}
-		if ip := net.ParseIP(host); ip != nil {
-			if isPrivateOrBlockedIP(ip) {
-				return nil, fmt.Errorf("ssrf: blocked private/local IP %s", ip)
+		if ipAddr, err := netip.ParseAddr(host); err == nil {
+			if isPrivateOrBlockedAddr(ipAddr) {
+				return nil, fmt.Errorf("ssrf: blocked private/local IP %s", ipAddr)
 			}
-			return dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+			return dialer.DialContext(ctx, network, net.JoinHostPort(ipAddr.String(), port))
 		}
 		ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
 		if err != nil {
@@ -139,8 +163,8 @@ func safeCheckRedirect(req *http.Request, via []*http.Request) error {
 	}
 	if !allowPrivateURLs {
 		host := req.URL.Hostname()
-		if ip := net.ParseIP(host); ip != nil && isPrivateOrBlockedIP(ip) {
-			return fmt.Errorf("ssrf: blocked redirect to private IP %s", ip)
+		if ipAddr, err := netip.ParseAddr(host); err == nil && isPrivateOrBlockedAddr(ipAddr) {
+			return fmt.Errorf("ssrf: blocked redirect to private IP %s", ipAddr)
 		}
 	}
 	return nil
@@ -151,7 +175,7 @@ func getRadioHTTPClient() *http.Client {
 		radioHTTPClient = &http.Client{
 			CheckRedirect: safeCheckRedirect,
 			Transport: &http.Transport{
-				Proxy:                 http.ProxyFromEnvironment,
+				Proxy:                 nil,
 				DialContext:           safeDialContext(&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}),
 				ResponseHeaderTimeout: 15 * time.Second,
 				MaxIdleConns:          32,
@@ -170,7 +194,7 @@ func getRadioCoverHTTPClient() *http.Client {
 			Timeout:       15 * time.Second,
 			CheckRedirect: safeCheckRedirect,
 			Transport: &http.Transport{
-				Proxy:                 http.ProxyFromEnvironment,
+				Proxy:                 nil,
 				DialContext:           safeDialContext(&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}),
 				ResponseHeaderTimeout: 15 * time.Second,
 				MaxIdleConns:          16,
@@ -682,11 +706,17 @@ func (s *Server) resolveCoverPath(ctx context.Context, userID, id, size string) 
 		plID := strings.TrimPrefix(id, "pl-")
 		if isValidPlaylistCoverID(plID) {
 			pl, _ := s.store.Playlists.GetPlaylist(ctx, plID)
-			if pl != nil && (pl.Public || pl.OwnerID == userID) {
-				if custom := s.customPlaylistCoverPath(plID); custom != "" {
-					path = custom
-				} else if paths := s.gatherPlaylistCoverPaths(ctx, userID, plID, size); len(paths) > 0 {
-					path = paths[0]
+			if pl != nil {
+				allowed := pl.Public || pl.OwnerID == userID
+				if !allowed {
+					allowed, _ = s.store.Playlists.IsAllowedUser(ctx, pl.ID, userID)
+				}
+				if allowed {
+					if custom := s.customPlaylistCoverPath(plID); custom != "" {
+						path = custom
+					} else if paths := s.gatherPlaylistCoverPaths(ctx, userID, plID, size); len(paths) > 0 {
+						path = paths[0]
+					}
 				}
 			}
 		}
@@ -842,7 +872,12 @@ func (s *Server) servePlaylistCover(w http.ResponseWriter, r *http.Request, ctx 
 		return
 	}
 
-	if !user.AdminRole && !pl.Public && pl.OwnerID != user.ID {
+	canRead, rErr := s.canReadPlaylist(ctx, user, pl)
+	if rErr != nil {
+		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
+		return
+	}
+	if !canRead {
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrUnauthorized))
 		return
 	}

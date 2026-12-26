@@ -866,6 +866,9 @@ func readM3UImportPayload(r *http.Request) (req playlistM3UImportReq, uploadedNa
 				return req, "", http.StatusBadRequest, "invalid multipart form"
 			}
 		}
+		if r.MultipartForm != nil {
+			defer func() { _ = r.MultipartForm.RemoveAll() }()
+		}
 		if v := strings.TrimSpace(r.FormValue("name")); v != "" && req.Name == "" {
 			req.Name = v
 		}

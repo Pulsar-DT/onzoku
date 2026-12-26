@@ -233,3 +233,39 @@ func TestInitOrLoadMasterKeyPersistence(t *testing.T) {
 		t.Fatal("expected ephemeral fallback when master.key cannot be persisted")
 	}
 }
+
+type failOnReadBody struct{}
+
+func (failOnReadBody) Read([]byte) (int, error) {
+	return 0, os.ErrInvalid
+}
+
+func (failOnReadBody) Close() error { return nil }
+
+func TestParseParamsMultipartUploadNeverReadsBodyPreAuth(t *testing.T) {
+	req, err := http.NewRequest(http.MethodPost, "http://localhost/rest/upload.view?f=json", failOnReadBody{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "multipart/form-data; boundary=----abc")
+
+	_, subErr := ParseParamsWithOptions(req, false)
+	if subErr == nil || subErr.Code != ErrMissingParameter {
+		t.Fatalf("expected ErrMissingParameter without reading body, got %+v", subErr)
+	}
+
+	// With query apiKey auth, ParseParamsWithOptions succeeds without reading body.
+	reqAuth, err := http.NewRequest(http.MethodPost, "http://localhost/rest/upload.view?v=1.16.1&c=test&f=json&apiKey=secretkey", failOnReadBody{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqAuth.Header.Set("Content-Type", "multipart/form-data; boundary=----abc")
+
+	params, subErr := ParseParamsWithOptions(reqAuth, false)
+	if subErr != nil {
+		t.Fatalf("unexpected error for query-authed upload: %+v", subErr)
+	}
+	if params.ApiKey != "secretkey" {
+		t.Fatalf("ApiKey = %q, want secretkey", params.ApiKey)
+	}
+}

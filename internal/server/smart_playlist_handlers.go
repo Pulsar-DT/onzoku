@@ -283,7 +283,7 @@ func (s *Server) smartPlaylistSummaryToAPI(ctx context.Context, userID string, s
 	now := time.Now().UTC()
 	scrobbleGen := s.store.Interactions.ScrobbleGen()
 	updatedNano := sp.UpdatedAt.UnixNano()
-	cacheKey := fmt.Sprintf("smartpl:sum:%s:%s", userID, sp.ID)
+	cacheKey := fmt.Sprintf("smartpl:sum:%s:%d:%s", userID, s.libAccessGen(), sp.ID)
 
 	var summary *db.SmartPlaylistSummary
 	if s.cache != nil {

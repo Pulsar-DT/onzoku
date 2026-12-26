@@ -69,6 +69,10 @@ func (e *rwExecutor) PrepareContext(ctx context.Context, query string) (*sql.Stm
 	return e.write.PrepareContext(ctx, query)
 }
 
+func (e *rwExecutor) BeginTx(ctx context.Context, opts *sql.TxOptions) (*sql.Tx, error) {
+	return e.write.BeginTx(ctx, opts)
+}
+
 func isReadOnlySQL(query string) bool {
 	s := query
 	for len(s) > 0 {

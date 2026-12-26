@@ -59,21 +59,30 @@ func TestSanitizeUploadName(t *testing.T) {
 
 func TestUniqueUploadPath(t *testing.T) {
 	dir := t.TempDir()
-	p := uniqueUploadPath(dir, "a.mp3")
+	p, err := uniqueUploadPath(dir, "a.mp3")
+	if err != nil {
+		t.Fatalf("first error: %v", err)
+	}
 	if want := filepath.Join(dir, "a.mp3"); p != want {
 		t.Fatalf("first = %q, want %q", p, want)
 	}
 	if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	p2 := uniqueUploadPath(dir, "a.mp3")
+	p2, err := uniqueUploadPath(dir, "a.mp3")
+	if err != nil {
+		t.Fatalf("second error: %v", err)
+	}
 	if want := filepath.Join(dir, "a (1).mp3"); p2 != want {
 		t.Fatalf("second = %q, want %q", p2, want)
 	}
 	if err := os.WriteFile(p2, []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	p3 := uniqueUploadPath(dir, "a.mp3")
+	p3, err := uniqueUploadPath(dir, "a.mp3")
+	if err != nil {
+		t.Fatalf("third error: %v", err)
+	}
 	if want := filepath.Join(dir, "a (2).mp3"); p3 != want {
 		t.Fatalf("third = %q, want %q", p3, want)
 	}

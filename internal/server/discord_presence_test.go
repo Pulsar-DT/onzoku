@@ -243,12 +243,14 @@ func TestSharedSessionShowInDiscordRPCToggleAndSync(t *testing.T) {
 
 	// Enable Discord presence for admin.
 	enabled := true
+	showParty := true
 	tok := "discord-sess-token"
 	imgNone := "none"
 	if _, err := srv.discordPresence.SaveConfig(ctx, admin.ID, integrations.DiscordPresenceUpdateRequest{
-		Enabled:       &enabled,
-		Token:         &tok,
-		ImagePriority: &imgNone,
+		Enabled:          &enabled,
+		Token:            &tok,
+		ShowSessionParty: &showParty,
+		ImagePriority:    &imgNone,
 	}); err != nil {
 		t.Fatalf("SaveConfig: %v", err)
 	}
@@ -635,12 +637,14 @@ func TestSharedSessionSoloHostDiscordRPCJoinButton(t *testing.T) {
 	}
 
 	enabled := true
+	showParty := true
 	tok := "discord-solo-sess-token"
 	imgNone := "none"
 	if _, err := srv.discordPresence.SaveConfig(ctx, admin.ID, integrations.DiscordPresenceUpdateRequest{
-		Enabled:       &enabled,
-		Token:         &tok,
-		ImagePriority: &imgNone,
+		Enabled:          &enabled,
+		Token:            &tok,
+		ShowSessionParty: &showParty,
+		ImagePriority:    &imgNone,
 	}); err != nil {
 		t.Fatalf("SaveConfig: %v", err)
 	}
@@ -1025,5 +1029,118 @@ func TestDiscordPresenceFederatedListenAlongPublicCoverAndFallbacks(t *testing.T
 	discState := srv.buildDiscordTrackState(ctx, admin.ID, tr2, true, 0)
 	if !strings.Contains(discState.PublicCoverURL, "id=al-disc-album-1-d2") {
 		t.Fatalf("expected disc-specific cover ID al-disc-album-1-d2 in PublicCoverURL, got %q", discState.PublicCoverURL)
+	}
+}
+
+func TestDiscordNotifyTrackPlaybackAsyncCoalescesPerUser(t *testing.T) {
+	srv := newTestServer(t)
+	defer srv.Shutdown()
+
+	op3Ch := make(chan string, 32)
+	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		_ = conn.WriteJSON(map[string]any{"op": 10, "d": map[string]any{"heartbeat_interval": 10000}})
+		for {
+			_, raw, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			var frame struct {
+				Op int `json:"op"`
+				D  struct {
+					Activities []struct {
+						Details string `json:"details"`
+					} `json:"activities"`
+				} `json:"d"`
+			}
+			if json.Unmarshal(raw, &frame) == nil && frame.Op == 3 && len(frame.D.Activities) == 1 {
+				select {
+				case op3Ch <- frame.D.Activities[0].Details:
+				default:
+				}
+			}
+		}
+	}))
+	defer gw.Close()
+
+	srv.discordPresence.SetGatewayURL("ws" + strings.TrimPrefix(gw.URL, "http"))
+	srv.discordPresence.SetMinUpdateInterval(15 * time.Millisecond)
+
+	ctx := context.Background()
+	admin, err := srv.store.Users.GetUserByUsername(ctx, "admin")
+	if err != nil || admin == nil {
+		t.Fatalf("GetUserByUsername admin: %v", err)
+	}
+	libID, err := srv.store.Core.CreateLibrary(ctx, "Music", t.TempDir())
+	if err != nil {
+		t.Fatalf("CreateLibrary: %v", err)
+	}
+	_ = srv.store.Users.GrantLibraryAccess(ctx, admin.ID, libID)
+
+	tracks := []struct{ id, title string }{
+		{"coal-tr-1", "Track One"},
+		{"coal-tr-2", "Track Two"},
+		{"coal-tr-3", "Track Three"},
+		{"coal-tr-4", "Final Track"},
+	}
+	for _, tr := range tracks {
+		if err := srv.store.Tracks.CreateTrack(ctx, &db.TrackModel{
+			ID:        tr.id,
+			Title:     tr.title,
+			Artist:    "Artist",
+			Album:     "Album",
+			Duration:  180,
+			Path:      "/music/" + tr.id + ".flac",
+			Suffix:    "flac",
+			LibraryID: sql.NullInt64{Int64: int64(libID), Valid: true},
+			Lyrics:    []byte("[]"),
+		}); err != nil {
+			t.Fatalf("CreateTrack %s: %v", tr.id, err)
+		}
+	}
+
+	enabled := true
+	tok := "discord-coal-token"
+	imgNone := "none"
+	if _, err := srv.discordPresence.SaveConfig(ctx, admin.ID, integrations.DiscordPresenceUpdateRequest{
+		Enabled:       &enabled,
+		Token:         &tok,
+		ImagePriority: &imgNone,
+	}); err != nil {
+		t.Fatalf("SaveConfig: %v", err)
+	}
+
+	// Burst rapid skips for the same user; final track must win and never be overwritten by an earlier track.
+	for _, tr := range tracks {
+		srv.notifyDiscordTrackPlaybackAsync(admin.ID, tr.id, 0, true)
+	}
+
+	deadline := time.After(3 * time.Second)
+	var last string
+	sawFinal := false
+	for !sawFinal {
+		select {
+		case title := <-op3Ch:
+			last = title
+			if title == "Final Track" {
+				sawFinal = true
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for Final Track, last=%q", last)
+		}
+	}
+
+	// Ensure no stale earlier track arrives after Final Track.
+	select {
+	case stale := <-op3Ch:
+		if stale != "Final Track" {
+			t.Fatalf("received stale track %q after Final Track", stale)
+		}
+	case <-time.After(100 * time.Millisecond):
 	}
 }

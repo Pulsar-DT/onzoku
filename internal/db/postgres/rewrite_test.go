@@ -35,7 +35,7 @@ func TestRewrite(t *testing.T) {
 	t.Run("fts with placeholders after MATCH", func(t *testing.T) {
 		in := `SELECT item_id, item_type FROM search_index WHERE text_content MATCH ? AND item_type = ? ORDER BY rank LIMIT ? OFFSET ?`
 		got := rewrite(in)
-		want := `SELECT item_id, item_type FROM search_index WHERE (tv @@ COALESCE(to_tsquery('english', (SELECT string_agg(tok || ':*', ' & ') FROM regexp_split_to_table(btrim(translate($1, '"*', ''), ' '), '[^[:alnum:]]+') AS tok WHERE tok <> '')), ''::tsquery) OR (btrim(translate($1, '"*', ''), ' ') <> '' AND NOT EXISTS (SELECT 1 FROM regexp_split_to_table(btrim(translate($1, '"*', ''), ' '), '\s+') AS tok WHERE tok <> '' AND text_content NOT ILIKE '%' || replace(replace(replace(tok, '\', '\\'), '%', '\%'), '_', '\_') || '%' ESCAPE '\'))) AND item_type = $2 ORDER BY ts_rank(tv, COALESCE(to_tsquery('english', (SELECT string_agg(tok || ':*', ' & ') FROM regexp_split_to_table(btrim(translate($1, '"*', ''), ' '), '[^[:alnum:]]+') AS tok WHERE tok <> '')), ''::tsquery)) DESC LIMIT $3::bigint OFFSET $4::bigint`
+		want := `SELECT item_id, item_type FROM search_index WHERE tv @@ COALESCE(to_tsquery('english', (SELECT string_agg(tok || ':*', ' & ') FROM regexp_split_to_table(btrim(translate($1, '"*', ''), ' '), '[^[:alnum:]]+') AS tok WHERE tok <> '')), ''::tsquery) AND item_type = $2 ORDER BY ts_rank(tv, COALESCE(to_tsquery('english', (SELECT string_agg(tok || ':*', ' & ') FROM regexp_split_to_table(btrim(translate($1, '"*', ''), ' '), '[^[:alnum:]]+') AS tok WHERE tok <> '')), ''::tsquery)) DESC LIMIT $3::bigint OFFSET $4::bigint`
 		if got != want {
 			t.Fatalf("rewrite:\n got: %s\nwant: %s", got, want)
 		}
@@ -44,7 +44,7 @@ func TestRewrite(t *testing.T) {
 	t.Run("fts with placeholders before and after MATCH", func(t *testing.T) {
 		in := `SELECT ?, item_id FROM search_index WHERE text_content MATCH ? AND item_type = ? ORDER BY rank LIMIT ? OFFSET ?`
 		got := rewrite(in)
-		want := `SELECT $1, item_id FROM search_index WHERE (tv @@ COALESCE(to_tsquery('english', (SELECT string_agg(tok || ':*', ' & ') FROM regexp_split_to_table(btrim(translate($2, '"*', ''), ' '), '[^[:alnum:]]+') AS tok WHERE tok <> '')), ''::tsquery) OR (btrim(translate($2, '"*', ''), ' ') <> '' AND NOT EXISTS (SELECT 1 FROM regexp_split_to_table(btrim(translate($2, '"*', ''), ' '), '\s+') AS tok WHERE tok <> '' AND text_content NOT ILIKE '%' || replace(replace(replace(tok, '\', '\\'), '%', '\%'), '_', '\_') || '%' ESCAPE '\'))) AND item_type = $3 ORDER BY ts_rank(tv, COALESCE(to_tsquery('english', (SELECT string_agg(tok || ':*', ' & ') FROM regexp_split_to_table(btrim(translate($2, '"*', ''), ' '), '[^[:alnum:]]+') AS tok WHERE tok <> '')), ''::tsquery)) DESC LIMIT $4::bigint OFFSET $5::bigint`
+		want := `SELECT $1, item_id FROM search_index WHERE tv @@ COALESCE(to_tsquery('english', (SELECT string_agg(tok || ':*', ' & ') FROM regexp_split_to_table(btrim(translate($2, '"*', ''), ' '), '[^[:alnum:]]+') AS tok WHERE tok <> '')), ''::tsquery) AND item_type = $3 ORDER BY ts_rank(tv, COALESCE(to_tsquery('english', (SELECT string_agg(tok || ':*', ' & ') FROM regexp_split_to_table(btrim(translate($2, '"*', ''), ' '), '[^[:alnum:]]+') AS tok WHERE tok <> '')), ''::tsquery)) DESC LIMIT $4::bigint OFFSET $5::bigint`
 		if got != want {
 			t.Fatalf("rewrite:\n got: %s\nwant: %s", got, want)
 		}

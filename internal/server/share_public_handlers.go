@@ -424,6 +424,7 @@ func (s *Server) publicCoverViewHandler(w http.ResponseWriter, r *http.Request) 
 	}
 
 	var path string
+	privateCache := false
 	if token != "" && shareID == "" {
 		if id == "" {
 			s.publicCoverError(w, http.StatusBadRequest, "missing id\n")
@@ -448,7 +449,7 @@ func (s *Server) publicCoverViewHandler(w http.ResponseWriter, r *http.Request) 
 				s.publicCoverError(w, http.StatusNotFound, "cover not found\n")
 				return
 			}
-			s.writePublicCover(w, r, imgData)
+			s.writePublicCover(w, r, imgData, false)
 			return
 		}
 		path = s.resolveCoverPath(ctx, cs.UserID, id, sizeKey)
@@ -466,6 +467,7 @@ func (s *Server) publicCoverViewHandler(w http.ResponseWriter, r *http.Request) 
 			s.publicCoverError(w, http.StatusNotFound, "share not found or expired\n")
 			return
 		}
+		privateCache = sh.Password != ""
 		if sh.Password != "" && !s.hasValidShareCookie(r, sh) {
 			key := s.sharePassRateKey(r, sh.ID)
 			if !sharePassLimiter.allow(key, time.Now()) {
@@ -496,7 +498,7 @@ func (s *Server) publicCoverViewHandler(w http.ResponseWriter, r *http.Request) 
 
 	cacheKey := fmt.Sprintf("pub:%s:%s:%s", id, sizeKey, fp)
 	if data, ok := s.cache.Images.Get(cacheKey); ok {
-		s.writePublicCover(w, r, data)
+		s.writePublicCover(w, r, data, privateCache)
 		return
 	}
 
@@ -533,7 +535,7 @@ func (s *Server) publicCoverViewHandler(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	data, _ := v.([]byte)
-	s.writePublicCover(w, r, data)
+	s.writePublicCover(w, r, data, privateCache)
 }
 
 func (s *Server) publicCoverPath(ctx context.Context, sh *db.ShareModel, id, size string) string {
@@ -586,12 +588,16 @@ func (s *Server) publicCoverPath(ctx context.Context, sh *db.ShareModel, id, siz
 	return ""
 }
 
-func (s *Server) writePublicCover(w http.ResponseWriter, r *http.Request, data []byte) {
+func (s *Server) writePublicCover(w http.ResponseWriter, r *http.Request, data []byte, privateCache bool) {
 	w.Header().Set("Content-Type", safeCoverContentType(data))
 	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 	w.Header().Set("Content-Security-Policy", "sandbox")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Cache-Control", "public, max-age=86400")
+	if privateCache {
+		w.Header().Set("Cache-Control", "private, no-store")
+	} else {
+		w.Header().Set("Cache-Control", "public, max-age=86400")
+	}
 	if r != nil && r.Method == http.MethodHead {
 		w.WriteHeader(http.StatusOK)
 		return

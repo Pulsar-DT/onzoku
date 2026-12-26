@@ -9,12 +9,14 @@ import (
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestResolveMusicBrainzCoverURLDoesNotCacheTransientErrors(t *testing.T) {
 	store := openIntegrationsTestStore(t)
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	mgr := NewDiscordPresenceManager(store.Users, log)
+	mgr.SetMusicBrainzLimiter(NewRateLimiter(0))
 	defer mgr.Close()
 
 	var mbzCalls atomic.Int32
@@ -126,5 +128,71 @@ func TestResolveMusicBrainzCoverURLDoesNotCacheTransientErrors(t *testing.T) {
 	}
 	if missCalls.Load() != firstCount {
 		t.Fatalf("expected definitive 404 to be cached (calls=%d, want %d)", missCalls.Load(), firstCount)
+	}
+}
+
+func TestRateLimiterDoesNotConsumeSlotOnCancel(t *testing.T) {
+	// 20 req/s => 50ms interval.
+	rl := NewRateLimiter(20)
+
+	// 1. Pre-cancelled context must not consume the initial immediate slot.
+	preCanceled, cancelPre := context.WithCancel(context.Background())
+	cancelPre()
+	if err := rl.Acquire(preCanceled); err == nil {
+		t.Fatal("expected error for pre-cancelled context")
+	}
+
+	start := time.Now()
+	if err := rl.Acquire(context.Background()); err != nil {
+		t.Fatalf("first valid Acquire failed: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 25*time.Millisecond {
+		t.Fatalf("first valid Acquire was delayed by pre-cancelled caller: %v", elapsed)
+	}
+
+	// 2. Multiple callers cancelling while waiting must not push r.next further out.
+	for i := 0; i < 5; i++ {
+		waitCtx, cancelWait := context.WithTimeout(context.Background(), 5*time.Millisecond)
+		err := rl.Acquire(waitCtx)
+		cancelWait()
+		if err == nil {
+			t.Fatalf("expected cancel error on iteration %d", i)
+		}
+	}
+
+	afterCancels := time.Now()
+	if err := rl.Acquire(context.Background()); err != nil {
+		t.Fatalf("Acquire after cancelled waiters failed: %v", err)
+	}
+	if elapsed := time.Since(afterCancels); elapsed > 120*time.Millisecond {
+		t.Fatalf("cancelled waiters consumed future slots; next Acquire took %v", elapsed)
+	}
+}
+
+func TestDiscordCoverUsesSharedMusicBrainzLimiter(t *testing.T) {
+	store := openIntegrationsTestStore(t)
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	mgr := NewDiscordPresenceManager(store.Users, log)
+	defer mgr.Close()
+
+	// Share a 20 req/s (50ms) limiter.
+	shared := NewRateLimiter(20)
+	mgr.SetMusicBrainzLimiter(shared)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"release-groups": []any{}})
+	}))
+	defer srv.Close()
+	mgr.SetCoverArtBases(srv.URL, srv.URL)
+
+	// Consume a slot on the shared limiter as if MusicBrainzClient just made a call.
+	if err := shared.Acquire(context.Background()); err != nil {
+		t.Fatalf("shared Acquire: %v", err)
+	}
+	start := time.Now()
+	_, _ = mgr.lookupMBZReleaseGroup(context.Background(), "Artist", "Album")
+	if elapsed := time.Since(start); elapsed < 35*time.Millisecond {
+		t.Fatalf("expected lookupMBZReleaseGroup to wait on shared limiter, elapsed=%v", elapsed)
 	}
 }

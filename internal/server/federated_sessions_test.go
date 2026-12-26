@@ -1942,3 +1942,85 @@ func TestSameServerGuestEnqueueCrossLibraryTrack(t *testing.T) {
 		t.Fatalf("expected failed getSong after session ended, status=%d body=%s", afterResp.StatusCode, afterRaw)
 	}
 }
+
+func TestFederatedHTTPClientNoProxyAndStripsTokenOnCrossOriginRedirect(t *testing.T) {
+	pubClient := newFederatedHTTPClient(false)
+	tr, ok := pubClient.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("expected *http.Transport, got %T", pubClient.Transport)
+	}
+	if tr.Proxy != nil {
+		t.Fatalf("expected Proxy == nil when allowPrivate=false")
+	}
+
+	origReq, _ := http.NewRequest(http.MethodGet, "https://host-a.example.com/rest/onzoku/sessions/guest/track", nil)
+	origReq.Header.Set("X-Onzoku-Session-Token", "secret-session-tok")
+	origReq.Header.Set("Authorization", "Bearer secret-auth")
+
+	// Same-origin redirect preserves headers.
+	sameReq, _ := http.NewRequest(http.MethodGet, "https://host-a.example.com/other", nil)
+	sameReq.Header = origReq.Header.Clone()
+	if err := pubClient.CheckRedirect(sameReq, []*http.Request{origReq}); err != nil {
+		t.Fatalf("same-origin redirect failed: %v", err)
+	}
+	if sameReq.Header.Get("X-Onzoku-Session-Token") != "secret-session-tok" {
+		t.Fatalf("expected same-origin redirect to preserve X-Onzoku-Session-Token")
+	}
+
+	// Cross-origin redirect strips X-Onzoku-Session-Token and Authorization.
+	crossReq, _ := http.NewRequest(http.MethodGet, "https://host-b.example.com/leak", nil)
+	crossReq.Header = origReq.Header.Clone()
+	if err := pubClient.CheckRedirect(crossReq, []*http.Request{origReq}); err != nil {
+		t.Fatalf("cross-origin redirect failed: %v", err)
+	}
+	if crossReq.Header.Get("X-Onzoku-Session-Token") != "" || crossReq.Header.Get("Authorization") != "" {
+		t.Fatalf("expected cross-origin redirect to strip auth headers, got token=%q auth=%q",
+			crossReq.Header.Get("X-Onzoku-Session-Token"), crossReq.Header.Get("Authorization"))
+	}
+}
+
+func TestFederatedCoverCacheEviction(t *testing.T) {
+	mgr := NewFederatedSessionManager(NewSharedSessionHub(), t.TempDir(), true, true, 1, nil)
+	defer mgr.Shutdown()
+	mgr.mu.Lock()
+	mgr.maxCacheBytes = 100
+	mgr.mu.Unlock()
+
+	tmpDir := t.TempDir()
+	c1 := filepath.Join(tmpDir, "c1.img")
+	c2 := filepath.Join(tmpDir, "c2.img")
+	_ = os.WriteFile(c1, make([]byte, 80), 0o644)
+	_ = os.WriteFile(c2, make([]byte, 80), 0o644)
+
+	sessCtx, sessCancel := context.WithCancel(context.Background())
+	fs := &federatedSession{
+		localSessionID: "sess-cover-evict",
+		tempDir:        tmpDir,
+		ctx:            sessCtx,
+		cancel:         sessCancel,
+		covers: map[string]*cachedCover{
+			"old:0": {path: c1, size: 80, lastAccess: time.Now().Add(-time.Minute)},
+			"new:0": {path: c2, size: 80, lastAccess: time.Now()},
+		},
+		files: make(map[string]*prefetchedFile),
+	}
+	mgr.mu.Lock()
+	mgr.sessions[fs.localSessionID] = fs
+	mgr.mu.Unlock()
+
+	mgr.evictCacheWithKeep(fs.localSessionID, "", "new:0")
+
+	fs.mu.Lock()
+	_, oldExists := fs.covers["old:0"]
+	_, newExists := fs.covers["new:0"]
+	fs.mu.Unlock()
+	if oldExists {
+		t.Fatalf("expected old cover to be evicted")
+	}
+	if !newExists {
+		t.Fatalf("expected kept cover to remain")
+	}
+	if _, err := os.Stat(c1); !os.IsNotExist(err) {
+		t.Fatalf("expected evicted cover file to be removed from disk, stat err=%v", err)
+	}
+}

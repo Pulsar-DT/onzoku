@@ -190,11 +190,14 @@ func (w *execWorkerProcess) Close() error {
 			done <- w.cmd.Wait()
 		}()
 
+		timer := time.NewTimer(3 * time.Second)
+		defer timer.Stop()
+
 		select {
 		case err := <-done:
-			killWorkerProcessGroup(w.cmd)
+			// Process has already been reaped by Wait(); do not kill by PID to avoid PID-reuse race.
 			w.closeErr = err
-		case <-time.After(3 * time.Second):
+		case <-timer.C:
 			killWorkerProcessGroup(w.cmd)
 			w.closeErr = <-done
 		}

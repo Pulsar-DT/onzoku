@@ -3,6 +3,7 @@ package scanner
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"sort"
@@ -19,6 +20,9 @@ func (e *Engine) IngestOne(ctx context.Context, absPath string, libID int) (*Par
 
 // IngestOneWithID parses a single audio file and commits it to the library.
 func (e *Engine) IngestOneWithID(ctx context.Context, absPath string, libID int, preserveTrackID string) (*ParsedFile, error) {
+	e.ingestInFlight.Add(1)
+	defer e.ingestInFlight.Add(-1)
+
 	pf, err := parseFile(absPath)
 	if err != nil {
 		return nil, err
@@ -36,14 +40,31 @@ func (e *Engine) IngestOneWithID(ctx context.Context, absPath string, libID int,
 	if len(pf.ArtBytes) > 0 {
 		artPath, err := extractArt(e.dataDir, pf.Track.ID, pf.ArtExt, pf.ArtBytes)
 		if err != nil {
-			return nil, fmt.Errorf("extract art: %w", err)
+			if errors.Is(err, errInvalidCover) {
+				e.log.Warn("scanner: skipping invalid embedded art", "track", pf.Track.ID, "err", err)
+			} else {
+				return nil, fmt.Errorf("extract art: %w", err)
+			}
+		} else {
+			pf.Track.EmbedArtPath = artPath
 		}
-		pf.Track.EmbedArtPath = artPath
+	}
+	if len(pf.DiscArtBytes) > 0 {
+		artPath, err := extractArt(e.dataDir, pf.Track.ID+"-disc", pf.DiscArtExt, pf.DiscArtBytes)
+		if err != nil {
+			if errors.Is(err, errInvalidCover) {
+				e.log.Warn("scanner: skipping invalid embedded disc art", "track", pf.Track.ID, "err", err)
+			} else {
+				return nil, fmt.Errorf("extract disc art: %w", err)
+			}
+		} else {
+			pf.Track.DiscArtPath = artPath
+		}
 	}
 
 	e.writeMu.Lock()
-	var existed int
-	isUpdate := e.store.DB().QueryRowContext(ctx, `SELECT 1 FROM media_file WHERE id = ?`, pf.Track.ID).Scan(&existed) == nil
+	var oldAlbumID sql.NullString
+	isUpdate := e.store.DB().QueryRowContext(ctx, `SELECT album_id FROM media_file WHERE id = ?`, pf.Track.ID).Scan(&oldAlbumID) == nil
 	err = e.store.ExecTx(ctx, func(ts *db.Store) error {
 		pf.Track.LibraryID = sql.NullInt64{Int64: int64(libID), Valid: true}
 		seen := map[string]bool{}
@@ -121,11 +142,13 @@ func (e *Engine) IngestOneWithID(ctx context.Context, absPath string, libID int,
 		if err := ts.Scanner.SetScanFileMedia(ctx, pf.Path, pf.Track.ID); err != nil {
 			return err
 		}
-		dir := filepath.Dir(absPath)
+		dir := filepath.Clean(filepath.Dir(absPath))
 		parent := filepath.Dir(dir)
 		name := filepath.Base(dir)
-		if dir == parent {
-			parent = dir
+		if lib, lerr := ts.Core.GetLibrary(ctx, libID); lerr == nil && lib != nil && dir == filepath.Clean(lib.Path) {
+			parent = ""
+		} else if dir == parent {
+			parent = ""
 		}
 		if err := ts.Scanner.UpsertFolder(ctx, dir, libID, parent, name); err != nil {
 			return err
@@ -146,6 +169,11 @@ func (e *Engine) IngestOneWithID(ctx context.Context, absPath string, libID int,
 	if err == nil {
 		if ferr := e.finalizeAlbum(ctx, pf.Album.ID, libID, pf); ferr != nil {
 			e.log.Warn("ingest post-scan pass", "album", pf.Album.ID, "err", ferr)
+		}
+		if oldAlbumID.Valid && oldAlbumID.String != "" && oldAlbumID.String != pf.Album.ID {
+			if ferr := e.finalizeAlbum(ctx, oldAlbumID.String, libID, nil); ferr != nil {
+				e.log.Warn("ingest post-scan pass", "album", oldAlbumID.String, "err", ferr)
+			}
 		}
 		if e.OnIngest != nil {
 			e.OnIngest(pf)
@@ -199,7 +227,7 @@ func (e *Engine) finalizeAlbum(ctx context.Context, albumID string, libID int, p
 	names := artistNames[albumID]
 	sort.Strings(names)
 	albumArtist := artistModes[albumID]
-	if albumArtist == "" {
+	if albumArtist == "" && pf != nil {
 		albumArtist = pf.Album.AlbumArtist
 	}
 	compilation := isVariousArtists(albumArtist)
@@ -213,7 +241,10 @@ func (e *Engine) finalizeAlbum(ctx context.Context, albumID string, libID int, p
 		listArtists = parts
 		displayArtist = formatDisplayArtists(parts)
 	}
-	name := pf.Album.Name
+	name := ""
+	if pf != nil {
+		name = pf.Album.Name
+	}
 	if name == "" {
 		name = a.Name
 	}
@@ -267,7 +298,9 @@ func (e *Engine) finalizeAlbum(ctx context.Context, albumID string, libID int, p
 		agg.MBZAlbumID = rows[0].Name
 	}
 	discSubs := map[int]string{}
-	if rows, err := e.store.Scanner.AlbumDiscSubtitlesForAlbum(ctx, albumID); err == nil {
+	if rows, err := e.store.Scanner.AlbumDiscSubtitlesForAlbum(ctx, albumID); err != nil {
+		e.log.Warn("scanner: album disc subtitles for album", "album", albumID, "err", err)
+	} else {
 		for _, r := range rows {
 			if _, seen := discSubs[r.DiscNumber]; !seen {
 				discSubs[r.DiscNumber] = r.Value
@@ -321,8 +354,13 @@ func (e *Engine) finalizeAlbum(ctx context.Context, albumID string, libID int, p
 		}
 	}
 
-	dir := filepath.Dir(pf.Path)
-	folderCount, folderCountErr := e.store.Scanner.MediaCountForFolder(ctx, dir)
+	var dir string
+	var folderCount int
+	var folderCountErr error
+	if pf != nil && pf.Path != "" {
+		dir = filepath.Dir(pf.Path)
+		folderCount, folderCountErr = e.store.Scanner.MediaCountForFolder(ctx, dir)
+	}
 
 	e.writeMu.Lock()
 	txErr := e.store.ExecTx(ctx, func(ts *db.Store) error {
@@ -337,7 +375,7 @@ func (e *Engine) finalizeAlbum(ctx context.Context, albumID string, libID int, p
 		for _, d := range disambigs {
 			_ = ts.Scanner.SetArtistDisambiguation(ctx, d.artistID, d.value)
 		}
-		if folderCountErr == nil {
+		if dir != "" && folderCountErr == nil {
 			_ = ts.Scanner.SetFolderCount(ctx, dir, folderCount)
 		}
 		songs, size, dur, err := ts.Scanner.LibraryMediaStats(ctx, libID)

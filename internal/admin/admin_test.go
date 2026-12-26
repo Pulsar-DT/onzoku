@@ -79,8 +79,15 @@ func TestParseLogsQuery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if q.Level != 0 || q.After != -1 || q.Limit != LogsDefaultLimit {
+	if q.Level != slog.LevelDebug || q.After != -1 || q.Limit != LogsDefaultLimit {
 		t.Fatalf("defaults: %+v", q)
+	}
+	q, err = ParseLogsQuery("debug", "", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if q.Level != slog.LevelDebug {
+		t.Fatalf("debug level: %+v", q)
 	}
 	q, err = ParseLogsQuery("warn", "Scan", "42", "5")
 	if err != nil {
@@ -111,6 +118,25 @@ func TestFilterEntries(t *testing.T) {
 	out, next := FilterEntries(all, LogsQuery{After: -1, Limit: LogsDefaultLimit})
 	if len(out) != 10 || next != 9 {
 		t.Fatalf("all: %d entries, next=%d", len(out), next)
+	}
+
+	// Default ParseLogsQuery must include DEBUG logs; level=info excludes them.
+	mixed := append(entries(2, slog.LevelDebug, "dbg"), entries(3, slog.LevelInfo, "inf")...)
+	defQ, err := ParseLogsQuery("", "", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, _ = FilterEntries(mixed, defQ)
+	if len(out) != 5 {
+		t.Fatalf("default query should include debug entries, got %d", len(out))
+	}
+	infoQ, err := ParseLogsQuery("info", "", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, _ = FilterEntries(mixed, infoQ)
+	if len(out) != 3 {
+		t.Fatalf("info query should exclude debug entries, got %d", len(out))
 	}
 
 	out, _ = FilterEntries(all, LogsQuery{After: 7, Limit: LogsDefaultLimit})

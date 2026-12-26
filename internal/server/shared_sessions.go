@@ -240,7 +240,7 @@ func (s *SharedSession) clone() SharedSession {
 
 func (s *SharedSession) hasUser(username string) bool {
 	for _, d := range s.Devices {
-		if d.Username == username {
+		if !d.IsGuest && d.Username == username {
 			return true
 		}
 	}
@@ -271,6 +271,25 @@ func filterNonEmptyTrackIDs(ids []string) []string {
 		}
 	}
 	return out
+}
+
+func pruneTrackOwnersLocked(entry *sessionEntry) {
+	if entry == nil || len(entry.trackOwners) == 0 {
+		return
+	}
+	if len(entry.session.Queue) == 0 {
+		clear(entry.trackOwners)
+		return
+	}
+	present := make(map[string]struct{}, len(entry.session.Queue))
+	for _, tid := range entry.session.Queue {
+		present[tid] = struct{}{}
+	}
+	for tid := range entry.trackOwners {
+		if _, ok := present[tid]; !ok {
+			delete(entry.trackOwners, tid)
+		}
+	}
 }
 
 func cloneAudioOutputs(in []AudioOutputInfo) []AudioOutputInfo {
@@ -372,6 +391,7 @@ func generateGuestToken() (string, error) {
 }
 
 type sessionSubscriber struct {
+	username string
 	deviceID string
 	isGuest  bool
 	ch       chan SharedSession
@@ -499,6 +519,7 @@ type GuestLeaveRequest struct {
 // SharedSessionHub manages in-memory shared sessions, stale-device reaping, and SSE fan-out.
 type SharedSessionHub struct {
 	mu             sync.Mutex
+	closed         bool
 	sessions       map[string]*sessionEntry
 	byJoinCode     map[string]string
 	staleTimeoutMs   int64
@@ -576,6 +597,7 @@ func (h *SharedSessionHub) Close() {
 
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	h.closed = true
 	for _, entry := range h.sessions {
 		for sub := range entry.subscribers {
 			if !sub.closed {
@@ -612,6 +634,16 @@ func (h *SharedSessionHub) RenameUser(oldUsername, newUsername string) {
 				changed = true
 			}
 		}
+		for sub := range entry.subscribers {
+			if !sub.isGuest && sub.username == oldUsername {
+				sub.username = newUsername
+			}
+		}
+		for tid, owner := range entry.trackOwners {
+			if owner == oldUsername {
+				entry.trackOwners[tid] = newUsername
+			}
+		}
 		if changed {
 			entry.session.Revision++
 			entry.session.UpdatedAtMs = nowMs
@@ -638,7 +670,7 @@ func (h *SharedSessionHub) RemoveUser(username string) {
 
 	var notifyDeleted func(string)
 	var notifyUpdated func(SharedSession)
-	var deletedFedIDs []string
+	var deletedIDs []string
 	var updatedSnaps []SharedSession
 
 	h.mu.Lock()
@@ -649,6 +681,9 @@ func (h *SharedSessionHub) RemoveUser(username string) {
 	for id, entry := range h.sessions {
 		if !entry.session.IsFederated && entry.session.OwnerUsername == username {
 			h.deleteSessionLocked(id, entry)
+			if notifyDeleted != nil {
+				deletedIDs = append(deletedIDs, id)
+			}
 			continue
 		}
 
@@ -661,13 +696,8 @@ func (h *SharedSessionHub) RemoveUser(username string) {
 				kept = append(kept, d)
 			}
 		}
-		if len(removedDeviceIDs) == 0 {
-			continue
-		}
-
-		entry.session.Devices = kept
 		for sub := range entry.subscribers {
-			if !sub.isGuest && removedDeviceIDs[sub.deviceID] {
+			if !sub.isGuest && (sub.username == username || removedDeviceIDs[sub.deviceID]) {
 				if !sub.closed {
 					sub.closed = true
 					close(sub.ch)
@@ -675,12 +705,21 @@ func (h *SharedSessionHub) RemoveUser(username string) {
 				delete(entry.subscribers, sub)
 			}
 		}
+		for tid, owner := range entry.trackOwners {
+			if owner == username {
+				delete(entry.trackOwners, tid)
+			}
+		}
+		if len(removedDeviceIDs) == 0 {
+			continue
+		}
+
+		entry.session.Devices = kept
 
 		if len(entry.session.Devices) == 0 {
-			isFed := entry.session.IsFederated
 			h.deleteSessionLocked(id, entry)
-			if isFed && notifyDeleted != nil {
-				deletedFedIDs = append(deletedFedIDs, id)
+			if notifyDeleted != nil {
+				deletedIDs = append(deletedIDs, id)
 			}
 			continue
 		}
@@ -696,7 +735,7 @@ func (h *SharedSessionHub) RemoveUser(username string) {
 	h.mu.Unlock()
 
 	if notifyDeleted != nil {
-		for _, sid := range deletedFedIDs {
+		for _, sid := range deletedIDs {
 			notifyDeleted(sid)
 		}
 	}
@@ -730,14 +769,22 @@ func (h *SharedSessionHub) reapLocked(nowMs int64) {
 		}
 		entry.session.Devices = kept
 		if len(entry.session.Devices) == 0 {
-			isFed := entry.session.IsFederated
 			h.deleteSessionLocked(id, entry)
-			if isFed && h.onSessionDeleted != nil {
+			if h.onSessionDeleted != nil {
 				fn := h.onSessionDeleted
 				sid := id
 				go fn(sid)
 			}
 			continue
+		}
+		for sub := range entry.subscribers {
+			if (!sub.isGuest && !entry.session.hasMember(sub.username)) || (sub.deviceID != "" && entry.session.deviceIndex(sub.deviceID) < 0) {
+				if !sub.closed {
+					sub.closed = true
+					close(sub.ch)
+				}
+				delete(entry.subscribers, sub)
+			}
 		}
 		entry.session.LastCommandDeviceID = ""
 		entry.session.Revision++
@@ -879,6 +926,17 @@ func (h *SharedSessionHub) Create(username string, req CreateSessionRequest) (Sh
 		}
 		if req.AllowOthers != nil {
 			sess.AllowOthers = *req.AllowOthers
+			if !sess.AllowOthers {
+				for sub := range entry.subscribers {
+					if sub.isGuest {
+						if !sub.closed {
+							sub.closed = true
+							close(sub.ch)
+						}
+						delete(entry.subscribers, sub)
+					}
+				}
+			}
 		}
 		if req.ShowInDiscordRPC != nil {
 			sess.ShowInDiscordRPC = *req.ShowInDiscordRPC
@@ -889,8 +947,16 @@ func (h *SharedSessionHub) Create(username string, req CreateSessionRequest) (Sh
 			sess.GuestAccess = GuestAccessListen
 		}
 		if req.Queue != nil {
-			sess.Queue = make([]string, len(req.Queue))
-			copy(sess.Queue, req.Queue)
+			sess.Queue = filterNonEmptyTrackIDs(req.Queue)
+			if entry.trackOwners == nil {
+				entry.trackOwners = make(map[string]string, len(sess.Queue))
+			}
+			for _, tid := range sess.Queue {
+				if _, exists := entry.trackOwners[tid]; !exists {
+					entry.trackOwners[tid] = username
+				}
+			}
+			pruneTrackOwnersLocked(entry)
 			if len(sess.Queue) == 0 {
 				sess.CurrentIndex = 0
 				sess.Playing = false
@@ -971,8 +1037,7 @@ func (h *SharedSessionHub) Create(username string, req CreateSessionRequest) (Sh
 		return SharedSession{}, nowMs, err
 	}
 
-	queue := make([]string, len(req.Queue))
-	copy(queue, req.Queue)
+	queue := filterNonEmptyTrackIDs(req.Queue)
 
 	curIdx := 0
 	if req.CurrentIndex != nil && len(queue) > 0 {
@@ -1120,7 +1185,7 @@ func (h *SharedSessionHub) Join(username string, req JoinSessionRequest) (Shared
 
 	if idx := sess.deviceIndex(deviceID); idx >= 0 {
 		d := &sess.Devices[idx]
-		if d.Username != username && (sess.IsFederated || sess.OwnerUsername != username) {
+		if (d.IsGuest || d.Username != username) && (sess.IsFederated || sess.OwnerUsername != username) {
 			return SharedSession{}, nowMs, errSessionForbidden
 		}
 		if strings.TrimSpace(req.DeviceName) != "" {
@@ -1196,23 +1261,45 @@ func (h *SharedSessionHub) Leave(username string, req LeaveSessionRequest) (*Sha
 		h.mu.Unlock()
 		return nil, false, nowMs, errDeviceNotFound
 	}
-	if sess.Devices[idx].Username != username && (sess.IsFederated || sess.OwnerUsername != username) {
+	if (sess.Devices[idx].IsGuest || sess.Devices[idx].Username != username) && (sess.IsFederated || sess.OwnerUsername != username) {
 		h.mu.Unlock()
 		return nil, false, nowMs, errSessionForbidden
 	}
 
+	removedDevice := sess.Devices[idx]
 	sess.Devices = append(sess.Devices[:idx], sess.Devices[idx+1:]...)
 	delete(entry.guestTokens, deviceID)
 	if len(sess.Devices) == 0 {
-		if sess.IsFederated {
-			deletedCallback = h.onSessionDeleted
-		}
+		deletedCallback = h.onSessionDeleted
 		h.deleteSessionLocked(sessionID, entry)
 		h.mu.Unlock()
 		if deletedCallback != nil {
 			deletedCallback(sessionID)
 		}
 		return nil, true, nowMs, nil
+	}
+
+	revokeUserSubs := false
+	if !removedDevice.IsGuest && removedDevice.Username != "" {
+		hasRemainingDevice := false
+		for _, d := range sess.Devices {
+			if !d.IsGuest && d.Username == removedDevice.Username {
+				hasRemainingDevice = true
+				break
+			}
+		}
+		if !hasRemainingDevice && (sess.IsFederated || removedDevice.Username != sess.OwnerUsername) {
+			revokeUserSubs = true
+		}
+	}
+	for sub := range entry.subscribers {
+		if sub.deviceID == deviceID || (revokeUserSubs && !sub.isGuest && sub.username == removedDevice.Username) {
+			if !sub.closed {
+				sub.closed = true
+				close(sub.ch)
+			}
+			delete(entry.subscribers, sub)
+		}
 	}
 
 	sess.snapshotPosition(nowMs)
@@ -1382,6 +1469,7 @@ func (h *SharedSessionHub) applyCommandLocked(entry *sessionEntry, username stri
 		}
 		queue := filterNonEmptyTrackIDs(req.TrackIDs)
 		sess.Queue = queue
+		pruneTrackOwnersLocked(entry)
 		if req.Shuffle != nil {
 			sess.Shuffle = *req.Shuffle
 		}
@@ -1435,10 +1523,10 @@ func (h *SharedSessionHub) applyCommandLocked(entry *sessionEntry, username stri
 		if mode != "" && mode != "next" && mode != "end" {
 			return SharedSession{}, nowMs, fmt.Errorf("%w: mode must be 'next' or 'end'", errSessionBadRequest)
 		}
-		if len(req.TrackIDs) > 0 {
+		trackIDs := filterNonEmptyTrackIDs(req.TrackIDs)
+		if len(trackIDs) > 0 {
 			if len(sess.Queue) == 0 {
-				sess.Queue = make([]string, len(req.TrackIDs))
-				copy(sess.Queue, req.TrackIDs)
+				sess.Queue = trackIDs
 				sess.CurrentIndex = 0
 				sess.PositionMs = 0
 				sess.PositionUpdatedAt = nowMs
@@ -1449,13 +1537,13 @@ func (h *SharedSessionHub) applyCommandLocked(entry *sessionEntry, username stri
 					if insertAt > len(sess.Queue) {
 						insertAt = len(sess.Queue)
 					}
-					nextQueue := make([]string, 0, len(sess.Queue)+len(req.TrackIDs))
+					nextQueue := make([]string, 0, len(sess.Queue)+len(trackIDs))
 					nextQueue = append(nextQueue, sess.Queue[:insertAt]...)
-					nextQueue = append(nextQueue, req.TrackIDs...)
+					nextQueue = append(nextQueue, trackIDs...)
 					nextQueue = append(nextQueue, sess.Queue[insertAt:]...)
 					sess.Queue = nextQueue
 				} else {
-					sess.Queue = append(sess.Queue, req.TrackIDs...)
+					sess.Queue = append(sess.Queue, trackIDs...)
 				}
 			}
 		} else {
@@ -1468,6 +1556,7 @@ func (h *SharedSessionHub) applyCommandLocked(entry *sessionEntry, username stri
 		}
 		idx := *req.Index
 		sess.Queue = append(sess.Queue[:idx], sess.Queue[idx+1:]...)
+		pruneTrackOwnersLocked(entry)
 		if len(sess.Queue) == 0 {
 			sess.CurrentIndex = 0
 			sess.Playing = false
@@ -1517,6 +1606,7 @@ func (h *SharedSessionHub) applyCommandLocked(entry *sessionEntry, username stri
 
 	case "clearQueue":
 		sess.Queue = make([]string, 0)
+		pruneTrackOwnersLocked(entry)
 		sess.CurrentIndex = 0
 		sess.Playing = false
 		sess.PositionMs = 0
@@ -1527,12 +1617,27 @@ func (h *SharedSessionHub) applyCommandLocked(entry *sessionEntry, username stri
 		if req.Shuffle == nil {
 			return SharedSession{}, nowMs, fmt.Errorf("%w: shuffle is required", errSessionBadRequest)
 		}
+		if len(req.TrackIDs) > 0 {
+			queue := filterNonEmptyTrackIDs(req.TrackIDs)
+			if len(queue) > 0 {
+				existing := make(map[string]struct{}, len(sess.Queue))
+				for _, tid := range sess.Queue {
+					existing[tid] = struct{}{}
+				}
+				for _, tid := range queue {
+					if _, ok := existing[tid]; !ok {
+						return SharedSession{}, nowMs, fmt.Errorf("%w: setShuffle cannot introduce tracks not already in the queue", errSessionForbidden)
+					}
+				}
+			}
+		}
 		sess.snapshotPosition(nowMs)
 		sess.Shuffle = *req.Shuffle
 		if len(req.TrackIDs) > 0 {
 			queue := filterNonEmptyTrackIDs(req.TrackIDs)
 			if len(queue) > 0 {
 				sess.Queue = queue
+				pruneTrackOwnersLocked(entry)
 				if req.CurrentIndex != nil {
 					idx := *req.CurrentIndex
 					if idx < 0 {
@@ -1696,6 +1801,9 @@ func (h *SharedSessionHub) Subscribe(sessionID, username, deviceID string) (Shar
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	nowMs := h.nowMs()
+	if h.closed {
+		return SharedSession{}, nil, nil, nowMs, errSessionNotFound
+	}
 	h.reapLocked(nowMs)
 
 	entry := h.sessions[sessionID]
@@ -1707,14 +1815,17 @@ func (h *SharedSessionHub) Subscribe(sessionID, username, deviceID string) (Shar
 		return SharedSession{}, nil, nil, nowMs, errSessionForbidden
 	}
 
+	boundDeviceID := ""
 	if deviceID != "" {
-		if idx := sess.deviceIndex(deviceID); idx >= 0 && sess.Devices[idx].Username == username {
+		if idx := sess.deviceIndex(deviceID); idx >= 0 && !sess.Devices[idx].IsGuest && sess.Devices[idx].Username == username {
 			sess.Devices[idx].LastSeenMs = nowMs
+			boundDeviceID = deviceID
 		}
 	}
 
 	sub := &sessionSubscriber{
-		deviceID: deviceID,
+		username: username,
+		deviceID: boundDeviceID,
 		ch:       make(chan SharedSession, 16),
 	}
 	entry.subscribers[sub] = struct{}{}
@@ -1742,7 +1853,7 @@ func (h *SharedSessionHub) TouchDevice(sessionID, username, deviceID string) int
 		return nowMs
 	}
 	if entry := h.sessions[sessionID]; entry != nil {
-		if idx := entry.session.deviceIndex(deviceID); idx >= 0 && entry.session.Devices[idx].Username == username {
+		if idx := entry.session.deviceIndex(deviceID); idx >= 0 && !entry.session.Devices[idx].IsGuest && entry.session.Devices[idx].Username == username {
 			entry.session.Devices[idx].LastSeenMs = nowMs
 		}
 	}
@@ -1763,7 +1874,7 @@ func (h *SharedSessionHub) verifyGuestEntryLocked(sessionID, code string) (*sess
 		return nil, errSessionNotFound
 	}
 	sess := entry.session
-	if !sess.AllowOthers || !constantTimeEqual(sess.JoinCode, code) {
+	if sess.IsFederated || !sess.AllowOthers || !constantTimeEqual(sess.JoinCode, code) {
 		return nil, errSessionForbidden
 	}
 	return entry, nil
@@ -1974,16 +2085,17 @@ func (h *SharedSessionHub) LeaveGuest(req GuestLeaveRequest) (*SharedSession, bo
 	}
 
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	nowMs := h.nowMs()
 	h.reapLocked(nowMs)
 
 	entry, err := h.verifyGuestEntryLocked(sessionID, code)
 	if err != nil {
+		h.mu.Unlock()
 		return nil, false, nowMs, err
 	}
 	idx, err := h.verifyGuestDeviceLocked(entry, deviceID, req.GuestToken)
 	if err != nil {
+		h.mu.Unlock()
 		return nil, false, nowMs, err
 	}
 
@@ -1991,8 +2103,23 @@ func (h *SharedSessionHub) LeaveGuest(req GuestLeaveRequest) (*SharedSession, bo
 	sess.Devices = append(sess.Devices[:idx], sess.Devices[idx+1:]...)
 	delete(entry.guestTokens, deviceID)
 	if len(sess.Devices) == 0 {
+		deletedCallback := h.onSessionDeleted
 		h.deleteSessionLocked(sessionID, entry)
+		h.mu.Unlock()
+		if deletedCallback != nil {
+			deletedCallback(sessionID)
+		}
 		return nil, true, nowMs, nil
+	}
+
+	for sub := range entry.subscribers {
+		if sub.deviceID == deviceID {
+			if !sub.closed {
+				sub.closed = true
+				close(sub.ch)
+			}
+			delete(entry.subscribers, sub)
+		}
 	}
 
 	sess.LastCommandDeviceID = ""
@@ -2000,6 +2127,7 @@ func (h *SharedSessionHub) LeaveGuest(req GuestLeaveRequest) (*SharedSession, bo
 	sess.UpdatedAtMs = nowMs
 	h.broadcastLocked(entry)
 	snap := sess.clone()
+	h.mu.Unlock()
 	return &snap, false, nowMs, nil
 }
 
@@ -2015,6 +2143,9 @@ func (h *SharedSessionHub) SubscribeGuest(sessionID, deviceID, code, guestToken 
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	nowMs := h.nowMs()
+	if h.closed {
+		return SharedSession{}, nil, nil, nowMs, errSessionNotFound
+	}
 	h.reapLocked(nowMs)
 
 	entry, err := h.verifyGuestEntryLocked(sessionID, code)
@@ -2074,7 +2205,7 @@ func (h *SharedSessionHub) GetGuestState(sessionID, deviceID, code, guestToken s
 		return SharedSession{}, nowMs, errSessionNotFound
 	}
 	sess := entry.session
-	if !sess.AllowOthers {
+	if sess.IsFederated || !sess.AllowOthers {
 		return SharedSession{}, nowMs, errSessionForbidden
 	}
 	if code != "" && !constantTimeEqual(sess.JoinCode, code) {
@@ -2150,11 +2281,12 @@ func (h *SharedSessionHub) RecordTrackOwners(sessionID string, owners map[string
 			entry.trackOwners[tid] = uname
 		}
 	}
+	pruneTrackOwnersLocked(entry)
 }
 
 // FindSessionTrackOwner checks whether requesterUsername is a member of any active
 // non-federated shared session whose queue currently contains trackID.
-// If so, it returns the username that owns/contributed that track (falling back to the session owner).
+// If so, it returns the username that owns/contributed that track.
 func (h *SharedSessionHub) FindSessionTrackOwner(requesterUsername, trackID string) (string, bool) {
 	requesterUsername = strings.TrimSpace(requesterUsername)
 	trackID = strings.TrimSpace(trackID)
@@ -2176,10 +2308,10 @@ func (h *SharedSessionHub) FindSessionTrackOwner(requesterUsername, trackID stri
 				if owner := entry.trackOwners[trackID]; owner != "" {
 					return owner, true
 				}
-				if entry.session.OwnerUsername != "" {
+				if entry.trackOwners == nil && entry.session.OwnerUsername != "" {
 					return entry.session.OwnerUsername, true
 				}
-				return "", false
+				break
 			}
 		}
 	}
@@ -2246,7 +2378,13 @@ func (h *SharedSessionHub) ValidateGuestTrackAccess(sessionID, code, trackID str
 			if owner := entry.trackOwners[trackID]; owner != "" {
 				return owner, nowMs, nil
 			}
-			return entry.session.OwnerUsername, nowMs, nil
+			if sid, _, ok := parseFederatedTrackID(trackID); ok && sid == sessionID {
+				return "", nowMs, nil
+			}
+			if entry.trackOwners == nil && entry.session.OwnerUsername != "" {
+				return entry.session.OwnerUsername, nowMs, nil
+			}
+			return "", nowMs, errSessionForbidden
 		}
 	}
 	return "", nowMs, errSessionForbidden

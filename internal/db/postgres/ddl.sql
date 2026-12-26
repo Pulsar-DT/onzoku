@@ -14,8 +14,11 @@ CREATE TABLE IF NOT EXISTS library (
     created_at timestamptz default current_timestamp not null,
     updated_at timestamptz default current_timestamp not null
 );
-INSERT INTO library(id, name, path) VALUES (1, 'Music Library', '/music') ON CONFLICT DO NOTHING;
-SELECT setval(pg_get_serial_sequence('library', 'id'), GREATEST((SELECT MAX(id) FROM library), 1));
+INSERT INTO library(id, name, path)
+SELECT 1, 'Music Library', '/music'
+WHERE NOT EXISTS (SELECT 1 FROM library)
+ON CONFLICT DO NOTHING;
+SELECT setval(pg_get_serial_sequence('library', 'id'), GREATEST((SELECT COALESCE(MAX(id), 1) FROM library), 1));
 CREATE TABLE IF NOT EXISTS folder (
     id varchar not null primary key,
     library_id bigint not null references library(id) on delete cascade,
@@ -42,12 +45,27 @@ CREATE TABLE IF NOT EXISTS artist (
     sort_artist_name varchar DEFAULT '' not null,
     mbz_artist_id varchar DEFAULT '' not null,
     disambiguation varchar DEFAULT '' not null,
-    missing bigint DEFAULT 0 not null,
+    missing boolean DEFAULT FALSE not null,
     similar_artists jsonb DEFAULT '[]' not null,
     external_info_updated_at timestamptz,
     created_at timestamptz,
     updated_at timestamptz
 );
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1
+        FROM information_schema.columns
+        WHERE table_schema = current_schema()
+          AND table_name = 'artist'
+          AND column_name = 'missing'
+          AND data_type <> 'boolean'
+    ) THEN
+        ALTER TABLE artist ALTER COLUMN missing DROP DEFAULT;
+        ALTER TABLE artist ALTER COLUMN missing TYPE boolean USING (missing <> 0);
+        ALTER TABLE artist ALTER COLUMN missing SET DEFAULT FALSE;
+    END IF;
+END $$;
 CREATE INDEX IF NOT EXISTS idx_artist_name on artist (name);
 CREATE INDEX IF NOT EXISTS idx_artist_sort on artist(lower(coalesce(nullif(sort_artist_name,''), order_artist_name)));
 CREATE INDEX IF NOT EXISTS idx_artist_mbz on artist (mbz_artist_id);
@@ -346,6 +364,7 @@ CREATE TABLE IF NOT EXISTS search_index (
     constraint search_index_pk unique (item_id, item_type)
 );
 CREATE INDEX IF NOT EXISTS idx_search_tv ON search_index USING gin (tv);
+CREATE INDEX IF NOT EXISTS idx_search_item_type ON search_index (item_type);
 
 CREATE OR REPLACE FUNCTION fts_sync_artist() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
@@ -690,3 +709,7 @@ CREATE TABLE IF NOT EXISTS media_chapters (
 );
 CREATE INDEX IF NOT EXISTS idx_media_chapters_media
     ON media_chapters(media_file_id);
+
+-- 029 composite index for per-user per-track scrobble history queries
+CREATE INDEX IF NOT EXISTS idx_scrobbles_user_track_time
+    ON scrobbles(user_id, media_file_id, submission_time DESC);

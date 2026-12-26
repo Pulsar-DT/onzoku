@@ -86,6 +86,11 @@ var (
 	authFailWindow = 60 * time.Second
 )
 
+const (
+	authRateLimiterMaxEntries      = 16384
+	authRateLimiterCleanupInterval = 5 * time.Second
+)
+
 type authFailKey struct {
 	srv *Server
 	ip  string
@@ -97,12 +102,15 @@ type authFailEntry struct {
 }
 
 type authRateLimiter struct {
-	mu      sync.Mutex
-	entries map[authFailKey]authFailEntry
+	mu          sync.Mutex
+	entries     map[authFailKey]authFailEntry
+	lastCleanup time.Time
+	maxEntries  int
 }
 
 var authLimiter = &authRateLimiter{
-	entries: make(map[authFailKey]authFailEntry),
+	entries:    make(map[authFailKey]authFailEntry),
+	maxEntries: authRateLimiterMaxEntries,
 }
 
 func (s *Server) trustedProxyPrefixes() []netip.Prefix {
@@ -290,18 +298,47 @@ func (l *authRateLimiter) allow(key authFailKey, now time.Time) bool {
 	return e.failures < authFailLimit
 }
 
+func (l *authRateLimiter) cleanupExpiredLocked(now time.Time) {
+	for k, e := range l.entries {
+		if now.Sub(e.windowStart) >= authFailWindow {
+			delete(l.entries, k)
+		}
+	}
+	l.lastCleanup = now
+}
+
+func (l *authRateLimiter) evictSomeLocked() {
+	const targetEvict = 64
+	evicted := 0
+	for k := range l.entries {
+		delete(l.entries, k)
+		evicted++
+		if evicted >= targetEvict {
+			return
+		}
+	}
+}
+
 func (l *authRateLimiter) recordFailure(key authFailKey, now time.Time) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if len(l.entries) > 1024 {
-		for k, e := range l.entries {
-			if now.Sub(e.windowStart) >= authFailWindow {
-				delete(l.entries, k)
-			}
-		}
+	if len(l.entries) > 1024 && (l.lastCleanup.IsZero() || now.Sub(l.lastCleanup) >= authRateLimiterCleanupInterval) {
+		l.cleanupExpiredLocked(now)
 	}
 	e, ok := l.entries[key]
 	if !ok || now.Sub(e.windowStart) >= authFailWindow {
+		limit := l.maxEntries
+		if limit <= 0 {
+			limit = authRateLimiterMaxEntries
+		}
+		if !ok && len(l.entries) >= limit {
+			if l.lastCleanup.IsZero() || now.Sub(l.lastCleanup) >= authRateLimiterCleanupInterval {
+				l.cleanupExpiredLocked(now)
+			}
+			if len(l.entries) >= limit {
+				l.evictSomeLocked()
+			}
+		}
 		l.entries[key] = authFailEntry{failures: 1, windowStart: now}
 		return
 	}
@@ -510,6 +547,166 @@ func (s *Server) authenticateProxyUser(ctx context.Context, r *http.Request) (*d
 	return newUser, nil
 }
 
+func (s *Server) respondForbiddenCSRF(w http.ResponseWriter, r *http.Request) {
+	s.applyCORSOrigin(w, r)
+
+	subResp := *subsonic.NewResponse(&types.Error{
+		Code:    subsonic.ErrForbidden,
+		Message: "Cross-site state-changing request forbidden",
+		HelpURL: subsonic.HelpURL,
+	})
+	errResp := types.Response{
+		SubsonicResponse: subResp,
+	}
+	params := subsonic.ParamsFromContext(r.Context())
+	format := "xml"
+	if params != nil && params.Format != "" {
+		format = params.Format
+	} else if f := r.URL.Query().Get("f"); f == "json" || f == "jsonp" {
+		format = f
+	}
+	switch format {
+	case "json":
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusForbidden)
+		_ = json.NewEncoder(w).Encode(&errResp)
+	case "jsonp":
+		callback := r.Form.Get("callback")
+		if callback == "" {
+			callback = r.URL.Query().Get("callback")
+		}
+		if callback == "" {
+			callback = "callback"
+		}
+		if !validJSONPCallback.MatchString(callback) {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusForbidden)
+			_ = json.NewEncoder(w).Encode(&errResp)
+			return
+		}
+		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+		w.WriteHeader(http.StatusForbidden)
+		jsonBytes, _ := json.Marshal(errResp)
+		_, _ = fmt.Fprintf(w, "%s(%s);", callback, jsonBytes)
+	default:
+		w.Header().Set("Content-Type", "text/xml; charset=utf-8")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(xml.Header))
+		_ = xml.NewEncoder(w).EncodeElement(&subResp, xml.StartElement{Name: xml.Name{Local: "subsonic-response"}})
+	}
+}
+
+func isMutatingActionParam(action string) bool {
+	switch strings.ToLower(strings.TrimSpace(action)) {
+	case "create", "update", "delete", "test", "revoke", "add", "remove",
+		"trigger", "force", "pause", "forcerescan", "share", "unshare",
+		"start", "stop", "skip", "set", "clear", "shuffle", "setgain",
+		"enable", "disable", "reset", "save", "import", "apply", "attach",
+		"install", "uninstall", "analyze", "approve", "cancel", "link",
+		"unlink", "sync", "refetch":
+		return true
+	}
+	return false
+}
+
+func isStateChangingRequest(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
+		return true
+	}
+	action := r.URL.Query().Get("action")
+	if action == "" && r.Form != nil {
+		action = r.Form.Get("action")
+	}
+	if isMutatingActionParam(action) {
+		return true
+	}
+	p := strings.ToLower(strings.TrimSuffix(r.URL.Path, ".view"))
+	switch {
+	case strings.HasPrefix(p, "/rest/create"),
+		strings.HasPrefix(p, "/rest/update"),
+		strings.HasPrefix(p, "/rest/delete"),
+		strings.HasPrefix(p, "/rest/onzokuset"),
+		strings.HasPrefix(p, "/rest/onzokudelete"):
+		return true
+	}
+	switch p {
+	case "/rest/star", "/rest/unstar", "/rest/setrating", "/rest/scrobble",
+		"/rest/reportplayback", "/rest/saveplayqueue", "/rest/saveplayqueuebyindex",
+		"/rest/startscan", "/rest/changepassword", "/rest/addchatmessage",
+		"/rest/refreshpodcasts", "/rest/downloadpodcastepisode",
+		"/rest/setlyricproviders", "/rest/upload",
+		"/rest/onzokuwebhooktest", "/rest/onzokuimportscrobbles",
+		"/rest/onzokuadminbackup", "/rest/onzokutranscodeclear",
+		"/rest/onzoku/transcodeclear", "/rest/onzokulyricsprefetch",
+		"/rest/onzokuexplicittagger", "/rest/onzoku/explicit/tagger":
+		return true
+	}
+	for _, suffix := range []string{
+		"/save", "/refetch", "/install", "/uninstall", "/apply", "/skip",
+		"/delete", "/reidentify", "/attach", "/enqueue-library", "/analyze",
+		"/stop", "/create", "/join", "/leave", "/command", "/link", "/unlink",
+		"/sync", "/approve", "/invite", "/reset-link", "/qr/start", "/qr/cancel",
+		"/import.m3u8",
+	} {
+		if strings.HasSuffix(p, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) requestEffectiveHost(r *http.Request) string {
+	if s.isTrustedProxyRequest(r) {
+		if xfh := strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Host"), ",")[0]); xfh != "" {
+			return xfh
+		}
+	}
+	return strings.TrimSpace(r.Host)
+}
+
+func (s *Server) isCrossSiteProxyRequest(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); sfs != "" {
+		switch sfs {
+		case "same-origin", "same-site", "none":
+		default:
+			return true
+		}
+	}
+	effectiveHost := s.requestEffectiveHost(r)
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+		if strings.EqualFold(origin, "null") {
+			return true
+		}
+		u, err := url.Parse(origin)
+		if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+			return true
+		}
+		if effectiveHost == "" || !strings.EqualFold(u.Host, effectiveHost) {
+			return true
+		}
+		if s.requestIsHTTPS(r) && !strings.EqualFold(u.Scheme, "https") {
+			return true
+		}
+		return false
+	}
+	if referer := strings.TrimSpace(r.Header.Get("Referer")); referer != "" {
+		u, err := url.Parse(referer)
+		if err != nil || u.Host == "" {
+			return true
+		}
+		if effectiveHost == "" || !strings.EqualFold(u.Host, effectiveHost) {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Server) authenticated(requiredRole subsonic.Permission, next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
@@ -520,29 +717,26 @@ func (s *Server) authenticated(requiredRole subsonic.Permission, next http.Handl
 			return
 		}
 
-		maxBody := int64(1 << 20)
-		switch r.URL.Path {
-		case "/rest/upload", "/rest/upload.view":
-			uploadMB := s.config.UploadMaxUnpackedMB
-			if uploadMB < s.config.UploadMaxMB {
-				uploadMB = s.config.UploadMaxMB
+		isUploadPath := r.URL.Path == "/rest/upload" || r.URL.Path == "/rest/upload.view"
+		isMultipartUpload := isUploadPath && strings.HasPrefix(strings.ToLower(r.Header.Get("Content-Type")), "multipart/form-data")
+
+		if !isMultipartUpload && r.Body != nil {
+			maxBody := int64(1 << 20)
+			switch r.URL.Path {
+			case "/rest/onzokuSetCoverArt", "/rest/onzokuSetCoverArt.view", "/api/coverArt":
+				maxBody = 12 << 20
+			case "/rest/onzokuSetAvatar", "/rest/onzokuSetAvatar.view", "/api/avatar":
+				maxBody = 7 << 20
 			}
-			if uploadMB <= 0 {
-				uploadMB = 100
-			}
-			maxBody = int64(uploadMB+2) << 20
-		case "/rest/onzokuSetCoverArt", "/rest/onzokuSetCoverArt.view", "/api/coverArt":
-			maxBody = 12 << 20
-		case "/rest/onzokuSetAvatar", "/rest/onzokuSetAvatar.view", "/api/avatar":
-			maxBody = 7 << 20
-		}
-		if r.Body != nil {
 			r.Body = http.MaxBytesReader(w, r.Body, maxBody)
 		}
 
 		allowProxyAuth := s.config != nil && s.config.ProxyAuthEnabled && s.isTrustedProxyRequest(r)
 		params, err := subsonic.ParseParamsWithOptions(r, allowProxyAuth)
 		if err != nil {
+			if isUploadPath {
+				authLimiter.recordFailure(failKey, time.Now())
+			}
 			s.respond(w, r, subsonic.NewResponse(err))
 			return
 		}
@@ -602,7 +796,7 @@ func (s *Server) authenticated(requiredRole subsonic.Permission, next http.Handl
 		} else if params.Username == "" {
 			u, perr := s.authenticateProxyUser(ctx, r)
 			if perr != nil {
-				if perr.Code != subsonic.ErrMissingParameter {
+				if isUploadPath || perr.Code != subsonic.ErrMissingParameter {
 					authLimiter.recordFailure(failKey, time.Now())
 				}
 				s.respondError(w, r, perr)
@@ -644,6 +838,11 @@ func (s *Server) authenticated(requiredRole subsonic.Permission, next http.Handl
 			return
 		}
 
+		if proxyAuthenticated && isStateChangingRequest(r) && s.isCrossSiteProxyRequest(r) {
+			s.respondForbiddenCSRF(w, r)
+			return
+		}
+
 		folderIDs, dbErr := s.getUserLibraryAccessCached(ctx, user.ID)
 		if dbErr != nil {
 			s.log.Warn("auth: get user library access", "user", user.ID, "err", dbErr)
@@ -659,6 +858,20 @@ func (s *Server) authenticated(requiredRole subsonic.Permission, next http.Handl
 			}
 			s.respondError(w, r, subsonic.NewError(code))
 			return
+		}
+
+		if isMultipartUpload && r.Body != nil {
+			uploadMB := 0
+			if s.config != nil {
+				uploadMB = s.config.UploadMaxUnpackedMB
+				if uploadMB < s.config.UploadMaxMB {
+					uploadMB = s.config.UploadMaxMB
+				}
+			}
+			if uploadMB <= 0 {
+				uploadMB = 100
+			}
+			r.Body = http.MaxBytesReader(w, r.Body, int64(uploadMB+2)<<20)
 		}
 
 		s.maybeUpdateLastLogin(user.ID)

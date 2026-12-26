@@ -35,24 +35,40 @@ var (
 		netip.MustParsePrefix("127.0.0.0/8"),
 		netip.MustParsePrefix("169.254.0.0/16"),
 		netip.MustParsePrefix("172.16.0.0/12"),
+		netip.MustParsePrefix("192.0.0.0/24"),
+		netip.MustParsePrefix("192.0.2.0/24"),
 		netip.MustParsePrefix("192.168.0.0/16"),
+		netip.MustParsePrefix("198.18.0.0/15"),
+		netip.MustParsePrefix("198.51.100.0/24"),
+		netip.MustParsePrefix("203.0.113.0/24"),
+		netip.MustParsePrefix("224.0.0.0/4"),
+		netip.MustParsePrefix("240.0.0.0/4"),
 		netip.MustParsePrefix("::/128"),
 		netip.MustParsePrefix("::1/128"),
+		netip.MustParsePrefix("::/96"),
+		netip.MustParsePrefix("::ffff:0:0:0/96"),
+		netip.MustParsePrefix("64:ff9b::/96"),
+		netip.MustParsePrefix("64:ff9b:1::/48"),
+		netip.MustParsePrefix("100::/64"),
+		netip.MustParsePrefix("2001::/32"),
+		netip.MustParsePrefix("2001:db8::/32"),
+		netip.MustParsePrefix("2002::/16"),
 		netip.MustParsePrefix("fc00::/7"),
 		netip.MustParsePrefix("fe80::/10"),
+		netip.MustParsePrefix("fec0::/10"),
+		netip.MustParsePrefix("ff00::/8"),
 	}
 
 	feedHTTPClientOnce sync.Once
 	feedHTTPClient     *http.Client
 )
 
-func isPrivateOrBlockedIP(ip net.IP) bool {
-	addr, ok := netip.AddrFromSlice(ip)
-	if !ok {
+func isPrivateOrBlockedAddr(addr netip.Addr) bool {
+	if !addr.IsValid() {
 		return true
 	}
-	addr = addr.Unmap()
-	if addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() ||
+	addr = addr.WithZone("").Unmap()
+	if !addr.IsValid() || addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() ||
 		addr.IsLinkLocalMulticast() || addr.IsUnspecified() || addr.IsMulticast() {
 		return true
 	}
@@ -64,6 +80,14 @@ func isPrivateOrBlockedIP(ip net.IP) bool {
 	return false
 }
 
+func isPrivateOrBlockedIP(ip net.IP) bool {
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return true
+	}
+	return isPrivateOrBlockedAddr(addr)
+}
+
 func safeDialContext(dialer *net.Dialer) func(ctx context.Context, network, addr string) (net.Conn, error) {
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
 		if allowPrivateURLs {
@@ -73,11 +97,11 @@ func safeDialContext(dialer *net.Dialer) func(ctx context.Context, network, addr
 		if err != nil {
 			return nil, fmt.Errorf("ssrf: invalid address %q: %w", addr, err)
 		}
-		if ip := net.ParseIP(host); ip != nil {
-			if isPrivateOrBlockedIP(ip) {
-				return nil, fmt.Errorf("ssrf: blocked private/local IP %s", ip)
+		if ipAddr, err := netip.ParseAddr(host); err == nil {
+			if isPrivateOrBlockedAddr(ipAddr) {
+				return nil, fmt.Errorf("ssrf: blocked private/local IP %s", ipAddr)
 			}
-			return dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+			return dialer.DialContext(ctx, network, net.JoinHostPort(ipAddr.String(), port))
 		}
 		ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
 		if err != nil {
@@ -112,8 +136,8 @@ func safeCheckRedirect(req *http.Request, via []*http.Request) error {
 	}
 	if !allowPrivateURLs {
 		host := req.URL.Hostname()
-		if ip := net.ParseIP(host); ip != nil && isPrivateOrBlockedIP(ip) {
-			return fmt.Errorf("ssrf: blocked redirect to private IP %s", ip)
+		if ipAddr, err := netip.ParseAddr(host); err == nil && isPrivateOrBlockedAddr(ipAddr) {
+			return fmt.Errorf("ssrf: blocked redirect to private IP %s", ipAddr)
 		}
 	}
 	return nil
@@ -124,7 +148,8 @@ func newSafeHTTPClient(timeout, responseHeaderTimeout time.Duration) *http.Clien
 		Timeout:       timeout,
 		CheckRedirect: safeCheckRedirect,
 		Transport: &http.Transport{
-			Proxy:                 http.ProxyFromEnvironment,
+			// Proxy disabled so HTTP_PROXY/HTTPS_PROXY cannot bypass safeDialContext SSRF checks.
+			Proxy:                 nil,
 			DialContext:           safeDialContext(&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}),
 			ResponseHeaderTimeout: responseHeaderTimeout,
 			MaxIdleConns:          16,

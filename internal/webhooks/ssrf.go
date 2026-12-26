@@ -33,10 +33,18 @@ var ssrfBlockedPrefixes = func() []netip.Prefix {
 		"240.0.0.0/4",        // Reserved / broadcast
 		"::/128",             // Unspecified
 		"::1/128",            // IPv6 loopback
+		"::/96",              // IPv4-compatible IPv6 (deprecated RFC 4291)
+		"::ffff:0:0:0/96",    // IPv4-translated IPv6 (RFC 2765 SIIT)
+		"64:ff9b::/96",       // NAT64 well-known prefix (RFC 6052)
+		"64:ff9b:1::/48",     // NAT64 local-use prefix (RFC 8215)
+		"100::/64",           // Discard-only prefix (RFC 6666)
+		"2001::/32",          // Teredo tunneling (RFC 4380)
+		"2001:db8::/32",      // Documentation
+		"2002::/16",          // 6to4 tunneling (RFC 3056)
 		"fc00::/7",           // IPv6 unique local
 		"fe80::/10",          // IPv6 link-local
+		"fec0::/10",          // Deprecated IPv6 site-local (RFC 3879)
 		"ff00::/8",           // IPv6 multicast
-		"2001:db8::/32",      // Documentation
 	}
 	out := make([]netip.Prefix, 0, len(cidrs))
 	for _, c := range cidrs {
@@ -45,12 +53,11 @@ var ssrfBlockedPrefixes = func() []netip.Prefix {
 	return out
 }()
 
-func isBlockedIP(ip net.IP) bool {
-	addr, ok := netip.AddrFromSlice(ip)
-	if !ok {
+func isBlockedAddr(addr netip.Addr) bool {
+	if !addr.IsValid() {
 		return true
 	}
-	addr = addr.Unmap()
+	addr = addr.WithZone("").Unmap()
 	if !addr.IsValid() || addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() ||
 		addr.IsLinkLocalMulticast() || addr.IsMulticast() || addr.IsUnspecified() {
 		return true
@@ -61,6 +68,14 @@ func isBlockedIP(ip net.IP) bool {
 		}
 	}
 	return false
+}
+
+func isBlockedIP(ip net.IP) bool {
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return true
+	}
+	return isBlockedAddr(addr)
 }
 
 // ValidateURL validates a webhook URL syntactically and enforces SSRF restrictions
@@ -91,9 +106,9 @@ func ValidateURL(rawURL string, allowPrivate bool) error {
 		strings.HasSuffix(lowerHost, ".local") || strings.HasSuffix(lowerHost, ".internal") {
 		return fmt.Errorf("%w: host %q", ErrSSRFBlocked, host)
 	}
-	if ip := net.ParseIP(host); ip != nil {
-		if isBlockedIP(ip) {
-			return fmt.Errorf("%w: ip %s", ErrSSRFBlocked, ip.String())
+	if addr, err := netip.ParseAddr(host); err == nil {
+		if isBlockedAddr(addr) {
+			return fmt.Errorf("%w: ip %s", ErrSSRFBlocked, addr.String())
 		}
 	}
 	return nil

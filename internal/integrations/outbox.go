@@ -2,6 +2,7 @@ package integrations
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"time"
 
@@ -11,9 +12,10 @@ import (
 // Outbox worker: one goroutine, 10 s tick, sequential.
 
 const (
-	WorkerTick     = 10 * time.Second
-	WorkerClaimCap = 500
-	OutboxMaxBatch = 50
+	WorkerTick       = 10 * time.Second
+	WorkerClaimCap   = 500
+	OutboxMaxBatch   = 50
+	outboxAckTimeout = 5 * time.Second
 )
 
 // OutboxBackoff is the retry schedule (minutes) after failed attempts 1..OutboxMaxAttempts.
@@ -41,11 +43,12 @@ type TrackMeta struct {
 
 // OutboxWorker drives the scrobble_outbox table.
 type OutboxWorker struct {
-	repo     *db.IntegrationsRepo
-	listenBz *ListenBrainzClient
-	resolve  TrackResolver
-	log      *slog.Logger
-	tick     time.Duration
+	repo           *db.IntegrationsRepo
+	listenBz       *ListenBrainzClient
+	resolve        TrackResolver
+	log            *slog.Logger
+	tick           time.Duration
+	lbBackoffUntil time.Time
 }
 
 func NewOutboxWorker(repo *db.IntegrationsRepo, listenBz *ListenBrainzClient, resolve TrackResolver, log *slog.Logger) *OutboxWorker {
@@ -101,32 +104,58 @@ func (w *OutboxWorker) tickOnceAt(ctx context.Context, now time.Time) {
 	}
 
 	for _, k := range order {
-		w.flushGroup(ctx, k.userID, k.service, groups[k])
+		if k.service == db.OutboxServiceListenBrainz && now.Before(w.lbBackoffUntil) {
+			continue
+		}
+		w.flushGroup(ctx, now, k.userID, k.service, groups[k])
 	}
 }
 
-func (w *OutboxWorker) flushGroup(ctx context.Context, userID, service string, rows []db.OutboxRow) {
+func (w *OutboxWorker) flushGroup(ctx context.Context, now time.Time, userID, service string, rows []db.OutboxRow) {
 	for start := 0; start < len(rows); start += OutboxMaxBatch {
 		batch := rows[start:min(start+OutboxMaxBatch, len(rows))]
 		switch service {
 		case db.OutboxServiceListenBrainz:
-			w.flushListenBrainz(ctx, userID, batch)
+			if delay := w.flushListenBrainz(ctx, now, userID, batch); delay > 0 {
+				w.lbBackoffUntil = now.Add(delay)
+				return
+			}
 		default:
-			_ = w.repo.OutboxDone(ctx, idsOf(batch))
+			_ = w.markDone(ctx, idsOf(batch))
 		}
 	}
 }
 
-func (w *OutboxWorker) flushListenBrainz(ctx context.Context, userID string, batch []db.OutboxRow) {
+func (w *OutboxWorker) markDone(ctx context.Context, ids []int64) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	ackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), outboxAckTimeout)
+	defer cancel()
+	return w.repo.OutboxDone(ackCtx, ids)
+}
+
+func lbRateLimitDelay(err error) (time.Duration, bool) {
+	var rl *LBRateLimitError
+	if !errors.As(err, &rl) {
+		return 0, false
+	}
+	if rl.RetryAfter > 0 {
+		return rl.RetryAfter, true
+	}
+	return OutboxBackoff[0], true
+}
+
+func (w *OutboxWorker) flushListenBrainz(ctx context.Context, now time.Time, userID string, batch []db.OutboxRow) time.Duration {
 	link, err := w.repo.GetListenBrainzLink(ctx, userID)
 	if err != nil {
 		w.log.Warn("outbox: listenbrainz link", "err", err)
 		w.retry(ctx, batch)
-		return
+		return 0
 	}
 	if link == nil {
-		_ = w.repo.OutboxDone(ctx, idsOf(batch))
-		return
+		_ = w.markDone(ctx, idsOf(batch))
+		return 0
 	}
 
 	var listens []Listen
@@ -140,7 +169,7 @@ func (w *OutboxWorker) flushListenBrainz(ctx context.Context, userID string, bat
 		}
 		if !ok {
 			w.log.Info("outbox: listenbrainz track gone, dropping", "track", r.TrackID)
-			_ = w.repo.OutboxDone(ctx, idsOf([]db.OutboxRow{r}))
+			_ = w.markDone(ctx, idsOf([]db.OutboxRow{r}))
 			continue
 		}
 		switch r.Kind {
@@ -156,13 +185,17 @@ func (w *OutboxWorker) flushListenBrainz(ctx context.Context, userID string, bat
 				ISRC:          meta.ISRC,
 			}); err != nil {
 				w.log.Warn("outbox: listenbrainz nowplaying failed", "err", err, "attempts", r.Attempts+1)
+				if delay, limited := lbRateLimitDelay(err); limited {
+					w.retryAt(ctx, []db.OutboxRow{r}, now.Add(delay))
+					return delay
+				}
 				w.retry(ctx, []db.OutboxRow{r})
-			} else if err := w.repo.OutboxDone(ctx, idsOf([]db.OutboxRow{r})); err != nil {
+			} else if err := w.markDone(ctx, idsOf([]db.OutboxRow{r})); err != nil {
 				w.log.Warn("outbox: listenbrainz done", "err", err)
 			}
 		case db.OutboxKindLove, db.OutboxKindUnlove:
 			if meta.RecordingMBID == "" {
-				_ = w.repo.OutboxDone(ctx, idsOf([]db.OutboxRow{r}))
+				_ = w.markDone(ctx, idsOf([]db.OutboxRow{r}))
 				continue
 			}
 			score := 1
@@ -171,8 +204,12 @@ func (w *OutboxWorker) flushListenBrainz(ctx context.Context, userID string, bat
 			}
 			if err := w.listenBz.SubmitFeedback(ctx, link.Token, meta.RecordingMBID, score); err != nil {
 				w.log.Warn("outbox: listenbrainz feedback failed", "err", err, "attempts", r.Attempts+1)
+				if delay, limited := lbRateLimitDelay(err); limited {
+					w.retryAt(ctx, []db.OutboxRow{r}, now.Add(delay))
+					return delay
+				}
 				w.retry(ctx, []db.OutboxRow{r})
-			} else if err := w.repo.OutboxDone(ctx, idsOf([]db.OutboxRow{r})); err != nil {
+			} else if err := w.markDone(ctx, idsOf([]db.OutboxRow{r})); err != nil {
 				w.log.Warn("outbox: listenbrainz done", "err", err)
 			}
 		default:
@@ -191,15 +228,49 @@ func (w *OutboxWorker) flushListenBrainz(ctx context.Context, userID string, bat
 		}
 	}
 	if len(listens) == 0 {
-		return
+		return 0
 	}
 	if err := w.listenBz.SubmitListens(ctx, link.Token, listens); err != nil {
 		w.log.Warn("outbox: listenbrainz submit failed", "err", err, "count", len(rowsForListen))
+		if delay, limited := lbRateLimitDelay(err); limited {
+			w.retryAt(ctx, rowsForListen, now.Add(delay))
+			return delay
+		}
 		w.retry(ctx, rowsForListen)
+		return 0
+	}
+	if err := w.markDone(ctx, idsOf(rowsForListen)); err != nil {
+		w.log.Warn("outbox: listenbrainz done", "err", err)
+	}
+	return 0
+}
+
+func (w *OutboxWorker) retryAt(ctx context.Context, rows []db.OutboxRow, nextAttempt time.Time) {
+	if len(rows) == 0 {
 		return
 	}
-	if err := w.repo.OutboxDone(ctx, idsOf(rowsForListen)); err != nil {
-		w.log.Warn("outbox: listenbrainz done", "err", err)
+	var dropIDs []int64
+	var retryIDs []int64
+	for _, r := range rows {
+		if r.Attempts+1 >= db.OutboxMaxAttempts {
+			dropIDs = append(dropIDs, r.ID)
+			continue
+		}
+		retryIDs = append(retryIDs, r.ID)
+	}
+	if len(dropIDs) > 0 {
+		if err := w.markDone(ctx, dropIDs); err != nil {
+			w.log.Warn("outbox: drop", "err", err)
+		} else {
+			w.log.Info("outbox: dropped after max attempts", "count", len(dropIDs))
+		}
+	}
+	if len(retryIDs) > 0 {
+		ackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), outboxAckTimeout)
+		defer cancel()
+		if err := w.repo.OutboxRetry(ackCtx, retryIDs, nextAttempt); err != nil {
+			w.log.Warn("outbox: retry", "err", err)
+		}
 	}
 }
 

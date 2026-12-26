@@ -23,6 +23,43 @@ type DBExecutor interface {
 	PrepareContext(ctx context.Context, query string) (*sql.Stmt, error)
 }
 
+// txBeginner is implemented by *sql.DB and *rwExecutor so multi-statement
+// repository methods can open transactions on the write pool even when a
+// read/write split executor is active.
+type txBeginner interface {
+	BeginTx(ctx context.Context, opts *sql.TxOptions) (*sql.Tx, error)
+}
+
+// withTx runs fn inside a transaction when exec supports BeginTx and is not
+// already a *sql.Tx; otherwise it runs fn directly on exec.
+func withTx(ctx context.Context, exec DBExecutor, fn func(DBExecutor) error) error {
+	if _, isTx := exec.(*sql.Tx); isTx {
+		return fn(exec)
+	}
+	b, ok := exec.(txBeginner)
+	if !ok {
+		return fn(exec)
+	}
+	tx, err := b.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
+	if err := fn(tx); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	committed = true
+	return nil
+}
+
 var flexTimeFormats = []string{
 	"2006-01-02 15:04:05.999999999-07:00",
 	"2006-01-02T15:04:05.999999999-07:00",

@@ -3185,10 +3185,15 @@ def cmd_apply(payload: dict[str, Any]) -> dict[str, Any]:
     moved: list[dict[str, str]] = []
     cleanup_dirs: list[str] = []
 
+    raw_files = payload.get("files")
+    allowed_files = set(raw_files) if raw_files is not None else None
+
     for track in tracks:
         src_path = _str_or_empty(track.get("path", ""))
         if not src_path:
             raise ValueError("track entry missing source path")
+        if allowed_files is not None and src_path not in allowed_files:
+            raise ValueError(f"track path not in allowed queue files: {src_path}")
         if not os.path.isfile(src_path):
             raise FileNotFoundError(f"audio file not found: {src_path}")
 

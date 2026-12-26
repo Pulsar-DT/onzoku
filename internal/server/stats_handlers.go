@@ -95,7 +95,7 @@ func (s *Server) onzokuStatsHandler(w http.ResponseWriter, r *http.Request) {
 		limit = n
 	}
 
-	cacheKey := fmt.Sprintf("stats:%s:%s:%d", user.ID, rangeLabel, limit)
+	cacheKey := fmt.Sprintf("stats:%s:%d:%s:%d", user.ID, s.libAccessGen(), rangeLabel, limit)
 	scrobbleGen := s.store.Interactions.ScrobbleGen()
 	sinceMin := sinceMS / 60_000
 	if s.cache != nil {

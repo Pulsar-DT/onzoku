@@ -23,13 +23,13 @@ func (s *Server) getScrobblesHandler(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	user := subsonic.UserFromContext(ctx)
 
-	from, to, limit, err := parseScrobblesParams(r.Form.Get("from"), r.Form.Get("to"), r.Form.Get("limit"))
+	from, to, limit, offset, err := parseScrobblesParams(r.Form.Get("from"), r.Form.Get("to"), r.Form.Get("limit"), r.Form.Get("offset"))
 	if err != nil {
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 		return
 	}
 
-	rows, err := s.store.Integrations.GetScrobbles(ctx, user.ID, from, to, r.Form.Get("id"), limit)
+	rows, err := s.store.Integrations.GetScrobbles(ctx, user.ID, from, to, r.Form.Get("id"), limit, offset)
 	if err != nil {
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 		return
@@ -47,19 +47,19 @@ func (s *Server) getScrobblesHandler(w http.ResponseWriter, r *http.Request) {
 	s.respond(w, r, resp)
 }
 
-func parseScrobblesParams(fromS, toS, limitS string) (time.Time, time.Time, int, error) {
+func parseScrobblesParams(fromS, toS, limitS, offsetS string) (time.Time, time.Time, int, int, error) {
 	var from, to time.Time
 	if fromS != "" {
 		t, err := time.Parse(time.RFC3339, fromS)
 		if err != nil {
-			return time.Time{}, time.Time{}, 0, err
+			return time.Time{}, time.Time{}, 0, 0, err
 		}
 		from = t
 	}
 	if toS != "" {
 		t, err := time.Parse(time.RFC3339, toS)
 		if err != nil {
-			return time.Time{}, time.Time{}, 0, err
+			return time.Time{}, time.Time{}, 0, 0, err
 		}
 		to = t
 	}
@@ -76,7 +76,15 @@ func parseScrobblesParams(fromS, toS, limitS string) (time.Time, time.Time, int,
 	if limit > scrobblesMaxLimit {
 		limit = scrobblesMaxLimit
 	}
-	return from, to, limit, nil
+	offset := 0
+	if offsetS != "" {
+		n, err := strconv.Atoi(offsetS)
+		if err != nil || n < 0 {
+			return time.Time{}, time.Time{}, 0, 0, errors.New("invalid offset")
+		}
+		offset = n
+	}
+	return from, to, limit, offset, nil
 }
 
 func parseOptionalLibraryIDWithBody(r *http.Request) (int, error) {

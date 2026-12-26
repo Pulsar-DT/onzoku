@@ -104,33 +104,35 @@ func (r *TrackRepo) GetTrackChapters(ctx context.Context, mediaFileID string) ([
 
 // SetTrackChapters replaces all chapter entries for a media_file.
 func (r *TrackRepo) SetTrackChapters(ctx context.Context, mediaFileID string, chapters []MediaChapterModel) error {
-	if _, err := r.db.ExecContext(ctx, `DELETE FROM media_chapters WHERE media_file_id = ?`, mediaFileID); err != nil {
-		return fmt.Errorf("clear media_chapters: %w", err)
-	}
-	for i, c := range chapters {
-		idx := c.ChapterIndex
-		if idx < 0 {
-			idx = i
+	return withTx(ctx, r.db, func(exec DBExecutor) error {
+		if _, err := exec.ExecContext(ctx, `DELETE FROM media_chapters WHERE media_file_id = ?`, mediaFileID); err != nil {
+			return fmt.Errorf("clear media_chapters: %w", err)
 		}
-		src := strings.TrimSpace(c.Source)
-		if src == "" {
-			src = "embedded"
+		for i, c := range chapters {
+			idx := c.ChapterIndex
+			if idx < 0 {
+				idx = i
+			}
+			src := strings.TrimSpace(c.Source)
+			if src == "" {
+				src = "embedded"
+			}
+			if _, err := exec.ExecContext(ctx,
+				`INSERT INTO media_chapters (media_file_id, chapter_index, start_ms, end_ms, title, artist, source)
+				 VALUES (?, ?, ?, ?, ?, ?, ?)
+				 ON CONFLICT (media_file_id, chapter_index) DO UPDATE SET
+					start_ms = excluded.start_ms,
+					end_ms = excluded.end_ms,
+					title = excluded.title,
+					artist = excluded.artist,
+					source = excluded.source`,
+				mediaFileID, idx, c.StartMs, c.EndMs, c.Title, c.Artist, src,
+			); err != nil {
+				return fmt.Errorf("insert media_chapters: %w", err)
+			}
 		}
-		if _, err := r.db.ExecContext(ctx,
-			`INSERT INTO media_chapters (media_file_id, chapter_index, start_ms, end_ms, title, artist, source)
-			 VALUES (?, ?, ?, ?, ?, ?, ?)
-			 ON CONFLICT (media_file_id, chapter_index) DO UPDATE SET
-				start_ms = excluded.start_ms,
-				end_ms = excluded.end_ms,
-				title = excluded.title,
-				artist = excluded.artist,
-				source = excluded.source`,
-			mediaFileID, idx, c.StartMs, c.EndMs, c.Title, c.Artist, src,
-		); err != nil {
-			return fmt.Errorf("insert media_chapters: %w", err)
-		}
-	}
-	return nil
+		return nil
+	})
 }
 
 // DeleteTrackChapters removes all chapter entries for a media_file.

@@ -318,6 +318,13 @@ func (s *Server) getArtistsHandler(w http.ResponseWriter, r *http.Request) {
 	s.respond(w, r, resp)
 }
 
+func (s *Server) libAccessGen() uint64 {
+	if s.store == nil || s.store.Users == nil {
+		return 0
+	}
+	return s.store.Users.LibAccessGen()
+}
+
 func (s *Server) getArtistHandler(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	user := subsonic.UserFromContext(ctx)
@@ -327,7 +334,7 @@ func (s *Server) getArtistHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	cacheKey := fmt.Sprintf("artist:%s:%s", user.ID, id)
+	cacheKey := fmt.Sprintf("artist:%s:%d:%s", user.ID, s.libAccessGen(), id)
 	if cached, ok := s.cache.Metadata.Get(cacheKey); ok {
 		cp := *cached.(*types.ArtistWithAlbumsID3)
 		cp.ArtistImageURL = s.resolveArtistImageURLForRequest(r, cp.ArtistImageURL)
@@ -378,7 +385,7 @@ func (s *Server) getAlbumHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	cacheKey := fmt.Sprintf("album:%s:%s", user.ID, id)
+	cacheKey := fmt.Sprintf("album:%s:%d:%s", user.ID, s.libAccessGen(), id)
 	if cached, ok := s.cache.Metadata.Get(cacheKey); ok {
 		resp := subsonic.NewResponse(nil)
 		resp.Album = cached.(*types.AlbumID3WithSongs)
@@ -458,7 +465,7 @@ func (s *Server) getSongHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	cacheKey := fmt.Sprintf("track:%s:%s", user.ID, id)
+	cacheKey := fmt.Sprintf("track:%s:%d:%s", user.ID, s.libAccessGen(), id)
 	if cached, ok := s.cache.Metadata.Get(cacheKey); ok {
 		resp := subsonic.NewResponse(nil)
 		child := cached.(*types.Child)

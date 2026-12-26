@@ -53,7 +53,11 @@ type SmartPlaylistRules struct {
 	Groups     []SmartPlaylistRules     `json:"groups,omitempty"`
 }
 
-const maxSmartRuleDepth = 16
+const (
+	maxSmartRuleDepth      = 8
+	maxSmartRuleGroups     = 32
+	maxSmartRuleConditions = 64
+)
 
 // SmartPlaylistModel represents a row in the smart_playlists table.
 type SmartPlaylistModel struct {
@@ -87,9 +91,18 @@ var validSmartSortModes = map[string]string{
 	"duration_desc":   "t.duration DESC, t.id ASC",
 }
 
-func validateSmartRuleGroup(rules *SmartPlaylistRules, depth int) error {
+type smartRuleCounts struct {
+	groups     int
+	conditions int
+}
+
+func validateSmartRuleGroup(rules *SmartPlaylistRules, depth int, counts *smartRuleCounts) error {
 	if depth > maxSmartRuleDepth {
 		return fmt.Errorf("rule nesting depth exceeds %d", maxSmartRuleDepth)
+	}
+	counts.groups++
+	if counts.groups > maxSmartRuleGroups {
+		return fmt.Errorf("rule group count exceeds %d", maxSmartRuleGroups)
 	}
 	if rules.Match == "" {
 		rules.Match = "all"
@@ -100,13 +113,17 @@ func validateSmartRuleGroup(rules *SmartPlaylistRules, depth int) error {
 	if rules.Conditions == nil {
 		rules.Conditions = []SmartPlaylistCondition{}
 	}
+	counts.conditions += len(rules.Conditions)
+	if counts.conditions > maxSmartRuleConditions {
+		return fmt.Errorf("rule condition count exceeds %d", maxSmartRuleConditions)
+	}
 	for i, c := range rules.Conditions {
 		if _, _, err := buildSmartConditionSQL("", c, time.Now()); err != nil {
 			return fmt.Errorf("condition[%d]: %w", i, err)
 		}
 	}
 	for i := range rules.Groups {
-		if err := validateSmartRuleGroup(&rules.Groups[i], depth+1); err != nil {
+		if err := validateSmartRuleGroup(&rules.Groups[i], depth+1, counts); err != nil {
 			return fmt.Errorf("group[%d]: %w", i, err)
 		}
 	}
@@ -115,7 +132,7 @@ func validateSmartRuleGroup(rules *SmartPlaylistRules, depth int) error {
 
 // ValidateSmartPlaylist validates and normalizes rules, sortBy, and maxItems.
 func ValidateSmartPlaylist(rules *SmartPlaylistRules, sortBy string, maxItems int) (string, int, error) {
-	if err := validateSmartRuleGroup(rules, 0); err != nil {
+	if err := validateSmartRuleGroup(rules, 0, &smartRuleCounts{}); err != nil {
 		return "", 0, err
 	}
 	if sortBy == "" {
@@ -596,11 +613,11 @@ func buildSmartConditionSQL(userID string, c SmartPlaylistCondition, now time.Ti
 		if op == "isNot" {
 			wantIn = !wantIn
 		}
-		sub := `EXISTS (SELECT 1 FROM playlist_tracks pt JOIN playlist p ON p.id = pt.playlist_id WHERE pt.media_file_id = t.id AND pt.playlist_id = ? AND (p.public = TRUE OR p.owner_id = ?))`
+		sub := `EXISTS (SELECT 1 FROM playlist_tracks pt JOIN playlist p ON p.id = pt.playlist_id WHERE pt.media_file_id = t.id AND pt.playlist_id = ? AND (p.public = TRUE OR p.owner_id = ? OR EXISTS (SELECT 1 FROM playlist_allowed_user pau WHERE pau.playlist_id = p.id AND pau.user_id = ?)))`
 		if wantIn {
-			return sub, []any{val, userID}, nil
+			return sub, []any{val, userID, userID}, nil
 		}
-		return "NOT " + sub, []any{val, userID}, nil
+		return "NOT " + sub, []any{val, userID, userID}, nil
 	case "starred":
 		b, err := parseRuleBool(val)
 		if err != nil {

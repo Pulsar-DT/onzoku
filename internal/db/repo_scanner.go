@@ -71,17 +71,17 @@ const (
 		GROUP BY album_id, mbz_album_release_id
 		ORDER BY c DESC, mbz_album_release_id`
 	queryAlbumDiscSubtitles = `
-		SELECT album_id, disc_number, disc_subtitle, COUNT(*) AS c
+		SELECT album_id, disc_number, disc_subtitle
 		FROM media_file
 		WHERE album_id IS NOT NULL AND disc_subtitle != ''
 		GROUP BY album_id, disc_number, disc_subtitle
-		ORDER BY album_id, disc_number, c DESC, disc_subtitle ASC`
+		ORDER BY album_id, disc_number, COUNT(*) DESC, disc_subtitle ASC`
 	queryAlbumDiscSubtitlesForAlbum = `
-		SELECT album_id, disc_number, disc_subtitle, COUNT(*) AS c
+		SELECT album_id, disc_number, disc_subtitle
 		FROM media_file
 		WHERE album_id = ? AND disc_subtitle != ''
 		GROUP BY album_id, disc_number, disc_subtitle
-		ORDER BY disc_number, c DESC, disc_subtitle ASC`
+		ORDER BY disc_number, COUNT(*) DESC, disc_subtitle ASC`
 	queryAlbumDiscArt = `
 		SELECT album_id, disc_number, disc_art_path FROM media_file
 		WHERE album_id IS NOT NULL AND disc_art_path != ''
@@ -120,7 +120,10 @@ const (
 		GROUP BY mfa.artist_id, a.embed_art_path
 		ORDER BY c DESC, a.embed_art_path`
 	queryListAlbumIDs       = `SELECT id FROM album`
-	queryMediaEmbedArtPaths = `SELECT DISTINCT embed_art_path FROM media_file WHERE embed_art_path != ''`
+	queryMediaEmbedArtPaths = `
+		SELECT embed_art_path FROM media_file WHERE embed_art_path != ''
+		UNION
+		SELECT disc_art_path FROM media_file WHERE disc_art_path != ''`
 
 	queryLibraryArtistsForLibrary = `SELECT COUNT(DISTINCT artist_id) FROM media_file WHERE artist_id IS NOT NULL AND library_id = ?`
 	queryMediaStatsForLibrary     = `SELECT COUNT(*), COALESCE(SUM(size), 0), COALESCE(SUM(duration), 0) FROM media_file WHERE library_id = ?`
@@ -156,7 +159,7 @@ const (
 			id, name, full_text, biography, small_image_url, medium_image_url, large_image_url, external_url,
 			order_artist_name, sort_artist_name, mbz_artist_id, missing, similar_artists,
 			external_info_updated_at, created_at, updated_at
-		) VALUES (?, ?, '', '', '', '', '', '', ?, ?, '', 0, '[]', NULL, ?, ?)
+		) VALUES (?, ?, '', '', '', '', '', '', ?, ?, '', FALSE, '[]', NULL, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET sort_artist_name = excluded.sort_artist_name, updated_at = excluded.updated_at`
 
 	queryAlbumCreate = `
@@ -455,7 +458,7 @@ type ArtistRole struct {
 
 type ScannerRepo struct {
 	db   DBExecutor
-	base *sql.DB
+	base txBeginner
 
 	stmtInsertScanRow       *sql.Stmt
 	stmtScanRow             *sql.Stmt
@@ -564,7 +567,7 @@ type ScannerRepo struct {
 }
 
 func NewScannerRepo(db DBExecutor) (*ScannerRepo, error) {
-	base, _ := db.(*sql.DB)
+	base, _ := db.(txBeginner)
 	r := &ScannerRepo{db: db, base: base}
 	var err error
 
@@ -900,6 +903,7 @@ func (r *ScannerRepo) Copy(db DBExecutor) *ScannerRepo {
 		stmtDeleteAllScanFiles:           r.stmtDeleteAllScanFiles,
 		stmtScanFileUpsert:               r.stmtScanFileUpsert,
 		stmtScanFileSetMedia:             r.stmtScanFileSetMedia,
+		stmtScanFileMtime:                r.stmtScanFileMtime,
 		stmtLibraryFlag:                  r.stmtLibraryFlag,
 		stmtLibraryResetFlags:            r.stmtLibraryResetFlags,
 		stmtLibraryStatsSet:              r.stmtLibraryStatsSet,
@@ -1104,6 +1108,13 @@ func (r *ScannerRepo) InterruptScan(ctx context.Context, id int, now time.Time) 
 func (r *ScannerRepo) PauseScan(ctx context.Context, id int) error {
 	_, err := r.db.ExecContext(ctx,
 		`UPDATE scan SET status = 'paused', phase = 'paused' WHERE id = ? AND status = 'scanning'`, id)
+	return err
+}
+
+// ResumeScan transitions a 'paused' scan row back to 'scanning' in the 'walk' phase.
+func (r *ScannerRepo) ResumeScan(ctx context.Context, id int) error {
+	_, err := r.db.ExecContext(ctx,
+		`UPDATE scan SET status = 'scanning', phase = 'walk' WHERE id = ? AND status = 'paused'`, id)
 	return err
 }
 
@@ -1473,6 +1484,10 @@ func (r *ScannerRepo) UpsertTrack(ctx context.Context, t *TrackModel) error {
 	if !createdAt.Valid {
 		createdAt = sql.NullTime{Time: now, Valid: true}
 	}
+	lyrics := t.Lyrics
+	if len(lyrics) == 0 {
+		lyrics = []byte("[]")
+	}
 	_, err := stmt.ExecContext(ctx,
 		t.ID, t.LibraryID, t.FolderID, t.Path, t.EmbedArtPath, t.Size, t.Suffix, t.BirthTime,
 		t.Duration, t.BitRate, t.SampleRate, t.Channels, t.BitDepth, t.BPM,
@@ -1480,7 +1495,7 @@ func (r *ScannerRepo) UpsertTrack(ctx context.Context, t *TrackModel) error {
 		t.Title, t.Album, t.Artist, t.ArtistID, t.AlbumArtist, t.AlbumID, t.Genre, t.Year,
 		t.ReleaseDate, t.OriginalReleaseDate, t.Version, t.MBZReleaseGroupID, t.Label, t.ReleaseType,
 		t.GenresJSON, t.ArtistsJSON, t.AlbumArtistsJSON, t.ContributorsJSON, t.MoodsJSON, t.ISRCJSON,
-		t.TrackNumber, t.DiscNumber, t.OrderTitle, t.SortTitle, t.SortName, t.Lyrics, t.Comment,
+		t.TrackNumber, t.DiscNumber, t.OrderTitle, t.SortTitle, t.SortName, lyrics, t.Comment,
 		t.MusicBrainzRecordingID, t.MusicBrainzTrackID, t.MBZAlbumReleaseID, t.ExplicitStatus,
 		t.DisplayArtist, t.DisplayAlbumArtist, t.DisplayComposer,
 		t.GroupingsJSON, t.Work, t.MBZWorkID, t.MovementName, t.MovementNumber, t.MovementCount,
@@ -2132,10 +2147,8 @@ func (r *ScannerRepo) SetScanFileHash(ctx context.Context, path, hash string) er
 // DeleteScanFilesByPrefix removes a library's manifest rows (per-library force-rescan,).
 func (r *ScannerRepo) DeleteScanFilesByPrefix(ctx context.Context, prefix string) (int64, error) {
 	stmt := ResolveStmt(r.db, r.stmtScanFileDeleteByPrefix)
-	pat := strings.ReplaceAll(prefix, `\`, `\\`)
-	pat = strings.ReplaceAll(pat, `%`, `\%`)
-	pat = strings.ReplaceAll(pat, `_`, `\_`)
-	pat += `%`
+	p := strings.TrimRight(prefix, "/") + "/"
+	pat := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(p) + `%`
 	res, err := stmt.ExecContext(ctx, pat)
 	if err != nil {
 		return 0, err
@@ -2298,6 +2311,9 @@ func (r *ScannerRepo) GetLyrics(ctx context.Context, trackID string) ([]byte, er
 
 // SetLyrics replaces the stored lyrics JSON list for a track.
 func (r *ScannerRepo) SetLyrics(ctx context.Context, trackID string, lyrics []byte) error {
+	if len(lyrics) == 0 {
+		lyrics = []byte("[]")
+	}
 	stmt := ResolveStmt(r.db, r.stmtTrackSetLyrics)
 	_, err := stmt.ExecContext(ctx, string(lyrics), time.Now(), trackID)
 	return err

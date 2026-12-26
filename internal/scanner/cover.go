@@ -443,9 +443,10 @@ func (e *Engine) activeScanCount() int {
 }
 
 func (e *Engine) cleanupOrphans(ctx context.Context) {
-	// Skip global art garbage collection while another library scan is concurrently
-	// active so we never delete in-flight temp files or uncommitted embedded art.
-	if e.activeScanCount() > 1 {
+	// Skip global art garbage collection while another library scan or single-file
+	// ingest is concurrently active so we never delete in-flight temp files or
+	// uncommitted embedded art.
+	if e.activeScanCount() > 1 || e.ingestInFlight.Load() > 0 {
 		return
 	}
 	artDir := filepath.Join(e.dataDir, artDirName)

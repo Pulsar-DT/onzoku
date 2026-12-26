@@ -27,6 +27,7 @@ const (
 	helperFileName          = "tagger-helper.py"
 	venvDirName             = "tagger-venv"
 	defaultSystemVenvPython = "/opt/tagger-venv/bin/python"
+	maxIdentifyConcurrency  = 2
 )
 
 // Runner executes external commands (python3, pip, helper.py).
@@ -79,10 +80,12 @@ type Manager struct {
 	beetsVersion   string
 	versionChecked bool
 	closed         bool
+	applying       map[string]bool
 
-	ctx    context.Context
-	cancel context.CancelFunc
-	wg     sync.WaitGroup
+	ctx         context.Context
+	cancel      context.CancelFunc
+	wg          sync.WaitGroup
+	identifySem chan struct{}
 }
 
 // NewManager creates a Manager backed by dataDir and loads persisted config and queue state.
@@ -92,15 +95,17 @@ func NewManager(dataDir string, logger *slog.Logger, onRescan func(ctx context.C
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	m := &Manager{
-		dataDir:  dataDir,
-		logger:   logger,
-		onRescan: onRescan,
-		runner:   execRunner{dataDir: dataDir},
-		lookPath: exec.LookPath,
-		config:   DefaultConfig(),
-		queue:    make([]*QueueItem, 0),
-		ctx:      ctx,
-		cancel:   cancel,
+		dataDir:     dataDir,
+		logger:      logger,
+		onRescan:    onRescan,
+		runner:      execRunner{dataDir: dataDir},
+		lookPath:    exec.LookPath,
+		config:      DefaultConfig(),
+		queue:       make([]*QueueItem, 0),
+		applying:    make(map[string]bool),
+		ctx:         ctx,
+		cancel:      cancel,
+		identifySem: make(chan struct{}, maxIdentifyConcurrency),
 	}
 	m.loadState()
 	return m
@@ -582,9 +587,7 @@ func (m *Manager) enqueueUploadCluster(_ context.Context, libraryID int, sourceD
 			!cfg.ReviewAll &&
 			out.Candidates[0].Confidence >= cfg.AutoApplyThreshold*100.0
 
-		if !autoApply {
-			qItem.Status = QueueStatusPendingReview
-		}
+		qItem.Status = QueueStatusPendingReview
 		if err := m.saveQueueLocked(); err != nil {
 			m.logger.Error("failed to save tagger queue", "err", err)
 		}
@@ -870,15 +873,37 @@ func (m *Manager) Apply(ctx context.Context, req ApplyRequest) (*QueueItem, erro
 		return nil, errors.New("queueId is required")
 	}
 
-	m.mu.RLock()
+	m.mu.Lock()
 	qItem := m.findQueueItemLocked(req.QueueID)
 	if qItem == nil {
-		m.mu.RUnlock()
+		m.mu.Unlock()
 		return nil, fmt.Errorf("queue item %q not found", req.QueueID)
 	}
+	if qItem.Status == QueueStatusApplied {
+		m.mu.Unlock()
+		return nil, errors.New("queue item has already been applied")
+	}
+	if qItem.Status == QueueStatusIdentifying {
+		m.mu.Unlock()
+		return nil, errors.New("queue item is still being identified")
+	}
+	if m.applying == nil {
+		m.applying = make(map[string]bool)
+	}
+	if m.applying[qItem.ID] {
+		m.mu.Unlock()
+		return nil, errors.New("apply is already in progress for this queue item")
+	}
+	m.applying[qItem.ID] = true
 	itemSnap := cloneQueueItem(qItem)
 	cfg := m.config
-	m.mu.RUnlock()
+	m.mu.Unlock()
+
+	defer func() {
+		m.mu.Lock()
+		delete(m.applying, itemSnap.ID)
+		m.mu.Unlock()
+	}()
 
 	organize := cfg.OrganizeFiles
 	if req.OrganizeFiles != nil {
@@ -1095,6 +1120,24 @@ func (m *Manager) AttachCandidate(ctx context.Context, req AttachCandidateReques
 
 	var attached Candidate
 	if req.Candidate != nil && len(req.Candidate.Tracks) > 0 {
+		allowedFiles := make(map[string]struct{}, len(itemSnap.Files))
+		for _, f := range itemSnap.Files {
+			if f != "" {
+				allowedFiles[f] = struct{}{}
+			}
+		}
+		for _, tm := range req.Candidate.Tracks {
+			if tm.SourcePath != "" {
+				if _, ok := allowedFiles[tm.SourcePath]; !ok {
+					return nil, nil, fmt.Errorf("candidate track source path %q is not in queue item files", tm.SourcePath)
+				}
+			}
+			if tm.After.Path != "" {
+				if _, ok := allowedFiles[tm.After.Path]; !ok {
+					return nil, nil, fmt.Errorf("candidate track path %q is not in queue item files", tm.After.Path)
+				}
+			}
+		}
 		attached = cloneCandidate(*req.Candidate)
 		if strings.TrimSpace(attached.ID) == "" {
 			switch {
@@ -1215,6 +1258,15 @@ func (m *Manager) runSearch(ctx context.Context, in searchInput) (*searchOutput,
 }
 
 func (m *Manager) runIdentify(ctx context.Context, sourceDir string, files []string) (*identifyOutput, error) {
+	if m.identifySem != nil {
+		select {
+		case m.identifySem <- struct{}{}:
+			defer func() { <-m.identifySem }()
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+
 	helperPath, err := m.ensureHelperScript()
 	if err != nil {
 		return nil, err
@@ -1335,7 +1387,24 @@ func (m *Manager) loadState() {
 	if raw, err := os.ReadFile(queuePath); err == nil {
 		var items []*QueueItem
 		if err := json.Unmarshal(raw, &items); err == nil {
+			dirty := false
+			now := time.Now().UTC()
+			for _, item := range items {
+				if item != nil && item.Status == QueueStatusIdentifying {
+					item.Status = QueueStatusError
+					if item.Error == "" {
+						item.Error = "identification interrupted by server restart"
+					}
+					item.UpdatedAt = now
+					dirty = true
+				}
+			}
 			m.queue = items
+			if dirty {
+				if err := m.saveQueueLocked(); err != nil {
+					m.logger.Warn("failed to persist recovered tagger queue", "path", queuePath, "err", err)
+				}
+			}
 		} else {
 			m.logger.Warn("failed to parse tagger queue, starting empty", "path", queuePath, "err", err)
 		}
@@ -1402,6 +1471,13 @@ func probeBeetsVersion(ctx context.Context, runner Runner, venvPython string) (s
 }
 
 func buildApplyTracks(item QueueItem, req ApplyRequest) ([]TrackTags, string, error) {
+	allowedFiles := make(map[string]struct{}, len(item.Files))
+	for _, f := range item.Files {
+		if f != "" {
+			allowedFiles[f] = struct{}{}
+		}
+	}
+
 	var tracks []TrackTags
 	var coverURL string
 
@@ -1441,12 +1517,6 @@ func buildApplyTracks(item QueueItem, req ApplyRequest) ([]TrackTags, string, er
 	}
 
 	if len(req.Overrides) > 0 {
-		allowedFiles := make(map[string]struct{}, len(item.Files))
-		for _, f := range item.Files {
-			if f != "" {
-				allowedFiles[f] = struct{}{}
-			}
-		}
 		byPath := make(map[string]int, len(tracks))
 		for i, t := range tracks {
 			if t.Path != "" {
@@ -1478,6 +1548,15 @@ func buildApplyTracks(item QueueItem, req ApplyRequest) ([]TrackTags, string, er
 
 	if len(tracks) == 0 {
 		return nil, "", errors.New("no tracks available to apply")
+	}
+
+	for _, t := range tracks {
+		if t.Path == "" {
+			return nil, "", errors.New("track entry missing path")
+		}
+		if _, ok := allowedFiles[t.Path]; !ok {
+			return nil, "", fmt.Errorf("track path %q is not in queue item files", t.Path)
+		}
 	}
 
 	return tracks, coverURL, nil

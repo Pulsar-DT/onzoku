@@ -20,32 +20,45 @@ func NewRateLimiter(perSec float64) *RateLimiter {
 	return &RateLimiter{interval: time.Duration(float64(time.Second) / perSec)}
 }
 
+var defaultMusicBrainzLimiter = NewRateLimiter(1.0)
+
+// SharedMusicBrainzLimiter returns the process-wide default MusicBrainz rate limiter (1 req/s).
+func SharedMusicBrainzLimiter() *RateLimiter {
+	return defaultMusicBrainzLimiter
+}
+
 // Acquire waits for the next request slot, or ctx to be cancelled.
+// It never consumes a rate-limit slot if ctx is already cancelled or cancels while waiting.
 func (r *RateLimiter) Acquire(ctx context.Context) error {
 	if r == nil {
 		return nil
 	}
-	r.mu.Lock()
-	now := time.Now()
-	next := r.next
-	if next.Before(now) {
-		next = now
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	if r.interval > 0 {
-		r.next = next.Add(r.interval)
-	}
-	wait := next.Sub(now)
-	r.mu.Unlock()
-	if wait <= 0 {
-		return nil
-	}
-	timer := time.NewTimer(wait)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return nil
+	for {
+		r.mu.Lock()
+		now := time.Now()
+		if !r.next.After(now) {
+			if r.interval > 0 {
+				r.next = now.Add(r.interval)
+			}
+			r.mu.Unlock()
+			return nil
+		}
+		wait := r.next.Sub(now)
+		r.mu.Unlock()
+
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 	}
 }
 

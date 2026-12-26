@@ -14,6 +14,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -32,12 +33,15 @@ const (
 	federatedTrackPrefix         = "fed:"
 	federatedLookaheadCount      = 3  // currentIndex, currentIndex+1, currentIndex+2
 	federatedQueueLookaheadCount = 12 // wider window for lightweight metadata + cover art prefetch
-	federatedRequestTimeout      = 15 * time.Second
-	federatedLeaveTimeout        = 2 * time.Second
-	federatedDefaultCacheMB      = 500
-	federatedMaxResponseSize     = 4 << 20   // 4 MiB for JSON responses
-	federatedMaxCoverBytes       = 16 << 20  // 16 MiB per-cover download cap
+	federatedRequestTimeout             = 15 * time.Second
+	federatedTrackDownloadTimeout       = 5 * time.Minute
+	federatedLeaveTimeout               = 2 * time.Second
+	federatedDefaultCacheMB             = 500
+	federatedMaxResponseSize            = 4 << 20   // 4 MiB for JSON responses
+	federatedMaxCoverBytes              = 16 << 20  // 16 MiB per-cover download cap
 	federatedMaxTrackBytes              = 512 << 20 // 512 MiB per-track download cap
+	federatedMaxMetaEntries             = 2048
+	federatedMaxPeerSources             = 2048
 	federatedMinCoverSize               = 32
 	defaultFederatedAntiEntropyInterval = 30 * time.Second
 )
@@ -112,14 +116,88 @@ func validateFederatedURL(rawURL string, allowPrivate bool) (string, error) {
 		if isLocalhostName(host) {
 			return "", fmt.Errorf("%w: ssrf: blocked private/local host %q", errSessionForbidden, host)
 		}
-		if ip := net.ParseIP(host); ip != nil && isPrivateOrBlockedIP(ip) {
-			return "", fmt.Errorf("%w: ssrf: blocked private/local IP %s", errSessionForbidden, ip)
+		if ipAddr, err := netip.ParseAddr(host); err == nil && isPrivateOrBlockedAddr(ipAddr) {
+			return "", fmt.Errorf("%w: ssrf: blocked private/local IP %s", errSessionForbidden, ipAddr)
 		}
 	}
 	u.RawQuery = ""
 	u.Fragment = ""
 	u.Path = strings.TrimRight(u.Path, "/")
 	return strings.TrimRight(u.String(), "/"), nil
+}
+
+func effectiveURLPort(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	if p := u.Port(); p != "" {
+		return p
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return "443"
+	case "http":
+		return "80"
+	default:
+		return ""
+	}
+}
+
+func sameOriginURL(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return strings.EqualFold(a.Scheme, b.Scheme) &&
+		strings.EqualFold(a.Hostname(), b.Hostname()) &&
+		effectiveURLPort(a) == effectiveURLPort(b)
+}
+
+func pruneFederatedStringMapLocked[V any](m map[string]V, maxEntries int, queue []string) {
+	if len(m) <= maxEntries {
+		return
+	}
+	keep := make(map[string]struct{}, len(queue))
+	for _, tid := range queue {
+		keep[tid] = struct{}{}
+	}
+	for k := range m {
+		if len(m) <= maxEntries {
+			return
+		}
+		if _, ok := keep[k]; !ok {
+			delete(m, k)
+		}
+	}
+	for k := range m {
+		if len(m) <= maxEntries {
+			return
+		}
+		delete(m, k)
+	}
+}
+
+func pruneFederatedLyricsMapLocked(m map[federatedLyricsKey][]types.StructuredLyrics, maxEntries int, queue []string) {
+	if len(m) <= maxEntries {
+		return
+	}
+	keep := make(map[string]struct{}, len(queue))
+	for _, tid := range queue {
+		keep[tid] = struct{}{}
+	}
+	for k := range m {
+		if len(m) <= maxEntries {
+			return
+		}
+		if _, ok := keep[k.trackID]; !ok {
+			delete(m, k)
+		}
+	}
+	for k := range m {
+		if len(m) <= maxEntries {
+			return
+		}
+		delete(m, k)
+	}
 }
 
 // newFederatedHTTPClient creates an HTTP client with SSRF-safe DialContext and CheckRedirect.
@@ -139,11 +217,11 @@ func newFederatedHTTPClient(allowPrivate bool) *http.Client {
 		if isLocalhostName(host) {
 			return nil, fmt.Errorf("ssrf: blocked private/local host %q", host)
 		}
-		if ip := net.ParseIP(host); ip != nil {
-			if isPrivateOrBlockedIP(ip) {
-				return nil, fmt.Errorf("ssrf: blocked private/local IP %s", ip)
+		if ipAddr, err := netip.ParseAddr(host); err == nil {
+			if isPrivateOrBlockedAddr(ipAddr) {
+				return nil, fmt.Errorf("ssrf: blocked private/local IP %s", ipAddr)
 			}
-			return dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+			return dialer.DialContext(ctx, network, net.JoinHostPort(ipAddr.String(), port))
 		}
 		ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
 		if err != nil {
@@ -186,17 +264,26 @@ func newFederatedHTTPClient(allowPrivate bool) *http.Client {
 			if isLocalhostName(host) {
 				return fmt.Errorf("ssrf: blocked redirect to local host %q", host)
 			}
-			if ip := net.ParseIP(host); ip != nil && isPrivateOrBlockedIP(ip) {
-				return fmt.Errorf("ssrf: blocked redirect to private IP %s", ip)
+			if ipAddr, err := netip.ParseAddr(host); err == nil && isPrivateOrBlockedAddr(ipAddr) {
+				return fmt.Errorf("ssrf: blocked redirect to private IP %s", ipAddr)
 			}
 		}
+		if len(via) > 0 && via[0] != nil && !sameOriginURL(via[0].URL, req.URL) {
+			req.Header.Del("X-Onzoku-Session-Token")
+			req.Header.Del("Authorization")
+		}
 		return nil
+	}
+
+	var proxyFunc func(*http.Request) (*url.URL, error)
+	if allowPrivate {
+		proxyFunc = http.ProxyFromEnvironment
 	}
 
 	return &http.Client{
 		CheckRedirect: checkRedirect,
 		Transport: &http.Transport{
-			Proxy:                 http.ProxyFromEnvironment,
+			Proxy:                 proxyFunc,
 			DialContext:           dialContext,
 			ResponseHeaderTimeout: 15 * time.Second,
 			MaxIdleConns:          32,
@@ -226,6 +313,7 @@ type cachedCover struct {
 	path        string
 	contentType string
 	size        int64
+	lastAccess  time.Time
 }
 
 type inflightCoverFetch struct {
@@ -780,6 +868,7 @@ func (m *FederatedSessionManager) RegisterHostedPeerTrack(hostSessionID string, 
 		fs.peerSources = make(map[string]SessionTrackSource)
 	}
 	fs.peerSources[pk] = src
+	pruneFederatedStringMapLocked(fs.peerSources, federatedMaxPeerSources, fs.queue)
 	fs.mu.Unlock()
 
 	return formatFederatedTrackID(hostSessionID, pk), nil
@@ -1248,6 +1337,7 @@ func (m *FederatedSessionManager) prefetchLookahead(fs *federatedSession) {
 			fs.metaPrefetched[tid] = true
 			metaTargets = append(metaTargets, tid)
 		}
+		pruneFederatedStringMapLocked(fs.metaPrefetched, federatedMaxMetaEntries, fs.queue)
 	}
 	fs.mu.Unlock()
 
@@ -1345,11 +1435,13 @@ func (m *FederatedSessionManager) fetchTrackMetadata(ctx context.Context, fs *fe
 		fs.tracks = make(map[string]*types.Child)
 	}
 	fs.tracks[remoteTrackID] = &stored
+	pruneFederatedStringMapLocked(fs.tracks, federatedMaxMetaEntries, fs.queue)
 	if origCoverArt != "" {
 		if fs.remoteCoverIDs == nil {
 			fs.remoteCoverIDs = make(map[string]string)
 		}
 		fs.remoteCoverIDs[remoteTrackID] = origCoverArt
+		pruneFederatedStringMapLocked(fs.remoteCoverIDs, federatedMaxMetaEntries, fs.queue)
 	}
 	fs.mu.Unlock()
 
@@ -1384,6 +1476,7 @@ func (m *FederatedSessionManager) ensureCoverArtForSession(ctx context.Context, 
 	cacheKey := fmt.Sprintf("%s:%d", coverID, size)
 	var cachedPath, cachedCT string
 	if cc, ok := fs.covers[cacheKey]; ok {
+		cc.lastAccess = time.Now()
 		cachedPath = cc.path
 		cachedCT = cc.contentType
 	}
@@ -1485,6 +1578,7 @@ func (m *FederatedSessionManager) ensureCoverArtForSession(ctx context.Context, 
 		inf.data = data
 		inf.contentType = ct
 		inf.err = err
+		storedCover := false
 		if err == nil && len(data) > 0 && savedPath != "" && !fs.closed {
 			if fs.covers == nil {
 				fs.covers = make(map[string]*cachedCover)
@@ -1493,11 +1587,17 @@ func (m *FederatedSessionManager) ensureCoverArtForSession(ctx context.Context, 
 				path:        savedPath,
 				contentType: ct,
 				size:        int64(len(data)),
+				lastAccess:  time.Now(),
 			}
+			storedCover = true
 		}
 		delete(fs.coverInflight, cacheKey)
 		close(inf.done)
 		fs.mu.Unlock()
+
+		if storedCover {
+			m.evictCacheWithKeep(fs.localSessionID, "", cacheKey)
+		}
 	}()
 
 	select {
@@ -1665,6 +1765,7 @@ func (m *FederatedSessionManager) fetchTrackLyrics(ctx context.Context, fs *fede
 					fs.lyrics = make(map[federatedLyricsKey][]types.StructuredLyrics)
 				}
 				fs.lyrics[cacheKey] = resp.StructuredLyrics
+				pruneFederatedLyricsMapLocked(fs.lyrics, federatedMaxMetaEntries, fs.queue)
 			}
 		}
 		delete(fs.lyricsInflight, cacheKey)
@@ -1771,9 +1872,12 @@ func (m *FederatedSessionManager) maxTrackDownloadBytes() int64 {
 }
 
 func (m *FederatedSessionManager) downloadTrackFile(ctx context.Context, fs *federatedSession, remoteTrackID string) (*prefetchedFile, error) {
+	dlCtx, cancel := context.WithTimeout(ctx, federatedTrackDownloadTimeout)
+	defer cancel()
+
 	// Best-effort fetch metadata first so we know the file suffix for Content-Type/transcoding.
 	var metaSuffix string
-	if meta, err := m.fetchTrackMetadata(ctx, fs, remoteTrackID); err == nil && meta != nil {
+	if meta, err := m.fetchTrackMetadata(dlCtx, fs, remoteTrackID); err == nil && meta != nil {
 		metaSuffix = sanitizeSuffix(meta.Suffix)
 	}
 
@@ -1781,7 +1885,7 @@ func (m *FederatedSessionManager) downloadTrackFile(ctx context.Context, fs *fed
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
+	req, err := http.NewRequestWithContext(dlCtx, http.MethodGet, reqURL, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -1861,7 +1965,9 @@ func (m *FederatedSessionManager) downloadTrackFile(ctx context.Context, fs *fed
 
 type evictionCandidate struct {
 	fs            *federatedSession
+	isCover       bool
 	remoteTrackID string
+	coverKey      string
 	path          string
 	size          int64
 	alreadyPlayed bool
@@ -1870,6 +1976,10 @@ type evictionCandidate struct {
 }
 
 func (m *FederatedSessionManager) evictCacheIfNeeded(keepSessionID, keepTrackID string) {
+	m.evictCacheWithKeep(keepSessionID, keepTrackID, "")
+}
+
+func (m *FederatedSessionManager) evictCacheWithKeep(keepSessionID, keepTrackID, keepCoverKey string) {
 	m.mu.Lock()
 	maxCacheBytes := m.maxCacheBytes
 	sessions := make([]*federatedSession, 0, len(m.sessions))
@@ -1885,7 +1995,7 @@ func (m *FederatedSessionManager) evictCacheIfNeeded(keepSessionID, keepTrackID 
 		fs.mu.Lock()
 		for tid, pf := range fs.files {
 			total += pf.size
-			if fs.localSessionID == keepSessionID && tid == keepTrackID {
+			if fs.localSessionID == keepSessionID && keepTrackID != "" && tid == keepTrackID {
 				continue
 			}
 			alreadyPlayed := true
@@ -1910,6 +2020,22 @@ func (m *FederatedSessionManager) evictCacheIfNeeded(keepSessionID, keepTrackID 
 				lastAccess:    pf.lastAccess,
 			})
 		}
+		for ck, cc := range fs.covers {
+			total += cc.size
+			if fs.localSessionID == keepSessionID && keepCoverKey != "" && ck == keepCoverKey {
+				continue
+			}
+			candidates = append(candidates, evictionCandidate{
+				fs:            fs,
+				isCover:       true,
+				coverKey:      ck,
+				path:          cc.path,
+				size:          cc.size,
+				alreadyPlayed: true,
+				inLookahead:   false,
+				lastAccess:    cc.lastAccess,
+			})
+		}
 		fs.mu.Unlock()
 	}
 
@@ -1917,7 +2043,7 @@ func (m *FederatedSessionManager) evictCacheIfNeeded(keepSessionID, keepTrackID 
 		return
 	}
 
-	// Evict already-played tracks first, then non-lookahead tracks, then oldest lastAccess.
+	// Evict already-played tracks and cached covers first, then non-lookahead tracks, then oldest lastAccess.
 	sort.Slice(candidates, func(i, j int) bool {
 		if candidates[i].alreadyPlayed != candidates[j].alreadyPlayed {
 			return candidates[i].alreadyPlayed
@@ -1933,10 +2059,18 @@ func (m *FederatedSessionManager) evictCacheIfNeeded(keepSessionID, keepTrackID 
 			break
 		}
 		c.fs.mu.Lock()
-		if cur, ok := c.fs.files[c.remoteTrackID]; ok && cur.path == c.path {
-			delete(c.fs.files, c.remoteTrackID)
-			_ = os.Remove(c.path)
-			total -= c.size
+		if c.isCover {
+			if cur, ok := c.fs.covers[c.coverKey]; ok && cur.path == c.path {
+				delete(c.fs.covers, c.coverKey)
+				_ = os.Remove(c.path)
+				total -= c.size
+			}
+		} else {
+			if cur, ok := c.fs.files[c.remoteTrackID]; ok && cur.path == c.path {
+				delete(c.fs.files, c.remoteTrackID)
+				_ = os.Remove(c.path)
+				total -= c.size
+			}
 		}
 		c.fs.mu.Unlock()
 	}

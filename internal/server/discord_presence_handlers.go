@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/pulsar-dt/onzoku/internal/db"
@@ -335,11 +336,54 @@ func (s *Server) onSharedSessionUpdated(snap SharedSession) {
 	s.discordSyncMu.Unlock()
 }
 
+type discordTrackUpdate struct {
+	trackID string
+	posMS   int64
+	playing bool
+}
+
+type discordTrackCoalescer struct {
+	mu      sync.Mutex
+	closed  bool
+	pending map[string]discordTrackUpdate
+	running map[string]bool
+}
+
+var (
+	discordTrackCoalescersMu sync.Mutex
+	discordTrackCoalescers   = make(map[*Server]*discordTrackCoalescer)
+)
+
+func (s *Server) getDiscordTrackCoalescer(create bool) *discordTrackCoalescer {
+	discordTrackCoalescersMu.Lock()
+	defer discordTrackCoalescersMu.Unlock()
+	c, ok := discordTrackCoalescers[s]
+	if !ok && create {
+		c = &discordTrackCoalescer{
+			pending: make(map[string]discordTrackUpdate),
+			running: make(map[string]bool),
+		}
+		discordTrackCoalescers[s] = c
+	}
+	return c
+}
+
 func (s *Server) stopDiscordPresenceWorker() {
 	s.discordSyncMu.Lock()
 	s.discordSyncClosed = true
 	s.discordSyncPending = nil
 	s.discordSyncMu.Unlock()
+
+	discordTrackCoalescersMu.Lock()
+	c := discordTrackCoalescers[s]
+	delete(discordTrackCoalescers, s)
+	discordTrackCoalescersMu.Unlock()
+	if c != nil {
+		c.mu.Lock()
+		c.closed = true
+		c.pending = nil
+		c.mu.Unlock()
+	}
 }
 
 func (s *Server) runDiscordPresenceWorker(ctx context.Context) {
@@ -455,7 +499,7 @@ func (s *Server) syncDiscordPresenceForSession(ctx context.Context, snap SharedS
 }
 
 func (s *Server) notifyDiscordTrackPlaybackAsync(userID, trackID string, posMS int64, playing bool) {
-	if s.discordPresence == nil || s.store == nil {
+	if s.discordPresence == nil || s.store == nil || userID == "" {
 		return
 	}
 	if s.bgCtx != nil && s.bgCtx.Err() != nil {
@@ -465,13 +509,56 @@ func (s *Server) notifyDiscordTrackPlaybackAsync(userID, trackID string, posMS i
 	if parentCtx == nil {
 		parentCtx = context.Background()
 	}
+
+	c := s.getDiscordTrackCoalescer(true)
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
+	if c.pending == nil {
+		c.pending = make(map[string]discordTrackUpdate)
+	}
+	if c.running == nil {
+		c.running = make(map[string]bool)
+	}
+	c.pending[userID] = discordTrackUpdate{
+		trackID: trackID,
+		posMS:   posMS,
+		playing: playing,
+	}
+	if c.running[userID] {
+		c.mu.Unlock()
+		return
+	}
+	c.running[userID] = true
 	s.bgWG.Add(1)
-	go func(uid, tid string, pos int64, isPlaying bool) {
+	c.mu.Unlock()
+
+	go func(uid string) {
 		defer s.bgWG.Done()
-		bgCtx, cancel := context.WithTimeout(parentCtx, 5*time.Second)
-		defer cancel()
-		s.notifyDiscordTrackPlayback(bgCtx, uid, tid, pos, isPlaying)
-	}(userID, trackID, posMS, playing)
+		for {
+			c.mu.Lock()
+			if c.closed || parentCtx.Err() != nil {
+				delete(c.running, uid)
+				delete(c.pending, uid)
+				c.mu.Unlock()
+				return
+			}
+			upd, ok := c.pending[uid]
+			if !ok {
+				delete(c.running, uid)
+				c.mu.Unlock()
+				return
+			}
+			delete(c.pending, uid)
+			c.mu.Unlock()
+
+			bgCtx, cancel := context.WithTimeout(parentCtx, 5*time.Second)
+			s.notifyDiscordTrackPlayback(bgCtx, uid, upd.trackID, upd.posMS, upd.playing)
+			cancel()
+		}
+	}(userID)
 }
 
 func (s *Server) notifyDiscordTrackPlayback(ctx context.Context, userID, trackID string, posMS int64, playing bool) {
