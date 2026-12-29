@@ -578,11 +578,6 @@ func parseClusterDiscFolder(base string) (int, bool) {
 	return n, true
 }
 
-func isClusterDiscFolder(base string) bool {
-	_, ok := parseClusterDiscFolder(base)
-	return ok
-}
-
 func isRootOrGenericDir(cleanRoot, dir string) bool {
 	cleanDir := filepath.Clean(dir)
 	if cleanDir == "." || cleanDir == string(filepath.Separator) {

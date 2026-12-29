@@ -269,10 +269,6 @@ func selectDiverseSonicMixWithNovelty(
 	return selected
 }
 
-func buildSonicMix(cands []sonicCandidate, anchorArtistKey string, count int) []sonicCandidate {
-	return selectDiverseSonicMix(cands, anchorArtistKey, count, newFreshRand())
-}
-
 func (s *Server) localSonicSimilar(ctx context.Context, userID, anchorID string, count int) ([]sonicCandidate, bool) {
 	if s.store == nil || s.store.Sonic == nil {
 		return nil, false
