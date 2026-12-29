@@ -90,10 +90,15 @@ type TrackTags struct {
 	TrackTotal    int      `json:"trackTotal"`
 	Disc          int      `json:"disc"`
 	DiscTotal     int      `json:"discTotal"`
-	Duration      int      `json:"duration"`
-	Format        string   `json:"format,omitempty"`
-	MBRecordingID string   `json:"mbRecordingId,omitempty"`
-	MBReleaseID   string   `json:"mbReleaseId,omitempty"`
+	Duration         int      `json:"duration"`
+	Format           string   `json:"format,omitempty"`
+	MBRecordingID    string   `json:"mbRecordingId,omitempty"`
+	MBReleaseID      string   `json:"mbReleaseId,omitempty"`
+	MBReleaseGroupID string   `json:"mbReleaseGroupId,omitempty"`
+	ISRC             string   `json:"isrc,omitempty"`
+	Barcode          string   `json:"barcode,omitempty"`
+	CatalogNum       string   `json:"catalognum,omitempty"`
+	Label            string   `json:"label,omitempty"`
 }
 
 // TrackMatch pairs an audio file's existing tags with a candidate's proposed tags.

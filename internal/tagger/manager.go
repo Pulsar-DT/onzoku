@@ -986,7 +986,13 @@ func (m *Manager) Apply(ctx context.Context, req ApplyRequest) (*QueueItem, erro
 	m.mu.Unlock()
 
 	if rescanFn != nil {
-		rescanFn(ctx, libID)
+		baseCtx := m.ctx
+		if baseCtx == nil {
+			baseCtx = context.Background()
+		}
+		rescanCtx, cancel := context.WithTimeout(baseCtx, 5*time.Minute)
+		defer cancel()
+		rescanFn(rescanCtx, libID)
 	}
 
 	return &result, nil
@@ -1615,6 +1621,21 @@ func mergeTrackOverride(base, ov TrackTags) TrackTags {
 	}
 	if ov.MBReleaseID != "" {
 		out.MBReleaseID = ov.MBReleaseID
+	}
+	if ov.MBReleaseGroupID != "" {
+		out.MBReleaseGroupID = ov.MBReleaseGroupID
+	}
+	if ov.ISRC != "" {
+		out.ISRC = ov.ISRC
+	}
+	if ov.Barcode != "" {
+		out.Barcode = ov.Barcode
+	}
+	if ov.CatalogNum != "" {
+		out.CatalogNum = ov.CatalogNum
+	}
+	if ov.Label != "" {
+		out.Label = ov.Label
 	}
 	return out
 }

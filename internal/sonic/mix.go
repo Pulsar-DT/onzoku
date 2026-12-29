@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"math/rand/v2"
 	"sort"
 	"strings"
 	"time"
@@ -152,6 +153,8 @@ type MixQuery struct {
 	MaxPerArtist     int
 	UseDescriptors   bool
 	Feedback         FeedbackConfig
+	Seed             int64
+	Deterministic    bool
 }
 
 // MixHit is a ranked track returned by a multi-seed centroid sonic mix.
@@ -422,6 +425,30 @@ func ApplyFeedbackToMixHits(
 	return out
 }
 
+// ApplyNoveltyPenaltyToMixHits subtracts per-track novelty penalties (e.g. for
+// recently-served radio/mix tracks) from MixHit scores and re-sorts descending.
+func ApplyNoveltyPenaltyToMixHits(hits []MixHit, penalties map[string]float64) []MixHit {
+	if len(hits) == 0 || len(penalties) == 0 {
+		return hits
+	}
+	out := make([]MixHit, len(hits))
+	copy(out, hits)
+	for i := range out {
+		if out[i].rankScore == 0 && out[i].Score > 0 {
+			out[i].rankScore = out[i].Score
+		}
+		if p, ok := penalties[out[i].MediaFileID]; ok && p > 0 {
+			out[i].rankScore -= p
+			if out[i].rankScore < 0 {
+				out[i].rankScore = 0
+			}
+			out[i].Score = clampMix01(out[i].rankScore)
+		}
+	}
+	sortMixHits(out)
+	return out
+}
+
 func clampMix01(v float64) float64 {
 	if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
 		return 0
@@ -454,6 +481,28 @@ func SpaceMixHitsByArtist(
 	maxPerArtist int,
 	count int,
 ) []MixHit {
+	return SpaceMixHitsWithRNG(hits, artistByTrack, minSpacing, maxPerArtist, count, nil)
+}
+
+func effectiveMixRankScore(h MixHit) float64 {
+	if h.rankScore > 0 {
+		return h.rankScore
+	}
+	return h.Score
+}
+
+// SpaceMixHitsWithRNG reorders relevance-sorted MixHits to enforce artist
+// diversity spacing and an optional per-artist cap. When rng is non-nil, each
+// step applies mild temperature-scaled softmax sampling (quality floor 0.10,
+// T = 0.04) so repeated mixes stay fresh without promoting weak outliers.
+func SpaceMixHitsWithRNG(
+	hits []MixHit,
+	artistByTrack map[string]string,
+	minSpacing int,
+	maxPerArtist int,
+	count int,
+	rng *rand.Rand,
+) []MixHit {
 	if len(hits) == 0 || count <= 0 {
 		return nil
 	}
@@ -466,15 +515,21 @@ func SpaceMixHitsByArtist(
 		limit = len(hits)
 	}
 
+	const (
+		qualityFloor = 0.10
+		temperature  = 0.04
+	)
+
 	used := make([]bool, len(hits))
 	selected := make([]MixHit, 0, limit)
 	lastPos := make(map[string]int)
 	artistCounts := make(map[string]int)
+	eligible := make([]int, 0, len(hits))
 
 	for pos := 0; pos < limit; pos++ {
-		bestIdx := -1
+		eligible = eligible[:0]
 
-		// Pass 1: highest-ranked candidate satisfying both minSpacing and maxPerArtist.
+		// Pass 1: candidates satisfying both minSpacing and maxPerArtist.
 		for i, h := range hits {
 			if used[i] {
 				continue
@@ -493,14 +548,12 @@ func SpaceMixHitsByArtist(
 					}
 				}
 			}
-			bestIdx = i
-			break
+			eligible = append(eligible, i)
 		}
 
-		// Pass 2: if strict spacing cannot be satisfied, pick the unused candidate
-		// with the largest gap since that artist last appeared, breaking ties by rank,
-		// while still respecting maxPerArtist.
-		if bestIdx < 0 {
+		// Pass 2: if strict spacing cannot be satisfied, pick among unused candidates
+		// with the largest gap since that artist last appeared, while still respecting maxPerArtist.
+		if len(eligible) == 0 {
 			bestGap := -1
 			for i, h := range hits {
 				if used[i] {
@@ -521,14 +574,54 @@ func SpaceMixHitsByArtist(
 				}
 				if gap > bestGap {
 					bestGap = gap
-					bestIdx = i
+					eligible = eligible[:0]
+					eligible = append(eligible, i)
+				} else if gap == bestGap {
+					eligible = append(eligible, i)
 				}
 			}
 		}
 
-		if bestIdx < 0 {
+		if len(eligible) == 0 {
 			break
 		}
+
+		bestIdx := eligible[0]
+		if rng != nil && len(eligible) > 1 {
+			bestScore := effectiveMixRankScore(hits[eligible[0]])
+			for _, idx := range eligible[1:] {
+				if sc := effectiveMixRankScore(hits[idx]); sc > bestScore {
+					bestScore = sc
+				}
+			}
+			minAllowed := bestScore - qualityFloor
+			var sumW float64
+			weights := make([]float64, 0, len(eligible))
+			candIdxs := make([]int, 0, len(eligible))
+			for _, idx := range eligible {
+				sc := effectiveMixRankScore(hits[idx])
+				if sc < minAllowed {
+					continue
+				}
+				w := math.Exp((sc - bestScore) / temperature)
+				sumW += w
+				weights = append(weights, w)
+				candIdxs = append(candIdxs, idx)
+			}
+			if len(candIdxs) > 0 && sumW > 0 {
+				r := rng.Float64() * sumW
+				acc := 0.0
+				bestIdx = candIdxs[len(candIdxs)-1]
+				for k, w := range weights {
+					acc += w
+					if r <= acc {
+						bestIdx = candIdxs[k]
+						break
+					}
+				}
+			}
+		}
+
 		used[bestIdx] = true
 		chosen := hits[bestIdx]
 		selected = append(selected, chosen)
@@ -783,7 +876,7 @@ func FindMix(
 			zRow,
 			refVecs,
 			refIdxByValid,
-			resolved.Count*6,
+			resolved.Count*cslsShortlistMultiplier,
 			resolved.UseDescriptors,
 		)
 	}
@@ -792,7 +885,12 @@ func FindMix(
 	if len(hits) == 0 {
 		return nil, nil
 	}
-	return SpaceMixHitsByArtist(hits, artistByTrack, resolved.ArtistSpacing, resolved.MaxPerArtist, resolved.Count), nil
+	var rng *rand.Rand
+	if !resolved.Deterministic && resolved.Seed != 0 {
+		s := uint64(resolved.Seed)
+		rng = rand.New(rand.NewPCG(s, s^0x9e3779b97f4a7c15))
+	}
+	return SpaceMixHitsWithRNG(hits, artistByTrack, resolved.ArtistSpacing, resolved.MaxPerArtist, resolved.Count, rng), nil
 }
 
 // SimilarForSeeds runs a multi-seed centroid sonic mix (#X-16) against the cached
@@ -918,7 +1016,7 @@ func (c *CorpusCache) SimilarForSeeds(
 			dc.zRow,
 			dc.refVecs,
 			dc.refIdxByItem,
-			resolved.Count*6,
+			resolved.Count*cslsShortlistMultiplier,
 			resolved.UseDescriptors,
 		)
 	}
@@ -927,6 +1025,11 @@ func (c *CorpusCache) SimilarForSeeds(
 	if len(hits) == 0 {
 		return nil, len(matchingSeeds), nil
 	}
-	spaced := SpaceMixHitsByArtist(hits, artistByTrack, resolved.ArtistSpacing, resolved.MaxPerArtist, resolved.Count)
+	var rng *rand.Rand
+	if !resolved.Deterministic && resolved.Seed != 0 {
+		s := uint64(resolved.Seed)
+		rng = rand.New(rand.NewPCG(s, s^0x9e3779b97f4a7c15))
+	}
+	spaced := SpaceMixHitsWithRNG(hits, artistByTrack, resolved.ArtistSpacing, resolved.MaxPerArtist, resolved.Count, rng)
 	return spaced, len(matchingSeeds), nil
 }

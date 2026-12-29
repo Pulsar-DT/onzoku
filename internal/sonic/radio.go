@@ -591,9 +591,6 @@ func FilterAndRankRadio(
 			score = 0.55*score + 0.45*sim
 		}
 
-		if rng != nil {
-			score += rng.Float64() * 0.04
-		}
 		score = clamp01(score)
 
 		hits = append(hits, RadioHit{
@@ -615,7 +612,7 @@ func FilterAndRankRadio(
 		return hits[i].MediaFileID < hits[j].MediaFileID
 	})
 
-	spaced := SpaceRadioHitsByArtist(hits, artistByTrack, resolved.ArtistSpacing, resolved.MaxPerArtist, resolved.Count)
+	spaced := SpaceRadioHitsWithRNG(hits, artistByTrack, resolved.ArtistSpacing, resolved.MaxPerArtist, resolved.Count, rng)
 	return spaced, preset, nil
 }
 
@@ -629,6 +626,21 @@ func SpaceRadioHitsByArtist(
 	maxPerArtist int,
 	count int,
 ) []RadioHit {
+	return SpaceRadioHitsWithRNG(hits, artistByTrack, minSpacing, maxPerArtist, count, nil)
+}
+
+// SpaceRadioHitsWithRNG reorders relevance-sorted RadioHits to enforce artist
+// diversity spacing and an optional per-artist cap. When rng is non-nil, each
+// step samples among eligible candidates within a quality floor (bestScore - 0.14)
+// using temperature-scaled softmax (T = 0.055) for fresh, varied radio orderings.
+func SpaceRadioHitsWithRNG(
+	hits []RadioHit,
+	artistByTrack map[string]string,
+	minSpacing int,
+	maxPerArtist int,
+	count int,
+	rng *rand.Rand,
+) []RadioHit {
 	if len(hits) == 0 || count <= 0 {
 		return nil
 	}
@@ -641,15 +653,21 @@ func SpaceRadioHitsByArtist(
 		limit = len(hits)
 	}
 
+	const (
+		qualityFloor = 0.14
+		temperature  = 0.055
+	)
+
 	used := make([]bool, len(hits))
 	selected := make([]RadioHit, 0, limit)
 	lastPos := make(map[string]int)
 	artistCounts := make(map[string]int)
+	eligible := make([]int, 0, len(hits))
 
 	for pos := 0; pos < limit; pos++ {
-		bestIdx := -1
+		eligible = eligible[:0]
 
-		// Pass 1: highest-ranked candidate satisfying both minSpacing and maxPerArtist.
+		// Pass 1: candidates satisfying both minSpacing and maxPerArtist.
 		for i, h := range hits {
 			if used[i] {
 				continue
@@ -668,14 +686,12 @@ func SpaceRadioHitsByArtist(
 					}
 				}
 			}
-			bestIdx = i
-			break
+			eligible = append(eligible, i)
 		}
 
-		// Pass 2: if spacing cannot be strictly met (e.g. few artists left), pick the
-		// unused candidate with the largest gap since that artist last played, breaking
-		// ties by relevance rank, while still respecting maxPerArtist.
-		if bestIdx < 0 {
+		// Pass 2: if spacing cannot be strictly met, pick among unused candidates
+		// with the largest gap since that artist last played, still respecting maxPerArtist.
+		if len(eligible) == 0 {
 			bestGap := -1
 			for i, h := range hits {
 				if used[i] {
@@ -696,14 +712,54 @@ func SpaceRadioHitsByArtist(
 				}
 				if gap > bestGap {
 					bestGap = gap
-					bestIdx = i
+					eligible = eligible[:0]
+					eligible = append(eligible, i)
+				} else if gap == bestGap {
+					eligible = append(eligible, i)
 				}
 			}
 		}
 
-		if bestIdx < 0 {
+		if len(eligible) == 0 {
 			break
 		}
+
+		bestIdx := eligible[0]
+		if rng != nil && len(eligible) > 1 {
+			bestScore := hits[eligible[0]].Score
+			for _, idx := range eligible[1:] {
+				if hits[idx].Score > bestScore {
+					bestScore = hits[idx].Score
+				}
+			}
+			minAllowed := bestScore - qualityFloor
+			var sumW float64
+			weights := make([]float64, 0, len(eligible))
+			candIdxs := make([]int, 0, len(eligible))
+			for _, idx := range eligible {
+				sc := hits[idx].Score
+				if sc < minAllowed {
+					continue
+				}
+				w := math.Exp((sc - bestScore) / temperature)
+				sumW += w
+				weights = append(weights, w)
+				candIdxs = append(candIdxs, idx)
+			}
+			if len(candIdxs) > 0 && sumW > 0 {
+				r := rng.Float64() * sumW
+				acc := 0.0
+				bestIdx = candIdxs[len(candIdxs)-1]
+				for k, w := range weights {
+					acc += w
+					if r <= acc {
+						bestIdx = candIdxs[k]
+						break
+					}
+				}
+			}
+		}
+
 		used[bestIdx] = true
 		chosen := hits[bestIdx]
 		selected = append(selected, chosen)

@@ -1461,3 +1461,101 @@ func TestManagerApplyGuardsConcurrentAndStatus(t *testing.T) {
 		t.Fatalf("expected already applied error, got %v", err)
 	}
 }
+
+func TestTrackTagsTier1IdentifiersJSONAndOverride(t *testing.T) {
+	base := TrackTags{
+		Path:             "/music/track.flac",
+		Title:            "Song",
+		Artist:           "Artist",
+		MBRecordingID:    "11111111-1111-1111-1111-111111111111",
+		MBReleaseID:      "22222222-2222-2222-2222-222222222222",
+		MBReleaseGroupID: "33333333-3333-3333-3333-333333333333",
+		ISRC:             "USRC17607839",
+		Barcode:          "00602527000000",
+		CatalogNum:       "CAT-001",
+		Label:            "Warp Records",
+	}
+
+	raw, err := json.Marshal(base)
+	if err != nil {
+		t.Fatalf("marshal TrackTags: %v", err)
+	}
+	var decoded TrackTags
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal TrackTags: %v", err)
+	}
+	if decoded.MBReleaseGroupID != base.MBReleaseGroupID ||
+		decoded.ISRC != base.ISRC ||
+		decoded.Barcode != base.Barcode ||
+		decoded.CatalogNum != base.CatalogNum ||
+		decoded.Label != base.Label {
+		t.Fatalf("Tier-1 identifiers did not round-trip: got %+v", decoded)
+	}
+
+	// Verify omitempty omits empty optional fields.
+	emptyRaw, err := json.Marshal(TrackTags{Title: "Minimal"})
+	if err != nil {
+		t.Fatalf("marshal minimal TrackTags: %v", err)
+	}
+	for _, field := range []string{"mbReleaseGroupId", "isrc", "barcode", "catalognum", "label"} {
+		if strings.Contains(string(emptyRaw), field) {
+			t.Errorf("expected %q to be omitted when empty, got %s", field, string(emptyRaw))
+		}
+	}
+
+	// Verify mergeTrackOverride preserves existing Tier-1 fields and applies overrides.
+	merged := mergeTrackOverride(base, TrackTags{
+		ISRC:  "GBAYE0000001",
+		Label: "Ninja Tune",
+	})
+	if merged.ISRC != "GBAYE0000001" || merged.Label != "Ninja Tune" {
+		t.Fatalf("override did not update ISRC/Label: %+v", merged)
+	}
+	if merged.MBReleaseGroupID != base.MBReleaseGroupID || merged.Barcode != base.Barcode || merged.CatalogNum != base.CatalogNum {
+		t.Fatalf("override clobbered unspecified Tier-1 fields: %+v", merged)
+	}
+}
+
+func TestManagerApplyRescanUsesDetachedContext(t *testing.T) {
+	dir := t.TempDir()
+	allowed := filepath.Join(dir, "track.flac")
+	if err := os.WriteFile(allowed, []byte("fake"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	reqCtx, cancelReq := context.WithCancel(context.Background())
+
+	var rescanCalled bool
+	var rescanCtxErr error
+	m := NewManager(dir, discardLogger(), func(ctx context.Context, libraryID int) {
+		rescanCalled = true
+		rescanCtxErr = ctx.Err()
+	})
+	defer m.Close()
+
+	m.SetRunner(runnerFunc(func(ctx context.Context, cmd string, args []string, stdin []byte) ([]byte, []byte, error) {
+		// Simulate HTTP client disconnecting right as helper finishes applying tags.
+		cancelReq()
+		return []byte(`{"appliedPaths":["` + filepath.ToSlash(allowed) + `"],"moved":[]}`), nil, nil
+	}))
+
+	m.mu.Lock()
+	m.queue = append(m.queue, &QueueItem{
+		ID:        "q-detached-rescan",
+		LibraryID: 7,
+		SourceDir: dir,
+		Files:     []string{allowed},
+		Status:    QueueStatusPendingReview,
+	})
+	m.mu.Unlock()
+
+	if _, err := m.Apply(reqCtx, ApplyRequest{QueueID: "q-detached-rescan"}); err != nil {
+		t.Fatalf("Apply failed: %v", err)
+	}
+	if !rescanCalled {
+		t.Fatal("expected onRescan to be called")
+	}
+	if rescanCtxErr != nil {
+		t.Fatalf("expected detached rescan context to remain active after request ctx cancel, got err=%v", rescanCtxErr)
+	}
+}

@@ -177,7 +177,7 @@ const (
 		SELECT t.id, t.path, t.title, t.artist, COALESCE(t.album_id, ''), t.duration, t.moods_json
 		FROM media_file t
 		LEFT JOIN sonic_embedding se ON se.media_file_id = t.id
-		WHERE se.media_file_id IS NULL OR se.dims = 64
+		WHERE se.media_file_id IS NULL OR se.dims IN (64, 96)
 		ORDER BY t.id ASC`
 
 	querySonicAllTracksBase = `
@@ -469,7 +469,7 @@ func (r *SonicRepository) ListUnanalyzedForLibraries(ctx context.Context, librar
 			SELECT t.id, t.path, t.title, t.artist, COALESCE(t.album_id, ''), t.duration, t.moods_json
 			FROM media_file t
 			LEFT JOIN sonic_embedding se ON se.media_file_id = t.id
-			WHERE (se.media_file_id IS NULL OR se.dims = 64) AND t.library_id IN (` + ph + `)
+			WHERE (se.media_file_id IS NULL OR se.dims IN (64, 96)) AND t.library_id IN (` + ph + `)
 			ORDER BY t.id ASC`
 	}
 	if limit > 0 {

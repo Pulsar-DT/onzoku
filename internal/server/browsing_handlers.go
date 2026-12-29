@@ -771,6 +771,18 @@ func (s *Server) similarForArtist(ctx context.Context, user *types.User, artistI
 		own = removeID(own, anchorID)
 	}
 
+	dedup := newRecordingDedupTracker()
+	if anchorID != "" {
+		dedup.addID(anchorID)
+		if anchorTrack, aErr := s.store.Tracks.GetTrack(ctx, user.ID, anchorID); aErr == nil && anchorTrack != nil {
+			var anchorVec []float32
+			if s.store.Sonic != nil {
+				anchorVec = s.ensureSonicCache().TrackStdEmbedding(ctx, s.store.Sonic, user.ID, anchorID)
+			}
+			dedup.add(anchorTrack, anchorVec)
+		}
+	}
+
 	if sonicCands, sonicOK := s.sonicSimilarTracksForArtist(ctx, user.ID, artistID, count); sonicOK && len(sonicCands) > 0 {
 		var posSonic []sonicCandidate
 		for _, c := range sonicCands {
@@ -782,21 +794,18 @@ func (s *Server) similarForArtist(ctx context.Context, user *types.User, artistI
 			}
 		}
 		if len(posSonic) > 0 {
-			sonicMix := selectDiverseSonicMix(posSonic, "id:"+artistID, count, nil)
-			seen := make(map[string]struct{}, count+1)
-			if anchorID != "" {
-				seen[anchorID] = struct{}{}
-			}
+			sonicMix := selectDiverseSonicMixWithNovelty(posSonic, "id:"+artistID, count, newFreshRand(), s.recentRadioPenaltyMap(user.ID))
 			out := make([]types.Child, 0, count)
-			add := func(t *db.TrackModel) {
+			servedIDs := make([]string, 0, count)
+			add := func(t *db.TrackModel, vec []float32) {
 				if t == nil || len(out) >= count {
 					return
 				}
-				if _, ok := seen[t.ID]; ok {
+				if !dedup.allowAndAdd(t, vec) {
 					return
 				}
-				seen[t.ID] = struct{}{}
 				out = append(out, t.ToAPI())
+				servedIDs = append(servedIDs, t.ID)
 			}
 
 			// Include a balanced share of the artist's own tracks alongside top sonic centroid neighbors.
@@ -805,20 +814,23 @@ func (s *Server) similarForArtist(ctx context.Context, user *types.User, artistI
 				ownShare = 1
 			}
 			for i := 0; i < len(own) && i < ownShare; i++ {
-				add(own[i])
+				add(own[i], nil)
 			}
 			for _, c := range sonicMix {
-				add(c.t)
+				add(c.t, c.vec)
 			}
 			for i := ownShare; i < len(own) && len(out) < count; i++ {
-				add(own[i])
+				add(own[i], nil)
 			}
 			if len(out) < count && len(genres) > 0 {
 				if fill, ferr := s.store.Tracks.GetTracksByGenresExcludingArtist(ctx, user.ID, genres, artistID, count); ferr == nil {
 					for _, t := range fill {
-						add(t)
+						add(t, nil)
 					}
 				}
+			}
+			if len(servedIDs) > 0 {
+				s.recordRecentRadio(user.ID, servedIDs)
 			}
 			return out, nil
 		}
@@ -833,8 +845,11 @@ func (s *Server) similarForArtist(ctx context.Context, user *types.User, artistI
 	}
 
 	var out []types.Child
-	for _, t := range rankSimilar(own, fill, count) {
-		if t.ID == anchorID {
+	for _, t := range rankSimilar(own, fill, count*2) {
+		if len(out) >= count {
+			break
+		}
+		if t.ID == anchorID || !dedup.allowAndAdd(t, nil) {
 			continue
 		}
 		out = append(out, t.ToAPI())
@@ -964,6 +979,15 @@ func (s *Server) similarSongsForTrack(ctx context.Context, user *types.User, anc
 		scored = append(scored, similarScored{t, trackSimilarityPrecomputed(anchor, baseGenre, baseArtists, t) + boosts[t.ID]})
 	}
 
+	dedup := newRecordingDedupTracker()
+	var anchorVec []float32
+	if s.store != nil && s.store.Sonic != nil {
+		anchorVec = s.ensureSonicCache().TrackStdEmbedding(ctx, s.store.Sonic, user.ID, anchor.ID)
+	}
+	dedup.add(anchor, anchorVec)
+
+	freshSeed := strconv.FormatInt(freshSeedInt64(), 10)
+
 	// Prioritize top sonic neighbors (strictly scoped to user's visible libraries via CorpusCache)
 	// and blend with ListenBrainz and metadata/genre fallbacks.
 	if sonicCands, sonicOK := s.localSonicSimilar(ctx, user.ID, anchor.ID, count); sonicOK && len(sonicCands) > 0 {
@@ -987,37 +1011,50 @@ func (s *Server) similarSongsForTrack(ctx context.Context, user *types.User, anc
 			posSonic = append(posSonic, c)
 		}
 		if len(posSonic) > 0 {
-			sonicMix := selectDiverseSonicMix(posSonic, sonicArtistKey(anchor), count, nil)
-			mixedFallback := buildSimilarMix(scored, user.ID+"|"+anchor.ID, count)
+			sonicMix := selectDiverseSonicMixWithNovelty(posSonic, sonicArtistKey(anchor), count, newFreshRand(), s.recentRadioPenaltyMap(user.ID))
+			mixedFallback := buildSimilarMix(scored, freshSeed, count*2)
 
 			out := make([]types.Child, 0, count)
-			used := make(map[string]struct{}, count+1)
-			used[anchor.ID] = struct{}{}
-			appendTrack := func(t *db.TrackModel) {
+			servedIDs := make([]string, 0, count)
+			appendTrack := func(t *db.TrackModel, vec []float32) {
 				if t == nil || len(out) >= count {
 					return
 				}
-				if _, ok := used[t.ID]; ok {
+				if !dedup.allowAndAdd(t, vec) {
 					return
 				}
-				used[t.ID] = struct{}{}
 				out = append(out, t.ToAPI())
+				servedIDs = append(servedIDs, t.ID)
 			}
 
 			for _, c := range sonicMix {
-				appendTrack(c.t)
+				appendTrack(c.t, c.vec)
 			}
 			for _, t := range mixedFallback {
-				appendTrack(t)
+				appendTrack(t, nil)
+			}
+			if len(servedIDs) > 0 {
+				s.recordRecentRadio(user.ID, servedIDs)
 			}
 			return out, nil
 		}
 	}
 
-	mixed := buildSimilarMix(scored, user.ID+"|"+anchor.ID, count)
-	out := make([]types.Child, 0, len(mixed))
+	mixed := buildSimilarMix(scored, freshSeed, count*2)
+	out := make([]types.Child, 0, count)
+	servedIDs := make([]string, 0, count)
 	for _, t := range mixed {
+		if len(out) >= count {
+			break
+		}
+		if !dedup.allowAndAdd(t, nil) {
+			continue
+		}
 		out = append(out, t.ToAPI())
+		servedIDs = append(servedIDs, t.ID)
+	}
+	if len(servedIDs) > 0 {
+		s.recordRecentRadio(user.ID, servedIDs)
 	}
 	return out, nil
 }

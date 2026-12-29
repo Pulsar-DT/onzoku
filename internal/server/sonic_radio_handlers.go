@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -274,8 +275,10 @@ func (s *Server) sonicRadioHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Verify seed track visibility under user's library access before using its embedding.
+	var seedTrack *db.TrackModel
 	if resolvedQ.SeedTrackID != "" {
-		seedTrack, tErr := s.store.Tracks.GetTrack(ctx, user.ID, resolvedQ.SeedTrackID)
+		var tErr error
+		seedTrack, tErr = s.store.Tracks.GetTrack(ctx, user.ID, resolvedQ.SeedTrackID)
 		if tErr != nil || seedTrack == nil {
 			s.respondError(w, r, subsonic.NewError(subsonic.ErrDataNotFound))
 			return
@@ -286,23 +289,30 @@ func (s *Server) sonicRadioHandler(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	artistByTrack, err := s.store.Sonic.ListTrackArtistIDsForUser(ctx, user.ID)
-	if err != nil {
-		s.log.Debug("sonicRadio: list track artists", "user", user.ID, "err", err)
-		artistByTrack = nil
+	hasExplicitSeed := q.Seed != 0
+	effectiveSeed := q.Seed
+	if !hasExplicitSeed {
+		effectiveSeed = freshSeedInt64()
 	}
 
-	// When libraryId is specified, overscan before post-filtering by libraryId so
-	// artist spacing and count are applied cleanly across the target library.
+	// Overscan from cache without spacing/sampling so cross-release dedup, libraryId
+	// filtering, novelty penalties, and temperature-scaled spacing apply cleanly.
+	overscan := resolvedQ.Count * 4
+	if overscan < 100 {
+		overscan = 100
+	}
+	if overscan > sonic.RadioMaxCount || libraryID > 0 {
+		overscan = sonic.RadioMaxCount
+	}
 	queryForCache := q
-	if libraryID > 0 {
-		queryForCache.Count = sonic.RadioMaxCount
-		queryForCache.ArtistSpacing = 0
-		queryForCache.HasSpacing = true
-		queryForCache.MaxPerArtist = 0
-	}
+	queryForCache.Count = overscan
+	queryForCache.ArtistSpacing = 0
+	queryForCache.HasSpacing = true
+	queryForCache.MaxPerArtist = 0
+	queryForCache.Seed = 0
 
-	hits, _, err := s.ensureSonicCache().Radio(ctx, s.store.Sonic, user.ID, queryForCache, artistByTrack)
+	cache := s.ensureSonicCache()
+	hits, _, err := cache.Radio(ctx, s.store.Sonic, user.ID, queryForCache, nil)
 	if err != nil {
 		s.log.Debug("sonicRadio: radio query failed", "user", user.ID, "err", err)
 		s.respondError(w, r, &types.Error{
@@ -326,7 +336,18 @@ func (s *Server) sonicRadioHandler(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Filter to resolved visible tracks (and optional libraryId) and apply spacing if libraryId narrowed the pool.
+	dedup := newRecordingDedupTracker()
+	if seedTrack != nil {
+		seedVec := cache.TrackStdEmbedding(ctx, s.store.Sonic, user.ID, seedTrack.ID)
+		dedup.add(seedTrack, seedVec)
+	}
+
+	var recentPenalty map[string]float64
+	if !hasExplicitSeed {
+		recentPenalty = s.recentRadioPenaltyMap(user.ID)
+	}
+
+	// Filter to resolved visible tracks (and optional libraryId) + cross-release dedup.
 	filteredHits := make([]sonic.RadioHit, 0, len(hits))
 	effectiveArtist := make(map[string]string, len(hits))
 	for _, h := range hits {
@@ -337,23 +358,45 @@ func (s *Server) sonicRadioHandler(w http.ResponseWriter, r *http.Request) {
 		if libraryID > 0 && (!t.LibraryID.Valid || int(t.LibraryID.Int64) != libraryID) {
 			continue
 		}
+		if !dedup.allowAndAdd(t, h.StdEmbedding) {
+			continue
+		}
+		if len(recentPenalty) > 0 {
+			if pen := recentPenalty[h.MediaFileID]; pen > 0 {
+				h.Score -= pen
+				if h.Score < 0 {
+					h.Score = 0
+				}
+			}
+		}
 		filteredHits = append(filteredHits, h)
 		if key := sonicArtistKey(t); key != "" {
 			effectiveArtist[h.MediaFileID] = key
 		}
 	}
 
-	if libraryID > 0 && len(filteredHits) > 0 {
-		filteredHits = sonic.SpaceRadioHitsByArtist(
+	if len(recentPenalty) > 0 && len(filteredHits) > 1 {
+		sort.Slice(filteredHits, func(i, j int) bool {
+			if filteredHits[i].Score != filteredHits[j].Score {
+				return filteredHits[i].Score > filteredHits[j].Score
+			}
+			return filteredHits[i].MediaFileID < filteredHits[j].MediaFileID
+		})
+	}
+
+	if len(filteredHits) > 0 {
+		filteredHits = sonic.SpaceRadioHitsWithRNG(
 			filteredHits,
 			effectiveArtist,
 			resolvedQ.ArtistSpacing,
 			resolvedQ.MaxPerArtist,
 			resolvedQ.Count,
+			newSeededRand(effectiveSeed),
 		)
 	}
 
 	out := make([]sonicRadioTrack, 0, len(filteredHits))
+	servedIDs := make([]string, 0, len(filteredHits))
 	for _, h := range filteredHits {
 		t := tracksByID[h.MediaFileID]
 		if t == nil {
@@ -364,6 +407,10 @@ func (s *Server) sonicRadioHandler(w http.ResponseWriter, r *http.Request) {
 			Score:       h.Score,
 			Descriptors: h.Descriptors,
 		})
+		servedIDs = append(servedIDs, t.ID)
+	}
+	if !hasExplicitSeed && len(servedIDs) > 0 {
+		s.recordRecentRadio(user.ID, servedIDs)
 	}
 
 	payload := &sonicRadioPayload{

@@ -283,6 +283,42 @@ func (c *CorpusCache) SimilarForTrack(
 	return hits, len(hits) > 0, nil
 }
 
+// TrackStdEmbedding returns the cached standardized/whitened embedding vector
+// for trackID within userID's library scope (falling back to the raw embedding
+// for small corpora), or nil if unavailable.
+func (c *CorpusCache) TrackStdEmbedding(
+	ctx context.Context,
+	repo *db.SonicRepository,
+	userID, trackID string,
+) []float32 {
+	if c == nil || repo == nil || trackID == "" {
+		return nil
+	}
+	scope, err := c.getOrLoad(ctx, repo, userID)
+	if err != nil {
+		return nil
+	}
+	var raw []float32
+	if idx, ok := scope.byID[trackID]; ok {
+		raw = scope.raw[idx].Embedding
+	} else {
+		a, gErr := repo.Get(ctx, trackID)
+		if gErr != nil || a == nil || len(a.Embedding) == 0 {
+			return nil
+		}
+		raw = a.Embedding
+	}
+	dims := len(raw)
+	dc := scope.byDims[dims]
+	if dc == nil || len(dc.zMatrix) == 0 {
+		return raw
+	}
+	if idx, ok := dc.idxByID[trackID]; ok {
+		return dc.zRow(idx)
+	}
+	return standardizeUnit(raw, dc.stats)
+}
+
 // PathBetweenTracks computes a sonic transition path between startID and endID using
 // the cached standardized corpus matrix when warm.
 func (c *CorpusCache) PathBetweenTracks(

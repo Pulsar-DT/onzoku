@@ -9,12 +9,15 @@ import (
 
 const (
 	// minCorpusForStandardization avoids distorting tiny synthetic test fixtures
-	// while activating corpus Z-scoring and CSLS hubness reduction for real libraries.
+	// while activating corpus Z-scoring, block-wise ZCA whitening, and CSLS hubness
+	// reduction for real libraries.
 	minCorpusForStandardization = 8
 	zScoreClip                  = 4.0
-	cslsRefCap                  = 512
+	zcaAlpha                    = 0.18
+	cslsRefCap                  = 1024
 	cslsNeighbors               = 10
-	cslsShortlistMin            = 160
+	cslsShortlistMin            = 250
+	cslsShortlistMultiplier     = 10
 )
 
 // CosineSimilarity computes the cosine similarity between two equal-length float32 vectors.
@@ -52,28 +55,159 @@ func dotFloat32(a, b []float32) float64 {
 	return dot
 }
 
+type featureBlock struct {
+	start  int
+	end    int
+	weight float64
+}
+
+func featureBlocksForDims(dims int) []featureBlock {
+	switch dims {
+	case 96:
+		return []featureBlock{
+			{start: 0, end: 40, weight: 0.40},
+			{start: 40, end: 58, weight: 0.22},
+			{start: 58, end: 74, weight: 0.16},
+			{start: 74, end: 88, weight: 0.14},
+			{start: 88, end: 96, weight: 0.08},
+		}
+	case 128:
+		return []featureBlock{
+			{start: 0, end: 48, weight: 0.38},
+			{start: 48, end: 72, weight: 0.22},
+			{start: 72, end: 96, weight: 0.16},
+			{start: 96, end: 114, weight: 0.15},
+			{start: 114, end: 128, weight: 0.09},
+		}
+	default:
+		return []featureBlock{
+			{start: 0, end: dims, weight: 1.0},
+		}
+	}
+}
+
+type blockWhitener struct {
+	start  int
+	end    int
+	scale  float64   // sqrt(weight / blockDims)
+	meanZ  []float64 // mean of clipped Z-scores in this block (len = m)
+	matrix []float64 // m x m row-major scale * Σ_reg^{-1/2}, or nil for diagonal fallback
+}
+
 type corpusStats struct {
-	mean []float64
-	inv  []float64
+	mean   []float64
+	inv    []float64
+	blocks []blockWhitener
+}
+
+// jacobiSymEigen computes eigenvalues and eigenvectors of an m x m real symmetric
+// matrix a (modified in place). Eigenvector k is stored in column k of evecs
+// (evecs[row*m + k]).
+func jacobiSymEigen(a []float64, m int) (evals []float64, evecs []float64) {
+	evecs = make([]float64, m*m)
+	for i := 0; i < m; i++ {
+		evecs[i*m+i] = 1.0
+	}
+
+	const maxSweeps = 50
+	for sweep := 0; sweep < maxSweeps; sweep++ {
+		maxOff := 0.0
+		for p := 0; p < m-1; p++ {
+			for q := p + 1; q < m; q++ {
+				apq := a[p*m+q]
+				absApq := math.Abs(apq)
+				if absApq > maxOff {
+					maxOff = absApq
+				}
+				if absApq <= 1e-12 {
+					continue
+				}
+				app := a[p*m+p]
+				aqq := a[q*m+q]
+				tau := (aqq - app) / (2.0 * apq)
+				var t float64
+				if tau >= 0 {
+					t = 1.0 / (tau + math.Sqrt(1.0+tau*tau))
+				} else {
+					t = -1.0 / (-tau + math.Sqrt(1.0+tau*tau))
+				}
+				c := 1.0 / math.Sqrt(1.0+t*t)
+				s := t * c
+
+				a[p*m+p] = app - t*apq
+				a[q*m+q] = aqq + t*apq
+				a[p*m+q] = 0
+				a[q*m+p] = 0
+
+				for r := 0; r < m; r++ {
+					if r != p && r != q {
+						arp := a[r*m+p]
+						arq := a[r*m+q]
+						nrp := c*arp - s*arq
+						nrq := s*arp + c*arq
+						a[r*m+p] = nrp
+						a[p*m+r] = nrp
+						a[r*m+q] = nrq
+						a[q*m+r] = nrq
+					}
+					vrp := evecs[r*m+p]
+					vrq := evecs[r*m+q]
+					evecs[r*m+p] = c*vrp - s*vrq
+					evecs[r*m+q] = s*vrp + c*vrq
+				}
+			}
+		}
+		if maxOff <= 1e-10 {
+			break
+		}
+	}
+
+	evals = make([]float64, m)
+	for i := 0; i < m; i++ {
+		evals[i] = a[i*m+i]
+	}
+	return evals, evecs
+}
+
+func clippedZBlock(v []float32, mean, inv []float64, start, end int, dst []float64) {
+	for i := 0; i < end-start; i++ {
+		d := start + i
+		if inv[d] == 0 {
+			dst[i] = 0
+			continue
+		}
+		x := float64(v[d])
+		if math.IsNaN(x) || math.IsInf(x, 0) {
+			x = 0
+		}
+		z := (x - mean[d]) * inv[d]
+		if z > zScoreClip {
+			z = zScoreClip
+		} else if z < -zScoreClip {
+			z = -zScoreClip
+		}
+		dst[i] = z
+	}
 }
 
 func computeCorpusStats(extra [][]float32, candidates []db.SonicEmbedding, dims int) corpusStats {
 	mean := make([]float64, dims)
 	m2 := make([]float64, dims)
-	var n float64
+	var n int
 
 	accumulate := func(v []float32) {
 		if len(v) != dims {
 			return
 		}
 		n++
+		nf := float64(n)
 		for d := 0; d < dims; d++ {
 			x := float64(v[d])
 			if math.IsNaN(x) || math.IsInf(x, 0) {
 				x = 0
 			}
 			delta := x - mean[d]
-			mean[d] += delta / n
+			mean[d] += delta / nf
 			m2[d] += delta * (x - mean[d])
 		}
 	}
@@ -87,20 +221,123 @@ func computeCorpusStats(extra [][]float32, candidates []db.SonicEmbedding, dims 
 
 	inv := make([]float64, dims)
 	if n > 1 {
+		nf := float64(n)
 		for d := 0; d < dims; d++ {
-			sd := math.Sqrt(m2[d] / n)
+			sd := math.Sqrt(m2[d] / nf)
 			if sd > 1e-6 {
 				inv[d] = 1.0 / sd
 			}
 		}
 	}
-	return corpusStats{mean: mean, inv: inv}
+
+	blockDefs := featureBlocksForDims(dims)
+	blocks := make([]blockWhitener, 0, len(blockDefs))
+
+	forEachVec := func(fn func(v []float32)) {
+		for _, v := range extra {
+			if len(v) == dims {
+				fn(v)
+			}
+		}
+		for i := range candidates {
+			if len(candidates[i].Embedding) == dims {
+				fn(candidates[i].Embedding)
+			}
+		}
+	}
+
+	for _, bd := range blockDefs {
+		m := bd.end - bd.start
+		if m <= 0 {
+			continue
+		}
+		scale := math.Sqrt(bd.weight / float64(m))
+		bw := blockWhitener{
+			start: bd.start,
+			end:   bd.end,
+			scale: scale,
+		}
+
+		// Compute regularized ZCA whitening matrix when corpus has enough samples
+		// relative to block dimensionality; otherwise fall back to diagonal Z-score
+		// with re-applied perceptual block weights.
+		if n >= m+4 {
+			meanZ := make([]float64, m)
+			zBuf := make([]float64, m)
+			forEachVec(func(v []float32) {
+				clippedZBlock(v, mean, inv, bd.start, bd.end, zBuf)
+				for i := 0; i < m; i++ {
+					meanZ[i] += zBuf[i]
+				}
+			})
+			invN := 1.0 / float64(n)
+			for i := 0; i < m; i++ {
+				meanZ[i] *= invN
+			}
+
+			cov := make([]float64, m*m)
+			forEachVec(func(v []float32) {
+				clippedZBlock(v, mean, inv, bd.start, bd.end, zBuf)
+				for i := 0; i < m; i++ {
+					zBuf[i] -= meanZ[i]
+				}
+				for i := 0; i < m; i++ {
+					zi := zBuf[i]
+					row := i * m
+					for j := i; j < m; j++ {
+						cov[row+j] += zi * zBuf[j]
+					}
+				}
+			})
+
+			for i := 0; i < m; i++ {
+				for j := i; j < m; j++ {
+					val := (1.0 - zcaAlpha) * (cov[i*m+j] * invN)
+					if i == j {
+						val += zcaAlpha
+					}
+					cov[i*m+j] = val
+					cov[j*m+i] = val
+				}
+			}
+
+			evals, evecs := jacobiSymEigen(cov, m)
+			invSqrt := make([]float64, m)
+			for k := 0; k < m; k++ {
+				ev := evals[k]
+				if ev < 1e-6 {
+					ev = 1e-6
+				}
+				invSqrt[k] = scale / math.Sqrt(ev)
+			}
+
+			wMat := make([]float64, m*m)
+			for i := 0; i < m; i++ {
+				for j := i; j < m; j++ {
+					var sum float64
+					rowI := i * m
+					rowJ := j * m
+					for k := 0; k < m; k++ {
+						sum += evecs[rowI+k] * evecs[rowJ+k] * invSqrt[k]
+					}
+					wMat[rowI+j] = sum
+					wMat[rowJ+i] = sum
+				}
+			}
+			bw.meanZ = meanZ
+			bw.matrix = wMat
+		}
+
+		blocks = append(blocks, bw)
+	}
+
+	return corpusStats{mean: mean, inv: inv, blocks: blocks}
 }
 
 func standardizeUnit(v []float32, stats corpusStats) []float32 {
 	dims := len(v)
 	out := make([]float32, dims)
-	var normSq float64
+	zFull := make([]float64, dims)
 	for d := 0; d < dims; d++ {
 		if stats.inv[d] == 0 {
 			continue
@@ -115,9 +352,38 @@ func standardizeUnit(v []float32, stats corpusStats) []float32 {
 		} else if z < -zScoreClip {
 			z = -zScoreClip
 		}
-		out[d] = float32(z)
-		normSq += z * z
+		zFull[d] = z
 	}
+
+	var normSq float64
+	if len(stats.blocks) == 0 {
+		for d := 0; d < dims; d++ {
+			out[d] = float32(zFull[d])
+			normSq += zFull[d] * zFull[d]
+		}
+	} else {
+		for _, bw := range stats.blocks {
+			m := bw.end - bw.start
+			if len(bw.matrix) == m*m {
+				for i := 0; i < m; i++ {
+					var sum float64
+					row := i * m
+					for j := 0; j < m; j++ {
+						sum += bw.matrix[row+j] * (zFull[bw.start+j] - bw.meanZ[j])
+					}
+					out[bw.start+i] = float32(sum)
+					normSq += sum * sum
+				}
+			} else {
+				for i := 0; i < m; i++ {
+					val := zFull[bw.start+i] * bw.scale
+					out[bw.start+i] = float32(val)
+					normSq += val * val
+				}
+			}
+		}
+	}
+
 	if normSq <= 1e-12 {
 		// Degenerate zero-variance fallback: L2-normalize raw vector.
 		var rawSq float64
@@ -341,7 +607,7 @@ func cslsShortlistAndRank(
 		return items[scored[i].idx].MediaFileID < items[scored[j].idx].MediaFileID
 	})
 
-	shortlist := count * 6
+	shortlist := count * cslsShortlistMultiplier
 	if shortlist < cslsShortlistMin {
 		shortlist = cslsShortlistMin
 	}

@@ -30,6 +30,8 @@ const (
 	quickPicksMinTracksPerPick     = 5
 	quickPicksMaxTracksPerPick     = 50
 	quickPicksForgottenAge         = 30 * 24 * time.Hour
+	quickPicksMaxPerAlbum          = 2
+	quickPicksMaxPerArtist         = 3
 )
 
 // quickPicksNow is overridable in tests to verify deterministic daily seeding across dates.
@@ -86,7 +88,9 @@ func (s *Server) onzokuGetQuickPicksHandler(w http.ResponseWriter, r *http.Reque
 	now := quickPicksNow().UTC()
 	refreshRaw := quickPicksFormValue(r, "refresh")
 	customSeed := quickPicksFormValue(r, "seed")
-	useCache := !isTruthyParam(refreshRaw) && customSeed == ""
+	isRefresh := isTruthyParam(refreshRaw)
+	useCache := !isRefresh && customSeed == ""
+	writeCache := customSeed == ""
 	dayStr := now.Format("2006-01-02")
 	cacheKey := fmt.Sprintf("quickpicks:%s:%d:%s:%d:%d", user.ID, s.libAccessGen(), dayStr, count, tracksPerPick)
 
@@ -108,7 +112,7 @@ func (s *Server) onzokuGetQuickPicksHandler(w http.ResponseWriter, r *http.Reque
 		s.respondError(w, r, subsonic.NewError(subsonic.ErrGeneric))
 		return
 	}
-	if useCache && s.cache != nil {
+	if writeCache && s.cache != nil {
 		s.cache.Metadata.Set(cacheKey, picks)
 	}
 	s.respondQuickPicks(w, r, picks)
@@ -251,6 +255,10 @@ func (s *Server) buildQuickPicksScoped(
 	if poolCap < 80 {
 		poolCap = 80
 	}
+	recentPoolCap := tracksPerPick * 6
+	if recentPoolCap < 120 {
+		recentPoolCap = 120
+	}
 
 	starred, err := s.store.Tracks.GetStarredTracksBounded(ctx, userID, poolCap)
 	if err != nil {
@@ -260,7 +268,7 @@ func (s *Server) buildQuickPicksScoped(
 	if err != nil {
 		return nil, err
 	}
-	recentlyPlay, err := s.store.Tracks.GetRecentlyPlayedTracks(ctx, userID, tracksPerPick*2)
+	recentlyPlay, err := s.store.Tracks.GetRecentlyPlayedTracks(ctx, userID, recentPoolCap)
 	if err != nil {
 		return nil, err
 	}
@@ -273,7 +281,7 @@ func (s *Server) buildQuickPicksScoped(
 	if err != nil {
 		return nil, err
 	}
-	recentlyAdded, err := s.store.Tracks.GetRecentlyAddedTracks(ctx, userID, tracksPerPick*2)
+	recentlyAdded, err := s.store.Tracks.GetRecentlyAddedTracks(ctx, userID, recentPoolCap)
 	if err != nil {
 		return nil, err
 	}
@@ -536,25 +544,21 @@ func sampleTopQuartilePlusRandom(ordered []*db.TrackModel, limit int, rng *mathR
 		return nil
 	}
 	if len(ordered) <= limit {
-		out := append([]*db.TrackModel(nil), ordered...)
-		rng.Shuffle(len(out), func(i, j int) { out[i], out[j] = out[j], out[i] })
-		return spreadArtists(out)
+		selected := selectCappedTracks(ordered, limit, quickPicksMaxPerAlbum, quickPicksMaxPerArtist)
+		rng.Shuffle(len(selected), func(i, j int) { selected[i], selected[j] = selected[j], selected[i] })
+		return spreadArtists(selected)
 	}
 	quartile := limit / 4
 	if quartile < 1 {
 		quartile = 1
 	}
-	selected := make([]*db.TrackModel, 0, limit)
-	selected = append(selected, ordered[:quartile]...)
-	rest := ordered[quartile:]
-	want := limit - len(selected)
-	if want > len(rest) {
-		want = len(rest)
-	}
-	perm := rng.Perm(len(rest))
-	for _, idx := range perm[:want] {
-		selected = append(selected, rest[idx])
-	}
+	prioritized := make([]*db.TrackModel, 0, len(ordered))
+	prioritized = append(prioritized, ordered[:quartile]...)
+	rest := append([]*db.TrackModel(nil), ordered[quartile:]...)
+	rng.Shuffle(len(rest), func(i, j int) { rest[i], rest[j] = rest[j], rest[i] })
+	prioritized = append(prioritized, rest...)
+
+	selected := selectCappedTracks(prioritized, limit, quickPicksMaxPerAlbum, quickPicksMaxPerArtist)
 	rng.Shuffle(len(selected), func(i, j int) { selected[i], selected[j] = selected[j], selected[i] })
 	return spreadArtists(selected)
 }
@@ -563,13 +567,210 @@ func sampleDiverseTracks(pool []*db.TrackModel, limit int, rng *mathRand.Rand) [
 	if len(pool) == 0 || limit <= 0 {
 		return nil
 	}
-	cp := make([]*db.TrackModel, len(pool))
-	copy(cp, pool)
-	rng.Shuffle(len(cp), func(i, j int) { cp[i], cp[j] = cp[j], cp[i] })
-	if len(cp) > limit {
-		cp = cp[:limit]
+	cp := make([]*db.TrackModel, 0, len(pool))
+	for _, t := range pool {
+		if t != nil {
+			cp = append(cp, t)
+		}
 	}
-	return spreadArtists(cp)
+	if len(cp) == 0 {
+		return nil
+	}
+	// Canonical order before seeded shuffle keeps deterministic output for identical pools
+	// even when SQL queries use ORDER BY RANDOM().
+	sort.Slice(cp, func(i, j int) bool { return cp[i].ID < cp[j].ID })
+	rng.Shuffle(len(cp), func(i, j int) { cp[i], cp[j] = cp[j], cp[i] })
+
+	selected := selectCappedTracks(cp, limit, quickPicksMaxPerAlbum, quickPicksMaxPerArtist)
+	return spreadArtists(selected)
+}
+
+// selectCappedTracks picks up to limit unique tracks from ordered, deduplicating cross-release
+// duplicates by MusicBrainzRecordingID and normalized (primaryArtist, baseTitle).
+// Pass 1 enforces soft per-album and per-artist caps; pass 2 relaxes only those caps when the
+// unique pool is too small to fill limit.
+func selectCappedTracks(ordered []*db.TrackModel, limit, maxPerAlbum, maxPerArtist int) []*db.TrackModel {
+	if len(ordered) == 0 || limit <= 0 {
+		return nil
+	}
+
+	seenID := make(map[string]struct{}, limit)
+	seenMBID := make(map[string]struct{}, limit)
+	seenArtistTitle := make(map[string]struct{}, limit)
+	albumCounts := make(map[string]int)
+	artistCounts := make(map[string]int)
+
+	isDuplicate := func(t *db.TrackModel) bool {
+		if _, ok := seenID[t.ID]; ok {
+			return true
+		}
+		if mbid := strings.ToLower(strings.TrimSpace(t.MusicBrainzRecordingID)); mbid != "" {
+			if _, ok := seenMBID[mbid]; ok {
+				return true
+			}
+		}
+		if key := quickPickArtistTitleKey(t); key != "" {
+			if _, ok := seenArtistTitle[key]; ok {
+				return true
+			}
+		}
+		return false
+	}
+
+	markSeen := func(t *db.TrackModel) {
+		seenID[t.ID] = struct{}{}
+		if mbid := strings.ToLower(strings.TrimSpace(t.MusicBrainzRecordingID)); mbid != "" {
+			seenMBID[mbid] = struct{}{}
+		}
+		if key := quickPickArtistTitleKey(t); key != "" {
+			seenArtistTitle[key] = struct{}{}
+		}
+	}
+
+	selected := make([]*db.TrackModel, 0, limit)
+	var overflow []*db.TrackModel
+
+	for _, t := range ordered {
+		if t == nil {
+			continue
+		}
+		if isDuplicate(t) {
+			markSeen(t)
+			continue
+		}
+		albumKey := sonicAlbumKey(t)
+		artistKey := sonicArtistKey(t)
+		if (maxPerAlbum > 0 && albumKey != "" && albumCounts[albumKey] >= maxPerAlbum) ||
+			(maxPerArtist > 0 && artistKey != "" && artistCounts[artistKey] >= maxPerArtist) {
+			overflow = append(overflow, t)
+			continue
+		}
+		markSeen(t)
+		if albumKey != "" {
+			albumCounts[albumKey]++
+		}
+		if artistKey != "" {
+			artistCounts[artistKey]++
+		}
+		selected = append(selected, t)
+		if len(selected) >= limit {
+			return selected
+		}
+	}
+
+	for _, t := range overflow {
+		if len(selected) >= limit {
+			break
+		}
+		if isDuplicate(t) {
+			markSeen(t)
+			continue
+		}
+		markSeen(t)
+		selected = append(selected, t)
+	}
+
+	return selected
+}
+
+func quickPickArtistTitleKey(t *db.TrackModel) string {
+	artist := quickPickPrimaryArtist(t)
+	title := quickPickBaseTitle(t.Title)
+	if artist == "" || title == "" {
+		return ""
+	}
+	return artist + "\x00" + title
+}
+
+func quickPickPrimaryArtist(t *db.TrackModel) string {
+	if t == nil {
+		return ""
+	}
+	raw := ""
+	if len(t.ArtistsJSON) > 0 && strings.TrimSpace(t.ArtistsJSON[0].Name) != "" {
+		raw = t.ArtistsJSON[0].Name
+	} else if strings.TrimSpace(t.Artist) != "" {
+		raw = t.Artist
+	} else {
+		raw = t.AlbumArtist
+	}
+	s := strings.ToLower(strings.TrimSpace(raw))
+	for _, sep := range []string{" feat. ", " feat ", " ft. ", " ft ", " featuring ", " (feat.", " (ft.", " [feat.", " [ft."} {
+		if idx := strings.Index(s, sep); idx > 0 {
+			s = strings.TrimSpace(s[:idx])
+		}
+	}
+	return strings.Join(strings.Fields(s), " ")
+}
+
+func quickPickBaseTitle(title string) string {
+	s := strings.ToLower(strings.TrimSpace(title))
+	if s == "" {
+		return ""
+	}
+	for {
+		trimmed := stripTrailingReleaseSuffix(s)
+		if trimmed == s || trimmed == "" {
+			break
+		}
+		s = trimmed
+	}
+	return strings.Join(strings.Fields(s), " ")
+}
+
+func stripTrailingReleaseSuffix(s string) string {
+	s = strings.TrimSpace(s)
+	// Strip trailing (...) or [...] if it contains a release/edition/version marker.
+	for _, pair := range [][2]byte{{'(', ')'}, {'[', ']'}} {
+		if len(s) > 2 && s[len(s)-1] == pair[1] {
+			openIdx := strings.LastIndexByte(s, pair[0])
+			if openIdx > 0 {
+				inner := strings.TrimSpace(s[openIdx+1 : len(s)-1])
+				if isReleaseVariantTag(inner) {
+					return strings.TrimSpace(s[:openIdx])
+				}
+			}
+		}
+	}
+	// Strip trailing " - <edition/remaster/single>" suffix.
+	if idx := strings.LastIndex(s, " - "); idx > 0 {
+		suffix := strings.TrimSpace(s[idx+3:])
+		if isReleaseVariantTag(suffix) {
+			return strings.TrimSpace(s[:idx])
+		}
+	}
+	return s
+}
+
+func isReleaseVariantTag(tag string) bool {
+	if tag == "" {
+		return false
+	}
+	// Pure 4-digit year (e.g. "2020").
+	if len(tag) == 4 && tag[0] >= '1' && tag[0] <= '2' {
+		allDigits := true
+		for i := 0; i < 4; i++ {
+			if tag[i] < '0' || tag[i] > '9' {
+				allDigits = false
+				break
+			}
+		}
+		if allDigits {
+			return true
+		}
+	}
+	for _, kw := range []string{
+		"remaster", "single", "album version", "radio edit", "radio version",
+		"deluxe", "bonus", "explicit", "clean", "mono", "stereo",
+		"feat.", "feat ", "ft.", "ft ", "featuring",
+		"edition", "anniversary", "reissue", "re-issue", "original version",
+		"lp version", "ep version", "edit",
+	} {
+		if strings.Contains(tag, kw) {
+			return true
+		}
+	}
+	return false
 }
 
 // spreadArtists greedily avoids placing two consecutive tracks by the same artist when possible.
@@ -584,7 +785,7 @@ func spreadArtists(tracks []*db.TrackModel) []*db.TrackModel {
 		pickIdx := 0
 		if lastArtist != "" {
 			for i, t := range remaining {
-				if normTitle(t.Artist) != lastArtist {
+				if sonicArtistKey(t) != lastArtist {
 					pickIdx = i
 					break
 				}
@@ -592,7 +793,7 @@ func spreadArtists(tracks []*db.TrackModel) []*db.TrackModel {
 		}
 		chosen := remaining[pickIdx]
 		out = append(out, chosen)
-		lastArtist = normTitle(chosen.Artist)
+		lastArtist = sonicArtistKey(chosen)
 		remaining = append(remaining[:pickIdx], remaining[pickIdx+1:]...)
 	}
 	return out

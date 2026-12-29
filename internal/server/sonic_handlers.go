@@ -4,9 +4,9 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math"
 	"math/rand/v2"
 	"net/http"
-	"sort"
 	"strconv"
 	"strings"
 
@@ -58,23 +58,28 @@ func sonicAlbumKey(t *db.TrackModel) string {
 }
 
 // selectDiverseSonicMix picks up to count tracks from a relevance-sorted candidate pool using
-// Maximal Marginal Relevance (MMR) combined with artist and album diversity penalties so mixes
-// stay tightly matched to the anchor without repeating the same album, artist, or hub tracks.
-// If rng is non-nil, a small freshness jitter is applied beyond the top match.
+// Maximal Marginal Relevance (MMR) combined with artist/album spacing and caps so mixes stay
+// tightly matched to the anchor without repeating the same album, artist, or hub tracks.
+// When rng is non-nil, temperature-scaled softmax sampling (with quality floor) is used for
+// fresh, varied mixes; when rng is nil, selection is deterministic argmax.
 func selectDiverseSonicMix(cands []sonicCandidate, anchorArtistKey string, count int, rng *rand.Rand) []sonicCandidate {
+	return selectDiverseSonicMixWithNovelty(cands, anchorArtistKey, count, rng, nil)
+}
+
+func selectDiverseSonicMixWithNovelty(
+	cands []sonicCandidate,
+	anchorArtistKey string,
+	count int,
+	rng *rand.Rand,
+	recentPenalty map[string]float64,
+) []sonicCandidate {
 	if count <= 0 || len(cands) == 0 {
 		return nil
 	}
-	if len(cands) <= count {
-		out := make([]sonicCandidate, len(cands))
-		copy(out, cands)
-		sort.Slice(out, func(i, j int) bool {
-			if out[i].distance != out[j].distance {
-				return out[i].distance < out[j].distance
-			}
-			return out[i].t.ID < out[j].t.ID
-		})
-		return out
+
+	limit := count
+	if limit > len(cands) {
+		limit = len(cands)
 	}
 
 	const (
@@ -82,26 +87,34 @@ func selectDiverseSonicMix(cands []sonicCandidate, anchorArtistKey string, count
 		albumPenalty     = 0.18
 		artistPenalty    = 0.12
 		anchorArtPenalty = 0.08
-		jitterScale      = 0.035
+		minArtistSpacing = 2
+		maxPerAlbum      = 2
+		qualityFloor     = 0.14
+		temperature      = 0.055
 	)
+
+	maxPerArtist := count / 6
+	if maxPerArtist < 2 {
+		maxPerArtist = 2
+	}
 
 	n := len(cands)
 	used := make([]bool, n)
-	jitter := make([]float64, n)
-	if rng != nil {
-		for i := range jitter {
-			jitter[i] = rng.Float64() * jitterScale
-		}
+	scores := make([]float64, n)
+	artistKeys := make([]string, n)
+	albumKeys := make([]string, n)
+	for i, c := range cands {
+		artistKeys[i] = sonicArtistKey(c.t)
+		albumKeys[i] = sonicAlbumKey(c.t)
 	}
 
 	artistCounts := make(map[string]int)
 	albumCounts := make(map[string]int)
-	selected := make([]sonicCandidate, 0, count)
+	lastArtistPos := make(map[string]int)
+	selected := make([]sonicCandidate, 0, limit)
+	eligible := make([]int, 0, n)
 
-	for step := 0; step < count; step++ {
-		bestIdx := -1
-		bestScore := -1e9
-
+	for step := 0; step < limit; step++ {
 		for i, c := range cands {
 			if used[i] {
 				continue
@@ -126,8 +139,8 @@ func selectDiverseSonicMix(cands []sonicCandidate, anchorArtistKey string, count
 
 			score := mmrLambda*rel - (1.0-mmrLambda)*maxRedundancy
 
-			arKey := sonicArtistKey(c.t)
-			alKey := sonicAlbumKey(c.t)
+			arKey := artistKeys[i]
+			alKey := albumKeys[i]
 			if alKey != "" {
 				if cnt := albumCounts[alKey]; cnt > 0 {
 					score -= albumPenalty * float64(cnt)
@@ -141,44 +154,123 @@ func selectDiverseSonicMix(cands []sonicCandidate, anchorArtistKey string, count
 					score -= anchorArtPenalty
 				}
 			}
-
-			// Apply subtle freshness jitter after the #1 pick so mixes vary slightly on refresh
-			// while keeping the strongest acoustic neighbor anchored at the top.
-			if step > 0 {
-				score += jitter[i]
+			if len(recentPenalty) > 0 && c.t != nil {
+				if pen := recentPenalty[c.t.ID]; pen > 0 {
+					score -= pen
+				}
 			}
+			scores[i] = score
+		}
 
-			if score > bestScore || (score == bestScore && bestIdx >= 0 && c.t.ID < cands[bestIdx].t.ID) {
-				bestScore = score
-				bestIdx = i
+		// Tier 1: strict artist spacing + album/artist caps.
+		eligible = eligible[:0]
+		for i := range cands {
+			if used[i] {
+				continue
+			}
+			arKey := artistKeys[i]
+			alKey := albumKeys[i]
+			if alKey != "" && albumCounts[alKey] >= maxPerAlbum {
+				continue
+			}
+			if arKey != "" {
+				if artistCounts[arKey] >= maxPerArtist {
+					continue
+				}
+				if prev, seen := lastArtistPos[arKey]; seen && (step-prev) <= minArtistSpacing {
+					continue
+				}
+			}
+			eligible = append(eligible, i)
+		}
+
+		// Tier 2: relax spacing window if pool is constrained, keep album/artist caps.
+		if len(eligible) == 0 {
+			for i := range cands {
+				if used[i] {
+					continue
+				}
+				arKey := artistKeys[i]
+				alKey := albumKeys[i]
+				if alKey != "" && albumCounts[alKey] >= maxPerAlbum {
+					continue
+				}
+				if arKey != "" && artistCounts[arKey] >= maxPerArtist {
+					continue
+				}
+				eligible = append(eligible, i)
 			}
 		}
 
-		if bestIdx < 0 {
+		// Tier 3: relax all caps so we still fill up to count when pool is small.
+		if len(eligible) == 0 {
+			for i := range cands {
+				if !used[i] {
+					eligible = append(eligible, i)
+				}
+			}
+		}
+
+		if len(eligible) == 0 {
 			break
 		}
+
+		bestIdx := eligible[0]
+		bestScore := scores[bestIdx]
+		for _, idx := range eligible[1:] {
+			sc := scores[idx]
+			if sc > bestScore || (sc == bestScore && cands[idx].t.ID < cands[bestIdx].t.ID) {
+				bestScore = sc
+				bestIdx = idx
+			}
+		}
+
+		if rng != nil && len(eligible) > 1 {
+			minAllowed := bestScore - qualityFloor
+			var sumW float64
+			weights := make([]float64, 0, len(eligible))
+			candIdxs := make([]int, 0, len(eligible))
+			for _, idx := range eligible {
+				sc := scores[idx]
+				if sc < minAllowed {
+					continue
+				}
+				w := math.Exp((sc - bestScore) / temperature)
+				sumW += w
+				weights = append(weights, w)
+				candIdxs = append(candIdxs, idx)
+			}
+			if len(candIdxs) > 0 && sumW > 0 {
+				r := rng.Float64() * sumW
+				acc := 0.0
+				bestIdx = candIdxs[len(candIdxs)-1]
+				for k, w := range weights {
+					acc += w
+					if r <= acc {
+						bestIdx = candIdxs[k]
+						break
+					}
+				}
+			}
+		}
+
 		used[bestIdx] = true
 		chosen := cands[bestIdx]
 		selected = append(selected, chosen)
-		if arKey := sonicArtistKey(chosen.t); arKey != "" {
+		if arKey := artistKeys[bestIdx]; arKey != "" {
 			artistCounts[arKey]++
+			lastArtistPos[arKey] = step
 		}
-		if alKey := sonicAlbumKey(chosen.t); alKey != "" {
+		if alKey := albumKeys[bestIdx]; alKey != "" {
 			albumCounts[alKey]++
 		}
 	}
 
-	sort.Slice(selected, func(i, j int) bool {
-		if selected[i].distance != selected[j].distance {
-			return selected[i].distance < selected[j].distance
-		}
-		return selected[i].t.ID < selected[j].t.ID
-	})
 	return selected
 }
 
 func buildSonicMix(cands []sonicCandidate, anchorArtistKey string, count int) []sonicCandidate {
-	return selectDiverseSonicMix(cands, anchorArtistKey, count, rand.New(rand.NewPCG(rand.Uint64(), rand.Uint64())))
+	return selectDiverseSonicMix(cands, anchorArtistKey, count, newFreshRand())
 }
 
 func (s *Server) localSonicSimilar(ctx context.Context, userID, anchorID string, count int) ([]sonicCandidate, bool) {
@@ -192,12 +284,14 @@ func (s *Server) localSonicSimilar(ctx context.Context, userID, anchorID string,
 	if overscan > maxSonicOverscan {
 		overscan = maxSonicOverscan
 	}
-	hits, ok, err := s.ensureSonicCache().SimilarForTrack(ctx, s.store.Sonic, userID, anchorID, overscan, true)
+	cache := s.ensureSonicCache()
+	hits, ok, err := cache.SimilarForTrack(ctx, s.store.Sonic, userID, anchorID, overscan, true)
 	if err != nil || !ok || len(hits) == 0 {
 		return nil, false
 	}
 
-	ids := make([]string, 0, len(hits))
+	ids := make([]string, 0, len(hits)+1)
+	ids = append(ids, anchorID)
 	for _, h := range hits {
 		ids = append(ids, h.MediaFileID)
 	}
@@ -206,10 +300,20 @@ func (s *Server) localSonicSimilar(ctx context.Context, userID, anchorID string,
 		return nil, false
 	}
 
+	dedup := newRecordingDedupTracker()
+	dedup.addID(anchorID)
+	if anchorTrack := tracksByID[anchorID]; anchorTrack != nil {
+		anchorVec := cache.TrackStdEmbedding(ctx, s.store.Sonic, userID, anchorID)
+		dedup.add(anchorTrack, anchorVec)
+	}
+
 	cands := make([]sonicCandidate, 0, len(hits))
 	for _, h := range hits {
 		t := tracksByID[h.MediaFileID]
 		if t == nil {
+			continue
+		}
+		if !dedup.allowAndAdd(t, h.StdEmbedding) {
 			continue
 		}
 		dist := 1 - h.Score
@@ -296,10 +400,14 @@ func (s *Server) sonicSimilarTracksForArtist(ctx context.Context, userID, artist
 	if err != nil || len(tracksByID) == 0 {
 		return nil, false
 	}
+	dedup := newRecordingDedupTracker()
 	cands := make([]sonicCandidate, 0, len(hits))
 	for _, h := range hits {
 		t := tracksByID[h.MediaFileID]
 		if t == nil {
+			continue
+		}
+		if !dedup.allowAndAdd(t, h.StdEmbedding) {
 			continue
 		}
 		dist := 1 - h.Score
@@ -346,8 +454,25 @@ func (s *Server) getSonicSimilarTracksHandler(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	mix := buildSonicMix(cands, sonicArtistKey(anchor), count)
+	var (
+		rng           *rand.Rand
+		recentPenalty map[string]float64
+		explicitSeed  bool
+	)
+	if rawSeed := strings.TrimSpace(r.Form.Get("seed")); rawSeed != "" {
+		if sv, err := strconv.ParseInt(rawSeed, 10, 64); err == nil {
+			rng = newSeededRand(sv)
+			explicitSeed = true
+		}
+	}
+	if !explicitSeed {
+		rng = newFreshRand()
+		recentPenalty = s.recentRadioPenaltyMap(user.ID)
+	}
+
+	mix := selectDiverseSonicMixWithNovelty(cands, sonicArtistKey(anchor), count, rng, recentPenalty)
 	out := make([]types.SonicMatch, 0, len(mix))
+	servedIDs := make([]string, 0, len(mix))
 	for _, c := range mix {
 		similarity := 1 - c.distance
 		if similarity < 0 {
@@ -356,6 +481,10 @@ func (s *Server) getSonicSimilarTracksHandler(w http.ResponseWriter, r *http.Req
 			similarity = 1
 		}
 		out = append(out, types.SonicMatch{Entry: c.t.ToAPI(), Similarity: similarity})
+		servedIDs = append(servedIDs, c.t.ID)
+	}
+	if !explicitSeed && len(servedIDs) > 0 {
+		s.recordRecentRadio(user.ID, servedIDs)
 	}
 	resp := subsonic.NewResponse(nil)
 	resp.SonicMatch = out

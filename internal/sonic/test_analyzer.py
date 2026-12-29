@@ -100,7 +100,7 @@ class SonicAnalyzerTests(unittest.TestCase):
         self.assertIn("embedding", res)
         emb = res["embedding"]
         self.assertIsInstance(emb, list)
-        self.assertEqual(len(emb), 96)
+        self.assertEqual(len(emb), 128)
         self.assertTrue(all(isinstance(x, (int, float)) and math.isfinite(x) for x in emb))
 
         norm = math.sqrt(sum(x * x for x in emb))
@@ -152,7 +152,7 @@ class SonicAnalyzerTests(unittest.TestCase):
 
         self._assert_valid_result(res_short)
         # Silent signal has zero energy/brightness and finite embedding (may be zero vector).
-        self.assertEqual(len(res_silent["embedding"]), 96)
+        self.assertEqual(len(res_silent["embedding"]), 128)
         self.assertTrue(all(math.isfinite(x) for x in res_silent["embedding"]))
         self.assertEqual(res_silent["energy"], 0.0)
         self.assertIn(res_silent["mood"], CANONICAL_MOODS)

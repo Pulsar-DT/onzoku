@@ -585,6 +585,101 @@ func TestSearchCandidatesAndAttachCandidate(t *testing.T) {
 	}
 }
 
+func TestClusterUntaggedMultiDiscFoldersWithSubtitles(t *testing.T) {
+	uploadsDir := filepath.Join(t.TempDir(), "uploads")
+	albumRoot := filepath.Join(uploadsDir, "Greatest Double Album")
+
+	d1t1 := copyFixtureWithTags(t, filepath.Join(albumRoot, "CD1", "01 - Opening.flac"), nil)
+	d1t2 := copyFixtureWithTags(t, filepath.Join(albumRoot, "CD1", "02 - Second.flac"), nil)
+	d2t1 := copyFixtureWithTags(t, filepath.Join(albumRoot, "Disc 02 - Bonus", "01 - Bonus Track.flac"), nil)
+	d2t2 := copyFixtureWithTags(t, filepath.Join(albumRoot, "Disc 02 - Bonus", "02 - Encore.flac"), nil)
+	d3t1 := copyFixtureWithTags(t, filepath.Join(albumRoot, "CD 03 (Live)", "01 - Live Finale.flac"), nil)
+
+	clusters := ClusterFilesWithRoot(uploadsDir, []string{d2t2, d3t1, d1t2, d2t1, d1t1})
+	if len(clusters) != 1 {
+		t.Fatalf("expected 1 multi-disc album cluster, got %d: %+v", len(clusters), clusters)
+	}
+	cl := clusters[0]
+	if cl.IsSingleton {
+		t.Fatalf("expected multi-disc cluster not to be singleton")
+	}
+	wantOrder := []string{d1t1, d1t2, d2t1, d2t2, d3t1}
+	if len(cl.Files) != len(wantOrder) {
+		t.Fatalf("got %d files, want %d", len(cl.Files), len(wantOrder))
+	}
+	for i, want := range wantOrder {
+		if cl.Files[i] != want {
+			t.Fatalf("file[%d] = %q, want %q", i, cl.Files[i], want)
+		}
+	}
+
+	// Verify parseClusterDiscFolder edge cases.
+	for _, tc := range []struct {
+		name     string
+		wantDisc int
+		wantOK   bool
+	}{
+		{"CD1", 1, true},
+		{"CD 02", 2, true},
+		{"Disc 03 - Bonus", 3, true},
+		{"CD 02 (Live)", 2, true},
+		{"Disk_4: Extras", 4, true},
+		{"CD0", 0, false},
+		{"CD 2024", 0, false},
+		{"Disco", 0, false},
+		{"Discography", 0, false},
+	} {
+		gotDisc, gotOK := parseClusterDiscFolder(tc.name)
+		if gotDisc != tc.wantDisc || gotOK != tc.wantOK {
+			t.Errorf("parseClusterDiscFolder(%q) = (%d, %v), want (%d, %v)", tc.name, gotDisc, gotOK, tc.wantDisc, tc.wantOK)
+		}
+	}
+}
+
+func TestClusterMultilingualVariousArtists(t *testing.T) {
+	uploadsDir := filepath.Join(t.TempDir(), "uploads")
+	albumDir := filepath.Join(uploadsDir, "International Hits")
+
+	f1 := copyFixtureWithTags(t, filepath.Join(albumDir, "01.flac"), map[string][]string{
+		"ALBUM":       {"World Compilation"},
+		"ALBUMARTIST": {"オムニバス"},
+		"ARTIST":      {"Artist JP"},
+		"TITLE":       {"Track 1"},
+		"TRACKNUMBER": {"1"},
+	})
+	f2 := copyFixtureWithTags(t, filepath.Join(albumDir, "02.flac"), map[string][]string{
+		"ALBUM":       {"World Compilation"},
+		"ALBUMARTIST": {"群星"},
+		"ARTIST":      {"Artist CN"},
+		"TITLE":       {"Track 2"},
+		"TRACKNUMBER": {"2"},
+	})
+	f3 := copyFixtureWithTags(t, filepath.Join(albumDir, "03.flac"), map[string][]string{
+		"ALBUM":       {"World Compilation"},
+		"ALBUMARTIST": {"Verschiedene Interpreten"},
+		"ARTIST":      {"Artist DE"},
+		"TITLE":       {"Track 3"},
+		"TRACKNUMBER": {"3"},
+	})
+	f4 := copyFixtureWithTags(t, filepath.Join(albumDir, "04.flac"), map[string][]string{
+		"ALBUM":       {"World Compilation"},
+		"ALBUMARTIST": {"Сборник"},
+		"ARTIST":      {"Artist RU"},
+		"TITLE":       {"Track 4"},
+		"TRACKNUMBER": {"4"},
+	})
+
+	clusters := ClusterFilesWithRoot(uploadsDir, []string{f1, f2, f3, f4})
+	if len(clusters) != 1 || clusters[0].IsSingleton || len(clusters[0].Files) != 4 {
+		t.Fatalf("expected 1 multilingual VA cluster with 4 files, got %+v", clusters)
+	}
+	for _, va := range []string{"Varios Artistas", "Artistes Divers", "オムニバス", "群星", "Verschiedene Interpreten", "Сборник"} {
+		if !isVariousArtistsName(va) {
+			t.Errorf("expected %q to be recognized as Various Artists", va)
+		}
+	}
+}
+
 func TestHelperPyUnitSuite(t *testing.T) {
 	pyBin, err := exec.LookPath("python3")
 	if err != nil {

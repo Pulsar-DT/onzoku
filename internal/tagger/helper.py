@@ -1682,6 +1682,7 @@ def read_mediafile_tags(path: str) -> dict[str, Any]:
         ("isrc", "isrc"),
         ("barcode", "barcode"),
         ("catalognum", "catalognum"),
+        ("label", "label"),
     ):
         val = _str_or_empty(getattr(mf, mf_attr, ""))
         if val:
@@ -1975,7 +1976,7 @@ def _fetch_mb_release(
 
     data = _mb_get_json(
         f"release/{rel_id}",
-        params={"inc": "recordings+artists+labels+release-groups"},
+        params={"inc": "recordings+artists+labels+release-groups+isrcs"},
     )
     if data:
         release_cache[rel_id] = data
@@ -2006,7 +2007,7 @@ def _fetch_mb_recording(recording_id: str) -> dict[str, Any] | None:
         return None
     return _mb_get_json(
         f"recording/{rec_id}",
-        params={"inc": "artists+releases+release-groups+media"},
+        params={"inc": "artists+releases+release-groups+media+isrcs"},
     )
 
 
@@ -2199,6 +2200,72 @@ def _extract_release_label(release_data: dict[str, Any]) -> str:
     return ""
 
 
+def _extract_release_catalognum(release_data: dict[str, Any]) -> str:
+    raw = _str_or_empty(release_data.get("catalognum") or release_data.get("catalog-number"))
+    if raw:
+        return raw
+    for li in release_data.get("label-info") or []:
+        if isinstance(li, dict):
+            cn = _str_or_empty(li.get("catalog-number"))
+            if cn:
+                return cn
+    return ""
+
+
+def _extract_release_group_id(release_data: dict[str, Any]) -> str:
+    rg = release_data.get("release-group") or release_data.get("release_group") or {}
+    if isinstance(rg, dict):
+        return _str_or_empty(rg.get("id"))
+    return ""
+
+
+def _extract_track_isrc_from_release(
+    release_data: dict[str, Any],
+    recording_id: str,
+    recording: dict[str, Any] | None = None,
+) -> str:
+    if isinstance(recording, dict):
+        for raw in recording.get("isrcs") or []:
+            val = _str_or_empty(raw)
+            if val:
+                return val
+    for medium in release_data.get("media") or release_data.get("mediums") or []:
+        if not isinstance(medium, dict):
+            continue
+        for trk in medium.get("tracks") or medium.get("track") or []:
+            if not isinstance(trk, dict):
+                continue
+            rec_obj = trk.get("recording") if isinstance(trk.get("recording"), dict) else {}
+            if recording_id and _str_or_empty(rec_obj.get("id")) != recording_id:
+                continue
+            for raw in rec_obj.get("isrcs") or trk.get("isrcs") or []:
+                val = _str_or_empty(raw)
+                if val:
+                    return val
+    return ""
+
+
+def _attach_tier1_tags(
+    after: dict[str, Any],
+    before: dict[str, Any],
+    *,
+    mb_release_group_id: str = "",
+    isrc: str = "",
+    barcode: str = "",
+    catalognum: str = "",
+    label: str = "",
+) -> None:
+    for key, val in (
+        ("mbReleaseGroupId", mb_release_group_id or _str_or_empty(before.get("mbReleaseGroupId"))),
+        ("isrc", isrc or _str_or_empty(before.get("isrc"))),
+        ("barcode", barcode or _str_or_empty(before.get("barcode"))),
+        ("catalognum", catalognum or _str_or_empty(before.get("catalognum") or before.get("catalogNumber"))),
+        ("label", label or _str_or_empty(before.get("label"))),
+    ):
+        if val:
+            after[key] = val
+
+
 def _build_candidate_from_mb_release(
     before: dict[str, Any],
     release_data: dict[str, Any] | None,
@@ -2209,6 +2276,7 @@ def _build_candidate_from_mb_release(
     confidence: float,
     data_source: str,
     singleton_template: str,
+    recording: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     rel = release_data or {}
     rel_id = _str_or_empty(rel.get("id"))
@@ -2236,6 +2304,10 @@ def _build_candidate_from_mb_release(
     year = _parse_year_from_date(rel.get("date")) or before.get("year", 0)
     country = _str_or_empty(rel.get("country"))
     label = _extract_release_label(rel)
+    rg_id = _extract_release_group_id(rel)
+    barcode = _str_or_empty(rel.get("barcode"))
+    catalognum = _extract_release_catalognum(rel)
+    isrc = _extract_track_isrc_from_release(rel, recording_id, recording=recording)
 
     after = {
         "path": before.get("path", ""),
@@ -2257,6 +2329,15 @@ def _build_candidate_from_mb_release(
         "mbRecordingId": recording_id or before.get("mbRecordingId", ""),
         "mbReleaseId": rel_id or before.get("mbReleaseId", ""),
     }
+    _attach_tier1_tags(
+        after,
+        before,
+        mb_release_group_id=rg_id,
+        isrc=isrc,
+        barcode=barcode,
+        catalognum=catalognum,
+        label=label,
+    )
 
     dist = round(max(0.0, min(1.0, 1.0 - (confidence / 100.0))), 4)
     ext = os.path.splitext(before.get("path", ""))[1]
@@ -2480,6 +2561,7 @@ def _resolve_acoustid_singleton_candidates(
                 confidence=conf,
                 data_source="AcoustID / MusicBrainz",
                 singleton_template=singleton_template,
+                recording=rec,
             )
         )
 
@@ -2658,6 +2740,7 @@ def _identify_singleton_from_metadata(
                 confidence=conf,
                 data_source="MusicBrainz",
                 singleton_template=singleton_template,
+                recording=rec,
             )
         )
 
@@ -2727,6 +2810,7 @@ def _identify_singleton_from_metadata(
                         confidence=conf,
                         data_source=_str_or_empty(getattr(info, "data_source", "")) or "MusicBrainz",
                         singleton_template=singleton_template,
+                        recording=mb_rec,
                     )
                     candidates.append(enriched)
                     continue
@@ -2792,19 +2876,45 @@ def _track_info_to_tags(
     album_artists: list[str] = []
     year = 0
     mb_release_id = ""
+    mb_release_group_id = ""
+    barcode = ""
+    catalognum = ""
+    label = ""
     genre = before.get("genre", "")
     track_total = before.get("trackTotal", 0)
     disc_total = before.get("discTotal", 0)
+
+    disc_num = _int_or_zero(getattr(info, "medium", 0)) or before.get("disc", 0) or 1
 
     if album_info is not None:
         album = _str_or_empty(getattr(album_info, "album", ""))
         album_artists = _extract_info_artists(album_info)
         year = _int_or_zero(getattr(album_info, "year", 0))
         mb_release_id = _str_or_empty(getattr(album_info, "album_id", ""))
-        if getattr(album_info, "tracks", None):
-            track_total = len(album_info.tracks)
+        mb_release_group_id = _str_or_empty(getattr(album_info, "releasegroup_id", ""))
+        barcode = _str_or_empty(getattr(album_info, "barcode", ""))
+        catalognum = _str_or_empty(getattr(album_info, "catalognum", ""))
+        label = _str_or_empty(getattr(album_info, "label", ""))
         if getattr(album_info, "mediums", None):
             disc_total = _int_or_zero(album_info.mediums)
+        elif getattr(album_info, "tracks", None):
+            max_med = max(
+                (_int_or_zero(getattr(t, "medium", 0)) or 1) for t in album_info.tracks
+            )
+            if max_med > 0:
+                disc_total = max_med
+
+    info_medium_total = _int_or_zero(getattr(info, "medium_total", 0))
+    if info_medium_total > 0:
+        track_total = info_medium_total
+    elif album_info is not None and getattr(album_info, "tracks", None):
+        all_tracks = list(album_info.tracks)
+        same_medium = [
+            t
+            for t in all_tracks
+            if (_int_or_zero(getattr(t, "medium", 0)) or 1) == disc_num
+        ]
+        track_total = len(same_medium) if same_medium else len(all_tracks)
 
     title = _str_or_empty(getattr(info, "title", "")) or before.get("title", "")
     artists = (
@@ -2813,13 +2923,15 @@ def _track_info_to_tags(
         or _normalize_artists(before.get("artists"), before.get("artist", ""))
     )
     artist = _join_artists(artists)
-    track_num = _int_or_zero(getattr(info, "index", 0)) or _int_or_zero(
-        getattr(info, "medium_index", 0)
-    ) or before.get("track", 0)
-    disc_num = _int_or_zero(getattr(info, "medium", 0)) or before.get("disc", 0) or 1
+    track_num = (
+        _int_or_zero(getattr(info, "medium_index", 0))
+        or _int_or_zero(getattr(info, "index", 0))
+        or before.get("track", 0)
+    )
     mb_recording_id = _str_or_empty(getattr(info, "track_id", "")) or before.get(
         "mbRecordingId", ""
     )
+    isrc = _str_or_empty(getattr(info, "isrc", ""))
 
     if not album:
         album = _str_or_empty(getattr(info, "album", "")) or before.get("album", "")
@@ -2839,8 +2951,16 @@ def _track_info_to_tags(
         mb_release_id = _str_or_empty(getattr(info, "album_id", "")) or before.get(
             "mbReleaseId", ""
         )
+    if not mb_release_group_id:
+        mb_release_group_id = _str_or_empty(getattr(info, "releasegroup_id", ""))
+    if not barcode:
+        barcode = _str_or_empty(getattr(info, "barcode", ""))
+    if not catalognum:
+        catalognum = _str_or_empty(getattr(info, "catalognum", ""))
+    if not label:
+        label = _str_or_empty(getattr(info, "label", ""))
 
-    return {
+    tags = {
         "path": before.get("path", ""),
         "filename": before.get("filename", ""),
         "title": title,
@@ -2860,6 +2980,16 @@ def _track_info_to_tags(
         "mbRecordingId": mb_recording_id,
         "mbReleaseId": mb_release_id,
     }
+    _attach_tier1_tags(
+        tags,
+        before,
+        mb_release_group_id=mb_release_group_id,
+        isrc=isrc,
+        barcode=barcode,
+        catalognum=catalognum,
+        label=label,
+    )
+    return tags
 
 
 def _cover_url_for_release(mbid: str) -> str:
@@ -3055,8 +3185,6 @@ def cmd_identify(payload: dict[str, Any]) -> dict[str, Any]:
             )
             candidates_out.extend(meta_cands)
     else:
-        res = _call_tag_album(tag_album, items)
-        raw_candidates = _extract_candidates(res)
         total_items = len(items)
 
         # Compute cluster-level input consensus for Picard-grade album discipline.
@@ -3089,12 +3217,174 @@ def cmd_identify(payload: dict[str, Any]) -> dict[str, Any]:
             max(artist_counts.values(), key=lambda x: x[0])[1] if artist_counts else ""
         )
 
+        seen_rel_ids: set[str] = set()
+
+        def _append_mb_release_candidate(
+            rel_data: dict[str, Any] | None,
+            data_source: str,
+            *,
+            acoustid_vote_ratio: float = 0.0,
+        ) -> None:
+            if not isinstance(rel_data, dict):
+                return
+            rel_id = _str_or_empty(rel_data.get("id")).lower()
+            if not rel_id or rel_id in seen_rel_ids:
+                return
+            seen_rel_ids.add(rel_id)
+
+            cand = _build_release_candidate_for_files(
+                before_list=current_tags,
+                release_data=rel_data,
+                path_template=path_template,
+                singleton_template=singleton_template,
+                data_source=data_source,
+            )
+            dist = float(cand.get("distance", 1.0) or 1.0)
+
+            cand_album = _str_or_empty(rel_data.get("title"))
+            cand_artists = _extract_mb_artists(
+                rel_data.get("artist-credit") or rel_data.get("artists") or []
+            )
+            cand_is_va = _release_has_various_artists(rel_data)
+            cand_is_comp = _release_is_compilation(rel_data)
+            cand_status = _str_or_empty(rel_data.get("status")).casefold()
+            ids = _extract_release_identifiers(rel_data)
+
+            has_exact_id = bool(
+                (input_mb_release_id and rel_id == input_mb_release_id)
+                or (input_barcode and ids["barcode"] and input_barcode == ids["barcode"])
+                or (input_catalognum and input_catalognum in ids["catalognums"])
+            )
+
+            if has_exact_id:
+                dist = max(0.0, dist * 0.65)
+            else:
+                if acoustid_vote_ratio >= 0.5:
+                    dist = max(0.0, dist - min(0.10, acoustid_vote_ratio * 0.10))
+                if not input_is_comp:
+                    if cand_is_va:
+                        dist = min(1.0, dist + 0.22)
+                    elif cand_is_comp:
+                        dist = min(1.0, dist + 0.14)
+                if cand_status in ("bootleg", "pseudo-release"):
+                    dist = min(1.0, dist + 0.18)
+                if (
+                    input_album_artist
+                    and cand_artists
+                    and not cand_is_va
+                    and _artist_similarity(input_album_artist, cand_artists) < 0.40
+                ):
+                    dist = min(1.0, dist + 0.18)
+                if (
+                    input_album
+                    and cand_album
+                    and _similarity2(input_album, cand_album) < 0.35
+                ):
+                    dist = min(1.0, dist + 0.12)
+
+            cand_track_count = _int_or_zero(cand.get("trackCount"))
+            if (
+                total_items > 0
+                and cand_track_count > total_items + 5
+                and not input_is_comp
+                and not has_exact_id
+            ):
+                extra_ratio = float(cand_track_count - total_items) / float(total_items)
+                dist = min(1.0, dist + min(0.15, extra_ratio * 0.05))
+
+            cand["distance"] = round(max(0.0, min(1.0, dist)), 4)
+            cand["confidence"] = _confidence_from_distance(cand["distance"])
+            candidates_out.append(cand)
+
+        # 1. Direct Tier-1 lookup via shared MB Release ID, Barcode, or Catalog Number.
+        if input_mb_release_id:
+            rel_data = _fetch_mb_release(input_mb_release_id, release_cache)
+            if rel_data:
+                _append_mb_release_candidate(rel_data, "MusicBrainz (ID)")
+        elif input_barcode or input_catalognum:
+            tier1_queries: list[str] = []
+            if input_barcode:
+                tier1_queries.append(f"barcode:{input_barcode}")
+            if input_catalognum:
+                tier1_queries.append(f'catno:"{_escape_lucene_phrase(input_catalognum)}"')
+            for tq in tier1_queries:
+                search_res = _mb_get_json("release", params={"query": tq, "limit": 3})
+                if not search_res:
+                    continue
+                for rel_hit in (search_res.get("releases") or [])[:2]:
+                    rid = _str_or_empty(rel_hit.get("id"))
+                    if rid:
+                        full_rel = _fetch_mb_release(rid, release_cache)
+                        if full_rel:
+                            _append_mb_release_candidate(full_rel, "MusicBrainz (ID)")
+
+        # 2. AcoustID release-vote consensus across fingerprinted tracks.
+        if acoustid_results:
+            vote_counts: dict[str, int] = {}
+            vote_score_sums: dict[str, float] = {}
+            vote_rel_meta: dict[str, dict[str, Any]] = {}
+            for p, res_aid in acoustid_results.items():
+                if not res_aid:
+                    continue
+                file_rel_best_score: dict[str, float] = {}
+                for r_entry in res_aid.get("results") or []:
+                    sc = float(r_entry.get("score", 0.0) or 0.0)
+                    if sc < ACOUSTID_MIN_SCORE:
+                        continue
+                    for rec in r_entry.get("recordings") or []:
+                        if not isinstance(rec, dict):
+                            continue
+                        for rel in _extract_acoustid_releases(rec):
+                            rid = _str_or_empty(rel.get("id")).lower()
+                            if not rid:
+                                continue
+                            if sc > file_rel_best_score.get(rid, -1.0):
+                                file_rel_best_score[rid] = sc
+                            if rid not in vote_rel_meta:
+                                vote_rel_meta[rid] = rel
+                for rid, best_sc in file_rel_best_score.items():
+                    vote_counts[rid] = vote_counts.get(rid, 0) + 1
+                    vote_score_sums[rid] = vote_score_sums.get(rid, 0.0) + best_sc
+
+            if vote_counts:
+                ranked_votes = sorted(
+                    vote_counts.keys(),
+                    key=lambda rid: (
+                        vote_counts[rid],
+                        vote_score_sums[rid] / float(vote_counts[rid]),
+                        _rank_mb_release(
+                            vote_rel_meta[rid],
+                            prefer_compilation=input_is_comp,
+                            hint_album=input_album,
+                            hint_artist=input_album_artist,
+                        ),
+                    ),
+                    reverse=True,
+                )
+                for rid in ranked_votes[:2]:
+                    if rid in seen_rel_ids:
+                        continue
+                    full_rel = _fetch_mb_release(rid, release_cache)
+                    if full_rel:
+                        ratio = float(vote_counts[rid]) / float(max(1, total_items))
+                        _append_mb_release_candidate(
+                            full_rel,
+                            "AcoustID / MusicBrainz",
+                            acoustid_vote_ratio=ratio,
+                        )
+
+        # 3. Standard beets tag_album autotagger matching.
+        res = _call_tag_album(tag_album, items)
+        raw_candidates = _extract_candidates(res)
+
         for idx, match in enumerate(raw_candidates):
             raw_dist = getattr(match, "distance", 1.0)
             dist = _distance_to_float(raw_dist)
             info = getattr(match, "info", None)
             mapping = getattr(match, "mapping", {}) or {}
             album_id = _str_or_empty(getattr(info, "album_id", "")) if info else ""
+            if album_id:
+                seen_rel_ids.add(album_id.lower())
             cand_id = album_id or f"album-{idx + 1}"
 
             # Penalize incomplete track mappings so partial matches don't claim high confidence.
@@ -3217,6 +3507,48 @@ def cmd_identify(payload: dict[str, Any]) -> dict[str, Any]:
                     "tracks": track_matches,
                 }
             )
+
+        # 4. MB WS/2 release search fallback when no strong album candidate was found.
+        has_strong_album = any(
+            float(c.get("confidence", 0.0) or 0.0) >= 70.0 for c in candidates_out
+        )
+        if not has_strong_album:
+            fallback_album = input_album
+            fallback_artist = input_album_artist
+            if not fallback_album and files:
+                parent_name = os.path.basename(os.path.dirname(os.path.abspath(files[0])))
+                if parent_name and not _is_generic_album_name(parent_name):
+                    fallback_album = parent_name
+            lucene_q = _build_lucene_query(
+                artist=fallback_artist,
+                album=fallback_album,
+                mode="release",
+            )
+            if lucene_q:
+                rel_search = _mb_get_json("release", params={"query": lucene_q, "limit": 5})
+                if rel_search:
+                    rel_hits = [
+                        r
+                        for r in (rel_search.get("releases") or [])
+                        if isinstance(r, dict) and _str_or_empty(r.get("id"))
+                    ]
+                    rel_hits.sort(
+                        key=lambda r: _score_release_search_hit(
+                            r, fallback_album, fallback_artist, total_items
+                        ),
+                        reverse=True,
+                    )
+                    fetched = 0
+                    for rel_hit in rel_hits:
+                        rid = _str_or_empty(rel_hit.get("id")).lower()
+                        if not rid or rid in seen_rel_ids:
+                            continue
+                        full_rel = _fetch_mb_release(rid, release_cache)
+                        if full_rel:
+                            _append_mb_release_candidate(full_rel, "MusicBrainz")
+                            fetched += 1
+                            if fetched >= 3:
+                                break
 
     return {
         "currentTags": current_tags,
@@ -3362,6 +3694,15 @@ def _flatten_release_tracks(release_data: dict[str, Any]) -> tuple[list[dict[str
             if raw_len:
                 val = float(raw_len)
                 t_dur = val / 1000.0 if val > 10000 else val
+            raw_isrcs = rec_obj.get("isrcs") or trk.get("isrcs") or []
+            t_isrcs: list[str] = []
+            t_isrcs_raw: list[str] = []
+            for raw_isrc in raw_isrcs:
+                raw_s = _str_or_empty(raw_isrc)
+                ni = _normalize_identifier(raw_s)
+                if ni and ni not in t_isrcs:
+                    t_isrcs.append(ni)
+                    t_isrcs_raw.append(raw_s)
             flat.append(
                 {
                     "disc": disc_num,
@@ -3373,6 +3714,8 @@ def _flatten_release_tracks(release_data: dict[str, Any]) -> tuple[list[dict[str
                     "artists": t_artists,
                     "recording_id": t_rec_id,
                     "duration": t_dur,
+                    "isrcs": t_isrcs,
+                    "isrc": t_isrcs_raw[0] if t_isrcs_raw else "",
                 }
             )
 
@@ -3398,16 +3741,26 @@ def _score_file_to_release_track(
     ):
         return 0.99
 
+    b_isrc = _normalize_identifier(before.get("isrc"))
+    r_isrcs = rtrack.get("isrcs") or []
+    if b_isrc and r_isrcs and b_isrc in r_isrcs:
+        return 0.99
+
     q_title = _str_or_empty(before.get("title"))
-    if not q_title:
+    q_artist = _str_or_empty(before.get("artist"))
+    if not q_title or not q_artist:
         fn = before.get("filename") or before.get("path") or ""
         hints = parse_filename_hints(fn)
         if hints:
-            q_title = _str_or_empty(hints[0].get("title"))
+            if not q_title:
+                q_title = _str_or_empty(hints[0].get("title"))
+            if not q_artist:
+                q_artist = _str_or_empty(hints[0].get("artist"))
         if not q_title:
             q_title = _clean_filename_stem(fn)
 
     r_title = _str_or_empty(rtrack.get("title"))
+    r_artists = rtrack.get("artists") or []
     b_track = _int_or_zero(before.get("track"))
     b_disc = _int_or_zero(before.get("disc"))
     if b_track <= 0:
@@ -3425,8 +3778,11 @@ def _score_file_to_release_track(
     sim_sum = 0.0
     weights = 0.0
     if q_title and r_title:
-        sim_sum += 0.50 * _string_similarity(q_title, r_title)
-        weights += 0.50
+        sim_sum += 0.42 * _title_similarity(q_title, r_title)
+        weights += 0.42
+    if q_artist and r_artists:
+        sim_sum += 0.18 * _artist_similarity(q_artist, r_artists)
+        weights += 0.18
     if b_track > 0 and _int_or_zero(rtrack.get("track")) > 0:
         if b_track == rtrack["track"] and (b_disc <= 0 or b_disc == rtrack["disc"]):
             num_sim = 1.0
@@ -3434,15 +3790,82 @@ def _score_file_to_release_track(
             num_sim = 0.5
         else:
             num_sim = 0.0
-        sim_sum += 0.25 * num_sim
-        weights += 0.25
+        sim_sum += 0.20 * num_sim
+        weights += 0.20
     if b_dur > 0 and r_dur > 0:
-        sim_sum += 0.25 * _duration_score(b_dur, r_dur)
-        weights += 0.25
+        sim_sum += 0.20 * _duration_score(b_dur, r_dur)
+        weights += 0.20
 
     if weights <= 0.0:
         return 0.50
-    return max(0.0, min(1.0, sim_sum / weights))
+    score = (sim_sum / weights) * _gross_length_mismatch_multiplier(b_dur, r_dur)
+    return max(0.0, min(1.0, score))
+
+
+def _linear_sum_assignment(cost_matrix: list[list[float]]) -> list[tuple[int, int]]:
+    """Optimal bipartite linear sum assignment (Hungarian algorithm, pure Python, O(n^2*m))."""
+    if not cost_matrix or not cost_matrix[0]:
+        return []
+    n_rows = len(cost_matrix)
+    n_cols = len(cost_matrix[0])
+    transposed = False
+    if n_rows > n_cols:
+        cost = [[cost_matrix[r][c] for r in range(n_rows)] for c in range(n_cols)]
+        n_rows, n_cols = n_cols, n_rows
+        transposed = True
+    else:
+        cost = cost_matrix
+
+    u = [0.0] * (n_rows + 1)
+    v = [0.0] * (n_cols + 1)
+    p = [0] * (n_cols + 1)
+    way = [0] * (n_cols + 1)
+    inf = float("inf")
+
+    for i in range(1, n_rows + 1):
+        p[0] = i
+        j0 = 0
+        minv = [inf] * (n_cols + 1)
+        used = [False] * (n_cols + 1)
+        while True:
+            used[j0] = True
+            i0 = p[j0]
+            delta = inf
+            j1 = 0
+            row = cost[i0 - 1]
+            for j in range(1, n_cols + 1):
+                if not used[j]:
+                    cur = row[j - 1] - u[i0] - v[j]
+                    if cur < minv[j]:
+                        minv[j] = cur
+                        way[j] = j0
+                    if minv[j] < delta:
+                        delta = minv[j]
+                        j1 = j
+            for j in range(n_cols + 1):
+                if used[j]:
+                    u[p[j]] += delta
+                    v[j] -= delta
+                else:
+                    minv[j] -= delta
+            j0 = j1
+            if p[j0] == 0:
+                break
+        while True:
+            j1 = way[j0]
+            p[j0] = p[j1]
+            j0 = j1
+            if j0 == 0:
+                break
+
+    result: list[tuple[int, int]] = []
+    for j in range(1, n_cols + 1):
+        if p[j] > 0:
+            r_idx = p[j] - 1
+            c_idx = j - 1
+            result.append((c_idx, r_idx) if transposed else (r_idx, c_idx))
+    result.sort()
+    return result
 
 
 def _build_release_candidate_for_files(
@@ -3453,7 +3876,7 @@ def _build_release_candidate_for_files(
     data_source: str = "MusicBrainz (ID)",
     prefer_recording_id: str = "",
 ) -> dict[str, Any]:
-    """Map 1 or N local files onto a full MusicBrainz release dict with greedy best-pair assignment."""
+    """Map 1 or N local files onto a full MusicBrainz release dict with optimal bipartite assignment."""
     rel_id = _str_or_empty(release_data.get("id"))
     album_title = _str_or_empty(release_data.get("title"))
     album_artists = _extract_mb_artists(
@@ -3462,6 +3885,9 @@ def _build_release_candidate_for_files(
     year = _parse_year_from_date(release_data.get("date"))
     country = _str_or_empty(release_data.get("country"))
     label = _extract_release_label(release_data)
+    rg_id = _extract_release_group_id(release_data)
+    barcode = _str_or_empty(release_data.get("barcode"))
+    catalognum = _extract_release_catalognum(release_data)
     flat_tracks, total_track_count, media_fmt = _flatten_release_tracks(release_data)
 
     is_singleton = len(before_list) == 1
@@ -3481,24 +3907,22 @@ def _build_release_candidate_for_files(
                 best_idx = r_idx
         assignments[0] = (best_idx, max(0.0, best_score))
     elif len(before_list) > 1 and flat_tracks:
-        scored_pairs: list[tuple[float, int, int, int, int]] = []
+        score_matrix: list[list[float]] = []
+        cost_matrix: list[list[float]] = []
         for f_idx, before in enumerate(before_list):
+            s_row: list[float] = []
+            c_row: list[float] = []
             for r_idx, rtrk in enumerate(flat_tracks):
                 sc = _score_file_to_release_track(
                     before, rtrk, prefer_recording_id=prefer_recording_id
                 )
-                scored_pairs.append((sc, -abs(f_idx - r_idx), -r_idx, f_idx, r_idx))
-        scored_pairs.sort(reverse=True)
-        used_files: set[int] = set()
-        used_tracks: set[int] = set()
-        for sc, _, _, f_idx, r_idx in scored_pairs:
-            if f_idx in used_files or r_idx in used_tracks:
-                continue
-            used_files.add(f_idx)
-            used_tracks.add(r_idx)
-            assignments[f_idx] = (r_idx, sc)
-            if len(used_files) == len(before_list) or len(used_tracks) == len(flat_tracks):
-                break
+                s_row.append(sc)
+                # Minimize (1 - score) with tiny positional tie-breaker.
+                c_row.append((1.0 - sc) + 1e-6 * abs(f_idx - r_idx) + 1e-9 * r_idx)
+            score_matrix.append(s_row)
+            cost_matrix.append(c_row)
+        for f_idx, r_idx in _linear_sum_assignment(cost_matrix):
+            assignments[f_idx] = (r_idx, score_matrix[f_idx][r_idx])
 
     track_matches: list[dict[str, Any]] = []
     for f_idx, before in enumerate(before_list):
@@ -3531,6 +3955,15 @@ def _build_release_candidate_for_files(
                 "mbRecordingId": rtrk["recording_id"] or before.get("mbRecordingId", ""),
                 "mbReleaseId": rel_id or before.get("mbReleaseId", ""),
             }
+            _attach_tier1_tags(
+                after,
+                before,
+                mb_release_group_id=rg_id,
+                isrc=_str_or_empty(rtrk.get("isrc")),
+                barcode=barcode,
+                catalognum=catalognum,
+                label=label,
+            )
             track_dist = round(max(0.0, min(1.0, 1.0 - pair_score)), 4)
         else:
             t_artists = (
@@ -3558,6 +3991,14 @@ def _build_release_candidate_for_files(
                 "mbRecordingId": before.get("mbRecordingId", ""),
                 "mbReleaseId": rel_id or before.get("mbReleaseId", ""),
             }
+            _attach_tier1_tags(
+                after,
+                before,
+                mb_release_group_id=rg_id,
+                barcode=barcode,
+                catalognum=catalognum,
+                label=label,
+            )
             track_dist = 0.65 if flat_tracks else 0.35
 
         ext = os.path.splitext(before.get("path", ""))[1]
@@ -3583,6 +4024,10 @@ def _build_release_candidate_for_files(
 
     if track_matches:
         avg_sim = sum(1.0 - float(t["distance"]) for t in track_matches) / float(len(track_matches))
+        # Penalize unmatched release tracks for multi-track batches.
+        if len(before_list) > 1 and total_track_count > len(assignments) and total_track_count > 0:
+            unmatched_ratio = float(total_track_count - len(assignments)) / float(total_track_count)
+            avg_sim = max(0.0, avg_sim - min(0.20, unmatched_ratio * 0.25))
         conf = round(max(0.0, min(99.5, avg_sim * 100.0)), 2)
         dist = round(max(0.0, min(1.0, 1.0 - (conf / 100.0))), 4)
     else:
@@ -3656,7 +4101,7 @@ def _lookup_release_by_id(
 ) -> list[dict[str, Any]]:
     data = _mb_get_json(
         f"release/{release_id}",
-        params={"inc": "recordings artist-credits release-groups labels media"},
+        params={"inc": "recordings artist-credits release-groups labels media isrcs"},
     )
     if not data or not _str_or_empty(data.get("id")):
         return []
@@ -3680,7 +4125,7 @@ def _lookup_recording_by_id(
 ) -> list[dict[str, Any]]:
     rec = _mb_get_json(
         f"recording/{recording_id}",
-        params={"inc": "releases artist-credits release-groups media"},
+        params={"inc": "releases artist-credits release-groups media isrcs"},
     )
     if not rec or not _str_or_empty(rec.get("id")):
         return []
@@ -3692,9 +4137,11 @@ def _lookup_recording_by_id(
 
     primary_before = before_list[0] if before_list else _blank_track_tags("")
     actual_dur = float(primary_before.get("duration") or 0.0)
-    input_is_comp = _is_various_artists(primary_before.get("albumArtist", "")) or _is_various_artists(
-        primary_before.get("artist", "")
-    )
+    input_is_comp = _input_is_compilation(primary_before)
+    hint_album = _str_or_empty(primary_before.get("album"))
+    hint_artist = _str_or_empty(primary_before.get("albumArtist") or primary_before.get("artist"))
+    hint_title = _str_or_empty(primary_before.get("title"))
+    hint_year = _int_or_zero(primary_before.get("year"))
 
     def score_for_recording(rel: dict[str, Any] | None) -> float:
         if _str_or_empty(primary_before.get("mbRecordingId")) == rec_id:
@@ -3711,10 +4158,11 @@ def _lookup_recording_by_id(
                     q_artist = fn_hints[0].get("artist", "")
         if q_title or q_artist:
             rel_is_comp = _release_is_compilation(rel) if rel else False
-            rel_artists = (
-                _extract_mb_artists(rel.get("artist-credit") or []) if rel else []
-            )
-            rel_is_va = any(_is_various_artists(a) for a in rel_artists)
+            rel_is_va = _release_has_various_artists(rel) if rel else False
+            rel_primary, _ = _release_types(rel) if rel else ("", set())
+            rel_status = _str_or_empty(rel.get("status")) if rel else ""
+            rel_title = _str_or_empty(rel.get("title")) if rel else ""
+            rel_year = _parse_year_from_date(rel.get("date")) if rel else 0
             return score_metadata_confidence(
                 query_title=q_title,
                 query_artist=q_artist,
@@ -3726,6 +4174,16 @@ def _lookup_recording_by_id(
                 is_various_artists=rel_is_va,
                 mb_search_score=100,
                 input_is_compilation=input_is_comp,
+                query_album=hint_album,
+                cand_album=rel_title,
+                query_year=hint_year,
+                cand_year=rel_year,
+                cand_primary_type=rel_primary,
+                cand_status=rel_status,
+                before=primary_before,
+                release_data=rel,
+                recording_id=rec_id,
+                recording=rec,
             )
         if actual_dur > 0 and rec_dur > 0:
             return round(max(10.0, min(98.0, 50.0 + 48.0 * _duration_score(actual_dur, rec_dur))), 2)
@@ -3739,6 +4197,11 @@ def _lookup_recording_by_id(
             r,
             target_duration_sec=actual_dur,
             prefer_compilation=input_is_comp,
+            hint_album=hint_album,
+            hint_artist=hint_artist,
+            hint_title=hint_title or rec_title,
+            hint_year=hint_year,
+            before=primary_before,
         ),
         reverse=True,
     )
@@ -3772,6 +4235,7 @@ def _lookup_recording_by_id(
                     confidence=conf,
                     data_source="MusicBrainz (ID)",
                     singleton_template=singleton_template,
+                    recording=rec,
                 )
             candidates.append(cand)
             if len(candidates) >= limit:
@@ -3790,6 +4254,7 @@ def _lookup_recording_by_id(
                     confidence=conf,
                     data_source="MusicBrainz (ID)",
                     singleton_template=singleton_template,
+                    recording=rec,
                 )
             )
         else:
@@ -3946,9 +4411,10 @@ def _search_recordings_interactive(
         return []
 
     actual_dur = float(before.get("duration") or 0.0)
-    input_is_comp = _is_various_artists(before.get("albumArtist", "")) or _is_various_artists(
-        before.get("artist", "")
-    )
+    input_is_comp = _input_is_compilation(before)
+    hint_album = _str_or_empty(before.get("album"))
+    hint_artist = _str_or_empty(before.get("albumArtist") or before.get("artist"))
+    hint_year = _int_or_zero(before.get("year"))
 
     deduped: dict[tuple[str, str], dict[str, Any]] = {}
     for rec in data.get("recordings") or []:
@@ -3967,12 +4433,18 @@ def _search_recordings_interactive(
             list(rec.get("releases") or []),
             target_duration_sec=actual_dur,
             prefer_compilation=input_is_comp,
+            hint_album=hint_album,
+            hint_artist=query_artist or hint_artist,
+            hint_title=query_title or rec_title,
+            hint_year=hint_year,
+            before=before,
         )
         rel_is_comp = _release_is_compilation(best_rel) if best_rel else False
-        rel_artists = (
-            _extract_mb_artists(best_rel.get("artist-credit") or []) if best_rel else []
-        )
-        rel_is_va = any(_is_various_artists(a) for a in rel_artists)
+        rel_is_va = _release_has_various_artists(best_rel) if best_rel else False
+        rel_primary, _ = _release_types(best_rel) if best_rel else ("", set())
+        rel_status = _str_or_empty(best_rel.get("status")) if best_rel else ""
+        rel_title = _str_or_empty(best_rel.get("title")) if best_rel else ""
+        rel_year = _parse_year_from_date(best_rel.get("date")) if best_rel else 0
 
         if query_title or query_artist:
             conf = score_metadata_confidence(
@@ -3986,6 +4458,16 @@ def _search_recordings_interactive(
                 is_various_artists=rel_is_va,
                 mb_search_score=mb_score,
                 input_is_compilation=input_is_comp,
+                query_album=hint_album,
+                cand_album=rel_title,
+                query_year=hint_year,
+                cand_year=rel_year,
+                cand_primary_type=rel_primary,
+                cand_status=rel_status,
+                before=before,
+                release_data=best_rel,
+                recording_id=rec_id,
+                recording=rec,
             )
         else:
             # Freeform query: combine MB Lucene score with duration proximity and release quality.
@@ -3998,6 +4480,11 @@ def _search_recordings_interactive(
                     base -= 0.20
                 elif diff > 15.0:
                     base -= 0.08
+                base *= _gross_length_mismatch_multiplier(actual_dur, rec_dur)
+            _, id_conf_bonus, id_conf_mult, _ = _score_tier1_identifiers(
+                before, best_rel, recording_id=rec_id, recording=rec
+            )
+            base = base * id_conf_mult + (id_conf_bonus / 100.0)
             if not input_is_comp:
                 if rel_is_va:
                     base -= 0.12
@@ -4015,6 +4502,7 @@ def _search_recordings_interactive(
             confidence=conf,
             data_source="MusicBrainz",
             singleton_template=singleton_template,
+            recording=rec,
         )
         key = (_str_or_empty(cand.get("id")), rec_id)
         existing = deduped.get(key)
@@ -4158,7 +4646,18 @@ def cmd_search(payload: dict[str, Any]) -> dict[str, Any]:
     return {"candidates": cands}
 
 
-def _fetch_cover_art(url: str) -> bytes | None:
+def _cover_art_candidate_urls(url: str) -> list[str]:
+    from urllib.parse import urlparse
+
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if host == "coverartarchive.org" and parsed.path.endswith("/front-250"):
+        prefix = url[: -len("/front-250")]
+        return [f"{prefix}/front-1200", f"{prefix}/front-500", url]
+    return [url]
+
+
+def _fetch_cover_art_single(url: str) -> bytes | None:
     if not url:
         return None
     if not _is_trusted_cover_url(url):
@@ -4222,6 +4721,19 @@ def _fetch_cover_art(url: str) -> bytes | None:
         return None
 
 
+def _fetch_cover_art(url: str) -> bytes | None:
+    if not url:
+        return None
+    if not _is_trusted_cover_url(url):
+        print(f"warning: rejected untrusted cover art URL: {url}", file=sys.stderr)
+        return None
+    for candidate_url in _cover_art_candidate_urls(url):
+        art = _fetch_cover_art_single(candidate_url)
+        if art:
+            return art
+    return None
+
+
 def _safe_dest_path(target_dir: str, rel_path: str) -> str:
     abs_target = os.path.abspath(target_dir)
     abs_dest = os.path.abspath(os.path.join(abs_target, *rel_path.split("/")))
@@ -4276,17 +4788,14 @@ def cmd_apply(payload: dict[str, Any]) -> dict[str, Any]:
         _str_or_empty(payload.get("singletonTemplate", "")) or DEFAULT_SINGLETON_TEMPLATE
     )
 
-    art_bytes = _fetch_cover_art(cover_url) if (fetch_art and cover_url) else None
     use_singleton = len(tracks) == 1
     tmpl = singleton_template if use_singleton else path_template
-
-    applied_paths: list[str] = []
-    moved: list[dict[str, str]] = []
-    cleanup_dirs: list[str] = []
 
     raw_files = payload.get("files")
     allowed_files = set(raw_files) if raw_files is not None else None
 
+    # Phase 0: Validate all tracks and planned destination paths before mutating any file.
+    validated: list[tuple[str, dict[str, Any], str]] = []
     for track in tracks:
         src_path = _str_or_empty(track.get("path", ""))
         if not src_path:
@@ -4295,7 +4804,17 @@ def cmd_apply(payload: dict[str, Any]) -> dict[str, Any]:
             raise ValueError(f"track path not in allowed queue files: {src_path}")
         if not os.path.isfile(src_path):
             raise FileNotFoundError(f"audio file not found: {src_path}")
+        planned_dest = ""
+        if organize_files and target_dir:
+            ext = os.path.splitext(src_path)[1]
+            rel_path = render_path(tmpl, track, ext)
+            planned_dest = _safe_dest_path(target_dir, rel_path)
+        validated.append((src_path, track, planned_dest))
 
+    art_bytes = _fetch_cover_art(cover_url) if (fetch_art and cover_url) else None
+
+    # Phase 1: Write tags (and cover art) to all files in-place before moving anything.
+    for src_path, track, _ in validated:
         artists = _normalize_artists(track.get("artists"), track.get("artist", ""))
         artist_str = _join_artists(artists)
         album_artists = _normalize_artists(
@@ -4342,30 +4861,68 @@ def cmd_apply(payload: dict[str, Any]) -> dict[str, Any]:
         if mb_rel:
             mf.mb_albumid = mb_rel
 
+        mb_rg = _str_or_empty(track.get("mbReleaseGroupId", ""))
+        if mb_rg and hasattr(mf, "mb_releasegroupid"):
+            mf.mb_releasegroupid = mb_rg
+
+        isrc = _str_or_empty(track.get("isrc", ""))
+        if isrc and hasattr(mf, "isrc"):
+            mf.isrc = isrc
+
+        barcode = _str_or_empty(track.get("barcode", ""))
+        if barcode and hasattr(mf, "barcode"):
+            mf.barcode = barcode
+
+        catnum = _str_or_empty(track.get("catalognum") or track.get("catalogNumber") or "")
+        if catnum and hasattr(mf, "catalognum"):
+            mf.catalognum = catnum
+
+        label = _str_or_empty(track.get("label", ""))
+        if label and hasattr(mf, "label"):
+            mf.label = label
+
         if art_bytes:
             mf.images = [Image(data=art_bytes, desc="Cover", type=ImageType.front)]
 
         mf.save()
 
-        final_path = os.path.abspath(src_path)
-        if organize_files and target_dir:
-            ext = os.path.splitext(src_path)[1]
-            rel_path = render_path(tmpl, track, ext)
-            abs_dest = _safe_dest_path(target_dir, rel_path)
-            abs_dest = _unique_dest_path(final_path, abs_dest)
-            if os.path.normcase(final_path) != os.path.normcase(abs_dest):
-                os.makedirs(os.path.dirname(abs_dest), exist_ok=True)
-                old_dir = os.path.dirname(final_path)
-                shutil.move(final_path, abs_dest)
-                moved.append({"from": final_path, "to": abs_dest})
-                cleanup_dirs.append(old_dir)
-                final_path = abs_dest
-
-        applied_paths.append(final_path)
+    # Phase 2: Move/organize files with rollback on failure so partial moves never corrupt paths.
+    applied_paths: list[str] = []
+    moved: list[dict[str, str]] = []
+    cleanup_dirs: list[str] = []
 
     if organize_files and target_dir:
+        completed_moves: list[tuple[str, str]] = []
+        try:
+            for src_path, _, planned_dest in validated:
+                final_path = os.path.abspath(src_path)
+                abs_dest = _unique_dest_path(final_path, planned_dest)
+                if os.path.normcase(final_path) != os.path.normcase(abs_dest):
+                    os.makedirs(os.path.dirname(abs_dest), exist_ok=True)
+                    old_dir = os.path.dirname(final_path)
+                    shutil.move(final_path, abs_dest)
+                    completed_moves.append((final_path, abs_dest))
+                    moved.append({"from": final_path, "to": abs_dest})
+                    cleanup_dirs.append(old_dir)
+                    final_path = abs_dest
+                applied_paths.append(final_path)
+        except Exception:
+            for orig_path, moved_path in reversed(completed_moves):
+                try:
+                    os.makedirs(os.path.dirname(orig_path), exist_ok=True)
+                    shutil.move(moved_path, orig_path)
+                except Exception as rb_exc:
+                    print(
+                        f"warning: rollback failed moving {moved_path} -> {orig_path}: {rb_exc}",
+                        file=sys.stderr,
+                    )
+            raise
+
         for d in cleanup_dirs:
             _cleanup_empty_dirs(d, target_dir)
+    else:
+        for src_path, _, _ in validated:
+            applied_paths.append(os.path.abspath(src_path))
 
     return {
         "appliedPaths": applied_paths,

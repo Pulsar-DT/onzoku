@@ -891,7 +891,7 @@ func (r *TrackRepo) GetUnplayedTracks(ctx context.Context, userID string, limit 
 	query := queryGetTrackBase + `
 		WHERE (s.play_count IS NULL OR s.play_count = 0)
 		  AND t.library_id` + userLibAccess + `
-		ORDER BY t.sort_title ASC, t.id ASC
+		ORDER BY RANDOM()
 		LIMIT ?`
 	return r.scanTracks(ctx, query, userID, userID, limit)
 }
@@ -945,7 +945,7 @@ func (r *TrackRepo) GetTracksByYearRange(ctx context.Context, userID string, min
 	query := queryGetTrackBase + `
 		WHERE t.year >= ? AND t.year <= ?
 		  AND t.library_id` + userLibAccess + `
-		ORDER BY t.sort_title ASC, t.id ASC
+		ORDER BY RANDOM()
 		LIMIT ?`
 	return r.scanTracks(ctx, query, userID, minYear, maxYear, userID, limit)
 }
@@ -959,7 +959,7 @@ func (r *TrackRepo) GetTracksWithMoods(ctx context.Context, userID string, limit
 		WHERE t.moods_json IS NOT NULL
 		  AND TRIM(CAST(t.moods_json AS TEXT)) NOT IN ('', '[]', 'null')
 		  AND t.library_id` + userLibAccess + `
-		ORDER BY t.sort_title ASC, t.id ASC
+		ORDER BY RANDOM()
 		LIMIT ?`
 	return r.scanTracks(ctx, query, userID, userID, limit)
 }

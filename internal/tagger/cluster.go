@@ -47,6 +47,7 @@ type clusterFileMeta struct {
 var (
 	clusterLeadingTrackRe = regexp.MustCompile(`^\s*(?:\[(\d{1,3})\]|(\d{1,2})-(\d{1,3})|(\d{1,3}))\s*(?:[-–—._)\]]\s*|\s+)`)
 	clusterBareNumFileRe  = regexp.MustCompile(`^(\d{1,3})$`)
+	clusterDiscFolderRe   = regexp.MustCompile(`(?i)^(?:cd|disc|disk)[\s._-]*(\d{1,2})(?:$|[\s._\-–—(\[\]:].*)$`)
 	clusterFeatRe         = regexp.MustCompile(`(?i)\s*(?:[\(\[]\s*)?(?:feat\.?|ft\.?|featuring|with\s+|×)\s*.*$`)
 	clusterDashSplitRe    = regexp.MustCompile(`\s+[-–—]\s+`)
 	clusterCJKSlashRe     = regexp.MustCompile(`\s*[⧸／｜]\s*|\s+[|/]\s+`)
@@ -64,12 +65,79 @@ var genericAlbumNames = map[string]bool{
 }
 
 var variousArtistNames = map[string]bool{
-	"various artists": true,
-	"various":         true,
-	"va":              true,
-	"v.a.":            true,
-	"v/a":             true,
-	"compilation":     true,
+	// English
+	"various artists":    true,
+	"various artist":     true,
+	"various":            true,
+	"various performers": true,
+	"va":                 true,
+	"v.a.":               true,
+	"v.a":                true,
+	"v/a":                true,
+	"compilation":        true,
+	// German
+	"verschiedene interpreten": true,
+	"verschiedene kunstler":    true,
+	"verschiedene künstler":    true,
+	"diverse":                  true,
+	"diverse interpreten":      true,
+	// French
+	"artistes varies":   true,
+	"artistes variés":   true,
+	"artistes divers":   true,
+	"multi-interpretes": true,
+	"multi-interprètes": true,
+	"multi-artistes":    true,
+	// Spanish / Portuguese
+	"varios artistas":    true,
+	"vários artistas":    true,
+	"artistas varios":    true,
+	"artistas vários":    true,
+	"interpretes varios": true,
+	"intérpretes varios": true,
+	"varios interpretes": true,
+	"varios intérpretes": true,
+	"vários intérpretes": true,
+	// Italian
+	"artisti vari": true,
+	"autori vari":  true,
+	"vari":         true,
+	// Dutch
+	"diverse artiesten":       true,
+	"verschillende artiesten": true,
+	// Polish
+	"rozni wykonawcy": true,
+	"różni wykonawcy": true,
+	// Russian
+	"разные исполнители": true,
+	"сборник":            true,
+	// Nordic
+	"blandade artister":    true,
+	"diverse kunstnere":    true,
+	"forskellige kunstnere": true,
+	"eri esittajia":        true,
+	"eri esittäjiä":        true,
+	// Czech / Slovak
+	"ruzni interpreti": true,
+	"různí interpreti": true,
+	// Turkish
+	"cesitli sanatcilar": true,
+	"çeşitli sanatçılar": true,
+	// Japanese
+	"オムニバス":           true,
+	"ヴァリアス・アーティスト":    true,
+	"ヴァリアス・アーティスツ":    true,
+	"様々なアーティスト":       true,
+	// Chinese
+	"群星":   true,
+	"群星合唱": true,
+	"合辑":   true,
+	"合輯":   true,
+	"羣星":   true,
+	// Korean
+	"여러 아티스트": true,
+	"옴니버스":    true,
+	"각종 아티스트": true,
 }
 
 var genericUploadDirNames = map[string]bool{
@@ -311,8 +379,10 @@ func ClusterFilesWithRoot(rootDir string, files []string) []FileCluster {
 func inspectClusterFile(origIdx int, path string) *clusterFileMeta {
 	dir := filepath.Clean(filepath.Dir(path))
 	albumDir := dir
-	if isClusterDiscFolder(filepath.Base(dir)) {
+	folderDiscNum := 0
+	if d, ok := parseClusterDiscFolder(filepath.Base(dir)); ok {
 		albumDir = filepath.Dir(dir)
+		folderDiscNum = d
 	}
 	base := filepath.Base(path)
 
@@ -325,6 +395,7 @@ func inspectClusterFile(origIdx int, path string) *clusterFileMeta {
 		discNum:  1,
 	}
 
+	hasTagDisc := false
 	tags, err := readTagsFunc(path)
 	if err == nil && len(tags) > 0 {
 		m.mbAlbumID = firstClusterTag(tags, "MUSICBRAINZ_ALBUMID", "MUSICBRAINZ ALBUM ID", "MB_ALBUMID")
@@ -337,7 +408,12 @@ func inspectClusterFile(origIdx int, path string) *clusterFileMeta {
 		m.trackNum = parseClusterTrackNum(firstClusterTag(tags, "TRACKNUMBER", "TRACK"))
 		if d := parseClusterTrackNum(firstClusterTag(tags, "DISCNUMBER", "DISC")); d > 0 {
 			m.discNum = d
+			hasTagDisc = true
 		}
+	}
+
+	if !hasTagDisc && folderDiscNum > 0 {
+		m.discNum = folderDiscNum
 	}
 
 	normAlb := normClusterKey(m.album)
@@ -351,7 +427,7 @@ func inspectClusterFile(origIdx int, path string) *clusterFileMeta {
 		disc, trk := parseFilenameTrackNumber(base)
 		if trk > 0 {
 			m.trackNum = trk
-			if disc > 0 {
+			if !hasTagDisc && disc > 0 {
 				m.discNum = disc
 			}
 		}
@@ -486,34 +562,25 @@ func isVariousArtistsName(s string) bool {
 	return variousArtistNames[normClusterKey(s)]
 }
 
-func isClusterDiscFolder(base string) bool {
-	b := strings.ToLower(strings.TrimSpace(base))
+func parseClusterDiscFolder(base string) (int, bool) {
+	b := strings.TrimSpace(base)
 	if b == "" {
-		return false
+		return 0, false
 	}
-	for _, pre := range []string{"cd", "disc", "disk"} {
-		rest, ok := strings.CutPrefix(b, pre)
-		if !ok {
-			continue
-		}
-		rest = strings.TrimLeft(rest, " \t._-")
-		if rest != "" && isAllDigits(rest) {
-			return true
-		}
+	m := clusterDiscFolderRe.FindStringSubmatch(b)
+	if m == nil {
+		return 0, false
 	}
-	return false
+	n, err := strconv.Atoi(m[1])
+	if err != nil || n <= 0 {
+		return 0, false
+	}
+	return n, true
 }
 
-func isAllDigits(s string) bool {
-	if s == "" {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		if s[i] < '0' || s[i] > '9' {
-			return false
-		}
-	}
-	return true
+func isClusterDiscFolder(base string) bool {
+	_, ok := parseClusterDiscFolder(base)
+	return ok
 }
 
 func isRootOrGenericDir(cleanRoot, dir string) bool {

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"strconv"
 	"strings"
@@ -49,12 +50,15 @@ type sonicMixRequestBody struct {
 	RespectFeedback  *bool    `json:"respectFeedback"`
 	ArtistSpacing    *int     `json:"artistSpacing"`
 	MaxPerArtist     int      `json:"maxPerArtist"`
+	Seed             int64    `json:"seed"`
+	Deterministic    *bool    `json:"deterministic"`
 }
 
 type parsedSonicMixRequest struct {
-	query      sonic.MixQuery
-	playlistID string
-	libraryID  int
+	query           sonic.MixQuery
+	playlistID      string
+	libraryID       int
+	hasExplicitSeed bool
 }
 
 func sonicMixMultiParam(r *http.Request, keys ...string) []string {
@@ -161,6 +165,13 @@ func parseSonicMixRequest(r *http.Request) (parsedSonicMixRequest, error) {
 			req.query.HasSpacing = true
 		}
 		req.query.MaxPerArtist = body.MaxPerArtist
+		if body.Seed != 0 {
+			req.query.Seed = body.Seed
+			req.hasExplicitSeed = true
+		}
+		if body.Deterministic != nil {
+			req.query.Deterministic = *body.Deterministic
+		}
 	}
 
 	req.query.SeedTrackIDs = append(req.query.SeedTrackIDs, sonicMixMultiParam(r, "seedTrackId", "seedTrackIds")...)
@@ -212,6 +223,19 @@ func parseSonicMixRequest(r *http.Request) (parsedSonicMixRequest, error) {
 		return req, err
 	} else if v != nil {
 		req.query.Feedback.Enabled = *v
+	}
+	if raw := sonicRadioParam(r, "seed"); raw != "" {
+		n, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil {
+			return req, fmt.Errorf("invalid seed: %q", raw)
+		}
+		req.query.Seed = n
+		req.hasExplicitSeed = true
+	}
+	if v, err := parseOptionalBoolParam(r, "deterministic"); err != nil {
+		return req, err
+	} else if v != nil {
+		req.query.Deterministic = *v
 	}
 
 	return req, nil
@@ -322,6 +346,7 @@ func (s *Server) sonicMixHandler(w http.ResponseWriter, r *http.Request) {
 	// 1. Validate explicit seed tracks against the user's visible libraries.
 	explicitSeeds := resolvedQ.SeedTrackIDs
 	visibleSeedIDs := make([]string, 0, len(explicitSeeds))
+	seedTrackModels := make([]*db.TrackModel, 0, len(explicitSeeds))
 	if len(explicitSeeds) > 0 {
 		found, fErr := s.store.Tracks.GetTracksByIDsInLibrary(ctx, user.ID, explicitSeeds, parsed.libraryID)
 		if fErr != nil {
@@ -329,8 +354,9 @@ func (s *Server) sonicMixHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		for _, id := range explicitSeeds {
-			if found[id] != nil {
+			if t := found[id]; t != nil {
 				visibleSeedIDs = append(visibleSeedIDs, id)
+				seedTrackModels = append(seedTrackModels, t)
 			}
 		}
 		if len(visibleSeedIDs) == 0 && parsed.playlistID == "" {
@@ -346,12 +372,22 @@ func (s *Server) sonicMixHandler(w http.ResponseWriter, r *http.Request) {
 			s.respondError(w, r, apiErr)
 			return
 		}
+		if len(plSeedIDs) > 0 {
+			if plFound, fErr := s.store.Tracks.GetTracksByIDsInLibrary(ctx, user.ID, plSeedIDs, parsed.libraryID); fErr == nil {
+				for _, id := range plSeedIDs {
+					if t := plFound[id]; t != nil {
+						seedTrackModels = append(seedTrackModels, t)
+					}
+				}
+			}
+		}
 		visibleSeedIDs = append(visibleSeedIDs, plSeedIDs...)
 	}
 
 	// 3. Validate optional negative seeds against user's visible libraries so
 	// inaccessible track IDs can never influence the centroid.
 	var visibleNegIDs []string
+	var negTrackModels []*db.TrackModel
 	if len(resolvedQ.NegativeTrackIDs) > 0 {
 		foundNeg, fErr := s.store.Tracks.GetTracksByIDsInLibrary(ctx, user.ID, resolvedQ.NegativeTrackIDs, parsed.libraryID)
 		if fErr != nil {
@@ -359,8 +395,9 @@ func (s *Server) sonicMixHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		for _, id := range resolvedQ.NegativeTrackIDs {
-			if foundNeg[id] != nil {
+			if t := foundNeg[id]; t != nil {
 				visibleNegIDs = append(visibleNegIDs, id)
+				negTrackModels = append(negTrackModels, t)
 			}
 		}
 	}
@@ -372,7 +409,7 @@ func (s *Server) sonicMixHandler(w http.ResponseWriter, r *http.Request) {
 
 	// 4. Overscan acoustic candidates from the warm CorpusCache, then hydrate
 	// only the candidate pool from DB to obtain per-user feedback (#X-18) and
-	// enforce libraryId filtering + artist diversity spacing cleanly.
+	// enforce libraryId filtering, cross-release dedup, and artist diversity spacing cleanly.
 	overscan := resolvedQ.Count * 6
 	if overscan < 120 {
 		overscan = 120
@@ -389,8 +426,11 @@ func (s *Server) sonicMixHandler(w http.ResponseWriter, r *http.Request) {
 	cacheQuery.HasSpacing = true
 	cacheQuery.MaxPerArtist = 0
 	cacheQuery.Feedback = sonic.FeedbackConfig{Enabled: false}
+	cacheQuery.Seed = 0
+	cacheQuery.Deterministic = true
 
-	hits, seedCount, err := s.ensureSonicCache().SimilarForSeeds(ctx, s.store.Sonic, user.ID, cacheQuery, nil, nil)
+	cache := s.ensureSonicCache()
+	hits, seedCount, err := cache.SimilarForSeeds(ctx, s.store.Sonic, user.ID, cacheQuery, nil, nil)
 	if err != nil {
 		s.log.Debug("sonicMix: similar for seeds failed", "user", user.ID, "err", err)
 		s.respondError(w, r, &types.Error{
@@ -415,12 +455,25 @@ func (s *Server) sonicMixHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Seed cross-release dedup tracker with all positive/negative seed tracks so
+	// alternate releases/remasters of seeds can never appear in the mix.
+	dedup := newRecordingDedupTracker()
+	for _, st := range seedTrackModels {
+		dedup.add(st, cache.TrackStdEmbedding(ctx, s.store.Sonic, user.ID, st.ID))
+	}
+	for _, nt := range negTrackModels {
+		dedup.add(nt, cache.TrackStdEmbedding(ctx, s.store.Sonic, user.ID, nt.ID))
+	}
+
 	visibleHits := make([]sonic.MixHit, 0, len(hits))
 	artistByTrack := make(map[string]string, len(hits))
 	feedbackByTrack := make(map[string]sonic.TrackFeedback, len(hits))
 	for _, h := range hits {
 		t := tracksByID[h.MediaFileID]
 		if t == nil {
+			continue
+		}
+		if !dedup.allowAndAdd(t, h.StdEmbedding) {
 			continue
 		}
 		visibleHits = append(visibleHits, h)
@@ -442,19 +495,39 @@ func (s *Server) sonicMixHandler(w http.ResponseWriter, r *http.Request) {
 	if resolvedQ.Feedback.Enabled {
 		visibleHits = sonic.ApplyFeedbackToMixHits(visibleHits, feedbackByTrack, resolvedQ.Feedback)
 	}
-	spaced := sonic.SpaceMixHitsByArtist(
+
+	var rng *rand.Rand
+	freshMode := !resolvedQ.Deterministic && !parsed.hasExplicitSeed
+	if !resolvedQ.Deterministic {
+		if parsed.hasExplicitSeed {
+			rng = newSeededRand(resolvedQ.Seed)
+		} else {
+			rng = newFreshRand()
+			if recentPen := s.recentRadioPenaltyMap(user.ID); len(recentPen) > 0 {
+				visibleHits = sonic.ApplyNoveltyPenaltyToMixHits(visibleHits, recentPen)
+			}
+		}
+	}
+
+	spaced := sonic.SpaceMixHitsWithRNG(
 		visibleHits,
 		artistByTrack,
 		resolvedQ.ArtistSpacing,
 		resolvedQ.MaxPerArtist,
 		resolvedQ.Count,
+		rng,
 	)
 
 	songs := make([]types.Child, 0, len(spaced))
+	servedIDs := make([]string, 0, len(spaced))
 	for _, h := range spaced {
 		if t := tracksByID[h.MediaFileID]; t != nil {
 			songs = append(songs, t.ToAPI())
+			servedIDs = append(servedIDs, t.ID)
 		}
+	}
+	if freshMode && len(servedIDs) > 0 {
+		s.recordRecentRadio(user.ID, servedIDs)
 	}
 	s.respondSonicMix(w, r, songs, seedCount, resolvedQ.Feedback.Enabled)
 }
